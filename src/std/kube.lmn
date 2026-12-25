@@ -371,10 +371,7 @@ pub fn from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec, c
             }
         },
     }
-    match plugin {
-        Some(p) => k.refresh(p)?,
-        None => (),
-    }
+    if let Some(p) = plugin { k.refresh(p)? }
     Ok(k)
 }
 
@@ -479,19 +476,13 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
         },
         (None, None) => net,
     }
-    match given_secret(user.token) {
-        Some(t) => {
-            return Ok(Credentials { net: n, token: t, token_file: None, token_ms: 0ms, plugin: None })
-        },
-        None => (),
+    if let Some(t) = given_secret(user.token) {
+        return Ok(Credentials { net: n, token: t, token_file: None, token_ms: 0ms, plugin: None })
     }
-    match given(user.token_file) {
-        Some(f) => {
-            let file = TokenFile { fs, path: beside(dir, f)?, what: "{me}'s tokenFile `{f}`" }
-            let (t, ms) = read_token(file)?
-            return Ok(Credentials { net: n, token: t, token_file: Some(file), token_ms: ms, plugin: None })
-        },
-        None => (),
+    if let Some(f) = given(user.token_file) {
+        let file = TokenFile { fs, path: beside(dir, f)?, what: "{me}'s tokenFile `{f}`" }
+        let (t, ms) = read_token(file)?
+        return Ok(Credentials { net: n, token: t, token_file: Some(file), token_ms: ms, plugin: None })
     }
     let x = match user.exec {
         Some(x) => x,
@@ -603,15 +594,12 @@ pub fn namespace(self: Client) -> Str {
 // since (the kubelet rewrites it as it rotates, about hourly); then it is
 // read again and kept.
 fn current_token(mut self: Client) -> Result[Str, IoError] {
-    match self.token_file {
-        None => (),
-        Some(f) => {
-            if modified(f)? > self.token_ms {
-                let (token, read_ms) = read_token(f)?
-                self.token = token
-                self.token_ms = read_ms
-            }
-        },
+    if let Some(f) = self.token_file {
+        if modified(f)? > self.token_ms {
+            let (token, read_ms) = read_token(f)?
+            self.token = token
+            self.token_ms = read_ms
+        }
     }
     Ok(self.token.reveal())
 }
@@ -781,9 +769,8 @@ pub fn watch(mut self: Client, path: Str, resource_version: Str, f: fn(Str) -> B
                     false
                 },
                 _ => {
-                    match e.get("object").flat_map(|o| o.get("metadata")).flat_map(|m| m.get("resourceVersion")).flat_map(|v| v.as_str()) {
-                        Some(v) if v != "" => last.set(v),
-                        _ => (),
+                    if let Some(v) = e.get("object").flat_map(|o| o.get("metadata")).flat_map(|m| m.get("resourceVersion")).flat_map(|v| v.as_str()) && v != "" {
+                        last.set(v)
                     }
                     f(line)
                 },
@@ -1197,10 +1184,7 @@ pub fn follow(mut self: Client, mut c: Cursor, f: fn(Change) -> Bool) -> Result[
             Some(change) => {
                 let more = f(change)
                 going.set(more)
-                match version_of(change) {
-                    Some(v) => last.set(v),
-                    None => (),
-                }
+                if let Some(v) = version_of(change) { last.set(v) }
                 more
             },
             None => true,
@@ -1284,10 +1268,7 @@ pub fn follow(mut self: ExecClient, mut c: Cursor, f: fn(Change) -> Bool) -> Res
             Some(change) => {
                 let more = f(change)
                 going.set(more)
-                match version_of(change) {
-                    Some(v) => last.set(v),
-                    None => (),
-                }
+                if let Some(v) = version_of(change) { last.set(v) }
                 more
             },
             None => true,
@@ -2327,10 +2308,7 @@ pub fn work(clock: Clock, keys: Chan[Str], stop: Chan[()], workers: Workers, f: 
                     None => 1h,
                 }
                 select {
-                    r = results.recv() => match r {
-                        Some((key, o)) => finish(mut ks, key, o, clock.now_ms(), base_ms, max_ms),
-                        None => (),
-                    },
+                    r = results.recv() => if let Some((key, o)) = r { finish(mut ks, key, o, clock.now_ms(), base_ms, max_ms) },
                     // keys waiting come in before any goes out, so a burst is one call
                     k = keys.recv() if open && !stopping => match k {
                         Some(key) => put(mut ks, key),

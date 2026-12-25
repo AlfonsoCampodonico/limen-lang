@@ -16,6 +16,7 @@
 // library's variables. With that everything has a place, and the
 // relocations are applied, on every core again.
 use asm
+use little
 use obj
 use par
 
@@ -33,45 +34,6 @@ pub fn interpreter(arm: Bool) -> Str {
 }
 
 // ---------- reading and writing numbers ----------
-
-pub fn r16(b: Bytes, at: Int) -> Int {
-    b.u16_le(at).to_int()
-}
-
-pub fn r32(b: Bytes, at: Int) -> Int {
-    b.u32_le(at).to_int()
-}
-
-pub fn r64(b: Bytes, at: Int) -> Int {
-    b.i64_le(at)
-}
-
-pub fn w32(mut b: Bytes, at: Int, x: Int) {
-    b.put_u32_le(at, (x & 4294967295).to_uint32())
-}
-
-pub fn w64(mut b: Bytes, at: Int, x: Int) {
-    b.put_i64_le(at, x)
-}
-
-pub fn a16(mut b: Bytes, x: Int) {
-    b.push(x & 255)
-    b.push((x >> 8) & 255)
-}
-
-pub fn a32(mut b: Bytes, x: Int) {
-    a16(mut b, x)
-    a16(mut b, x >> 16)
-}
-
-pub fn a64(mut b: Bytes, x: Int) {
-    a32(mut b, x)
-    a32(mut b, x >> 32)
-}
-
-pub fn up(x: Int, to: Int) -> Int {
-    if to <= 1 { x } else { (x + to - 1) / to * to }
-}
 
 fn where_is[T](xs: List[T], x: T) -> Option[Int] {
     match xs.with_index().find(|p| p.1 == x) {
@@ -136,24 +98,24 @@ fn nobits() -> Int { 8 }
 fn abs() -> Int { 65521 }
 
 fn parse(b: Bytes, arm: Bool) -> Result[Object, Str] {
-    if b.len() < 64 || r32(b, 0) != 1179403647 || b[4] != 2 || r16(b, 16) != 1 || r16(b, 18) != (if arm { 183 } else { 62 }) {
+    if b.len() < 64 || little.r32(b, 0) != 1179403647 || b[4] != 2 || little.r16(b, 16) != 1 || little.r16(b, 18) != (if arm { 183 } else { 62 }) {
         return Err("not an object of this machine")
     }
-    let shoff = r64(b, 40)
-    let count = r16(b, 60)
-    let names = r64(b, shoff + r16(b, 62) * 64 + 24)
+    let shoff = little.r64(b, 40)
+    let count = little.r16(b, 60)
+    let names = little.r64(b, shoff + little.r16(b, 62) * 64 + 24)
     let mut sects: List[Sect] = []
     let mut symtab = -1
     for i in 0..<count {
         let h = shoff + i * 64
-        let kind = r32(b, h + 4)
+        let kind = little.r32(b, h + 4)
         if kind == 2 {
             symtab = i
         }
         if kind == 18 || kind == 9 {
             return Err("a section of kind {kind}")
         }
-        sects.push(Sect { name: text_at(b, names + r32(b, h)), kind, flags: r64(b, h + 8), off: r64(b, h + 24), size: r64(b, h + 32), align: r64(b, h + 48), link: r32(b, h + 40), info: r32(b, h + 44), rela: -1 })
+        sects.push(Sect { name: text_at(b, names + little.r32(b, h)), kind, flags: little.r64(b, h + 8), off: little.r64(b, h + 24), size: little.r64(b, h + 32), align: little.r64(b, h + 48), link: little.r32(b, h + 40), info: little.r32(b, h + 44), rela: -1 })
     }
     for (i, s) in sects.with_index() {
         if s.kind == 4 {
@@ -173,8 +135,8 @@ fn parse(b: Bytes, arm: Bool) -> Result[Object, Str] {
         for i in 0..<s.size / 24 {
             let e = s.off + i * 24
             let info = b[e + 4]
-            let name = if info >> 4 == 0 { "" } else { text_at(b, strs + r32(b, e)) }
-            syms.push(Sym { name, at: r32(b, e), value: r64(b, e + 8), size: r64(b, e + 16), bind: info >> 4, kind: info & 15, sect: r16(b, e + 6), hidden: b[e + 5] & 3 == 1 || b[e + 5] & 3 == 2 })
+            let name = if info >> 4 == 0 { "" } else { text_at(b, strs + little.r32(b, e)) }
+            syms.push(Sym { name, at: little.r32(b, e), value: little.r64(b, e + 8), size: little.r64(b, e + 16), bind: info >> 4, kind: info & 15, sect: little.r16(b, e + 6), hidden: b[e + 5] & 3 == 1 || b[e + 5] & 3 == 2 })
         }
     }
     let mut fdes = 0
@@ -183,10 +145,10 @@ fn parse(b: Bytes, arm: Bool) -> Result[Object, Str] {
             let end = s.off + unwind_size(b, s)
             let mut at = s.off
             while at < end {
-                if r32(b, at + 4) != 0 {
+                if little.r32(b, at + 4) != 0 {
                     fdes = fdes + 1
                 }
-                at = at + 4 + r32(b, at)
+                at = at + 4 + little.r32(b, at)
             }
         }
     }
@@ -197,8 +159,8 @@ fn parse(b: Bytes, arm: Bool) -> Result[Object, Str] {
 // end the executable's.
 fn unwind_size(b: Bytes, s: Sect) -> Int {
     let mut at = 0
-    while at + 4 <= s.size && r32(b, s.off + at) != 0 {
-        at = at + 4 + r32(b, s.off + at)
+    while at + 4 <= s.size && little.r32(b, s.off + at) != 0 {
+        at = at + 4 + little.r32(b, s.off + at)
     }
     at
 }
@@ -219,23 +181,23 @@ struct Lib {
 
 // `name` is its file's; the program names it as the library says itself.
 fn library(name: Str, b: Bytes, arm: Bool) -> Result[Lib, Str] {
-    if b.len() < 64 || r32(b, 0) != 1179403647 || b[4] != 2 || r16(b, 18) != (if arm { 183 } else { 62 }) {
+    if b.len() < 64 || little.r32(b, 0) != 1179403647 || b[4] != 2 || little.r16(b, 18) != (if arm { 183 } else { 62 }) {
         return Err("{name} is not a library of this machine")
     }
-    let shoff = r64(b, 40)
+    let shoff = little.r64(b, 40)
     let mut lib = Lib { name, b, dynsym: -1, count: 0, dynstr: -1, hash: -1, versym: -1, versions: map() }
     let mut verdef = -1
     let mut dynamic = (0, 0)
-    for i in 0..<r16(b, 60) {
+    for i in 0..<little.r16(b, 60) {
         let h = shoff + i * 64
-        let kind = r32(b, h + 4)
-        let off = r64(b, h + 24)
+        let kind = little.r32(b, h + 4)
+        let off = little.r64(b, h + 24)
         if kind == 11 {
             lib.dynsym = off
-            lib.count = r64(b, h + 32) / 24
-            lib.dynstr = r64(b, shoff + r32(b, h + 40) * 64 + 24)
+            lib.count = little.r64(b, h + 32) / 24
+            lib.dynstr = little.r64(b, shoff + little.r32(b, h + 40) * 64 + 24)
         } else if kind == 6 {
-            dynamic = (off, r64(b, h + 32) / 16)
+            dynamic = (off, little.r64(b, h + 32) / 16)
         } else if kind == 0x6ffffff6 {
             lib.hash = off
         } else if kind == 0x6fffffff {
@@ -249,8 +211,8 @@ fn library(name: Str, b: Bytes, arm: Bool) -> Result[Lib, Str] {
     }
     for i in 0..<dynamic.1 {
         // DT_SONAME
-        if r64(b, dynamic.0 + i * 16) == 14 {
-            lib.name = text_at(b, lib.dynstr + r64(b, dynamic.0 + i * 16 + 8))
+        if little.r64(b, dynamic.0 + i * 16) == 14 {
+            lib.name = text_at(b, lib.dynstr + little.r64(b, dynamic.0 + i * 16 + 8))
             break
         }
     }
@@ -261,9 +223,9 @@ fn library(name: Str, b: Bytes, arm: Bool) -> Result[Lib, Str] {
     }
     let mut at = verdef
     while true {
-        let aux = at + r32(b, at + 12)
-        lib.versions[r16(b, at + 4) & 32767] = text_at(b, lib.dynstr + r32(b, aux))
-        let next = r32(b, at + 16)
+        let aux = at + little.r32(b, at + 12)
+        lib.versions[little.r16(b, at + 4) & 32767] = text_at(b, lib.dynstr + little.r32(b, aux))
+        let next = little.r32(b, at + 16)
         if next == 0 {
             break
         }
@@ -285,17 +247,17 @@ fn hash_of(name: Str) -> Int {
 // linked now gets, or -1; `h` is the name's hash.
 fn find(l: Lib, name: Str, h: Int) -> Int {
     let b = l.b
-    let buckets = r32(b, l.hash)
-    let first = r32(b, l.hash + 4)
-    let table = l.hash + 16 + r32(b, l.hash + 8) * 8
-    let mut i = r32(b, table + h % buckets * 4)
+    let buckets = little.r32(b, l.hash)
+    let first = little.r32(b, l.hash + 4)
+    let table = l.hash + 16 + little.r32(b, l.hash + 8) * 8
+    let mut i = little.r32(b, table + h % buckets * 4)
     if i == 0 {
         return -1
     }
     while true {
-        let x = r32(b, table + buckets * 4 + (i - first) * 4)
+        let x = little.r32(b, table + buckets * 4 + (i - first) * 4)
         // (a hidden version is one only programs linked long ago use)
-        if x | 1 == h | 1 && (l.versym < 0 || r16(b, l.versym + i * 2) & 32768 == 0) && r16(b, l.dynsym + i * 24 + 6) != 0 && text_at(b, l.dynstr + r32(b, l.dynsym + i * 24)) == name {
+        if x | 1 == h | 1 && (l.versym < 0 || little.r16(b, l.versym + i * 2) & 32768 == 0) && little.r16(b, l.dynsym + i * 24 + 6) != 0 && text_at(b, l.dynstr + little.r32(b, l.dynsym + i * 24)) == name {
             return i
         }
         if x & 1 == 1 {
@@ -321,7 +283,7 @@ struct Import {
 fn import_at(libs: List[Lib], lib: Int, at: Int) -> Import {
     let l = libs[lib]
     let e = l.dynsym + at * 24
-    Import { name: text_at(l.b, l.dynstr + r32(l.b, e)), lib, at, kind: l.b[e + 4] & 15, size: r64(l.b, e + 16), version: if l.versym < 0 { 1 } else { r16(l.b, l.versym + at * 2) & 32767 } }
+    Import { name: text_at(l.b, l.dynstr + little.r32(l.b, e)), lib, at, kind: l.b[e + 4] & 15, size: little.r64(l.b, e + 16), version: if l.versym < 0 { 1 } else { little.r16(l.b, l.versym + at * 2) & 32767 } }
 }
 
 // ---------- what a symbol is ----------
@@ -497,13 +459,10 @@ fn needs(o: Object, to: List[To], part: List[Int], imports: List[Import], arm: B
         let loaded = part[k] < 10
         for i in 0..<r.size / 24 {
             let e = r.off + i * 24
-            let kind = r32(b, e + 8)
-            let t = to[r32(b, e + 12)]
-            match t {
-                Missing(name) => {
-                    return Err("nothing defines `{name}`")
-                },
-                _ => {},
+            let kind = little.r32(b, e + 8)
+            let t = to[little.r32(b, e + 12)]
+            if let Missing(name) = t {
+                return Err("nothing defines `{name}`")
             }
             match ask(arm, kind) {
                 AskWord => if loaded {
@@ -618,13 +577,13 @@ fn relocated(l: Layout, o: Int, k: Int, loaded: Bool, size: Int) -> Result[(Byte
     let b = ob.b
     for i in 0..<r.size / 24 {
         let e = r.off + i * 24
-        let at = r64(b, e)
+        let at = little.r64(b, e)
         if at >= size {
             continue
         }
-        let kind = r32(b, e + 8)
-        let t = to[r32(b, e + 12)]
-        let add = r64(b, e + 16)
+        let kind = little.r32(b, e + 8)
+        let t = to[little.r32(b, e + 12)]
+        let add = little.r64(b, e + 16)
         let p = base + at
         let x = match ask(l.arm, kind) {
             AskWord => {
@@ -635,11 +594,11 @@ fn relocated(l: Layout, o: Int, k: Int, loaded: Bool, size: Int) -> Result[(Byte
                         _ => {},
                     }
                 }
-                w64(mut out, at, address(l, t) + add)
+                little.w64(mut out, at, address(l, t) + add)
                 continue
             },
             AskHalf => {
-                w32(mut out, at, address(l, t) + add)
+                little.w32(mut out, at, address(l, t) + add)
                 continue
             },
             AskNear | AskCall => address(l, t) + add,
@@ -662,19 +621,19 @@ fn relocated(l: Layout, o: Int, k: Int, loaded: Bool, size: Int) -> Result[(Byte
 fn x64_place(mut b: Bytes, at: Int, kind: Int, x: Int, p: Int) -> Bool {
     match kind {
         24 => {
-            w64(mut b, at, x - p)
+            little.w64(mut b, at, x - p)
             true
         },
         17 | 18 => {
-            w64(mut b, at, x)
+            little.w64(mut b, at, x)
             true
         },
         21 | 23 => {
-            w32(mut b, at, x)
+            little.w32(mut b, at, x)
             fits(x, 32)
         },
         _ => {
-            w32(mut b, at, x - p)
+            little.w32(mut b, at, x - p)
             fits(x - p, 32)
         },
     }
@@ -682,14 +641,14 @@ fn x64_place(mut b: Bytes, at: Int, kind: Int, x: Int, p: Int) -> Bool {
 
 fn arm_place(mut b: Bytes, at: Int, kind: Int, x: Int, p: Int) -> Bool {
     if kind == 260 {
-        w64(mut b, at, x - p)
+        little.w64(mut b, at, x - p)
         return true
     }
     if kind == 261 {
-        w32(mut b, at, x - p)
+        little.w32(mut b, at, x - p)
         return fits(x - p, 32)
     }
-    let was = r32(b, at)
+    let was = little.r32(b, at)
     // the low 12 bits, for an instruction whose offset counts `1 << log`
     let low = |log: Int| was | (((x & 4095) >> log) << 10)
     let (now, ok) = match kind {
@@ -715,7 +674,7 @@ fn arm_place(mut b: Bytes, at: Int, kind: Int, x: Int, p: Int) -> Bool {
         551 => (low(0), true),
         _ => (was, false),
     }
-    w32(mut b, at, now)
+    little.w32(mut b, at, now)
     ok
 }
 
@@ -735,19 +694,19 @@ pub fn startup(arm: Bool) -> obj.Obj {
     }
     let call = |mut o: obj.Obj, to: Int| {
         let at = o.text.len()
-        a32(mut o.text, if arm { 0x94000000 } else { 0 })
+        little.u32(mut o.text, if arm { 0x94000000 } else { 0 })
         obj.reloc(mut o, obj.text(), at, to, obj.plt32(), if arm { 0 } else { -4 })
     }
     if arm {
         // mov x29, #0; mov x30, #0; mov x5, x0; ldr x1, [sp];
         // add x2, sp, #8; mov x6, sp; mov x3, #0; mov x4, #0
         for w in [0xD280001D, 0xD280001E, 0xAA0003E5, 0xF94003E1, 0x910023E2, 0x910003E6, 0xD2800003, 0xD2800004] {
-            a32(mut o.text, w)
+            little.u32(mut o.text, w)
         }
         asm.lea_sym(mut o, asm.arg(0), main)
         call(mut o, start)
         // brk
-        a32(mut o.text, 0xD4207D00)
+        little.u32(mut o.text, 0xD4207D00)
     } else {
         // xor ebp, ebp; mov r9, rdx; pop rsi; mov rdx, rsp; and rsp, -16;
         // push rax; push rsp; xor r8d, r8d; xor ecx, ecx; lea rdi, [main]
@@ -763,10 +722,10 @@ pub fn startup(arm: Bool) -> obj.Obj {
     let from = o.text.len()
     if arm {
         // mov x1, #0; mov x2, #0; b __cxa_atexit
-        a32(mut o.text, 0xD2800001)
-        a32(mut o.text, 0xD2800002)
+        little.u32(mut o.text, 0xD2800001)
+        little.u32(mut o.text, 0xD2800002)
         let at = o.text.len()
-        a32(mut o.text, 0x14000000)
+        little.u32(mut o.text, 0x14000000)
         obj.reloc(mut o, obj.text(), at, at_exit, obj.plt32(), 0)
     } else {
         // xor esi, esi; xor edx, edx; jmp __cxa_atexit
@@ -782,15 +741,15 @@ fn jump(mut b: Bytes, arm: Bool, at: Int, slot: Int) {
     if arm {
         // adrp x16; ldr x17, [x16]; br x17; nop
         let d = (slot >> 12) - (at >> 12)
-        a32(mut b, 0x90000010 | ((d & 3) << 29) | (((d >> 2) & 524287) << 5))
-        a32(mut b, 0xF9400211 | (((slot & 4095) >> 3) << 10))
-        a32(mut b, 0xD61F0220)
-        a32(mut b, 0xD503201F)
+        little.u32(mut b, 0x90000010 | ((d & 3) << 29) | (((d >> 2) & 524287) << 5))
+        little.u32(mut b, 0xF9400211 | (((slot & 4095) >> 3) << 10))
+        little.u32(mut b, 0xD61F0220)
+        little.u32(mut b, 0xD503201F)
     } else {
         // jmp [slot]; nop
-        a16(mut b, 0x25FF)
-        a32(mut b, slot - at - 6)
-        a16(mut b, 0x9066)
+        little.u16(mut b, 0x25FF)
+        little.u32(mut b, slot - at - 6)
+        little.u16(mut b, 0x9066)
     }
 }
 
@@ -802,11 +761,11 @@ fn index(tables: Bytes, from: Int, at: Int, count: Int) -> Result[Bytes, Str] {
     let mut found: List[(Int, Int)] = []
     let mut i = 0
     while i < tables.len() {
-        let len = r32(tables, i)
+        let len = little.r32(tables, i)
         if len >= 0xfffffff0 {
             return Err("an unwind table of 64 bits")
         }
-        if r32(tables, i + 4) == 0 {
+        if little.r32(tables, i + 4) == 0 {
             if !plain_cie(tables, i + 8) {
                 return Err("unwind tables of another form")
             }
@@ -820,11 +779,11 @@ fn index(tables: Bytes, from: Int, at: Int, count: Int) -> Result[Bytes, Str] {
         return Err("unwind tables that do not add up")
     }
     let mut out = bytes([1, 27, 3, 59])
-    a32(mut out, from - at - 4)
-    a32(mut out, count)
+    little.u32(mut out, from - at - 4)
+    little.u32(mut out, count)
     for (pc, entry) in found.sort_by(|f| f.0) {
-        a32(mut out, pc - at)
-        a32(mut out, entry - at)
+        little.u32(mut out, pc - at)
+        little.u32(mut out, entry - at)
     }
     Ok(out)
 }
@@ -937,15 +896,99 @@ pub fn zeros(mut b: Bytes, to: Int) {
 
 fn eight() -> Bytes { bytes([0, 0, 0, 0, 0, 0, 0, 0]) }
 
-pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
-    let arm = input.arm
-    let page = if arm { 65536 } else { 4096 }
-    let objects = all_ok(par.tasks([start] + input.objs, |b| parse(b, arm)))?
-    let libs = all_ok(input.libs.map(|l| library(l.0, l.1, arm)))?
+// Writes the symbols, by the sections they are in now (`hs`, which gets
+// theirs), then their names: each object's as it has them, one object's after
+// another's.
+fn put_symbols(mut out: Bytes, l: Layout, part: List[List[Int]], mut hs: List[Head]) {
+    let objects = l.objects
+    let number = |name: Str| (where_is(hs.map(|h| h.name), name) ?? -1) + 1
+    let part_names = [".rodata", ".eh_frame", ".text", ".tdata", ".tbss", ".init_array", ".fini_array", ".data.rel.ro", ".data", ".bss"].map(number)
+    let mut strings: List[Int] = []
+    let mut string_end = 1
+    for o in objects {
+        strings.push(string_end)
+        string_end = string_end + o.sects[o.names].size
+    }
+    let tabled = par.tasks(objects.with_index(), |x| {
+        let (k, o) = x
+        let mut locals = bytes([])
+        let mut globals = bytes([])
+        for (i, s) in o.syms.with_index() {
+            // functions, variables and those of a thread, and what code in
+            // assembler names
+            if s.sect == 0 || s.sect == abs() || part[k][s.sect] < 0 || (s.kind != 1 && s.kind != 2 && s.kind != 6 && (s.kind != 0 || s.bind == 0)) {
+                continue
+            }
+            if s.bind != 0 && !is_def(l.to[k][i], k, i) {
+                continue
+            }
+            let at = l.place[k][s.sect] + s.value
+            let mut e = bytes([])
+            little.u32(mut e, strings[k] + s.at)
+            e.push((s.bind << 4) | s.kind)
+            e.push(0)
+            little.u16(mut e, part_names[part[k][s.sect]])
+            little.u64(mut e, if s.kind == 6 { at - l.tls } else { at })
+            little.u64(mut e, s.size)
+            if s.bind == 0 {
+                locals.push_all(e)
+            } else {
+                globals.push_all(e)
+            }
+        }
+        (locals, globals)
+    })
+    zeros(mut out, little.up(out.len(), 8))
+    let table = out.len()
+    zeros(mut out, table + 24)
+    for t in tabled {
+        out.push_all(t.0)
+    }
+    let first = (out.len() - table) / 24
+    for t in tabled {
+        out.push_all(t.1)
+    }
+    hs.push({ head(".symtab", 2, 0, 0, table, out.len() - table, 8) with link: ".strtab", info: first, entry: 24 })
+    let strtab = out.len()
+    out.push(0)
+    for o in objects {
+        let s = o.sects[o.names]
+        out.push_all(o.b.slice(s.off, s.off + s.size))
+    }
+    hs.push(head(".strtab", 3, 0, 0, strtab, out.len() - strtab, 1))
+}
 
-    // the part each section goes to; of the groups several objects have,
-    // only the first one's sections
-    let mut part = all_ok(objects.map(|o| all_ok(o.sects.map(part_of))))?
+// Writes the table of the sections `hs` and their names, and gives its place.
+fn put_sections(mut out: Bytes, hs: List[Head]) -> Int {
+    let mut hs = hs
+    let mut shnames = Names { b: bytes([0]), at: map() }
+    for h in hs {
+        let _ = name_in(mut shnames, h.name)
+    }
+    let _ = name_in(mut shnames, ".shstrtab")
+    hs.push(head(".shstrtab", 3, 0, 0, out.len(), shnames.b.len(), 1))
+    out.push_all(shnames.b)
+    zeros(mut out, little.up(out.len(), 8))
+    let shoff = out.len()
+    zeros(mut out, shoff + 64)
+    for h in hs {
+        little.u32(mut out, name_in(mut shnames, h.name))
+        little.u32(mut out, h.kind)
+        little.u64(mut out, h.flags)
+        little.u64(mut out, h.addr)
+        little.u64(mut out, h.off)
+        little.u64(mut out, h.size)
+        little.u32(mut out, if h.link == "" { 0 } else { (where_is(hs.map(|x| x.name), h.link) ?? -1) + 1 })
+        little.u32(mut out, h.info)
+        little.u64(mut out, h.align)
+        little.u64(mut out, h.entry)
+    }
+    shoff
+}
+
+// Leaves out of `part` the sections of a group (a function several objects
+// have) in every object but the first that has it.
+fn drop_repeats(objects: List[Object], mut part: List[List[Int]]) -> Result[(), Str] {
     let mut groups: Map[Str, Bool] = map()
     for (k, o) in objects.with_index() {
         for s in o.sects {
@@ -953,9 +996,9 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
                 continue
             }
             let name = o.syms[s.info].name
-            if r32(o.b, s.off) == 1 && groups.contains(name) {
+            if little.r32(o.b, s.off) == 1 && groups.contains(name) {
                 for i in 1..<s.size / 4 {
-                    let m = r32(o.b, s.off + i * 4)
+                    let m = little.r32(o.b, s.off + i * 4)
                     if part[k][m] == text() {
                         return Err("a function several objects have")
                     }
@@ -965,8 +1008,12 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
             groups[name] = true
         }
     }
+    Ok(())
+}
 
-    // who defines what: a strong symbol before a weak one, then the first
+// Who defines each name, an object and a symbol of it, and whether that is
+// a strong one: a strong symbol before a weak one, then the first.
+fn definitions(objects: List[Object], part: List[List[Int]]) -> Result[Map[Str, (Int, Int, Bool)], Str] {
     let mut defined: Map[Str, (Int, Int, Bool)] = map()
     for (k, o) in objects.with_index() {
         for (i, s) in o.syms.with_index() {
@@ -992,6 +1039,11 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
             }
         }
     }
+    Ok(defined)
+}
+
+// What each symbol of each object stands for, and the imports that takes.
+fn resolved(objects: List[Object], libs: List[Lib], defined: Map[Str, (Int, Int, Bool)]) -> (List[Import], List[List[To]]) {
     let mut imports: List[Import] = []
     let mut known: Map[Str, To] = map()
     let mut to: List[List[To]] = []
@@ -1002,19 +1054,13 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
                 ts.push(if s.sect == 0 { Zero } else { Def(k, i) })
                 continue
             }
-            match defined.get(s.name) {
-                Some((a, b, _)) => {
-                    ts.push(Def(a, b))
-                    continue
-                },
-                None => {},
+            if let Some((a, b, _)) = defined.get(s.name) {
+                ts.push(Def(a, b))
+                continue
             }
-            match known.get(s.name) {
-                Some(t) => {
-                    ts.push(t)
-                    continue
-                },
-                None => {},
+            if let Some(t) = known.get(s.name) {
+                ts.push(t)
+                continue
             }
             let mut t = if s.bind == 2 { Zero } else { Missing(s.name) }
             let h = hash_of(s.name)
@@ -1033,43 +1079,32 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
         }
         to.push(ts)
     }
+    (imports, to)
+}
 
-    // what the relocations need
-    let asked = all_ok(par.tasks(objects.with_index(), |x| needs(x.1, to[x.0], part[x.0], imports, arm)))?
-    let gather = |f: fn(Needs) -> List[Int]| {
-        let mut out: Map[Int, Bool] = map()
-        for n in asked {
-            for x in f(n) {
-                out[x] = true
-            }
-        }
-        out.keys().sort()
-    }
-    let copies = gather(|n| n.copies)
-    let calls = gather(|n| n.calls)
-    // a jump goes through its import's slot
-    let mut slotted: Map[Int, Bool] = map()
-    for x in gather(|n| n.slots) + calls.map(|k| -1 - k) {
-        slotted[x] = true
-    }
-    let slots = slotted.keys().sort()
-    let thread_slots = gather(|n| n.thread_slots)
-    // a variable's copy is found under each name the library has for it
+// The imports `copies` and, added to `imports`, each other name their
+// library has for one: the variable's copy is found under all of them. Each
+// with the import it is a copy of.
+fn with_aliases(libs: List[Lib], mut imports: List[Import], copies: List[Int]) -> List[(Int, Int)] {
     let mut copied: List[(Int, Int)] = copies.map(|k| (k, k))
     for k in copies {
         let m = imports[k]
         let l = libs[m.lib]
-        let value = r64(l.b, l.dynsym + m.at * 24 + 8)
+        let value = little.r64(l.b, l.dynsym + m.at * 24 + 8)
         for i in 1..<l.count {
             let e = l.dynsym + i * 24
-            if i != m.at && r64(l.b, e + 8) == value && l.b[e + 4] & 15 == 1 && r16(l.b, e + 6) != 0 && r16(l.b, l.versym + i * 2) & 32768 == 0 {
+            if i != m.at && little.r64(l.b, e + 8) == value && l.b[e + 4] & 15 == 1 && little.r16(l.b, e + 6) != 0 && little.r16(l.b, l.versym + i * 2) & 32768 == 0 {
                 copied.push((imports.len(), k))
                 imports.push(import_at(libs, m.lib, i))
             }
         }
     }
-    // what the program has in the place of a library's own: the libraries
-    // find it only if it is in the program's table
+    copied
+}
+
+// What the program has in the place of a library's own, by name: the
+// libraries find it only if it is in the program's table.
+fn taken_over(objects: List[Object], libs: List[Lib], defined: Map[Str, (Int, Int, Bool)]) -> List[(Str, Int, Int)] {
     let mut taken: List[(Str, Int, Int)] = []
     for (name, (k, i, _)) in defined.entries() {
         let s = objects[k].syms[i]
@@ -1081,26 +1116,20 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
             }
         }
     }
-    let taken = taken.sort_by(|t| t.0)
+    taken.sort_by(|t| t.0)
+}
 
-    // the dynamic linker's tables
-    let mut names = Names { b: bytes([0]), at: map() }
-    let mut versions: List[(Int, Int)] = []
-    for m in imports {
-        if m.version > 1 && !versions.contains((m.lib, m.version)) {
-            versions.push((m.lib, m.version))
-        }
-    }
-    let used = libs.with_index().map(|x| x.0).filter(|j| imports.any(|m| m.lib == j))
+// The versions of the libraries' symbols the program asks for (`versions`,
+// each a library and its number there), as .gnu.version_r has them.
+fn version_needs(libs: List[Lib], of_libs: List[Int], versions: List[(Int, Int)], mut names: Names) -> Result[Bytes, Str] {
     let mut verneed = bytes([])
-    let of_libs = used.filter(|j| versions.any(|v| v.0 == j))
     for (n, j) in of_libs.with_index() {
         let vs = versions.with_index().filter(|v| v.1.0 == j)
-        a16(mut verneed, 1)
-        a16(mut verneed, vs.len())
-        a32(mut verneed, name_in(mut names, libs[j].name))
-        a32(mut verneed, 16)
-        a32(mut verneed, if n + 1 == of_libs.len() { 0 } else { 16 + 16 * vs.len() })
+        little.u16(mut verneed, 1)
+        little.u16(mut verneed, vs.len())
+        little.u32(mut verneed, name_in(mut names, libs[j].name))
+        little.u32(mut verneed, 16)
+        little.u32(mut verneed, if n + 1 == of_libs.len() { 0 } else { 16 + 16 * vs.len() })
         for (q, (number, (_, v))) in vs.with_index() {
             let name = match libs[j].versions.get(v) {
                 Some(s) => s,
@@ -1108,29 +1137,19 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
                     return Err("{libs[j].name} has a version without a name")
                 },
             }
-            a32(mut verneed, old_hash(name))
-            a16(mut verneed, 0)
-            a16(mut verneed, number + 2)
-            a32(mut verneed, name_in(mut names, name))
-            a32(mut verneed, if q + 1 == vs.len() { 0 } else { 16 })
+            little.u32(mut verneed, old_hash(name))
+            little.u16(mut verneed, 0)
+            little.u16(mut verneed, number + 2)
+            little.u32(mut verneed, name_in(mut names, name))
+            little.u32(mut verneed, if q + 1 == vs.len() { 0 } else { 16 })
         }
     }
-    let mut versym = bytes([0, 0])
-    for m in imports {
-        a16(mut versym, match where_is(versions, (m.lib, m.version)) {
-            Some(i) => i + 2,
-            None => 1,
-        })
-        let _ = name_in(mut names, m.name)
-    }
-    for (name, _, _) in taken {
-        a16(mut versym, 1)
-        let _ = name_in(mut names, name)
-    }
-    for j in used {
-        let _ = name_in(mut names, libs[j].name)
-    }
-    let n = imports.len() + taken.len()
+    Ok(verneed)
+}
+
+// The table the dynamic linker finds `names` in by their hash (.hash).
+fn hash_table(names: List[Str]) -> Bytes {
+    let n = names.len()
     let mut hash = bytes([])
     let buckets = (n / 2).max(1)
     let mut heads: List[Int] = []
@@ -1138,24 +1157,21 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
         heads.push(0)
     }
     let mut chain: List[Int] = [0]
-    for (i, name) in (imports.map(|m| m.name) + taken.map(|t| t.0)).with_index() {
+    for (i, name) in names.with_index() {
         let h = old_hash(name) % buckets
         chain.push(heads[h])
         heads[h] = i + 1
     }
-    a32(mut hash, buckets)
-    a32(mut hash, n + 1)
+    little.u32(mut hash, buckets)
+    little.u32(mut hash, n + 1)
     for x in heads + chain {
-        a32(mut hash, x)
+        little.u32(mut hash, x)
     }
+    hash
+}
 
-    // the places, part by part
-    let own_slots = slots.filter(|c| c >= 0 && c < 1 << 62).len()
-    let import_slots = slots.filter(|c| c < 0).len()
-    let relative = asked.map(|a| a.own).sum() + own_slots
-    let fixed = relative + asked.map(|a| a.others).sum() + import_slots + copies.len()
-    let fdes = objects.map(|o| o.fdes).sum()
-    let mut place = objects.map(|o| o.sects.map(|_| -1))
+// The sections of each part, by object and number, in the order they go in.
+fn in_parts(objects: List[Object], part: List[List[Int]]) -> List[List[(Int, Int)]] {
     let mut order: List[List[(Int, Int)]] = []
     for _ in 0..<parts() {
         order.push([])
@@ -1177,6 +1193,82 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
             }
         })
     }
+    order
+}
+
+pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
+    let arm = input.arm
+    let page = if arm { 65536 } else { 4096 }
+    let objects = all_ok(par.tasks([start] + input.objs, |b| parse(b, arm)))?
+    let libs = all_ok(input.libs.map(|l| library(l.0, l.1, arm)))?
+
+    // the part each section goes to
+    let mut part = all_ok(objects.map(|o| all_ok(o.sects.map(part_of))))?
+    drop_repeats(objects, mut part)?
+    let defined = definitions(objects, part)?
+    let (found, to) = resolved(objects, libs, defined)
+    let mut imports = found
+
+    // what the relocations need
+    let asked = all_ok(par.tasks(objects.with_index(), |x| needs(x.1, to[x.0], part[x.0], imports, arm)))?
+    let gather = |f: fn(Needs) -> List[Int]| {
+        let mut out: Map[Int, Bool] = map()
+        for n in asked {
+            for x in f(n) {
+                out[x] = true
+            }
+        }
+        out.keys().sort()
+    }
+    let copies = gather(|n| n.copies)
+    let calls = gather(|n| n.calls)
+    // a jump goes through its import's slot
+    let mut slotted: Map[Int, Bool] = map()
+    for x in gather(|n| n.slots) + calls.map(|k| -1 - k) {
+        slotted[x] = true
+    }
+    let slots = slotted.keys().sort()
+    let thread_slots = gather(|n| n.thread_slots)
+    let copied = with_aliases(libs, mut imports, copies)
+    let taken = taken_over(objects, libs, defined)
+
+    // the dynamic linker's tables
+    let mut names = Names { b: bytes([0]), at: map() }
+    let mut versions: List[(Int, Int)] = []
+    for m in imports {
+        if m.version > 1 && !versions.contains((m.lib, m.version)) {
+            versions.push((m.lib, m.version))
+        }
+    }
+    let used = libs.with_index().map(|x| x.0).filter(|j| imports.any(|m| m.lib == j))
+    let of_libs = used.filter(|j| versions.any(|v| v.0 == j))
+    let verneed = version_needs(libs, of_libs, versions, mut names)?
+    let mut versym = bytes([0, 0])
+    for m in imports {
+        little.u16(mut versym, match where_is(versions, (m.lib, m.version)) {
+            Some(i) => i + 2,
+            None => 1,
+        })
+        let _ = name_in(mut names, m.name)
+    }
+    for (name, _, _) in taken {
+        little.u16(mut versym, 1)
+        let _ = name_in(mut names, name)
+    }
+    for j in used {
+        let _ = name_in(mut names, libs[j].name)
+    }
+    let n = imports.len() + taken.len()
+    let hash = hash_table(imports.map(|m| m.name) + taken.map(|t| t.0))
+
+    // the places, part by part
+    let own_slots = slots.filter(|c| c >= 0 && c < 1 << 62).len()
+    let import_slots = slots.filter(|c| c < 0).len()
+    let relative = asked.map(|a| a.own).sum() + own_slots
+    let fixed = relative + asked.map(|a| a.others).sum() + import_slots + copies.len()
+    let fdes = objects.map(|o| o.fdes).sum()
+    let mut place = objects.map(|o| o.sects.map(|_| -1))
+    let order = in_parts(objects, part)
     let sized = |x: (Int, Int), p: Int| {
         let s = objects[x.0].sects[x.1]
         if p == unwind() { unwind_size(objects[x.0].b, s) } else { s.size }
@@ -1184,10 +1276,10 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
     // the sections of part `p` from `at` on: where they start and end
     let lay = |mut place: List[List[Int]], p: Int, at: Int, least: Int| {
         let widest = |x: (Int, Int)| if p == unwind() { 4 } else { objects[x.0].sects[x.1].align.max(1) }
-        let from = up(at, (order[p].map(widest).max() ?? 1).max(least))
+        let from = little.up(at, (order[p].map(widest).max() ?? 1).max(least))
         let mut end = from
         for x in order[p] {
-            end = up(end, widest(x))
+            end = little.up(end, widest(x))
             place[x.0][x.1] = end
             end = end + sized(x, p)
         }
@@ -1195,21 +1287,21 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
     }
     let interp = interpreter(arm) + "\0"
     let interp_at = 64 + 56 * 10
-    let hash_at = up(interp_at + interp.len(), 8)
-    let sym_at = up(hash_at + hash.len(), 8)
+    let hash_at = little.up(interp_at + interp.len(), 8)
+    let sym_at = little.up(hash_at + hash.len(), 8)
     let str_at = sym_at + (n + 1) * 24
-    let versym_at = up(str_at + names.b.len(), 2)
-    let verneed_at = up(versym_at + versym.len(), 8)
-    let rela_at = up(verneed_at + verneed.len(), 8)
+    let versym_at = little.up(str_at + names.b.len(), 2)
+    let verneed_at = little.up(versym_at + versym.len(), 8)
+    let rela_at = little.up(verneed_at + verneed.len(), 8)
     let (ro_at, ro_end) = lay(mut place, rodata(), rela_at + fixed * 24, 16)
-    let index_at = up(ro_end, 4)
+    let index_at = little.up(ro_end, 4)
     let (eh_at, eh_end) = lay(mut place, unwind(), index_at + 12 + 8 * fdes, 8)
     // a segment's addresses are its places in the file, some pages on
-    let next = |end: Int| up(end, page) + end % page
-    let text_from = next(up(eh_end, 16))
-    let text_gap = text_from - up(eh_end, 16)
+    let next = |end: Int| little.up(end, page) + end % page
+    let text_from = next(little.up(eh_end, 16))
+    let text_gap = text_from - little.up(eh_end, 16)
     let (text_at, objs_end) = lay(mut place, text(), text_from, 16)
-    let jumps_at = up(objs_end, 16)
+    let jumps_at = little.up(objs_end, 16)
     let step = if arm { 16 } else { 8 }
     let mut l = Layout { arm, objects, to, place: [], slot: map(), thread_slot: map(), jump: map(), copy: map(), tls: 0, pointer: 0 }
     for (i, k) in calls.with_index() {
@@ -1217,17 +1309,17 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
     }
     let text_end = jumps_at + calls.len() * step
     let tls_align = ((order[tdata()] + order[tbss()]).map(|x| objects[x.0].sects[x.1].align).max() ?? 1).max(8)
-    let rw_from = next(up(text_end, 64))
-    let rw_gap = rw_from - up(text_end, 64) + text_gap
+    let rw_from = next(little.up(text_end, 64))
+    let rw_gap = rw_from - little.up(text_end, 64) + text_gap
     let (tls_at, tdata_end) = lay(mut place, tdata(), rw_from, tls_align)
     let (_, tbss_end) = lay(mut place, tbss(), tdata_end, 1)
     let tls_size = if order[tdata()].is_empty() && order[tbss()].is_empty() { 0 } else { tbss_end - tls_at }
     l.tls = tls_at
-    l.pointer = if arm { -up(16, tls_align) } else { up(tls_size, tls_align) }
+    l.pointer = if arm { -little.up(16, tls_align) } else { little.up(tls_size, tls_align) }
     let (init_at, init_end) = lay(mut place, inits(), tdata_end, 8)
     let (fini_at, fini_end) = lay(mut place, finis(), init_end, 8)
     let (ro2_at, ro2_end) = lay(mut place, relro(), fini_end, 8)
-    let dynamic_at = up(ro2_end, 16)
+    let dynamic_at = little.up(ro2_end, 16)
     let entries = used.len() + 22
     let got_at = dynamic_at + entries * 16
     for (i, c) in slots.with_index() {
@@ -1238,12 +1330,12 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
     }
     let got_end = got_at + (slots.len() + thread_slots.len()) * 8
     // what is only written while the program starts ends with a page
-    let relro_end = up(got_end, 4096)
+    let relro_end = little.up(got_end, 4096)
     let (data_at, data_end) = lay(mut place, data(), relro_end, 16)
     let (bss_at, objs_bss) = lay(mut place, bss(), data_end, 16)
     let mut end = objs_bss
     for k in copies {
-        end = up(end, 32)
+        end = little.up(end, 32)
         l.copy[k] = end
         end = end + imports[k].size
     }
@@ -1298,26 +1390,26 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
     out.push_all(hash)
     zeros(mut out, sym_at + 24)
     for (i, m) in imports.with_index() {
-        a32(mut out, name_in(mut names, m.name))
+        little.u32(mut out, name_in(mut names, m.name))
         out.push(16 | if m.kind == 10 { 2 } else { m.kind })
         out.push(0)
         match l.copy.get(i) {
             Some(a) => {
-                a16(mut out, 1)
-                a64(mut out, a)
-                a64(mut out, m.size)
+                little.u16(mut out, 1)
+                little.u64(mut out, a)
+                little.u64(mut out, m.size)
             },
             None => zeros(mut out, out.len() + 18),
         }
     }
     for (name, k, i) in taken {
         let s = objects[k].syms[i]
-        a32(mut out, name_in(mut names, name))
+        little.u32(mut out, name_in(mut names, name))
         out.push(16 | s.kind)
         out.push(0)
-        a16(mut out, 1)
-        a64(mut out, address(l, Def(k, i)))
-        a64(mut out, s.size)
+        little.u16(mut out, 1)
+        little.u64(mut out, address(l, Def(k, i)))
+        little.u64(mut out, s.size)
     }
     out.push_all(names.b)
     zeros(mut out, versym_at)
@@ -1329,22 +1421,22 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
     let (rel, word, copy) = if arm { (1027, 257, 1024) } else { (8, 1, 5) }
     for f in fixes {
         if f.import < 0 {
-            a64(mut out, f.at)
-            a64(mut out, rel)
-            a64(mut out, f.add)
+            little.u64(mut out, f.at)
+            little.u64(mut out, rel)
+            little.u64(mut out, f.add)
         }
     }
     for f in fixes {
         if f.import >= 0 {
-            a64(mut out, f.at)
-            a64(mut out, ((f.import + 1) << 32) | word)
-            a64(mut out, f.add)
+            little.u64(mut out, f.at)
+            little.u64(mut out, ((f.import + 1) << 32) | word)
+            little.u64(mut out, f.add)
         }
     }
     for k in copies {
-        a64(mut out, l.copy[k])
-        a64(mut out, ((k + 1) << 32) | copy)
-        a64(mut out, 0)
+        little.u64(mut out, l.copy[k])
+        little.u64(mut out, ((k + 1) << 32) | copy)
+        little.u64(mut out, 0)
     }
     // part `p`, whose addresses are `gap` past their places in the file
     let put = |mut out: Bytes, p: Int, gap: Int| {
@@ -1385,15 +1477,15 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
     // VERNEED, VERNEEDNUM
     dynamic = dynamic + [(4, hash_at), (5, str_at), (6, sym_at), (10, names.b.len()), (11, 24), (7, rela_at), (8, fixed * 24), (9, 24), (0x6ffffff9, relative), (30, 8), (0x6ffffffb, 0x08000001), (21, 0), (0x6ffffff0, versym_at), (0x6ffffffe, verneed_at), (0x6fffffff, of_libs.len())]
     for (tag, value) in dynamic {
-        a64(mut out, tag)
-        a64(mut out, value)
+        little.u64(mut out, tag)
+        little.u64(mut out, value)
     }
     zeros(mut out, got_at - rw_gap)
     for c in slots {
-        a64(mut out, if c >= 0 && c < 1 << 62 { address(l, Def(c >> 32, c & 4294967295)) } else { 0 })
+        little.u64(mut out, if c >= 0 && c < 1 << 62 { address(l, Def(c >> 32, c & 4294967295)) } else { 0 })
     }
     for c in thread_slots {
-        a64(mut out, address(l, Def(c >> 32, c & 4294967295)) - l.tls - l.pointer)
+        little.u64(mut out, address(l, Def(c >> 32, c & 4294967295)) - l.tls - l.pointer)
     }
     zeros(mut out, relro_end - rw_gap)
     put(mut out, data(), rw_gap)
@@ -1431,85 +1523,8 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
     }
     hs = hs.filter(|h| h.size > 0)
 
-    // the symbols, by the sections they are in now: each object's names as
-    // it has them, one object's after another's
-    let number = |name: Str| (where_is(hs.map(|h| h.name), name) ?? -1) + 1
-    let part_names = [".rodata", ".eh_frame", ".text", ".tdata", ".tbss", ".init_array", ".fini_array", ".data.rel.ro", ".data", ".bss"].map(number)
-    let mut strings: List[Int] = []
-    let mut string_end = 1
-    for o in objects {
-        strings.push(string_end)
-        string_end = string_end + o.sects[o.names].size
-    }
-    let tabled = par.tasks(objects.with_index(), |x| {
-        let (k, o) = x
-        let mut locals = bytes([])
-        let mut globals = bytes([])
-        for (i, s) in o.syms.with_index() {
-            // functions, variables and those of a thread, and what code in
-            // assembler names
-            if s.sect == 0 || s.sect == abs() || part[k][s.sect] < 0 || (s.kind != 1 && s.kind != 2 && s.kind != 6 && (s.kind != 0 || s.bind == 0)) {
-                continue
-            }
-            if s.bind != 0 && !is_def(l.to[k][i], k, i) {
-                continue
-            }
-            let at = l.place[k][s.sect] + s.value
-            let mut e = bytes([])
-            a32(mut e, strings[k] + s.at)
-            e.push((s.bind << 4) | s.kind)
-            e.push(0)
-            a16(mut e, part_names[part[k][s.sect]])
-            a64(mut e, if s.kind == 6 { at - l.tls } else { at })
-            a64(mut e, s.size)
-            if s.bind == 0 {
-                locals.push_all(e)
-            } else {
-                globals.push_all(e)
-            }
-        }
-        (locals, globals)
-    })
-    zeros(mut out, up(out.len(), 8))
-    let table = out.len()
-    zeros(mut out, table + 24)
-    for t in tabled {
-        out.push_all(t.0)
-    }
-    let first = (out.len() - table) / 24
-    for t in tabled {
-        out.push_all(t.1)
-    }
-    hs.push({ head(".symtab", 2, 0, 0, table, out.len() - table, 8) with link: ".strtab", info: first, entry: 24 })
-    let strtab = out.len()
-    out.push(0)
-    for o in objects {
-        let s = o.sects[o.names]
-        out.push_all(o.b.slice(s.off, s.off + s.size))
-    }
-    hs.push(head(".strtab", 3, 0, 0, strtab, out.len() - strtab, 1))
-    let mut shnames = Names { b: bytes([0]), at: map() }
-    for h in hs {
-        let _ = name_in(mut shnames, h.name)
-    }
-    let _ = name_in(mut shnames, ".shstrtab")
-    hs.push(head(".shstrtab", 3, 0, 0, out.len(), shnames.b.len(), 1))
-    out.push_all(shnames.b)
-    zeros(mut out, up(out.len(), 8))
-    let shoff = out.len()
-    zeros(mut out, shoff + 64)
-    for h in hs {
-        a32(mut out, name_in(mut shnames, h.name))
-        a32(mut out, h.kind)
-        a64(mut out, h.flags)
-        a64(mut out, h.addr)
-        a64(mut out, h.off)
-        a64(mut out, h.size)
-        a32(mut out, if h.link == "" { 0 } else { (where_is(hs.map(|x| x.name), h.link) ?? -1) + 1 })
-        a32(mut out, h.info)
-        a64(mut out, h.align)
-        a64(mut out, h.entry)
-    }
+    put_symbols(mut out, l, part, mut hs)
+    let shoff = put_sections(mut out, hs)
 
     // the headers, now that everything is known
     let entry = match defined.get("_start") {
@@ -1519,19 +1534,19 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
         },
     }
     let mut h = bytes([127, 69, 76, 70, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    a16(mut h, 3)
-    a16(mut h, if arm { 183 } else { 62 })
-    a32(mut h, 1)
-    a64(mut h, entry)
-    a64(mut h, 64)
-    a64(mut h, shoff)
-    a32(mut h, 0)
-    for x in [64, 56, 10, 64, hs.len() + 1, hs.len()] {
-        a16(mut h, x)
+    little.u16(mut h, 3)
+    little.u16(mut h, if arm { 183 } else { 62 })
+    little.u32(mut h, 1)
+    little.u64(mut h, entry)
+    little.u64(mut h, 64)
+    little.u64(mut h, shoff)
+    little.u32(mut h, 0)
+    for x in [64, 56, 10, 64, hs.len() + 2, hs.len() + 1] {
+        little.u16(mut h, x)
     }
     // kind, flags, address, place in the file, its size there and in
     // memory, alignment
-    let rw_at = up(text_end, 64) - text_gap
+    let rw_at = little.up(text_end, 64) - text_gap
     let segments = [
         (6, 4, 64, 64, 560, 560, 8),
         (3, 4, interp_at, interp_at, interp.len(), interp.len(), 1),
@@ -1545,17 +1560,17 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
         if tls_size > 0 { (7, 4, tls_at, tls_at - rw_gap, tdata_end - tls_at, tls_size, tls_align) } else { (0, 0, 0, 0, 0, 0, 0) },
     ]
     for (kind, flags, addr, off, in_file, in_memory, align) in segments {
-        a32(mut h, kind)
-        a32(mut h, flags)
-        a64(mut h, off)
-        a64(mut h, addr)
-        a64(mut h, addr)
-        a64(mut h, in_file)
-        a64(mut h, in_memory)
-        a64(mut h, align)
+        little.u32(mut h, kind)
+        little.u32(mut h, flags)
+        little.u64(mut h, off)
+        little.u64(mut h, addr)
+        little.u64(mut h, addr)
+        little.u64(mut h, in_file)
+        little.u64(mut h, in_memory)
+        little.u64(mut h, align)
     }
     for i in 0..<h.len() / 8 {
-        w64(mut out, i * 8, r64(h, i * 8))
+        little.w64(mut out, i * 8, little.r64(h, i * 8))
     }
     Ok(out)
 }

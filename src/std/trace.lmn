@@ -412,7 +412,7 @@ fn new_span(t: Tracer, name: Str, kind: Kind, ctx: SpanContext, parent_id: Str, 
             kind,
             start_ns,
             tracer: t,
-            change: |f| blank,
+            change: |_| blank,
             finish: || false,
             ended: || true,
         }
@@ -801,11 +801,8 @@ pub fn unary(self: Tracer, path: Str, run: fn(Bytes, List[http.Header], Span) ->
                 return Err(grpc.fail(grpc.Internal, "the request holds no message"))
             },
         }
-        match c.recv()? {
-            Some(_) => {
-                return Err(grpc.fail(grpc.Internal, "the request holds more than one message"))
-            },
-            None => {},
+        if let Some(_) = c.recv()? {
+            return Err(grpc.fail(grpc.Internal, "the request holds more than one message"))
         }
         let resp = run(req, c.metadata, s)?
         c.send(resp)
@@ -1123,9 +1120,6 @@ pub fn export_until(self: Tracer, exp: Exporter, stop: Chan[()], failed: fn(IoEr
             stop.recv() => { going = false },
             clock.after(every_ms) => {},
         }
-        match self.flush(exp) {
-            Err(e) => failed(e),
-            _ => {},
-        }
+        if let Err(e) = self.flush(exp) { failed(e) }
     }
 }

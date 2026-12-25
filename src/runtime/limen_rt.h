@@ -1,5 +1,5 @@
-/* Limen C runtime: the declarations. Its behaviour mirrors the interpreter
-   (src/interp.ml and src/caps.ml).
+/* Limen C runtime: the declarations. `limen eval`
+   (selfhost/eval.lmn) behaves as it does.
 
    The runtime is two files. This one holds what generated code needs to see:
    includes, macros, types, the small functions it inlines, and a prototype
@@ -565,7 +565,7 @@ static inline int64_t w_ushr(int64_t a, int64_t n, const char *where) {
   return n >= 64 ? 0 : (int64_t)((uint64_t)a >> n);
 }
 /* Int8 to Int32 are worked out with the Int helpers, then cast to the
-   width (cgen.ml). UInt8 to UInt64: C's unsigned types, which wrap; the operators cast
+   width (selfhost/cgen.lmn). UInt8 to UInt64: C's unsigned types, which wrap; the operators cast
    back to the type, since C promotes the narrow ones to int. Division by
    zero panics, and a shift of the type's width or more shifts every bit
    out. */
@@ -1894,7 +1894,7 @@ struct WGroup {
    W_HOLD_LIMIT bytes for the whole program: past it, the group that would
    hold more gives up order, releasing what it holds in start order. Every
    write happens under w_out_mu, so a print is never torn. The interpreter
-   does the same (interp.ml, "output in start order"). */
+   does the same (selfhost/eval.lmn). */
 #define W_HOLD_LIMIT ((size_t)4 << 20)
 extern pthread_mutex_t w_out_mu;
 extern __thread int w_out_locked;  /* this thread holds w_out_mu (never across a switch) */
@@ -2209,7 +2209,7 @@ W_RT void w_kept_release(void);
    starts a thread whenever a call finds none idle, up to
    LIMEN_BLOCKING_THREADS (64 by default); past that, calls queue.
 
-   Generated code (cgen.ml, "blocking calls") makes a job: a WBlock header,
+   Generated code (selfhost/cgen.lmn, "blocking calls") makes a job: a WBlock header,
    then the C arguments, the out-parameters and the result; vbj<n>_run makes
    the call with them. A Str or Bytes argument is lent to C by keeping a
    reference to it in the job (w_block_keep), so it stays alive however the

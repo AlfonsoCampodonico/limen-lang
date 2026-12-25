@@ -1,19 +1,17 @@
-// Where a command's time goes, as src/phase.ml has it for the OCaml
-// compiler. With LIMEN_PHASES set (to anything but the empty string or 0),
-// each phase of the front end and of a build writes one line to stderr when
-// it ends:
+// Where a command's time goes. With LIMEN_PHASES set (to anything but the
+// empty string or 0), each phase of the front end and of a build writes one
+// line to stderr when it ends:
 //
 //     limen: phase parse 12 ms (41 files)
 //
-// The names are the OCaml compiler's: manifest (limen.toml and the git
-// dependencies), parse (reading and parsing the modules), rename (aliases,
-// embedded files, renaming, derived methods, forwarders), check:
-// declarations, check: bodies and check: summary (the checker), derive (the
-// conversions written once the types are known), recheck: ... (the second
-// check they need), caps (the capability checks), lower, passes (repeated
-// pure calls and ownership) and cgen. This compiler adds cc (the C
-// compiler, or the build cache) and stamp (the front-end stamp,
-// selfhost/stamp.lmn), whose note says whether it was a hit.
+// The phases are manifest (limen.toml and the git dependencies), parse
+// (reading and parsing the modules), rename (aliases, embedded files,
+// renaming, derived methods, forwarders), check: declarations, check: bodies
+// and check: summary (the checker), derive (the conversions written once the
+// types are known), recheck: ... (the second check they need), caps (the
+// capability checks), lower, passes (repeated pure calls and ownership) and
+// cgen. Then come cc (the C compiler, or the build cache) and stamp (the
+// front-end stamp, selfhost/stamp.lmn), whose note says whether it was a hit.
 //
 // The Clock counts milliseconds, so a line is a whole number of them. With
 // the variable unset there is no Timer: nothing is measured and nothing is

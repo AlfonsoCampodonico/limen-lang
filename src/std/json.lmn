@@ -1419,10 +1419,7 @@ fn long_number(s: Str, bs: Bytes, mut at: Int) -> Result[Value, Str] {
     let text = s.slice(i, j)
     // a whole number that fits an Int stays exact; `-0` keeps its sign as a Float
     if whole == j && text != "-0" {
-        match text.parse_int() {
-            Some(n) => { return Ok(Int(n)) },
-            None => (),
-        }
+        if let Some(n) = text.parse_int() { return Ok(Int(n)) }
     }
     let x = text.parse_float() ?? { return Err(fail("a number", i)) }
     if x - x != 0.0 {
@@ -1657,10 +1654,7 @@ fn of_fields(fields: List[Field]) -> Value {
 fn of_some_fields(fields: List[Option[Field]]) -> Value {
     let mut out: List[Field] = []
     for f in fields {
-        match f {
-            Some(x) => out.push(x),
-            None => (),
-        }
+        if let Some(x) = f { out.push(x) }
     }
     Obj(out)
 }
@@ -1786,12 +1780,9 @@ fn put_some_fields(keys: List[Str], values: List[Option[List[Part]]]) -> List[Pa
     let mut ks: List[Str] = []
     let mut vs: List[List[Part]] = []
     for (i, k) in keys.with_index() {
-        match values[i] {
-            Some(v) => {
-                ks.push(k)
-                vs.push(v)
-            },
-            None => (),
+        if let Some(v) = values[i] {
+            ks.push(k)
+            vs.push(v)
         }
     }
     put_fields(ks, vs)

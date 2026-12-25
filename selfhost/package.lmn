@@ -1,6 +1,5 @@
-// limen.toml, as src/package.ml reads it: the package's name, the
-// program's own grants, its dependencies with the capabilities each may
-// use, and the dependencies it trusts with C.
+// limen.toml: the package's name, the program's own grants, its dependencies
+// with the capabilities each may use, and the dependencies it trusts with C.
 //
 //     [package]
 //     name = "app"
@@ -30,8 +29,8 @@
 //
 // Only the subset of TOML a manifest needs is read: tables, strings,
 // string arrays and inline tables. Every problem is E0321, at the place in
-// the file, with the OCaml reader's message, except an edition newer than
-// this compiler knows, or a `limen` release later than this one (E0327).
+// the file, except an edition newer than this compiler knows, or a `limen`
+// release later than this one (E0327).
 use ast
 use diag
 use paths
@@ -513,11 +512,8 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
 // embed roots are refused, since only the program can declare them.
 pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[Package, diag.Diag] {
     let all = tables(file, src)?
-    match all.find(|t| t.name == "embed" && !t.array) {
-        Some(t) => {
-            return Err(diag.error("E0321", t.span, "dependency `{name}` declares embed roots in its limen.toml; only the program's own limen.toml can").note("a dependency embeds only files of its own directory; remove its [embed] table"))
-        },
-        None => {},
+    if let Some(t) = all.find(|t| t.name == "embed" && !t.array) {
+        return Err(diag.error("E0321", t.span, "dependency `{name}` declares embed roots in its limen.toml; only the program's own limen.toml can").note("a dependency embeds only files of its own directory; remove its [embed] table"))
     }
     let mut modules: List[Str] = []
     // its edition counts, since its files are checked under it
@@ -626,11 +622,8 @@ fn dependency(name: Str, value: Value, span: ast.Span, dir: Str, own: Bool) -> R
     if name == "std" {
         return Err(bad("`std` names the standard library; a dependency needs another name"))
     }
-    let fields = match value {
-        VTable(fields) => fields,
-        _ => {
-            return Err(bad("write a dependency as `name = \{ path = \"DIR\", caps = [...] \}` or `name = \{ git = \"URL\", tag = \"v1.0.0\" \}`"))
-        },
+    let VTable(fields) = value else {
+        return Err(bad("write a dependency as `name = \{ path = \"DIR\", caps = [...] \}` or `name = \{ git = \"URL\", tag = \"v1.0.0\" \}`"))
     }
     // in this order, which decides which one a manifest with two bad
     // ones is told about
@@ -789,11 +782,8 @@ fn grant(kind: Str, v: Value, span: ast.Span, dir: Str, before: List[(Str, Str)]
     }
     if kind == "net" || kind == "listen" {
         for v in values {
-            match host_grant_error(v) {
-                Some(why) => {
-                    return Err(bad("{kind} grant {why}"))
-                },
-                None => {},
+            if let Some(why) = host_grant_error(v) {
+                return Err(bad("{kind} grant {why}"))
             }
         }
     }

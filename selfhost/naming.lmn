@@ -1,0 +1,47 @@
+// Names: the qualified ones the loader gives a program's items
+// (`geo.Point::area` is method `area` of type `Point` of module `geo`), and
+// the characters names are made of.
+
+// The module of an item's name, "" for the main file's. It is also the unit
+// the item is compiled in.
+pub fn module_of(name: Str) -> Str {
+    match name.index_of(".") {
+        Some(k) => name.slice(0, k),
+        None => "",
+    }
+}
+
+// The last part of a qualified name: `area` of `geo.Point::area`.
+pub fn last(n: Str) -> Str {
+    let n = match n.last_index_of("::") {
+        Some(i) => n.slice(i + 2, n.len()),
+        None => n,
+    }
+    match n.last_index_of(".") {
+        Some(i) => n.slice(i + 1, n.len()),
+        None => n,
+    }
+}
+
+// A name without its module: `Point` of `geo.Point`.
+pub fn without_module(n: Str) -> Str {
+    match n.last_index_of(".") {
+        Some(i) => n.slice(i + 1, n.len()),
+        None => n,
+    }
+}
+
+// Whether byte `b` can start a name.
+pub fn starts_name(b: Int) -> Bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95
+}
+
+// Whether byte `b` can be in a name.
+pub fn in_name(b: Int) -> Bool {
+    starts_name(b) || (b >= 48 && b <= 57)
+}
+
+pub fn starts_with_digit(s: Str) -> Bool {
+    let c = s.slice(0, 1)
+    c >= "0" && c <= "9"
+}

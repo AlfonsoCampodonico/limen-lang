@@ -1,5 +1,4 @@
-// Generators, as src/gen.ml makes them: a function with `yield` in its
-// body becomes a state machine.
+// Generators: a function with `yield` in its body becomes a state machine.
 //
 // Lowering writes each `yield e` as the statement `let _ = $yield(e)` (a
 // `Prim("$yield", ...)`); this pass runs on the IR of such a function,
@@ -15,8 +14,8 @@
 //   of the frame, runs, and hands out a value (with the next state
 //   stored), jumps to another state, or ends (state -1, `None`).
 //
-// Every choice, from the order of the states to the order of the fields
-// and of the variables made, is src/gen.ml's: the two emit the same C.
+// The order of the states, of the fields and of the variables made shows in
+// the C, so a change of it changes the C of every generator.
 use ast
 use intset
 use ir
@@ -274,11 +273,8 @@ fn split_one(mut st: St, init: List[Int], lctx: Lctx, s: ir.Stmt, k: Cont) -> Li
 fn atom_ids(atoms: List[ir.Atom]) -> List[Int] {
     let mut acc = intset.empty()
     for a in atoms {
-        match ir.atom_var(a) {
-            Some(v) => {
-                acc = intset.add(acc, v.id)
-            },
-            None => {},
+        if let Some(v) = ir.atom_var(a) {
+            acc = intset.add(acc, v.id)
         }
     }
     acc

@@ -1,11 +1,11 @@
-// What the native backend does with pure functions, as src/pure.ml has
-// it. A function whose parameters hold no capability, no function and no
-// channel can only compute and panic (SPEC section 9). Here the test is
-// made on the IR and is a little stricter: the body (and every function it
-// calls) also starts no task, makes no channel and calls no closure or
-// `dyn` method, so the same arguments always give the same result. A
-// function whose only other effects are calls of its function parameters
-// is pure when the functions it is given are (see `analyse`).
+// What the native backend does with pure functions. A function whose
+// parameters hold no capability, no function and no channel can only compute
+// and panic (SPEC section 9). Here the test is made on the IR and is a little
+// stricter: the body (and every function it calls) also starts no task, makes
+// no channel and calls no closure or `dyn` method, so the same arguments
+// always give the same result. A function whose only other effects are calls
+// of its function parameters is pure when the functions it is given are (see
+// `analyse`).
 //
 // Two rewrites use it, and neither can be observed by the program:
 //
@@ -22,13 +22,6 @@ use ir
 use lower
 use par
 use types
-
-fn is_scalar(t: types.Ty) -> Bool {
-    match t {
-        TInt | TFloat | TBool | TUnit => true,
-        _ => false,
-    }
-}
 
 // `s` knows the authority the program's structs and enums hold.
 fn pure_type(s: types.Subst, t: types.Ty) -> Bool {
@@ -138,13 +131,10 @@ fn closures_of(f: ir.Fn) -> Map[Int, Str] {
             _ => {},
         }
         // a closure passed as a `mut` argument may be replaced
-        match rhs_of(s) {
-            Some(r) => {
-                for v in ir.place_roots(r) {
-                    set.push(v.id)
-                }
-            },
-            None => {},
+        if let Some(r) = rhs_of(s) {
+            for v in ir.place_roots(r) {
+                set.push(v.id)
+            }
         }
     }
     let mut out: Map[Int, Str] = map()
@@ -212,12 +202,12 @@ pub fn parts(p: ir.Program) -> Parts {
         }
         let mut ok = f.params.all(|v| pure_type(p.types, v.ty) || is_fn(v.ty)) && f.captures.all(|v| pure_type(p.types, v.ty))
         let mut callees: List[(Str, List[ir.Atom])] = []
-        let mut scalar_only = f.params.all(|v| is_scalar(v.ty)) && is_scalar(f.ret)
+        let mut scalar_only = f.params.all(|v| types.is_plain_number(v.ty)) && types.is_plain_number(f.ret)
         let mut straight = true
         for s in all_stmts(f.body) {
             match s {
                 Let(v, _) | Init(v, _) | Decl(v) => {
-                    if !is_scalar(v.ty) {
+                    if !types.is_plain_number(v.ty) {
                         scalar_only = false
                     }
                 },
@@ -484,13 +474,10 @@ fn cse_block(pure: Map[Str, Info], clos: Map[Int, Str], avail: List[(Key, ir.Var
             break
         }
         let (pre, after) = cse_stmts(pure, clos, avail, ss.take(n - 1))
-        match ss[n - 1] {
-            If(c, a, b) => {
-                links.push((pre, c, cse_block(pure, clos, after, a)))
-                avail = after
-                ss = b
-            },
-            _ => {},
+        if let If(c, a, b) = ss[n - 1] {
+            links.push((pre, c, cse_block(pure, clos, after, a)))
+            avail = after
+            ss = b
         }
     }
     let mut out = last
@@ -620,11 +607,8 @@ fn same_each_time(self: Planner, l: Int, a: ir.Atom) -> (Bool, Planner) {
             return (true, self)
         },
     }
-    match lp.memo.get(v.id) {
-        Some(b) => {
-            return (b, self)
-        },
-        None => {},
+    if let Some(b) = lp.memo.get(v.id) {
+        return (b, self)
     }
     let mut pl = self
     pl.loops[l].memo[v.id] = false
@@ -677,14 +661,11 @@ fn walk(self: Planner, outer: List[Int], ss: List[ir.Stmt]) -> Planner {
             Let(v, r) | Init(v, r) if !outer.is_empty() && worth_keeping(pl.pure, pl.clos, r) => {
                 let (l, next) = pl.keep_across(outer, r)
                 pl = next
-                match l {
-                    Some(l) => {
-                        pl.slot = pl.slot + 1
-                        let sl = Slot { sid: pl.slot, ty: v.ty }
-                        pl.loops[l].slots.push(sl)
-                        pl.kept[v.id] = sl
-                    },
-                    None => {},
+                if let Some(l) = l {
+                    pl.slot = pl.slot + 1
+                    let sl = Slot { sid: pl.slot, ty: v.ty }
+                    pl.loops[l].slots.push(sl)
+                    pl.kept[v.id] = sl
                 }
             },
             If(_, a, b) => {
@@ -693,11 +674,8 @@ fn walk(self: Planner, outer: List[Int], ss: List[ir.Stmt]) -> Planner {
             Loop(body) => {
                 let mut defs: Map[Int, ir.Rhs] = map()
                 for x in all_stmts(body) {
-                    match x {
-                        Let(v, r) => {
-                            defs[v.id] = r
-                        },
-                        _ => {},
+                    if let Let(v, r) = x {
+                        defs[v.id] = r
                     }
                 }
                 let l = pl.loops.len()

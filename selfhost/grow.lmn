@@ -57,11 +57,8 @@ fn joins(ss: List[ir.Stmt]) -> Bool {
         match left.pop() {
             Some(b) => {
                 for s in b {
-                    match s {
-                        Let(_, Bin(Add, TStr | TBytes, V(_), _, _)) | Let(_, Format([IVal(V(_), TStr), ..])) | Mutate(_, _, MBytes("push_all", _, _)) => {
-                            return true
-                        },
-                        _ => {},
+                    if let Let(_, Bin(Add, TStr | TBytes, V(_), _, _)) | Let(_, Format([IVal(V(_), TStr), ..])) | Mutate(_, _, MBytes("push_all", _, _)) = s {
+                        return true
                     }
                     for x in inside(s) {
                         left.push(x)
@@ -91,11 +88,8 @@ fn count(ss: List[ir.Stmt]) -> Map[Int, Int] {
                         _ => [],
                     }
                     for x in xs {
-                        match ir.atom_var(x) {
-                            Some(v) => {
-                                uses[v.id] = (uses.get(v.id) ?? 0) + 1
-                            },
-                            None => {},
+                        if let Some(v) = ir.atom_var(x) {
+                            uses[v.id] = (uses.get(v.id) ?? 0) + 1
                         }
                     }
                     for x in inside(s) {
@@ -284,17 +278,14 @@ fn straight(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
     // what stands for a statement instead of it
     let mut instead: Map[Int, List[ir.Stmt]] = map()
     for (i, s) in ss.with_index() {
-        match closed(open, s) {
-            Some(c) => {
-                for (j, x) in c.gone {
-                    instead[j] = match x {
-                        Some(x) => [x],
-                        None => [],
-                    }
+        if let Some(c) = closed(open, s) {
+            for (j, x) in c.gone {
+                instead[j] = match x {
+                    Some(x) => [x],
+                    None => [],
                 }
-                instead[i] = c.parts.map(|a| Mutate(c.root, c.steps, MBytes("push_all", [a], nowhere())))
-            },
-            None => {},
+            }
+            instead[i] = c.parts.map(|a| Mutate(c.root, c.steps, MBytes("push_all", [a], nowhere())))
         }
         if !open.is_empty() {
             let ids = changes(s)
@@ -306,14 +297,10 @@ fn straight(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
                 }
             }
         }
-        match s {
-            Let(t, r) => match chain(open, uses, i, t, r) {
-                Some(c) => {
-                    open[t.id] = c
-                },
-                None => {},
-            },
-            _ => {},
+        if let Let(t, r) = s {
+            if let Some(c) = chain(open, uses, i, t, r) {
+                open[t.id] = c
+            }
         }
     }
     let mut out: List[ir.Stmt] = []

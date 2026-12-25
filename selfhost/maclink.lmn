@@ -18,6 +18,7 @@
 // with the functions each has, where a debugger looks for it.
 use hash
 use link
+use little
 use par
 
 // An object: where it is, when it was last changed (in seconds), and what
@@ -106,38 +107,38 @@ fn name_at(b: Bytes, at: Int) -> Str {
 }
 
 fn parse(b: Bytes) -> Result[Object, Str] {
-    if b.len() < 32 || link.r32(b, 0) != 0xFEEDFACF || link.r32(b, 4) != 0x0100000C || link.r32(b, 12) != 1 {
+    if b.len() < 32 || little.r32(b, 0) != 0xFEEDFACF || little.r32(b, 4) != 0x0100000C || little.r32(b, 12) != 1 {
         return Err("not an arm64 object")
     }
     let mut sects: List[Sect] = []
     let mut syms: List[Sym] = []
     let mut at = 32
-    for _ in 0..<link.r32(b, 16) {
-        let cmd = link.r32(b, at)
+    for _ in 0..<little.r32(b, 16) {
+        let cmd = little.r32(b, at)
         match cmd {
             // LC_SEGMENT_64
             25 => {
-                for i in 0..<link.r32(b, at + 64) {
+                for i in 0..<little.r32(b, at + 64) {
                     let s = at + 72 + 80 * i
                     sects.push(Sect {
                         name: name_at(b, s),
                         segment: name_at(b, s + 16),
-                        addr: link.r64(b, s + 32),
-                        size: link.r64(b, s + 40),
-                        off: link.r32(b, s + 48),
-                        align: link.r32(b, s + 52),
-                        relocs: link.r32(b, s + 56),
-                        count: link.r32(b, s + 60),
-                        flags: link.r32(b, s + 64),
+                        addr: little.r64(b, s + 32),
+                        size: little.r64(b, s + 40),
+                        off: little.r32(b, s + 48),
+                        align: little.r32(b, s + 52),
+                        relocs: little.r32(b, s + 56),
+                        count: little.r32(b, s + 60),
+                        flags: little.r32(b, s + 64),
                     })
                 }
             },
             // LC_SYMTAB
             2 => {
-                let (table, names) = (link.r32(b, at + 8), link.r32(b, at + 16))
-                for i in 0..<link.r32(b, at + 12) {
+                let (table, names) = (little.r32(b, at + 8), little.r32(b, at + 16))
+                for i in 0..<little.r32(b, at + 12) {
                     let e = table + 16 * i
-                    syms.push(Sym { name: link.text_at(b, names + link.r32(b, e)), kind: b[e + 4], sect: b[e + 5], desc: link.r16(b, e + 6), value: link.r64(b, e + 8) })
+                    syms.push(Sym { name: link.text_at(b, names + little.r32(b, e)), kind: b[e + 4], sect: b[e + 5], desc: little.r16(b, e + 6), value: little.r64(b, e + 8) })
                 }
             },
             // LC_LINKER_OPTION: a library or a framework the object asks for
@@ -151,11 +152,11 @@ fn parse(b: Bytes) -> Result[Object, Str] {
                 return Err("load command {cmd} in an object")
             },
         }
-        at = at + link.r32(b, at + 4)
+        at = at + little.r32(b, at + 4)
     }
     // C's variables without a value (common symbols) say only how big they
     // are: they get a section, after the object's own
-    let start = link.up(sects.fold(0, |x, s| x.max(s.addr + s.size)), 1 << 15)
+    let start = little.up(sects.fold(0, |x, s| x.max(s.addr + s.size)), 1 << 15)
     let mut common = Sect { name: "__common", segment: "__DATA", addr: start, size: 0, off: 0, align: 3, relocs: 0, count: 0, flags: zero_fill() }
     for (i, s) in syms.with_index() {
         // N_STAB; N_INDR
@@ -164,7 +165,7 @@ fn parse(b: Bytes) -> Result[Object, Str] {
         }
         if s.kind & 14 == 0 && s.value != 0 && s.kind & 224 == 0 {
             let log = s.desc >> 8 & 15
-            let place = link.up(common.size, 1 << log)
+            let place = little.up(common.size, 1 << log)
             common.align = common.align.max(log)
             common.size = place + s.value
             // (one that another object gives a value is that one)
@@ -181,31 +182,31 @@ fn parse(b: Bytes) -> Result[Object, Str] {
 // which are files.
 pub fn library(b: Bytes) -> Result[Library, Str] {
     // MH_DYLIB; not one with several machines' code
-    if b.len() < 32 || link.r32(b, 0) != 0xFEEDFACF || link.r32(b, 4) != 0x0100000C || link.r32(b, 12) != 6 {
+    if b.len() < 32 || little.r32(b, 0) != 0xFEEDFACF || little.r32(b, 4) != 0x0100000C || little.r32(b, 12) != 6 {
         return Err("not an arm64 library")
     }
     let mut names: Map[Str, Bool] = map()
     let mut known = ("", 0, 0)
     let mut at = 32
-    for _ in 0..<link.r32(b, 16) {
-        match link.r32(b, at) {
+    for _ in 0..<little.r32(b, 16) {
+        match little.r32(b, at) {
             // LC_ID_DYLIB
             13 => {
-                known = (link.text_at(b, at + link.r32(b, at + 8)), link.r32(b, at + 16), link.r32(b, at + 20))
+                known = (link.text_at(b, at + little.r32(b, at + 8)), little.r32(b, at + 16), little.r32(b, at + 20))
             },
             2 => {
-                let (table, strings) = (link.r32(b, at + 8), link.r32(b, at + 16))
-                for i in 0..<link.r32(b, at + 12) {
+                let (table, strings) = (little.r32(b, at + 8), little.r32(b, at + 16))
+                for i in 0..<little.r32(b, at + 12) {
                     let e = table + 16 * i
                     // external, and in a section
                     if b[e + 4] & 239 == 15 {
-                        names[link.text_at(b, strings + link.r32(b, e))] = true
+                        names[link.text_at(b, strings + little.r32(b, e))] = true
                     }
                 }
             },
             _ => {},
         }
-        at = at + link.r32(b, at + 4)
+        at = at + little.r32(b, at + 4)
     }
     if known.0 == "" {
         return Err("a library without a name")
@@ -322,8 +323,8 @@ struct Rel {
 
 fn rel(o: Object, s: Sect, i: Int) -> Rel {
     let e = s.relocs + 8 * i
-    let w = link.r32(o.b, e + 4)
-    Rel { at: link.r32(o.b, e), sym: w & 0xFFFFFF, near: w & (1 << 24) != 0, log: (w >> 25) & 3, named: w & (1 << 27) != 0, kind: w >> 28 }
+    let w = little.r32(o.b, e + 4)
+    Rel { at: little.r32(o.b, e), sym: w & 0xFFFFFF, near: w & (1 << 24) != 0, log: (w >> 25) & 3, named: w & (1 << 27) != 0, kind: w >> 28 }
 }
 
 // The symbols an object has a slot for, and the imports it calls.
@@ -342,11 +343,8 @@ fn needs(o: Object, to: List[To]) -> Result[(List[Int], List[Int]), Str] {
             if r.kind == 5 || r.kind == 6 || r.kind == 7 {
                 slots[code_of(to[r.sym])] = true
             } else if r.kind == 2 {
-                match to[r.sym] {
-                    Imp(k) => {
-                        calls[k] = true
-                    },
-                    _ => {},
+                if let Imp(k) = to[r.sym] {
+                    calls[k] = true
                 }
             } else if s.name == "__compact_unwind" && r.at % 32 == 16 {
                 // the personality routine, which the unwind table names by
@@ -432,7 +430,7 @@ fn relocated(l: Layout, o: Int, k: Int) -> Result[(Bytes, List[Fix]), Str] {
             continue
         }
         if r.kind == 0 {
-            let was = if r.log == 3 { link.r64(out, r.at) } else { signed(link.r32(out, r.at), 32) }
+            let was = if r.log == 3 { little.r64(out, r.at) } else { signed(little.r32(out, r.at), 32) }
             let (x, import) = match t {
                 Def(a, b) => (address(l, a, b) + was, -1),
                 Imp(j) => (was, j),
@@ -442,22 +440,19 @@ fn relocated(l: Layout, o: Int, k: Int) -> Result[(Bytes, List[Fix]), Str] {
                     (moved(l, o, r.sym, was), -1)
                 },
             }
-            match less {
-                Some(from) => {
-                    if import >= 0 {
-                        return Err("a distance to a library's symbol")
-                    }
-                    if r.log == 3 {
-                        link.w64(mut out, r.at, x - from)
-                    } else if link.fits(x - from, 32) {
-                        link.w32(mut out, r.at, x - from)
-                    } else {
-                        return Err("a distance in {s.name} does not fit")
-                    }
-                    less = None
-                    continue
-                },
-                None => {},
+            if let Some(from) = less {
+                if import >= 0 {
+                    return Err("a distance to a library's symbol")
+                }
+                if r.log == 3 {
+                    little.w64(mut out, r.at, x - from)
+                } else if link.fits(x - from, 32) {
+                    little.w32(mut out, r.at, x - from)
+                } else {
+                    return Err("a distance in {s.name} does not fit")
+                }
+                less = None
+                continue
             }
             if r.log != 3 || s.segment == "__TEXT" {
                 return Err("an address in {s.name}")
@@ -472,12 +467,12 @@ fn relocated(l: Layout, o: Int, k: Int) -> Result[(Bytes, List[Fix]), Str] {
             }
             if thread {
                 // a variable's description has its place in the thread's
-                link.w64(mut out, r.at, x - l.threads)
+                little.w64(mut out, r.at, x - l.threads)
             } else if import >= 0 {
-                link.w64(mut out, r.at, 0)
+                little.w64(mut out, r.at, 0)
                 fixes.push(Fix { at: p, import, add: was })
             } else {
-                link.w64(mut out, r.at, x)
+                little.w64(mut out, r.at, x)
                 fixes.push(Fix { at: p, import: -1, add: 0 })
             }
             continue
@@ -504,7 +499,7 @@ fn relocated(l: Layout, o: Int, k: Int) -> Result[(Bytes, List[Fix]), Str] {
             return Err("a place past an address in {s.name}")
         }
         more = 0
-        let was = link.r32(out, r.at)
+        let was = little.r32(out, r.at)
         let (now, ok) = match r.kind {
             // a call or a jump
             2 => (was | (((x - p) >> 2) & 67108863), link.fits(x - p, 28) && (x - p) % 4 == 0),
@@ -534,7 +529,7 @@ fn relocated(l: Layout, o: Int, k: Int) -> Result[(Bytes, List[Fix]), Str] {
         if !ok {
             return Err("relocation {r.kind} in {s.name}")
         }
-        link.w32(mut out, r.at, now)
+        little.w32(mut out, r.at, now)
     }
     if s.name == "__eh_frame" {
         let mut told: Map[Int, Bool] = map()
@@ -553,8 +548,8 @@ fn unwound(l: Layout, o: Int, k: Int, told: Map[Int, Bool], mut b: Bytes) {
     let sects = l.objects[o].sects
     let mut at = 0
     while at + 8 < b.len() {
-        let len = link.r32(b, at)
-        let back = link.r32(b, at + 4)
+        let len = little.r32(b, at)
+        let back = little.r32(b, at + 4)
         if len != 0 && back != 0 {
             let mut places = [at + 8]
             // where the common part's letters say there is data, its length
@@ -564,14 +559,13 @@ fn unwound(l: Layout, o: Int, k: Int, told: Map[Int, Bool], mut b: Bytes) {
                 places.push(at + 25)
             }
             for p in places {
-                let was = link.r64(b, p)
+                let was = little.r64(b, p)
                 if told.contains(p) || was == 0 {
                     continue
                 }
                 let to = sects[k].addr + p + was
-                match sects.with_index().find(|x| x.1.addr <= to && to < x.1.addr + x.1.size && l.place[o][x.0] >= 0) {
-                    Some((j, _)) => link.w64(mut b, p, moved(l, o, j + 1, to) - l.place[o][k] - p),
-                    None => {},
+                if let Some((j, _)) = sects.with_index().find(|x| x.1.addr <= to && to < x.1.addr + x.1.size && l.place[o][x.0] >= 0) {
+                    little.w64(mut b, p, moved(l, o, j + 1, to) - l.place[o][k] - p)
                 }
             }
         }
@@ -602,11 +596,11 @@ fn frames(l: Layout, o: Int) -> Result[List[Frame], Str] {
         let mut words = ob.b.slice(s.off, s.off + s.size)
         for i in 0..<s.count {
             let r = rel(ob, s, i)
-            let was = link.r64(words, r.at)
+            let was = little.r64(words, r.at)
             if r.kind != 0 || r.log != 3 {
                 return Err("relocation {r.kind} in the unwind entries")
             }
-            link.w64(mut words, r.at, if r.at % 32 == 16 && r.named {
+            little.w64(mut words, r.at, if r.at % 32 == 16 && r.named {
                 l.slot.get(code_of(l.to[o][r.sym])) ?? 0
             } else if r.named {
                 match mine(l, o, r.sym) {
@@ -621,7 +615,7 @@ fn frames(l: Layout, o: Int) -> Result[List[Frame], Str] {
         }
         for i in 0..<s.size / 32 {
             let at = 32 * i
-            out.push(Frame { start: link.r64(words, at), len: link.r32(words, at + 8), how: link.r32(words, at + 12), personality: link.r64(words, at + 16), lsda: link.r64(words, at + 24) })
+            out.push(Frame { start: little.r64(words, at), len: little.r32(words, at + 8), how: little.r32(words, at + 12), personality: little.r64(words, at + 16), lsda: little.r64(words, at + 24) })
         }
     }
     Ok(out)
@@ -633,14 +627,14 @@ fn described(b: Bytes, addr: Int) -> Map[Int, Int] {
     let mut out: Map[Int, Int] = map()
     let mut at = 0
     while at + 8 < b.len() {
-        let len = link.r32(b, at)
+        let len = little.r32(b, at)
         if len == 0 {
             at = at + 4
             continue
         }
         // (0 is what the others go by)
-        if link.r32(b, at + 4) != 0 && at + 16 <= b.len() {
-            out[addr + at + 8 + link.r64(b, at + 8)] = at
+        if little.r32(b, at + 4) != 0 && at + 16 <= b.len() {
+            out[addr + at + 8 + little.r64(b, at + 8)] = at
         }
         at = at + 4 + len
     }
@@ -716,10 +710,10 @@ fn unwind_table(fs: List[Frame], fdes: Map[Int, Int], base: Int, last: Int) -> R
     let lsda_at = index_at + 12 * (pages + 1)
     let pages_at = lsda_at + 8 * lsdas.len()
     for x in [1, routines_at, 0, routines_at, routines.len(), index_at, pages + 1] {
-        link.a32(mut b, x)
+        little.u32(mut b, x)
     }
     for r in routines {
-        link.a32(mut b, r - base)
+        little.u32(mut b, r - base)
     }
     let mut before = 0
     for p in 0..<pages {
@@ -727,27 +721,27 @@ fn unwind_table(fs: List[Frame], fdes: Map[Int, Int], base: Int, last: Int) -> R
         while before < lsdas.len() && lsdas[before].0 < first {
             before = before + 1
         }
-        link.a32(mut b, first)
-        link.a32(mut b, pages_at + p * (8 + 8 * page_entries()))
-        link.a32(mut b, lsda_at + 8 * before)
+        little.u32(mut b, first)
+        little.u32(mut b, pages_at + p * (8 + 8 * page_entries()))
+        little.u32(mut b, lsda_at + 8 * before)
     }
-    link.a32(mut b, last - base)
-    link.a32(mut b, 0)
-    link.a32(mut b, lsda_at + 8 * lsdas.len())
+    little.u32(mut b, last - base)
+    little.u32(mut b, 0)
+    little.u32(mut b, lsda_at + 8 * lsdas.len())
     for (f, d) in lsdas {
-        link.a32(mut b, f)
-        link.a32(mut b, d)
+        little.u32(mut b, f)
+        little.u32(mut b, d)
     }
     for p in 0..<pages {
         let from = p * page_entries()
         let to = (from + page_entries()).min(entries.len())
         // UNWIND_SECOND_LEVEL_REGULAR
-        link.a32(mut b, 2)
-        link.a16(mut b, 8)
-        link.a16(mut b, to - from)
+        little.u32(mut b, 2)
+        little.u16(mut b, 8)
+        little.u16(mut b, to - from)
         for i in from..<to {
-            link.a32(mut b, entries[i].0)
-            link.a32(mut b, entries[i].1)
+            little.u32(mut b, entries[i].0)
+            little.u32(mut b, entries[i].1)
         }
     }
     Ok(b)
@@ -884,15 +878,15 @@ struct Table {
 }
 
 fn entry(mut t: Table, name: Str, kind: Int, sect: Int, desc: Int, value: Int) {
-    link.a32(mut t.b, if name == "" { 1 } else { t.names.len() })
+    little.u32(mut t.b, if name == "" { 1 } else { t.names.len() })
     if name != "" {
         t.names.push_all(name.to_bytes())
         t.names.push(0)
     }
     t.b.push(kind)
     t.b.push(sect)
-    link.a16(mut t.b, desc)
-    link.a64(mut t.b, value)
+    little.u16(mut t.b, desc)
+    little.u64(mut t.b, value)
     t.count = t.count + 1
 }
 
@@ -957,13 +951,6 @@ fn signature(digests: List[Bytes], size: Int, name: Str, code: Int) -> Bytes {
 
 // ---------- the executable ----------
 
-fn name16(mut b: Bytes, s: Str) {
-    b.push_all(s.to_bytes())
-    for _ in s.len()..<16 {
-        b.push(0)
-    }
-}
-
 // Pages of memory on arm64 Macs.
 fn page() -> Int { 16384 }
 
@@ -971,26 +958,22 @@ fn page() -> Int { 16384 }
 // and the name, with zeros to a multiple of 8.
 fn named(cmd: Int, words: List[Int], name: Str) -> Bytes {
     let from = 12 + 4 * words.len()
-    let size = link.up(from + name.len() + 1, 8)
+    let size = little.up(from + name.len() + 1, 8)
     let mut b = bytes([])
-    link.a32(mut b, cmd)
-    link.a32(mut b, size)
-    link.a32(mut b, from)
+    little.u32(mut b, cmd)
+    little.u32(mut b, size)
+    little.u32(mut b, from)
     for w in words {
-        link.a32(mut b, w)
+        little.u32(mut b, w)
     }
     b.push_all(name.to_bytes())
     link.zeros(mut b, size)
     b
 }
 
-pub fn link(input: Input) -> Result[Bytes, Str] {
-    let objects = link.all_ok(par.tasks(input.objs, |f| match parse(f.b) {
-        Ok(o) => Ok(o),
-        Err(m) => Err("{f.path}: {m}"),
-    }))?
-
-    // who defines what: a strong symbol before a weak one, then the first
+// Who defines each name, an object and a symbol of it, and whether that is
+// a strong one: a strong symbol before a weak one, then the first.
+fn definitions(objects: List[Object]) -> Result[Map[Str, (Int, Int, Bool)], Str] {
     let mut defined: Map[Str, (Int, Int, Bool)] = map()
     for (k, o) in objects.with_index() {
         for (i, s) in o.syms.with_index() {
@@ -1012,8 +995,12 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
             }
         }
     }
-    // version 9.0 for one of the system's, as its SQLite says of itself
-    let libs = input.libs + [Library { name: "/usr/lib/libSystem.B.dylib", current: 0x05270000, oldest: 0x00010000, has: |_| true }] + input.system.map(|n| Library { name: n, current: 0x00090000, oldest: 0x00010000, has: |_| true })
+    Ok(defined)
+}
+
+// What each symbol of each object stands for, and the imports that takes.
+// `libs` ends with the system's own libraries.
+fn resolved(input: Input, objects: List[Object], libs: List[Library], defined: Map[Str, (Int, Int, Bool)]) -> (List[Import], List[List[To]]) {
     let mut imports: List[Import] = []
     let mut known: Map[Str, Int] = map()
     let mut to: List[List[To]] = []
@@ -1049,24 +1036,12 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
         }
         to.push(ts)
     }
+    (imports, to)
+}
 
-    // the slots and the jumps
-    let asked = link.all_ok(par.tasks(objects.with_index(), |x| needs(x.1, to[x.0])))?
-    let mut slotted: Map[Int, Bool] = map()
-    let mut called: Map[Int, Bool] = map()
-    for (ss, cs) in asked {
-        for x in ss {
-            slotted[x] = true
-        }
-        for k in cs {
-            called[k] = true
-            slotted[-1 - k] = true
-        }
-    }
-    let slots = slotted.keys().sort()
-    let calls = called.keys().sort()
-
-    // the executable's sections, and what goes in each
+// The executable's sections, in order, and what goes in each. They have no
+// addresses yet.
+fn sections(objects: List[Object], slots: Int, calls: Int) -> Result[List[Out], Str] {
     let mut outs: List[Out] = []
     let mut functions = 0
     for (k, o) in objects.with_index() {
@@ -1090,16 +1065,148 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
         }
     }
     let own = |name: Str, segment: Int, order: Int, flags: Int, align: Int, size: Int| Out { name, segment, order, flags, align, from: [], addr: 0, size, zero: false }
-    if !calls.is_empty() {
-        outs.push(own("__stubs", text(), 2, 0x80000408, 2, 12 * calls.len()))
+    if calls > 0 {
+        outs.push(own("__stubs", text(), 2, 0x80000408, 2, 12 * calls))
     }
-    if !slots.is_empty() {
-        outs.push(own("__got", constants(), 0, 6, 3, 8 * slots.len()))
+    if slots > 0 {
+        outs.push(own("__got", constants(), 0, 6, 3, 8 * slots))
     }
     if functions > 0 {
         outs.push(own("__unwind_info", text(), 8, 0, 2, table_size(functions, functions)))
     }
-    outs = outs.sort_by(|s| s.segment * 16 + s.order)
+    Ok(outs.sort_by(|s| s.segment * 16 + s.order))
+}
+
+// The table of symbols, with how many are local and how many external, and
+// where `main` starts.
+struct Symbols {
+    table: Table,
+    locals: Int,
+    externals: Int,
+    start: Int,
+}
+
+// The symbols: the local ones, with what a debugger reads, the external
+// ones, then the imports.
+fn symbols(input: Input, l: Layout, outs: List[Out], frames: List[Frame], defined: Map[Str, (Int, Int, Bool)], imports: List[Import], base: Int) -> Result[Symbols, Str] {
+    let (objects, place) = (l.objects, l.place)
+    let mut t = Table { b: bytes([]), names: bytes([32, 0]), count: 0 }
+    let number = |k: Int, sect: Int| {
+        let s = objects[k].sects[sect - 1]
+        let p = place[k][sect - 1]
+        outs.with_index().find(|x| x.1.name == s.name && x.1.addr <= p && p <= x.1.addr + x.1.size).map(|x| x.0 + 1) ?? 0
+    }
+    let numbers = objects.with_index().map(|x| x.1.sects.with_index().map(|s| if place[x.0][s.0] < 0 { 0 } else { number(x.0, s.0 + 1) }))
+    let mut length: Map[Int, Int] = map()
+    for f in frames {
+        length[f.start] = f.len
+    }
+    for (k, o) in objects.with_index() {
+        let debug = o.sects.any(|s| s.segment == "__DWARF" && s.name == "__debug_info")
+        if debug {
+            // N_SO twice, the directory and the file; N_OSO, the object
+            let path = input.objs[k].path
+            entry(mut t, "/", 100, 0, 0, 0)
+            entry(mut t, path, 100, 0, 0, 0)
+            entry(mut t, path, 102, 0, 1, input.objs[k].time)
+        }
+        for s in o.syms {
+            if s.kind & 224 != 0 || s.kind & 14 != 14 || numbers[k][s.sect - 1] == 0 {
+                continue
+            }
+            let (sect, value) = (numbers[k][s.sect - 1], moved(l, k, s.sect, s.value))
+            if let Some(len) = length.get(value) && debug && !s.name.starts_with("l") {
+                // N_BNSYM, N_FUN with the function and then its length,
+                // N_ENSYM
+                entry(mut t, "", 46, sect, 0, value)
+                entry(mut t, s.name, 36, sect, 0, value)
+                entry(mut t, "", 36, 0, 0, len)
+                entry(mut t, "", 78, sect, 0, len)
+            }
+            // (`l` and `L` start names that are the object's own)
+            if s.kind & 1 == 0 && !s.name.starts_with("l") && !s.name.starts_with("L") {
+                entry(mut t, s.name, 14, sect, 0, value)
+            }
+        }
+        if debug {
+            entry(mut t, "", 100, 1, 0, 0)
+        }
+    }
+    let locals = t.count
+    entry(mut t, "__mh_execute_header", 15, 1, 16, base)
+    let mut start = 0
+    for name in defined.keys().sort() {
+        let (k, i, _) = defined[name]
+        let s = objects[k].syms[i]
+        if s.kind & 14 != 14 || numbers[k][s.sect - 1] == 0 {
+            continue
+        }
+        let value = moved(l, k, s.sect, s.value)
+        if name == "_main" {
+            start = value
+        }
+        entry(mut t, name, 15, numbers[k][s.sect - 1], 0, value)
+    }
+    if start == 0 {
+        return Err("nothing defines `main`")
+    }
+    let externals = t.count - locals
+    for m in imports {
+        entry(mut t, m.name, 1, 0, (m.lib << 8) | if m.weak { 64 } else { 0 }, 0)
+    }
+    Ok(Symbols { table: t, locals, externals, start })
+}
+
+// Signs the executable `file`, whose signature goes at `signed_at`, its end.
+// The program's name for itself, at `uuid`, is made of the digests of its
+// pages, and the first one's digest comes after it.
+fn sign(mut file: Bytes, uuid: Int, signed_at: Int, name: Str, text_size: Int) {
+    let digest = |i: Int| hash.sha256(file.slice(i * signed_page(), ((i + 1) * signed_page()).min(file.len())))
+    let pages = 0..<(signed_at + signed_page() - 1) / signed_page()
+    let mut digests = par.tasks(pages.chunks(64), |c| c.map(|i| digest(i))).flat_map(|x| x)
+    let mut all = bytes([])
+    for d in digests {
+        all.push_all(d)
+    }
+    let id = hash.sha256(all)
+    for i in 0..<16 {
+        file[uuid + i] = id[i]
+    }
+    // (a version and a variant, as such names have)
+    file[uuid + 6] = id[6] & 15 | 64
+    file[uuid + 8] = id[8] & 63 | 128
+    digests[0] = hash.sha256(file.slice(0, signed_page().min(file.len())))
+    file.push_all(signature(digests, signed_at, name, text_size))
+}
+
+pub fn link(input: Input) -> Result[Bytes, Str] {
+    let objects = link.all_ok(par.tasks(input.objs, |f| match parse(f.b) {
+        Ok(o) => Ok(o),
+        Err(m) => Err("{f.path}: {m}"),
+    }))?
+
+    let defined = definitions(objects)?
+    // version 9.0 for one of the system's, as its SQLite says of itself
+    let libs = input.libs + [Library { name: "/usr/lib/libSystem.B.dylib", current: 0x05270000, oldest: 0x00010000, has: |_| true }] + input.system.map(|n| Library { name: n, current: 0x00090000, oldest: 0x00010000, has: |_| true })
+    let (imports, to) = resolved(input, objects, libs, defined)
+
+    // the slots and the jumps
+    let asked = link.all_ok(par.tasks(objects.with_index(), |x| needs(x.1, to[x.0])))?
+    let mut slotted: Map[Int, Bool] = map()
+    let mut called: Map[Int, Bool] = map()
+    for (ss, cs) in asked {
+        for x in ss {
+            slotted[x] = true
+        }
+        for k in cs {
+            called[k] = true
+            slotted[-1 - k] = true
+        }
+    }
+    let slots = slotted.keys().sort()
+    let calls = called.keys().sort()
+
+    let mut outs = sections(objects, slots.len(), calls.len())?
 
     // where everything is
     let load_libs = libs.map(|l| named(12, [2, l.current, l.oldest], l.name))
@@ -1116,7 +1223,7 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
     for j in 0..<outs.len() {
         let s = outs[j]
         if s.segment != segment {
-            at = link.up(at, page())
+            at = little.up(at, page())
             // a segment nothing is in starts where the next does
             for g in segment + 1..<s.segment + 1 {
                 starts[g] = at
@@ -1127,12 +1234,12 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
         // what a thread's variables start as is one block, wherever its
         // parts are
         let align = if s.flags & 255 == thread_data() || s.flags & 255 == thread_zero() || s.flags & 255 == thread_vars() { s.align.max(4) } else { s.align }
-        at = link.up(at, 1 << align)
+        at = little.up(at, 1 << align)
         outs[j].align = align
         outs[j].addr = at
         for (k, i) in s.from {
             let from = objects[k].sects[i]
-            at = link.up(at, 1 << from.align)
+            at = little.up(at, 1 << from.align)
             place[k][i] = at
             at = at + from.size
         }
@@ -1143,7 +1250,7 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
         ends[segment] = (if s.zero { ends[segment].0 } else { at }, at)
     }
     for g in segment + 1..<data() + 1 {
-        starts[g] = link.up(at, page())
+        starts[g] = little.up(at, page())
         ends[g] = (starts[g], starts[g])
     }
     let found = |name: Str, segment: Int| outs.find(|s| s.name == name && s.segment == segment).map(|s| s.addr) ?? 0
@@ -1180,7 +1287,7 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
 
     // the segments, as they are in the file
     let mut file = bytes([])
-    let text_size = link.up(ends[text()].1 - base, page())
+    let text_size = little.up(ends[text()].1 - base, page())
     let mut segment_files: List[(Int, Int)] = [(0, 0), (0, text_size)]
     let mut fdes: Map[Int, Int] = map()
     let mut table_at = -1
@@ -1200,13 +1307,13 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
                     // adrp x16; ldr x16, [x16]; br x16
                     let (p, x) = (starts[g] + file.len() - from, slot[-1 - k])
                     let d = (x >> 12) - (p >> 12)
-                    link.a32(mut file, 0x90000010 | ((d & 3) << 29) | (((d >> 2) & 524287) << 5))
-                    link.a32(mut file, 0xF9400210 | (((x & 4095) >> 3) << 10))
-                    link.a32(mut file, 0xD61F0200)
+                    little.u32(mut file, 0x90000010 | ((d & 3) << 29) | (((d >> 2) & 524287) << 5))
+                    little.u32(mut file, 0xF9400210 | (((x & 4095) >> 3) << 10))
+                    little.u32(mut file, 0xD61F0200)
                 }
             } else if s.name == "__got" && s.from.is_empty() {
                 for x in slots {
-                    link.a64(mut file, if x < 0 { 0 } else { address(l, x >> 32, x & 0xFFFFFFFF) })
+                    little.u64(mut file, if x < 0 { 0 } else { address(l, x >> 32, x & 0xFFFFFFFF) })
                 }
             } else if s.from.is_empty() {
                 table_at = file.len()
@@ -1224,7 +1331,7 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
             }
         }
         if file.len() > from || g == text() {
-            link.zeros(mut file, link.up(file.len(), page()))
+            link.zeros(mut file, little.up(file.len(), page()))
         }
         if g != text() {
             segment_files.push((from, file.len() - from))
@@ -1240,14 +1347,14 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
 
     // what the dynamic linker reads
     let edit = file.len()
-    let edit_addr = link.up(ends[data()].1.max(starts[data()]), page())
+    let edit_addr = little.up(ends[data()].1.max(starts[data()]), page())
     let rebase = rebases(fixes.filter(|f| f.import < 0).map(|f| f.at).sort(), starts)
     let bind = binds(fixes.filter(|f| f.import >= 0).sort_by(|f| (f.import, f.add, f.at)), imports, starts)
     file.push_all(rebase)
-    link.zeros(mut file, link.up(file.len(), 8))
+    link.zeros(mut file, little.up(file.len(), 8))
     let bind_at = file.len()
     file.push_all(bind)
-    link.zeros(mut file, link.up(file.len(), 8))
+    link.zeros(mut file, little.up(file.len(), 8))
     let export_at = file.len()
     let hook = "_w_ui_hooks"
     let export = match defined.get(hook) {
@@ -1258,91 +1365,24 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
         None => bytes([]),
     }
     file.push_all(export)
-    link.zeros(mut file, link.up(file.len(), 8))
+    link.zeros(mut file, little.up(file.len(), 8))
 
-    // the symbols: the local ones, with what a debugger reads, the external
-    // ones, then the imports
-    let mut t = Table { b: bytes([]), names: bytes([32, 0]), count: 0 }
-    let number = |k: Int, sect: Int| {
-        let s = objects[k].sects[sect - 1]
-        let p = place[k][sect - 1]
-        outs.with_index().find(|x| x.1.name == s.name && x.1.addr <= p && p <= x.1.addr + x.1.size).map(|x| x.0 + 1) ?? 0
-    }
-    let numbers = objects.with_index().map(|x| x.1.sects.with_index().map(|s| if place[x.0][s.0] < 0 { 0 } else { number(x.0, s.0 + 1) }))
-    let mut length: Map[Int, Int] = map()
-    for f in fs {
-        length[f.start] = f.len
-    }
-    for (k, o) in objects.with_index() {
-        let debug = o.sects.any(|s| s.segment == "__DWARF" && s.name == "__debug_info")
-        if debug {
-            // N_SO twice, the directory and the file; N_OSO, the object
-            let path = input.objs[k].path
-            entry(mut t, "/", 100, 0, 0, 0)
-            entry(mut t, path, 100, 0, 0, 0)
-            entry(mut t, path, 102, 0, 1, input.objs[k].time)
-        }
-        for s in o.syms {
-            if s.kind & 224 != 0 || s.kind & 14 != 14 || numbers[k][s.sect - 1] == 0 {
-                continue
-            }
-            let (sect, value) = (numbers[k][s.sect - 1], moved(l, k, s.sect, s.value))
-            match length.get(value) {
-                Some(len) if debug && !s.name.starts_with("l") => {
-                    // N_BNSYM, N_FUN with the function and then its length,
-                    // N_ENSYM
-                    entry(mut t, "", 46, sect, 0, value)
-                    entry(mut t, s.name, 36, sect, 0, value)
-                    entry(mut t, "", 36, 0, 0, len)
-                    entry(mut t, "", 78, sect, 0, len)
-                },
-                _ => {},
-            }
-            // (`l` and `L` start names that are the object's own)
-            if s.kind & 1 == 0 && !s.name.starts_with("l") && !s.name.starts_with("L") {
-                entry(mut t, s.name, 14, sect, 0, value)
-            }
-        }
-        if debug {
-            entry(mut t, "", 100, 1, 0, 0)
-        }
-    }
-    let locals = t.count
-    entry(mut t, "__mh_execute_header", 15, 1, 16, base)
-    let mut start = 0
-    for name in defined.keys().sort() {
-        let (k, i, _) = defined[name]
-        let s = objects[k].syms[i]
-        if s.kind & 14 != 14 || numbers[k][s.sect - 1] == 0 {
-            continue
-        }
-        let value = moved(l, k, s.sect, s.value)
-        if name == "_main" {
-            start = value
-        }
-        entry(mut t, name, 15, numbers[k][s.sect - 1], 0, value)
-    }
-    if start == 0 {
-        return Err("nothing defines `main`")
-    }
-    let externals = t.count - locals
-    let first_import = t.count
-    for m in imports {
-        entry(mut t, m.name, 1, 0, (m.lib << 8) | if m.weak { 64 } else { 0 }, 0)
-    }
+    let syms = symbols(input, l, outs, fs, defined, imports, base)?
+    let (t, locals, externals) = (syms.table, syms.locals, syms.externals)
+    let first_import = locals + externals
     let syms_at = file.len()
     file.push_all(t.b)
     // the symbol of each jump and slot
     let indirect_at = file.len()
     for k in calls {
-        link.a32(mut file, first_import + k)
+        little.u32(mut file, first_import + k)
     }
     for x in slots {
-        link.a32(mut file, if x < 0 { first_import - 1 - x } else { 0x80000000 })
+        little.u32(mut file, if x < 0 { first_import - 1 - x } else { 0x80000000 })
     }
     let names_at = file.len()
     file.push_all(t.names)
-    link.zeros(mut file, link.up(file.len(), 16))
+    link.zeros(mut file, little.up(file.len(), 16))
     let signed_at = file.len()
     let edit_size = signed_at - edit + signature_size(signed_at, input.name)
 
@@ -1353,44 +1393,44 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
     // an executable, with no undefined names, whose imports name their
     // libraries, that can be anywhere
     for x in [0xFEEDFACF, 0x0100000C, 0, 2, count, commands_size, 0x200085 | tlv, 0] {
-        link.a32(mut h, x)
+        little.u32(mut h, x)
     }
     let command = |mut h: Bytes, words: List[Int]| {
         for x in words {
-            link.a32(mut h, x)
+            little.u32(mut h, x)
         }
     }
     let segment_command = |mut h: Bytes, name: Str, sects: Int, addr: Int, size: Int, off: Int, len: Int, prot: Int, flags: Int| {
-        link.a32(mut h, 25)
-        link.a32(mut h, 72 + 80 * sects)
-        name16(mut h, name)
+        little.u32(mut h, 25)
+        little.u32(mut h, 72 + 80 * sects)
+        little.name16(mut h, name)
         for x in [addr, size, off, len] {
-            link.a64(mut h, x)
+            little.u64(mut h, x)
         }
         for x in [prot, prot, sects, flags] {
-            link.a32(mut h, x)
+            little.u32(mut h, x)
         }
     }
     segment_command(mut h, "__PAGEZERO", 0, 0, base, 0, 0, 0, 0)
     for g in segments {
         let mine = outs.filter(|s| s.segment == g)
         let (off, len) = segment_files[g]
-        let size = if g == text() { text_size } else { link.up(ends[g].1 - starts[g], page()) }
+        let size = if g == text() { text_size } else { little.up(ends[g].1 - starts[g], page()) }
         // code is read and run; the constants are written by the dynamic
         // linker, and then no more (SG_READ_ONLY)
         segment_command(mut h, segment_name(g), mine.len(), starts[g], size, off, len, if g == text() { 5 } else { 3 }, if g == constants() { 16 } else { 0 })
         for s in mine {
-            name16(mut h, s.name)
-            name16(mut h, segment_name(g))
-            link.a64(mut h, s.addr)
-            link.a64(mut h, s.size)
+            little.name16(mut h, s.name)
+            little.name16(mut h, segment_name(g))
+            little.u64(mut h, s.addr)
+            little.u64(mut h, s.size)
             // where its symbols are among the jumps' and slots', and how
             // long a jump is
             let (r1, r2) = if s.flags & 255 == 8 { (0, 12) } else if s.flags & 255 == 6 { (calls.len(), 0) } else { (0, 0) }
             command(mut h, [if s.zero { 0 } else { off + s.addr - starts[g] }, s.align, 0, 0, s.flags, r1, r2, 0])
         }
     }
-    segment_command(mut h, "__LINKEDIT", 0, edit_addr, link.up(edit_size, page()), edit, edit_size, 1, 0)
+    segment_command(mut h, "__LINKEDIT", 0, edit_addr, little.up(edit_size, page()), edit, edit_size, 1, 0)
     // LC_DYLD_INFO_ONLY
     command(mut h, [0x80000022, 48, if rebase.is_empty() { 0 } else { edit }, rebase.len(), if bind.is_empty() { 0 } else { bind_at }, bind.len(), 0, 0, 0, 0, if export.is_empty() { 0 } else { export_at }, export.len()])
     command(mut h, [2, 24, syms_at, t.count, names_at, t.names.len()])
@@ -1403,8 +1443,8 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
     command(mut h, [50, 24, 1, 11 << 16, 14 << 16, 0])
     // LC_MAIN
     command(mut h, [0x80000028, 24])
-    link.a64(mut h, start - base)
-    link.a64(mut h, 0)
+    little.u64(mut h, syms.start - base)
+    little.u64(mut h, 0)
     for x in load_libs {
         h.push_all(x)
     }
@@ -1417,23 +1457,6 @@ pub fn link(input: Input) -> Result[Bytes, Str] {
         file[i] = h[i]
     }
 
-    // the program's name for itself is made of the digests of its pages, and
-    // the first one's digest comes after it
-    let digest = |i: Int| hash.sha256(file.slice(i * signed_page(), ((i + 1) * signed_page()).min(file.len())))
-    let pages = 0..<(signed_at + signed_page() - 1) / signed_page()
-    let mut digests = par.tasks(pages.chunks(64), |c| c.map(|i| digest(i))).flat_map(|x| x)
-    let mut all = bytes([])
-    for d in digests {
-        all.push_all(d)
-    }
-    let id = hash.sha256(all)
-    for i in 0..<16 {
-        file[uuid + i] = id[i]
-    }
-    // (a version and a variant, as such names have)
-    file[uuid + 6] = id[6] & 15 | 64
-    file[uuid + 8] = id[8] & 63 | 128
-    digests[0] = hash.sha256(file.slice(0, signed_page().min(file.len())))
-    file.push_all(signature(digests, signed_at, input.name, text_size))
+    sign(mut file, uuid, signed_at, input.name, text_size)
     Ok(file)
 }

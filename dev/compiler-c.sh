@@ -14,9 +14,8 @@
 #                                         and builds and runs a program
 # The C is the same on every platform: the release writes it once
 # (limen-VERSION.c.gz) and builds each platform's limen from it.
-# None of it needs OCaml: a machine with only a C compiler can write, build
-# and check it. The flags are Native.command's (src/native.ml), so
-# but for -DLIMEN_TOOL the binary is the one `limen build selfhost/limen.lmn`
+# A machine with only a C compiler can write, build and check it. The
+# flags are those selfhost/native.lmn builds with, so but for -DLIMEN_TOOL the binary is the one `limen build selfhost/limen.lmn`
 # gives.
 set -e
 cd "$(dirname "$0")/.."

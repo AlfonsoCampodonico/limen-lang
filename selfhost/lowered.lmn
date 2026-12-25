@@ -1,17 +1,15 @@
 // Prints the IR the Limen backend makes of one file, after every pass C
 // generation runs before it writes C (lowering, then reusing repeated pure
 // calls, then ownership), with what C generation decides about the loops,
-// in the format of selfhost/ir_print.lmn, which selfhost/irdump prints for
-// the OCaml backend, so the two can be compared. The program as `limen
-// build` compiles it comes under `== build` when it has a `main`, and as
-// `limen test` compiles it under `== test` when it has tests or
-// benchmarks. A program that does not load or check prints its errors
-// instead, one `ERROR CODE FILE LO HI` line each.
+// in the format of selfhost/ir_print.lmn. The program as `limen build`
+// compiles it comes under `== build` when it has a `main`, and as `limen
+// test` compiles it under `== test` when it has tests or benchmarks. A
+// program that does not load or check prints its errors instead, one `ERROR
+// CODE FILE LO HI` line each.
 //
-// It reads through the one Fs it is granted, as selfhost/check.lmn does:
+// It reads through the one Fs it is granted:
 //
 //   limen run selfhost/lowered.lmn --grant fs=..:ro -- limen/examples hello.lmn
-use ast
 use caps
 use diag
 use disk
@@ -41,7 +39,7 @@ fn main(root: Root) -> Int {
     }
     let std = sources.std()
     let place = disk.Place { cwd: args[0], root: base }
-    let p = loader.load(fs, std, place, args[1], None)
+    let p = loader.load(fs, std, place, args[1], loader.plain())
     if !p.diags.is_empty() {
         for d in p.diags {
             out.print("ERROR {d.code} {diag.path_of(p.files, d.span.file)} {d.span.lo} {d.span.hi}")
@@ -49,7 +47,7 @@ fn main(root: Root) -> Int {
         return 0
     }
     let methods = std.get("methods.lmn") ?? ""
-    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
+    let c = typecheck.check(p, methods, typecheck.everything())
     let files = p.files + [diag.Source { path: "<prelude>", text: "" }, diag.Source { path: "<builtin>", text: "" }, diag.Source { path: "<std>/limen.toml", text: "" }]
     let errors = caps.check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.items, c).filter(|d| !d.warning)
     if !errors.is_empty() {

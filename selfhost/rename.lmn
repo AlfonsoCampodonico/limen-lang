@@ -1,5 +1,5 @@
 // Renaming: what the module loader does to each item of each module so the
-// checker sees one flat program, as src/modules.ml does it.
+// checker sees one flat program.
 //
 // - Every item of module `m` is renamed `m.item` (the main file keeps its
 //   names), and every reference is rewritten to match, scope-aware: inside
@@ -20,15 +20,15 @@
 // names, the next expression id) is a `mut` parameter of every function,
 // `expr(mut st, cx, locals, e)`.
 //
-// The problems come out in the order the OCaml loader finds them, and that
-// order is OCaml's: it evaluates the arguments of a function or a
-// constructor last to first, so it renames `a + b` by renaming `b` first,
-// an `if` from its `else` back to its condition, and a call's arguments
-// before its callee. The temporaries are numbered in that order too.
+// The problems come out in the order they are found, and parts are renamed
+// last to first: `b` before `a` in `a + b`, an `if` from its `else` back to
+// its condition, and a call's arguments before its callee. The temporaries
+// are numbered in that order too.
 use ast
 use builtins
 use diag
 use embeds
+use naming
 use prelude
 use release
 use units
@@ -65,15 +65,12 @@ pub fn new_module(name: Str, path: Str, file: Int, items: List[ast.Item], uses: 
         if !is_method(i) && !members.contains(item_name(i)) {
             members[item_name(i)] = i
         }
-        match i {
-            IEnum(e) => {
-                for v in e.variants {
-                    if !variants.contains(v.name) {
-                        variants[v.name] = e
-                    }
+        if let IEnum(e) = i {
+            for v in e.variants {
+                if !variants.contains(v.name) {
+                    variants[v.name] = e
                 }
-            },
-            _ => {},
+            }
         }
     }
     Module { name, path, file, items, uses, root, dir, package, main, members, variants }
@@ -301,10 +298,7 @@ fn is_old_call(cx: Context, locals: List[Str], callee: ast.Expr) -> Bool {
 pub fn old_reads(muts: List[Str], e: ast.Expr) -> List[Str] {
     let mut names: List[Str] = []
     for y in walk.expr(e) {
-        match y.desc {
-            EVar(n) if muts.contains(n) && !names.contains(n) => names.push(n),
-            _ => {},
-        }
+        if let EVar(n) = y.desc && muts.contains(n) && !names.contains(n) { names.push(n) }
     }
     names
 }
@@ -388,9 +382,8 @@ fn outside(mut st: State, cx: Context, name: Str, span: ast.Span, call: Bool = f
 // The same for `name` before a `.`, as in `Shape.Dot`: a type, unless it is
 // a local or one of this module's variants.
 fn outside_enum(mut st: State, cx: Context, locals: List[Str], r: ast.Expr) {
-    match r.desc {
-        EVar(n) if !locals.contains(n) && !cx.module.variants.contains(n) => outside(mut st, cx, n, r.span),
-        _ => {},
+    if let EVar(n) = r.desc && !locals.contains(n) && !cx.module.variants.contains(n) {
+        outside(mut st, cx, n, r.span)
     }
 }
 
@@ -412,12 +405,9 @@ pub fn ty(mut st: State, cx: Context, seen: List[Str], t: ast.TyExpr) -> ast.TyE
         TyName("#unit", factors) => {
             let mut out: List[ast.TyExpr] = []
             for f in factors {
-                match f.desc {
-                    TyName(n, args) => {
-                        let q = unit(mut st, cx, n, f.span)
-                        out.push(named(f, args, q))
-                    },
-                    _ => {},
+                if let TyName(n, args) = f.desc {
+                    let q = unit(mut st, cx, n, f.span)
+                    out.push(named(f, args, q))
                 }
             }
             { t with desc: TyName("#unit", out) }
@@ -536,12 +526,9 @@ fn register_ty(mut st: State, cx: Context, t: ast.TyExpr, access: ast.Access) ->
     if is_device(cx, cx.module, t) {
         return ty(mut st, cx, [], t)
     }
-    match t.desc {
-        TyName("Array", [x, n]) => {
-            let x = register_ty(mut st, cx, x, access)
-            return named(t, [x, n], "Array")
-        },
-        _ => {},
+    if let TyName("Array", [x, n]) = t.desc {
+        let x = register_ty(mut st, cx, x, access)
+        return named(t, [x, n], "Array")
     }
     let m = match cx.mods.get(mmio_use()) {
         Some(m) => qual(m, ""),
@@ -583,9 +570,8 @@ fn find_unit(cx: Context, n: Str) -> Option[Str] {
 fn unit(mut st: State, cx: Context, n: Str, span: ast.Span) -> Str {
     match (find_unit(cx, n), split_qualified(n)) {
         (Some(q), Some((a, b))) => {
-            match cx.mods.get(a) {
-                Some(m) if !(m.members.get("unit " + b).map(is_public) ?? true) => st.fail(diag.error("E0402", span, "unit `{b}` is private to module `{a}`").note("mark it `pub unit` in {m.path} to export it")),
-                _ => {},
+            if let Some(m) = cx.mods.get(a) && !(m.members.get("unit " + b).map(is_public) ?? true) {
+                st.fail(diag.error("E0402", span, "unit `{b}` is private to module `{a}`").note("mark it `pub unit` in {m.path} to export it"))
             }
             q
         },
@@ -677,11 +663,8 @@ fn named(t: ast.TyExpr, args: List[ast.TyExpr], name: Str) -> ast.TyExpr {
 fn expand(mut st: State, cx: Context, seen: List[Str], m: Module, alias: ast.AliasDecl, args: List[ast.TyExpr], t: ast.TyExpr) -> ast.TyExpr {
     let key = qual(m, alias.name)
     st.alias_uses = [(key, t.span)] + st.alias_uses
-    match alias.deprecated {
-        Some((msg, at)) if at.file != t.span.file && !st.warnings.any(|d| d.span == t.span) => {
-            st.warnings = st.warnings + [diag.warning("W0003", t.span, "`{alias.name}` is deprecated: {msg}")]
-        },
-        _ => {},
+    if let Some((msg, at)) = alias.deprecated && at.file != t.span.file && !st.warnings.any(|d| d.span == t.span) {
+        st.warnings = st.warnings + [diag.warning("W0003", t.span, "`{alias.name}` is deprecated: {msg}")]
     }
     let bad = { t with desc: TyName(key, []) }
     if seen.contains(key) {
@@ -1114,7 +1097,7 @@ fn pipe_call(mut st: State, x: ast.Expr, rhs: ast.Expr) -> Option[ast.ExprDesc] 
         ECall(f, args) => Some(ECall(f, [x] + args)),
         EMethod(r, m, nsp, args) => Some(EMethod(r, m, nsp, [x] + args)),
         // `r.m` is a method, but `t.0` is a tuple's field
-        EField(r, m, nsp) if !starts_with_digit(m) => Some(EMethod(r, m, nsp, [x])),
+        EField(r, m, nsp) if !naming.starts_with_digit(m) => Some(EMethod(r, m, nsp, [x])),
         EVar(_) | EClosure(..) => Some(ECall(rhs, [x])),
         ETry(inner, context) => match pipe_call(mut st, x, inner) {
             // the call is a new expression: `inner` may be its callee
@@ -1126,11 +1109,6 @@ fn pipe_call(mut st: State, x: ast.Expr, rhs: ast.Expr) -> Option[ast.ExprDesc] 
         },
         _ => None,
     }
-}
-
-fn starts_with_digit(s: Str) -> Bool {
-    let c = s.slice(0, 1)
-    c >= "0" && c <= "9"
 }
 
 fn own_enum(cx: Context, locals: List[Str], name: Str) -> Bool {
@@ -1699,9 +1677,8 @@ fn after_loop(mut st: State, lp: Loop, label: Option[(Str, ast.Span)], span: ast
         }
     }
     let mut decl: List[ast.Stmt] = []
-    match label {
-        Some((l, lsp)) if lp.target => decl.push(made_stmt(SLet(true, "label$" + l, lsp, None, st.node(EInt(0), span)), span)),
-        _ => {},
+    if let Some((l, lsp)) = label && lp.target {
+        decl.push(made_stmt(SLet(true, "label$" + l, lsp, None, st.node(EInt(0), span)), span))
     }
     if checks.is_empty() && decl.is_empty() {
         return d
@@ -1942,12 +1919,9 @@ fn let_else(mut st: State, span: ast.Span, p: ast.Pat, e: ast.Expr, other: Optio
     let value = if names.is_empty() { st.node(EUnit, word) } else { pack(mut st, names, word) }
     let got = st.node(EBlock(ast.Block { stmts: [], tail: Some(value), span: ast.made() }), value.span)
     let mut arms = [ast.Arm { pat: p, guard: None, body: got }]
-    match other {
-        Some(b) => {
-            let body = st.node(EBlock(no_value(b)), b.span)
-            arms.push(otherwise(body))
-        },
-        None => {},
+    if let Some(b) = other {
+        let body = st.node(EBlock(no_value(b)), b.span)
+        arms.push(otherwise(body))
     }
     let m = st.node(EMatch(e, arms), span)
     match names {
@@ -2098,9 +2072,8 @@ fn builtin_method_types() -> List[Str] {
     ["Int", "Float", "Bool", "Str", "Bytes", "List", "Map", "Option", "Result", "IoError"]
 }
 
-// Item `i` of the module in `cx`, renamed. Its parts are renamed in the
-// order the OCaml loader renames them, which decides the order of the
-// problems found.
+// Item `i` of the module in `cx`, renamed. The order its parts are renamed in
+// decides the order of the problems found.
 pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
     st.loops = []
     match i {

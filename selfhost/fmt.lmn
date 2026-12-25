@@ -1,6 +1,4 @@
-// limen fmt: print a program in the canonical style, as the OCaml
-// compiler's src/fmt.ml does, byte for byte (selfhost/check.sh compares
-// the two on every file it has).
+// limen fmt: print a program in the canonical style.
 //
 // - 4-space indentation, one struct field / enum variant / match arm per line.
 // - Statements one per line (`;` separators are dropped); a single blank line
@@ -615,13 +613,10 @@ fn fill(e: ast.Expr, x: Str, base: ast.Expr) -> ast.Expr {
 
 fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
     // a tagged string, `sql"..."`: the name, then the string as written
-    match tagged(e) {
-        Some((n, s)) => {
-            self.add(n)
-            self.expr_inner(ind, s)
-            return
-        },
-        None => (),
+    if let Some((n, s)) = tagged(e) {
+        self.add(n)
+        self.expr_inner(ind, s)
+        return
     }
     match e.desc {
         EInt(_) | EFloat(_) | EMeasure(..) => self.add(self.bare_slice(e.span)),
@@ -709,12 +704,9 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
         ETry(a, ctx) => {
             self.tried(ind, a)
             self.add("?")
-            match ctx {
-                Some(x) => {
-                    self.add(" ")
-                    self.expr(ind, x)
-                },
-                None => {},
+            if let Some(x) = ctx {
+                self.add(" ")
+                self.expr(ind, x)
             }
         },
         EList(es) => self.seq(ind, "[", "]", self.breaks_after_open(e.span.lo, 91), e.span.lo, e.span.hi, es),
@@ -764,12 +756,9 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
                 self.leading(ind + 4, prev, a.pat.span.lo)
                 self.new_line(ind + 4)
                 self.add(pat(self.src, a.pat))
-                match a.guard {
-                    Some(g) => {
-                        self.add(" if ")
-                        self.expr(ind + 4, g)
-                    },
-                    None => {},
+                if let Some(g) = a.guard {
+                    self.add(" if ")
+                    self.expr(ind + 4, g)
                 }
                 self.add(" => ")
                 self.expr(ind + 4, a.body)
@@ -789,10 +778,7 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
                 self.new_line(ind + 4)
                 match a.op {
                     SelRecv(b, ch) => {
-                        match b {
-                            Some(nm) => self.add(nm.text + " = "),
-                            None => {},
-                        }
+                        if let Some(nm) = b { self.add(nm.text + " = ") }
                         self.expr(ind + 4, ch)
                         self.add(".recv()")
                     },
@@ -810,12 +796,9 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
                     },
                     SelDefault => self.add("_"),
                 }
-                match a.guard {
-                    Some(g) => {
-                        self.add(" if ")
-                        self.expr(ind + 4, g)
-                    },
-                    None => {},
+                if let Some(g) = a.guard {
+                    self.add(" if ")
+                    self.expr(ind + 4, g)
                 }
                 self.add(" => ")
                 self.expr(ind + 4, a.body)
@@ -920,18 +903,14 @@ fn receiver(mut self: F, ind: Int, r: ast.Expr, nsp: ast.Span) {
 fn call_args(mut self: F, ind: Int, lo: Int, hi: Int, args: List[ast.Expr]) {
     let multi = self.breaks_after_open(lo, 40)
     match trailing_arg(self.bs, args) {
-        Some((rest, clo)) => match clo.desc {
-            EClosure(ps, body) => match body.desc {
-                EBlock(b) => {
-                    if !rest.is_empty() {
-                        self.seq(ind, "(", ")", multi, lo, clo.span.lo, rest)
-                    }
-                    self.add(" ")
-                    self.block(ind, b, params: if ps.is_empty() { "" } else { closure_params(ps) })
-                },
-                _ => {},
-            },
-            _ => {},
+        Some((rest, clo)) => if let EClosure(ps, body) = clo.desc {
+            if let EBlock(b) = body.desc {
+                if !rest.is_empty() {
+                    self.seq(ind, "(", ")", multi, lo, clo.span.lo, rest)
+                }
+                self.add(" ")
+                self.block(ind, b, params: if ps.is_empty() { "" } else { closure_params(ps) })
+            }
         },
         None => self.seq(ind, "(", ")", multi, lo, hi, args),
     }
@@ -966,15 +945,12 @@ fn if_chain(mut self: F, ind: Int, e: ast.Expr) {
 fn if_rest(mut self: F, ind: Int, b: ast.Block, els: Option[ast.Expr]) {
     self.add(" ")
     self.block(ind, b)
-    match els {
-        None => {},
-        Some(x) => {
-            self.add(" else ")
-            match x.desc {
-                EIf(..) | EIfLet(..) => self.if_chain(ind, x),
-                _ => self.expr(ind, x),
-            }
-        },
+    if let Some(x) = els {
+        self.add(" else ")
+        match x.desc {
+            EIf(..) | EIfLet(..) => self.if_chain(ind, x),
+            _ => self.expr(ind, x),
+        }
     }
 }
 
@@ -1082,14 +1058,11 @@ fn block(mut self: F, ind: Int, b: ast.Block, params: Str = "") {
         }
         return
     }
-    match single {
-        Some(s) if !self.comment_in(b.span.lo, b.span.hi) => {
-            self.add("\{ ")
-            self.stmt(ind, s)
-            self.add(" \}")
-            return
-        },
-        _ => {},
+    if let Some(s) = single && !self.comment_in(b.span.lo, b.span.hi) {
+        self.add("\{ ")
+        self.stmt(ind, s)
+        self.add(" \}")
+        return
     }
     self.add(if params == "" { "\{" } else { "\{ " + params })
     let mut prev = -1
@@ -1123,10 +1096,7 @@ fn block(mut self: F, ind: Int, b: ast.Block, params: Str = "") {
                 self.add(";")
             }
         } else {
-            match b.tail {
-                Some(e) => self.expr(ind + 4, e),
-                None => {},
-            }
+            if let Some(e) = b.tail { self.expr(ind + 4, e) }
         }
         self.trailing(hi)
         prev = hi
@@ -1189,12 +1159,9 @@ fn stmt(mut self: F, ind: Int, s: ast.Stmt) {
         SLetElse(p, e, els) => {
             self.add("let " + pat(self.src, p) + " = ")
             self.expr(ind, e)
-            match els {
-                Some(b) => {
-                    self.add(" else ")
-                    self.block(ind, b)
-                },
-                None => {},
+            if let Some(b) = els {
+                self.add(" else ")
+                self.block(ind, b)
             }
         },
         SBreak => self.add("break"),
@@ -1252,11 +1219,8 @@ fn closing_brace(self: F, from: Int) -> Int {
 fn after(hi: Int, spans: List[Option[ast.Span]]) -> Int {
     let mut h = hi
     for sp in spans {
-        match sp {
-            Some(s) => {
-                h = h.max(s.hi)
-            },
-            None => {},
+        if let Some(s) = sp {
+            h = h.max(s.hi)
         }
     }
     h
@@ -1552,24 +1516,20 @@ fn test_item(mut self: F, d: ast.FnDecl, name: Str) {
     if !d.forall.is_empty() {
         self.add("for all (" + d.forall.map(|p| p.name + ": " + ty(p.ty)).join(", ") + ") ")
     }
-    match d.fuzz {
-        Some(e) => match e.desc {
+    if let Some(e) = d.fuzz {
+        match e.desc {
             EList([]) => {},
             _ => {
                 self.add("from ")
                 self.head(0, e)
                 self.add(" ")
             },
-        },
-        None => {},
+        }
     }
-    match d.table {
-        Some(t) => {
-            self.add("for " + pat(self.src, t.pat) + " in ")
-            self.head(0, t.cases)
-            self.add(" ")
-        },
-        None => {},
+    if let Some(t) = d.table {
+        self.add("for " + pat(self.src, t.pat) + " in ")
+        self.head(0, t.cases)
+        self.add(" ")
     }
     self.block(0, d.body)
     self.trailing(d.body.span.hi)
@@ -1596,10 +1556,7 @@ fn fn_item(mut self: F, d: ast.FnDecl) {
     } else {
         self.add("(" + params.join(", ") + ")")
     }
-    match d.ret {
-        Some(t) => self.add(" -> " + ty(t)),
-        None => {},
-    }
+    if let Some(t) = d.ret { self.add(" -> " + ty(t)) }
     // contracts, one a line, and the body's brace on a line of its own
     for c in d.contracts {
         self.new_line(4)
@@ -1862,14 +1819,6 @@ fn is_alias(it: ast.Item) -> Bool {
     }
 }
 
-pub fn to_diag(e: parser.ParseError) -> diag.Diag {
-    let d = { diag.error(e.code, e.span, e.message) with notes: e.notes }
-    match e.fix {
-        Some((message, at, replacement)) => d.fix(message, at, replacement),
-        None => d,
-    }
-}
-
 // Parse `src`, first rewriting each field key written `as "key"`, the
 // form `@key("key")` replaced, by the fix its E0130 carries. The text
 // parsed, and the tree, or the error with the text it is about.
@@ -1885,7 +1834,7 @@ fn parse_migrating(src: Str) -> Result[(Str, ast.File), (Str, diag.Diag)] {
                     text = text.slice(0, at.lo) + replacement + text.slice(at.hi, text.len())
                 },
                 _ => {
-                    return Err((text, to_diag(e)))
+                    return Err((text, parser.to_diag(e)))
                 },
             },
         }
@@ -1893,8 +1842,8 @@ fn parse_migrating(src: Str) -> Result[(Str, ast.File), (Str, diag.Diag)] {
     Err((text, diag.error("E0000", diag.nowhere(), "unreachable")))
 }
 
-// `src` formatted, or why it does not parse: the problem rendered as the
-// OCaml compiler's Diag.render writes it, naming `file`.
+// `src` formatted, or why it does not parse: the problem as `limen check`
+// shows it, naming `file`.
 pub fn format(file: Str, src: Str) -> Result[Str, Str] {
     let parsed = parse_migrating(src)
     let (text, f) = match parsed {

@@ -157,10 +157,7 @@ pub fn read(self: Terminal, input: Stdin, out: Stdout, prompt: Str, mut history:
     let _ = stty(self.exec, "-icanon -echo -isig min 1 time 0")
     let got = self.keys(input, out, prompt, if width < 20 { 80 } else { width }, history)
     let _ = stty(self.exec, self.saved)
-    match got {
-        Typed(s) if s.trim() != "" && history.last() != Some(s) => history.push(s),
-        _ => {},
-    }
+    if let Typed(s) = got && s.trim() != "" && history.last() != Some(s) { history.push(s) }
     got
 }
 

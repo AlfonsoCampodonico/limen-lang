@@ -1806,10 +1806,7 @@ fn let_finish(c: Conn, e: IoError, limits: Option[Server]) {
     }
     let end = s.clock.now_ms() + 5s
     while s.clock.now_ms() < end {
-        match c.read_within(s.clock, 500ms) {
-            Ok("") | Err(_) => { return },
-            Ok(_) => (),
-        }
+        if let Ok("") | Err(_) = c.read_within(s.clock, 500ms) { return }
     }
 }
 
@@ -3306,16 +3303,13 @@ pub fn route(r: Request, routes: List[Route]) -> Response {
     let mut allowed: List[Str] = []
     for (pattern, handler) in routes {
         let (method, segs) = parse_pattern(pattern)
-        match capture(segs, path) {
-            None => {},
-            Some(pairs) => {
-                if method == "" || method == r.method || (method == "GET" && r.method == "HEAD") {
-                    return handler(r, plain(pairs))
-                }
-                if !allowed.contains(method) {
-                    allowed.push(method)
-                }
-            },
+        if let Some(pairs) = capture(segs, path) {
+            if method == "" || method == r.method || (method == "GET" && r.method == "HEAD") {
+                return handler(r, plain(pairs))
+            }
+            if !allowed.contains(method) {
+                allowed.push(method)
+            }
         }
     }
     if allowed.is_empty() {

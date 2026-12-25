@@ -156,17 +156,11 @@ pub fn about(f: Facts, lines: List[Str]) -> Facts {
         if !called && f.called.contains(name) {
             mine[name] = true
         }
-        match f.borrowed.get(name) {
-            Some(bs) => {
-                borrowed[name] = bs
-            },
-            None => {},
+        if let Some(bs) = f.borrowed.get(name) {
+            borrowed[name] = bs
         }
-        match f.pure.get(name) {
-            Some(i) if called => {
-                known[name] = i
-            },
-            _ => {},
+        if let Some(i) = f.pure.get(name) && called {
+            known[name] = i
         }
     }
     Facts { borrowed, pure: known, cancels: f.cancels, called: mine }

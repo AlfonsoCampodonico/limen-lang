@@ -5,8 +5,6 @@
 // --emit-c`). selfhost/tests/mc/layout.sh compiles the two together.
 //
 //   limen run selfhost/mclayout.lmn --grant fs=..:ro -- CWD FILE
-use caps
-use diag
 use disk
 use hash
 use ir
@@ -32,13 +30,13 @@ fn main(root: Root) -> Int {
     }
     let std = sources.std()
     let place = disk.Place { cwd: args[0], root: base }
-    let p = loader.load(fs, std, place, args[1], None)
+    let p = loader.load(fs, std, place, args[1], loader.plain())
     if !p.diags.is_empty() {
         out.print("// does not load")
         return 1
     }
     let methods = std.get("methods.lmn") ?? ""
-    let c = typecheck.check_program(p.items, p.files, p.next_id, methods, p.forwarders, p.packages.map(|x| x.0))
+    let c = typecheck.check(p, methods, typecheck.everything())
     let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, false, false)
     let prog = own.program(pure.cse(prog))
     let mut tys: List[types.Ty] = []
@@ -66,19 +64,16 @@ fn main(root: Root) -> Int {
         if l.is_enum(t) {
             let st = if l.is_boxed(t) { "struct {n}_box" } else { "struct {n}" }
             check("offsetof({st}, tag)", l.tag_offset(t))
-            for (k, v) in lower.variants(ro, t).with_index() {
+            for (k, _v) in lower.variants(ro, t).with_index() {
                 for (i, f) in l.payload(t, k).with_index() {
                     check("offsetof({st}, u.v{k}.f{i})", f.offset)
                 }
             }
         } else {
-            match t {
-                TNamed(..) => {
-                    for (i, f) in l.fields(t).with_index() {
-                        check("offsetof(struct {n}, f{i})", f.offset)
-                    }
-                },
-                _ => {},
+            if let TNamed(..) = t {
+                for (i, f) in l.fields(t).with_index() {
+                    check("offsetof(struct {n}, f{i})", f.offset)
+                }
             }
         }
     }
@@ -86,15 +81,12 @@ fn main(root: Root) -> Int {
 }
 
 fn collect(t: types.Ty, mut tys: List[types.Ty], mut seen: Map[Str, Bool]) {
-    match t {
-        TNamed(..) | TArray(..) => {
-            let k = lower.show(t)
-            if !seen.contains(k) {
-                seen[k] = true
-                tys.push(t)
-            }
-        },
-        _ => {},
+    if let TNamed(..) | TArray(..) = t {
+        let k = lower.show(t)
+        if !seen.contains(k) {
+            seen[k] = true
+            tys.push(t)
+        }
     }
 }
 

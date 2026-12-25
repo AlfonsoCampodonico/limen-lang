@@ -48,10 +48,7 @@ fn demo(out: Stdout) -> Result[(), IoError] {
     })?
     list(db, out, "reading")?
     list(db, out, "films")?
-    match db.query_one(sql"SELECT count(*) AS n FROM notes")? {
-        Some(row) => out.print("{row.int("n") ?? 0} notes"),
-        None => (),
-    }
+    if let Some(row) = db.query_one(sql"SELECT count(*) AS n FROM notes")? { out.print("{row.int("n") ?? 0} notes") }
     db.close()
 }
 

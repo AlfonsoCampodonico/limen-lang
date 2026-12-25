@@ -4,11 +4,12 @@ fn main(root: Root) {
     let xs = (0..<10).map(|_| r.int(1, 100))
     root.stdout.print("{xs} {r.float()} {r.bytes(4)}")
     let t0 = root.clock.now_ms()
-    root.clock.sleep(5)
-    root.stdout.print("{root.clock.now_ms() - t0 >= 5}")
+    root.clock.sleep(5ms)
+    root.stdout.print("{root.clock.now_ms() - t0 >= 5ms}")
     // the same moment, a million times finer
-    let (ms, ns) = (root.clock.now_ms(), root.clock.now_ns())
-    root.stdout.print("{ns / 1000000 - ms >= 0 && ns / 1000000 - ms < 1000}")
+    let (ms, fine) = (root.clock.now_ms(), root.clock.now_ns())
+    let later = fine - ms.to(ns)
+    root.stdout.print("{later >= 0ns && later < 1s.to(ns)}")
     match catch(|| r.int(5, 1)) {
         Ok(v) => root.stdout.print("ok {v}"),
         Err(m) => root.stdout.print("panic: {m}"),

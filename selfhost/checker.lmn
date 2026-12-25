@@ -1,6 +1,4 @@
-// Checking function bodies: the expressions, statements and patterns of
-// src/check.ml, one function here for each there, in the same order, with
-// the same problems reported in the same order.
+// Checking function bodies: their expressions, statements and patterns.
 //
 // Every function takes the State as a `mut` parameter and changes it in
 // place with what it learned: `let t = check_expr(mut st, cx, fx, e)`.
@@ -8,10 +6,9 @@
 // (its scopes, its result type, the loops it is in), which only statements
 // and patterns change, by binding names: they return it.
 //
-// The OCaml checker evaluates the arguments of a constructor or function
-// last to first, and some of them have effects (a new type variable, a
-// problem reported); where that order shows, a comment says so and the
-// code follows it.
+// Checking a part has effects (a new type variable, a problem reported), so
+// the order parts are checked in shows; where it is not the order they are
+// written in, a comment says so.
 use ast
 use builtins
 use diag
@@ -30,12 +27,9 @@ use walk
 pub fn check_expr(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
     let t = inner(mut st, cx, fx, e)
     // a call can make the type of a generic interface bound known
-    match env.form(st.rewrites, e) {
-        ECall(..) | EMethod(..) => {
-            infer_pending(mut st, cx)
-            fill_templates(mut st, cx)
-        },
-        _ => {},
+    if let ECall(..) | EMethod(..) = env.form(st.rewrites, e) {
+        infer_pending(mut st, cx)
+        fill_templates(mut st, cx)
     }
     st.set_type(e, t)
     t
@@ -77,11 +71,10 @@ pub fn unfilled_templates(mut st: env.State, before: Int) {
 
 // `e`, the parser's `lit.template$()` for `t"text \{x} more"`, as the
 // `Template[V]` it stands for, `Template \{ parts: ["text ", " more"],
-// values: [x as a V] }`, by the rules of check.ml's fill_template: a
-// value is a `V` as it is, as its text when `V` is `Str`, wrapped in `V`'s
-// one variant that holds just its type (for a refined type, or its base), or,
-// for an `Option`, `None` as `V`'s one variant that holds nothing and
-// `Some(u)` as `u` is. Anything else is E0151.
+// values: [x as a V] }`. A value is a `V` as it is, as its text when `V` is
+// `Str`, wrapped in `V`'s one variant that holds just its type (for a refined
+// type, or its base), or, for an `Option`, `None` as `V`'s one variant that
+// holds nothing and `Some(u)` as `u` is. Anything else is E0151.
 fn fill_template(mut st: env.State, cx: env.Cx, e: ast.Expr, v: types.Ty) {
     let (lit, tsp) = match env.form(st.rewrites, e) {
         EMethod(lit, _, tsp, []) => (lit, tsp),
@@ -89,11 +82,8 @@ fn fill_template(mut st: env.State, cx: env.Cx, e: ast.Expr, v: types.Ty) {
             return
         },
     }
-    let parts = match env.form(st.rewrites, lit) {
-        EStr(parts) => parts,
-        _ => {
-            return
-        },
+    let EStr(parts) = env.form(st.rewrites, lit) else {
+        return
     }
     let shown = st.show(v)
     let variants: Option[(Str, List[(Str, List[types.Ty])])] = match v {
@@ -298,19 +288,16 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         // are checked here, and turned into the tag's `V` once the call
         // says what it is (fill_templates)
         EMethod(lit, "template$", _, []) if is_template_lit(st, lit) => {
-            match env.form(st.rewrites, lit) {
-                EStr(parts) => {
-                    for part in parts {
-                        match part {
-                            SPExpr(x) if is_spec(st, x) => check_spec(mut st, cx, fx, x),
-                            SPExpr(x) => {
-                                let _ = check_expr(mut st, cx, fx, x)
-                            },
-                            SPLit(_) => {},
-                        }
+            if let EStr(parts) = env.form(st.rewrites, lit) {
+                for part in parts {
+                    match part {
+                        SPExpr(x) if is_spec(st, x) => check_spec(mut st, cx, fx, x),
+                        SPExpr(x) => {
+                            let _ = check_expr(mut st, cx, fx, x)
+                        },
+                        SPLit(_) => {},
                     }
-                },
-                _ => {},
+                }
             }
             let a = st.fresh()
             st.templates.push((e, a, st.diags.len()))
@@ -532,9 +519,8 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
         },
         (EUn(Neg, x), TRefined(n, b)) if is_int_literal(st, x) => {
             expect(mut st, cx, fx, e, b)
-            match env.form(st.rewrites, x) {
-                EInt(v) => refined_literal(mut st, cx, e.span, n, "-{v}", -v),
-                _ => {},
+            if let EInt(v) = env.form(st.rewrites, x) {
+                refined_literal(mut st, cx, e.span, n, "-{v}", -v)
             }
             st.set_type(e, want)
         },
@@ -549,18 +535,13 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             let len = text.len()
             refined_literal(mut st, cx, e.span, n, "a string of length {len}", len)
             // a pattern, once the length is right
-            match cx.refined.get(n) {
-                Some((_, r)) if in_range(r, len) => match r.pattern {
-                    Some((p, _)) => match regex.compile(p) {
-                        Ok(re) if !re.matches(text) => {
-                            let s = env.short(n)
-                            st.report(diag.error("E0140", e.span, "{ast.quoted(text, false)} is not a `{s}`, which matches `{p}`").note("a value that is not a literal becomes a `{s}` through `{s}.from(v)`, which checks it"))
-                        },
-                        _ => {},
-                    },
-                    None => {},
-                },
-                _ => {},
+            if let Some((_, r)) = cx.refined.get(n) && in_range(r, len) {
+                if let Some((p, _)) = r.pattern {
+                    if let Ok(re) = regex.compile(p) && !re.matches(text) {
+                        let s = env.short(n)
+                        st.report(diag.error("E0140", e.span, "{ast.quoted(text, false)} is not a `{s}`, which matches `{p}`").note("a value that is not a literal becomes a `{s}` through `{s}.from(v)`, which checks it"))
+                    }
+                }
             }
             st.set_type(e, want)
         },
@@ -602,9 +583,8 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
             st.set_type(e, want)
         },
         (EUn(Neg, x), TFixed(true, bits)) if is_int_literal(st, x) => {
-            match env.form(st.rewrites, x) {
-                EInt(v) if v > 1 << (bits - 1) => st.report(diag.error("E0201", e.span, does_not_fit("-{v}", true, bits))),
-                _ => {},
+            if let EInt(v) = env.form(st.rewrites, x) && v > 1 << (bits - 1) {
+                st.report(diag.error("E0201", e.span, does_not_fit("-{v}", true, bits)))
             }
             st.set_type(x, want)
             st.set_type(e, want)
@@ -674,11 +654,8 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
         // a chain's body, `Some(body)` made up by the loader: the expected
         // type reaches the body as it does an `if`'s
         (ECall(callee, [body]), TNamed("Option", [t])) if ast.is_made(callee.span) => {
-            match st.subst.repr(check_expr(mut st, cx, fx, callee)) {
-                TFn(_, r) => {
-                    let _ = st.unify(r, want)
-                },
-                _ => {},
+            if let TFn(_, r) = st.subst.repr(check_expr(mut st, cx, fx, callee)) {
+                let _ = st.unify(r, want)
             }
             expect(mut st, cx, fx, body, t)
             st.set_type(e, want)
@@ -941,18 +918,15 @@ fn settle_units(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast
             if measure_literal(st, a).is_none() {
                 return Open
             }
-            match measure_literal(st, b) {
-                Some((_, u)) => {
-                    let vs = env.unit_of(cx, u) ?? []
-                    let exact = units.related(cx.units, us, vs) && match units.ratio(cx.units, us, vs) {
-                        Some((_, den)) => den == 1,
-                        None => false,
-                    }
-                    if !exact {
-                        return Open
-                    }
-                },
-                None => {},
+            if let Some((_, u)) = measure_literal(st, b) {
+                let vs = env.unit_of(cx, u) ?? []
+                let exact = units.related(cx.units, us, vs) && match units.ratio(cx.units, us, vs) {
+                    Some((_, den)) => den == 1,
+                    None => false,
+                }
+                if !exact {
+                    return Open
+                }
             }
             let tb = check_expr(mut st, cx, fx, b)
             if is_measured(st, tb) {
@@ -969,11 +943,8 @@ fn settle_units(mut st: env.State, cx: env.Cx, fx: env.Fx, op: ast.BinOp, a: ast
     }
     if us.is_empty() {
         // the expected type goes into these, so they are checked with it
-        match env.form(st.rewrites, b) {
-            EIf(..) | EMatch(..) | EBlock(..) | EClosure(..) | EList(_) => {
-                return Open
-            },
-            _ => {},
+        if let EIf(..) | EMatch(..) | EBlock(..) | EClosure(..) | EList(_) = env.form(st.rewrites, b) {
+            return Open
         }
         if plain_literal(st, b) {
             return Open
@@ -1293,12 +1264,9 @@ fn range_words(r: ast.Refine) -> Str {
 // A literal `shown` (its value or length `v`) given where refined type `n`
 // is expected: E0140 when it is out of range.
 fn refined_literal(mut st: env.State, cx: env.Cx, sp: ast.Span, n: Str, shown: Str, v: Int) {
-    match cx.refined.get(n) {
-        Some((_, r)) if !in_range(r, v) => {
-            let s = env.short(n)
-            st.report(diag.error("E0140", sp, "{shown} is not a `{s}`, which holds {range_words(r)}").note("a value that is not a literal becomes a `{s}` through `{s}.from(v)`, which checks it"))
-        },
-        _ => {},
+    if let Some((_, r)) = cx.refined.get(n) && !in_range(r, v) {
+        let s = env.short(n)
+        st.report(diag.error("E0140", sp, "{shown} is not a `{s}`, which holds {range_words(r)}").note("a value that is not a literal becomes a `{s}` through `{s}.from(v)`, which checks it"))
     }
 }
 
@@ -1339,12 +1307,9 @@ fn check_bit_number(mut st: env.State, cx: env.Cx, n: Str, f: Str, k: Int, t: ty
         None => { return },
     }
     let len = ast.bit_len(at)
-    match st.subst.repr(t) {
-        TFixed(sg, w) if fixed_fits(sg, w, k) && !fixed_fits(sg, len, k) => {
-            let range = if sg { "{-(1 << (len - 1))} to {(1 << (len - 1)) - 1}" } else { "0 to {(1 << len) - 1}" }
-            st.report(diag.error("E0167", sp, "{k} does not fit in `{f}`, which has {len} bit{env.plural(len)}").note("it holds {range}"))
-        },
-        _ => {},
+    if let TFixed(sg, w) = st.subst.repr(t) && fixed_fits(sg, w, k) && !fixed_fits(sg, len, k) {
+        let range = if sg { "{-(1 << (len - 1))} to {(1 << (len - 1)) - 1}" } else { "0 to {(1 << len) - 1}" }
+        st.report(diag.error("E0167", sp, "{k} does not fit in `{f}`, which has {len} bit{env.plural(len)}").note("it holds {range}"))
     }
 }
 
@@ -1384,13 +1349,10 @@ fn coerce(mut st: env.State, cx: env.Cx, e: ast.Expr, t: types.Ty, b: env.Bound)
         TStr | TNamed("IoError", _) if b.iface == "Error" => box(mut st, e, b),
         TNamed(n, _) if (cx.structs.contains(n) || cx.enums.contains(n)) && !["Option", "Result", "IoError"].contains(n) => {
             let ct = st.subst.repr(t)
-            match st.held(ct) {
-                Some(h) => {
-                    let d = diag.error("E0112", e.span, "{h}, so it cannot become `dyn {bn}`").note("authority must stay visible in types; pass it with a type parameter, as in `[T: " + bn + "]`")
-                    st.report(d)
-                    return
-                },
-                None => {},
+            if let Some(h) = st.held(ct) {
+                let d = diag.error("E0112", e.span, "{h}, so it cannot become `dyn {bn}`").note("authority must stay visible in types; pass it with a type parameter, as in `[T: " + bn + "]`")
+                st.report(d)
+                return
             }
             let kind = st.subst.chan_kind(ct)
             if st.subst.has_chan(ct) && !st.subst.has_fn(ct) && kind != Some("channel") {
@@ -1617,11 +1579,8 @@ fn method_fits(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str,
         },
         TParam(g) => {
             for x in bounds_of(st, g) {
-                match iface_methods(st, cx, x).find(|y| y.name == m.name) {
-                    Some(y) => {
-                        return receiver_fits(mut st, cx, want, TFn(y.params, y.ret), cx.iface_takes_mut_self(x.iface, m.name), name, iface, m)
-                    },
-                    None => {},
+                if let Some(y) = iface_methods(st, cx, x).find(|y| y.name == m.name) {
+                    return receiver_fits(mut st, cx, want, TFn(y.params, y.ret), cx.iface_takes_mut_self(x.iface, m.name), name, iface, m)
                 }
             }
             Some("type parameter `{g}` is not bounded by `{name}`; add it: `[{g}: {name}]`")
@@ -1699,7 +1658,7 @@ fn expect_plain(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: ty
 fn expect_type(mut st: env.State, cx: env.Cx, e: ast.Expr, want: types.Ty, t: types.Ty) {
     match (st.subst.repr(want), st.subst.repr(t)) {
         // a value of the base becomes a refined one only through its check
-        (TRefined(n, b), got) if base_of(mut st, b, got) => {
+        (TRefined(_n, b), got) if base_of(mut st, b, got) => {
             let s = st.show(want)
             st.report(diag.error("E0201", e.span, "expected `{s}`, found `{st.show(t)}`").note("check it with `{s}.from(v)`, which gives a `Result[{s}, Str]`"))
         },
@@ -1826,24 +1785,17 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
         }
     }
     let n = builtins.written(n)
-    match builtins.ambient(n) {
-        Some(a) => {
-            let d = diag.error("E0302", sp, "`{n}` does not exist: Limen has no ambient I/O").note("I/O goes through capabilities: take a `{a.cap}` parameter and call `{a.how}`").note("in `main`, the capabilities live on `root`, for example `root.stdout.print(\"hi\")`")
-            st.report(d)
-            return TErr
-        },
-        None => {},
+    if let Some(a) = builtins.ambient(n) {
+        let d = diag.error("E0302", sp, "`{n}` does not exist: Limen has no ambient I/O").note("I/O goes through capabilities: take a `{a.cap}` parameter and call `{a.how}`").note("in `main`, the capabilities live on `root`, for example `root.stdout.print(\"hi\")`")
+        st.report(d)
+        return TErr
     }
-    // OCaml folds over its table of functions, so of the methods named `n`
-    // it names the last its table lists
+    // of the methods named `n`, the last that `keys_in_order` lists
     let suffix = "::" + n
     let mut d = diag.error("E0101", sp, "unknown name `{n}`")
-    match env.keys_in_order(cx.fns).filter(|k| k.ends_with(suffix)).last() {
-        Some(k) => {
-            let tn = k.slice(0, k.len() - suffix.len())
-            d = d.note("`{n}` is a method of `{tn}`; call it on a value: `x.{n}(...)`")
-        },
-        None => {},
+    if let Some(k) = env.keys_in_order(cx.fns).filter(|k| k.ends_with(suffix)).last() {
+        let tn = k.slice(0, k.len() - suffix.len())
+        d = d.note("`{n}` is a method of `{tn}`; call it on a value: `x.{n}(...)`")
     }
     st.did_you_mean(d, n, visible_names(cx, fx))
     TErr
@@ -1873,11 +1825,8 @@ pub fn refuse_compare(mut st: env.State, sp: ast.Span, name: Str, t: types.Ty) {
                 st.report(diag.error("E0201", sp, "`{name}` compares values, and values of type `{st.show(t)}` cannot be compared"))
             },
         },
-        None => match st.held(t) {
-            Some(h) => {
-                st.report(diag.error("E0201", sp, "`{name}` compares values, and {h}").note("capabilities have no equality, so neither has a value holding one; compare something it holds that is not a capability, as in `xs.any(|x| x.name == name)`"))
-            },
-            None => {},
+        None => if let Some(h) = st.held(t) {
+            st.report(diag.error("E0201", sp, "`{name}` compares values, and {h}").note("capabilities have no equality, so neither has a value holding one; compare something it holds that is not a capability, as in `xs.any(|x| x.name == name)`"))
         },
     }
 }
@@ -1888,28 +1837,22 @@ fn add_bounds(mut st: env.State, cx: env.Cx, name: Str, inst: List[(Str, types.T
         st.uses_here = [(sp, name, inst)] + st.uses_here
     }
     for (g, b) in cx.fn_lanes.get(name) ?? [] {
-        match inst.find(|p| p.0 == g) {
-            Some((_, t)) => {
-                st.lanes_pending = [(sp, t, b, name, g)] + st.lanes_pending
-            },
-            None => {},
+        if let Some((_, t)) = inst.find(|p| p.0 == g) {
+            st.lanes_pending = [(sp, t, b, name, g)] + st.lanes_pending
         }
     }
     if st.cur_fn != "" && !st.refs_here.contains(name) {
         st.refs_here = [name] + st.refs_here
     }
     for b in cx.fn_bounds.get(name) ?? [] {
-        match inst.find(|p| p.0 == b.param) {
-            Some((_, t)) => {
-                for bound in b.bounds {
-                    let bound = st.subst_bound(inst, bound)
-                    st.pending = [env.Pending { span: sp, ty: t, bound, param: b.param }] + st.pending
-                    if !bound.args.is_empty() {
-                        st.to_infer = [(t, bound)] + st.to_infer
-                    }
+        if let Some((_, t)) = inst.find(|p| p.0 == b.param) {
+            for bound in b.bounds {
+                let bound = st.subst_bound(inst, bound)
+                st.pending = [env.Pending { span: sp, ty: t, bound, param: b.param }] + st.pending
+                if !bound.args.is_empty() {
+                    st.to_infer = [(t, bound)] + st.to_infer
                 }
-            },
-            None => {},
+            }
         }
     }
 }
@@ -1998,13 +1941,10 @@ fn order_args(mut st: env.State, what: Str, sp: ast.Span, names: Result[List[Str
     let names = match names {
         Err(why) => {
             for a in args {
-                match env.form(st.rewrites, a) {
-                    ENamed(l, lsp, v) => {
-                        let d = diag.error("E0122", lsp, "`{l}:` names a parameter, but {why}").fix("remove the label", { lsp with hi: v.span.lo }, "")
-                        st.report(d)
-                        return None
-                    },
-                    _ => {},
+                if let ENamed(l, lsp, v) = env.form(st.rewrites, a) {
+                    let d = diag.error("E0122", lsp, "`{l}:` names a parameter, but {why}").fix("remove the label", { lsp with hi: v.span.lo }, "")
+                    st.report(d)
+                    return None
                 }
             }
             return None
@@ -2086,12 +2026,9 @@ fn order_args(mut st: env.State, what: Str, sp: ast.Span, names: Result[List[Str
     for a in misplaced {
         ok = false
         let mut d = diag.error("E0122", a.span, "a positional argument cannot come after a named one").note("write the positional arguments first, or name this one too")
-        match missing {
-            [m, ..rest] => {
-                missing = rest
-                d = d.fix("name it: `{m}: ...`", { a.span with hi: a.span.lo }, m + ": ")
-            },
-            [] => {},
+        if let [m, ..rest] = missing {
+            missing = rest
+            d = d.fix("name it: `{m}: ...`", { a.span with hi: a.span.lo }, m + ": ")
         }
         st.report(d)
     }
@@ -2149,11 +2086,8 @@ fn keep_order(mut st: env.State, e: ast.Expr, written: List[ast.Expr], r: types.
     let var = |x: ast.Expr| vars.find(|v| v.0 == x.id).map(|v| v.1) ?? x
     // a `mut` place reads the temporaries of its indexes
     for x in call_args {
-        match env.form(st.rewrites, x) {
-            EMut(p) => {
-                place_reads(mut st, p, vars)
-            },
-            _ => {},
+        if let EMut(p) = env.form(st.rewrites, x) {
+            place_reads(mut st, p, vars)
         }
     }
     let desc = match env.form(st.rewrites, e) {
@@ -2454,11 +2388,8 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
             st.set_inst(callee, [("$default", t)])
             return t
         },
-        EVar(n) => match builtin_call(mut st, cx, fx, n, args, sp, want) {
-            Some(done) => {
-                return done
-            },
-            None => {},
+        EVar(n) => if let Some(done) = builtin_call(mut st, cx, fx, n, args, sp, want) {
+            return done
         },
         _ => {},
     }
@@ -2481,11 +2412,8 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
     match st.subst.repr(ct) {
         TFn(ps, r) => {
             // a constructor's type parameters come from the expected type first
-            match (want, env.form(st.rewrites, callee), st.subst.repr(r)) {
-                (Some(w), EVar(_) | EField(..), TNamed(n, _)) if cx.enums.contains(n) => {
-                    let _ = st.unify(r, w)
-                },
-                _ => {},
+            if let (Some(w), EVar(_) | EField(..), TNamed(n, _)) = (want, env.form(st.rewrites, callee), st.subst.repr(r)) && cx.enums.contains(n) {
+                let _ = st.unify(r, w)
             }
             let defaults = match env.form(st.rewrites, callee) {
                 EVar(n) if !fx.is_local(n) => cx.param_defaults.get(n) ?? [],
@@ -2544,15 +2472,11 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
                 if foreign {
                     check_callbacks(mut st, cx, fx, args2, ps)
                     // a Foreign narrowed here to other libraries: the call would panic
-                    match (ps, args2, env.form(st.rewrites, callee)) {
-                        ([TCap("Foreign"), ..], [a, ..], EVar(n)) => match (cx.foreign_libs.get(n), known_foreign(st, fx, a)) {
-                            (Some(lib), Some(s)) if !s.contains(lib) && !s.contains("*") => {
-                                let grants = if s.is_empty() { "no library" } else { "only " + s.map(|l| "`" + l + "`").join(", ") }
-                                st.report(diag.error("E0333", a.span, "`{n}` calls C library `{lib}`, but this Foreign grants {grants}").note("it was narrowed with `only`, so the call would panic; narrow it to the library the function belongs to"))
-                            },
-                            _ => {},
-                        },
-                        _ => {},
+                    if let ([TCap("Foreign"), ..], [a, ..], EVar(n)) = (ps, args2, env.form(st.rewrites, callee)) {
+                        if let (Some(lib), Some(s)) = (cx.foreign_libs.get(n), known_foreign(st, fx, a)) && !s.contains(lib) && !s.contains("*") {
+                            let grants = if s.is_empty() { "no library" } else { "only " + s.map(|l| "`" + l + "`").join(", ") }
+                            st.report(diag.error("E0333", a.span, "`{n}` calls C library `{lib}`, but this Foreign grants {grants}").note("it was narrowed with `only`, so the call would panic; narrow it to the library the function belongs to"))
+                        }
                     }
                 }
             }
@@ -2632,18 +2556,15 @@ fn callback_params(st: env.State, cx: env.Cx, fx: env.Fx, args: List[ast.Expr], 
 // arguments alone, so it has nowhere to keep a closure's captured values.
 fn check_callbacks(mut st: env.State, cx: env.Cx, fx: env.Fx, args: List[ast.Expr], ps: List[types.Ty]) {
     for (a, p) in args.zip(ps) {
-        match st.subst.repr(p) {
-            TFn(..) => {
-                let named = match env.form(st.rewrites, a) {
-                    EVar(m) => !fx.is_local(m) && (cx.fns.get(m).map(|s| s.gen.is_empty()) ?? false),
-                    _ => false,
-                }
-                if !named {
-                    let d = diag.error("E0332", a.span, "a callback to C is a top-level function, passed by its name").note("C calls it with its arguments alone, so it has nowhere to keep a closure's captured values; pass what it needs through C (most C functions that take a callback also take a pointer for it)")
-                    st.report(d)
-                }
-            },
-            _ => {},
+        if let TFn(..) = st.subst.repr(p) {
+            let named = match env.form(st.rewrites, a) {
+                EVar(m) => !fx.is_local(m) && (cx.fns.get(m).map(|s| s.gen.is_empty()) ?? false),
+                _ => false,
+            }
+            if !named {
+                let d = diag.error("E0332", a.span, "a callback to C is a top-level function, passed by its name").note("C calls it with its arguments alone, so it has nowhere to keep a closure's captured values; pass what it needs through C (most C functions that take a callback also take a pointer for it)")
+                st.report(d)
+            }
         }
     }
 }
@@ -2772,11 +2693,8 @@ fn method_arity(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str
         return None
     }
     let key = builtin_method(mut st, cx, t, name, file)
-    match key {
-        Some(k) => {
-            return cx.fns.get(k).map(|s| s.params.len() - 1)
-        },
-        None => {},
+    if let Some(k) = key {
+        return cx.fns.get(k).map(|s| s.params.len() - 1)
     }
     let rt = st.subst.repr(t)
     let arity = match rt {
@@ -2785,12 +2703,9 @@ fn method_arity(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, name: Str
         TParam(g) => {
             let mut found: Option[Int] = None
             for b in bounds_of(st, g) {
-                match iface_methods(st, cx, b).find(|m| m.name == name) {
-                    Some(m) => {
-                        found = Some(m.params.len())
-                        break
-                    },
-                    None => {},
+                if let Some(m) = iface_methods(st, cx, b).find(|m| m.name == name) {
+                    found = Some(m.params.len())
+                    break
                 }
             }
             found
@@ -2887,12 +2802,7 @@ fn method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
 // The method `name` that file `file` added to built-in type `t`, if any;
 // one of the built-in methods written in Limen counts as used.
 fn builtin_method(mut st: env.State, cx: env.Cx, t: types.Ty, name: Str, file: Int) -> Option[Str] {
-    let tn = match builtins.type_name(st.subst.repr(t)) {
-        Some(tn) => tn,
-        None => {
-            return None
-        },
-    }
+    let tn = builtins.type_name(st.subst.repr(t))?
     let suffix = tn + "::" + name
     let mine = |k: Str| match cx.method_owner.get(k) {
         Some((_, f)) => f == file,
@@ -3415,47 +3325,31 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
         _ => None,
     }
     // the message and the cause of an error in a set are the error's own
-    match rt {
-        TNamed(n, _) if ast.is_errors_name(n) && ["message", "cause"].contains(name) => {
-            let error = env.Bound { iface: "Error", args: [] }
-            box(mut st, recv, error)
-            return bound_method(mut st, cx, fx, e, recv, TDyn("Error", []), name, nsp, args)
-        },
-        _ => {},
+    if let TNamed(n, _) = rt && ast.is_errors_name(n) && ["message", "cause"].contains(name) {
+        let error = env.Bound { iface: "Error", args: [] }
+        box(mut st, recv, error)
+        return bound_method(mut st, cx, fx, e, recv, TDyn("Error", []), name, nsp, args)
     }
     let numeric = is_number(unmeasured(st, rt))
     if numeric && own_refined.is_none() && builtin_method(mut st, cx, rt, name, nsp.file).is_none() {
-        match unit_method(mut st, cx, e, recv, rt, name, nsp, unit, args) {
-            Some(t) => {
-                return t
-            },
-            None => {},
+        if let Some(t) = unit_method(mut st, cx, e, recv, rt, name, nsp, unit, args) {
+            return t
         }
     }
     // a program's own `to` takes what it is as an expression
-    match (args, unit) {
-        ([a], Some(_)) => match env.form(st.rewrites, a) {
-            EMeasure(x, _) => {
-                st.rewrite(a, x.desc)
-            },
-            _ => {},
-        },
-        _ => {},
+    if let ([a], Some(_)) = (args, unit) {
+        if let EMeasure(x, _) = env.form(st.rewrites, a) {
+            st.rewrite(a, x.desc)
+        }
     }
     let mut name = name
-    match rt {
-        TNamed("Result", _) if name == "map_err" => {
-            // the old name still works, with a warning and a fix that renames it
-            st.report(diag.warning("W0001", nsp, "`map_err` is now called `map_error`").fix("rename it to `map_error`", nsp, "map_error"))
-            match env.form(st.rewrites, e) {
-                EMethod(r, _, msp, a) => {
-                    st.rewrite(e, EMethod(r, "map_error", msp, a))
-                },
-                _ => {},
-            }
-            name = "map_error"
-        },
-        _ => {},
+    if let TNamed("Result", _) = rt && name == "map_err" {
+        // the old name still works, with a warning and a fix that renames it
+        st.report(diag.warning("W0001", nsp, "`map_err` is now called `map_error`").fix("rename it to `map_error`", nsp, "map_error"))
+        if let EMethod(r, _, msp, a) = env.form(st.rewrites, e) {
+            st.rewrite(e, EMethod(r, "map_error", msp, a))
+        }
+        name = "map_error"
     }
     let rw = st.rewrites
     let labelled = args.any(|a| is_named(rw, a))
@@ -3486,58 +3380,46 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
         Some(k) => Some(k),
         None => builtin_method(mut st, cx, rt, name, nsp.file),
     }
-    match key {
-        Some(key) => {
-            // a method this file added to a built-in type: rewritten to a
-            // plain call of `Str::name` (or `mod.Str::name`), receiver
-            // first; a refined type's own method too, since lowering sees
-            // only its base
-            match (own_refined, rt) {
-                (Some(_), TRefined(n, _)) => {
-                    st.deprecated_use(cx, name, key, nsp)
-                    st.plat_use(cx, name, key, nsp)
-                    match cx.method_owner.get(key) {
-                        Some((false, file)) if file != nsp.file => {
-                            st.report(diag.error("E0402", nsp, "method `{name}` is private to the module that defines `{n}`").note("mark it `pub fn` in {cx.path_of(file)} to use it here"))
-                        },
-                        _ => {},
-                    }
-                },
-                _ => {},
+    if let Some(key) = key {
+        // a method this file added to a built-in type: rewritten to a
+        // plain call of `Str::name` (or `mod.Str::name`), receiver
+        // first; a refined type's own method too, since lowering sees
+        // only its base
+        if let (Some(_), TRefined(n, _)) = (own_refined, rt) {
+            st.deprecated_use(cx, name, key, nsp)
+            st.plat_use(cx, name, key, nsp)
+            if let Some((false, file)) = cx.method_owner.get(key) && file != nsp.file {
+                st.report(diag.error("E0402", nsp, "method `{name}` is private to the module that defines `{n}`").note("mark it `pub fn` in {cx.path_of(file)} to use it here"))
             }
-            let (inst, t) = instantiate(mut st, cx.fns.get(key) ?? env.Sig { gen: [], params: [], ret: TErr })
-            add_bounds(mut st, cx, key, inst, nsp)
-            match t {
-                TFn([p0, ..ps], r) => {
-                    st.unify_at(recv.span, p0, rt)
-                    mut_receiver(mut st, cx, fx, key, recv)
-                    let ordered = method_args(mut st, cx, fx, key, name, nsp, method_params(cx, key), method_defaults(cx, key), args, ps)
-                    match ordered {
-                        Some(args2) => {
-                            mut_overlap(mut st, None, written)
-                            let f = st.node(EVar(key), nsp)
-                            st.set_type(f, t)
-                            st.set_inst(f, inst)
-                            st.rewrite(e, ECall(f, [recv] + args2))
-                            // reordered by labels, or with defaults filled in
-                            if labelled || args2.len() != args.len() {
-                                keep_order(mut st, e, written, r)
-                            }
-                        },
-                        None => {},
+        }
+        let (inst, t) = instantiate(mut st, cx.fns.get(key) ?? env.Sig { gen: [], params: [], ret: TErr })
+        add_bounds(mut st, cx, key, inst, nsp)
+        match t {
+            TFn([p0, ..ps], r) => {
+                st.unify_at(recv.span, p0, rt)
+                mut_receiver(mut st, cx, fx, key, recv)
+                let ordered = method_args(mut st, cx, fx, key, name, nsp, method_params(cx, key), method_defaults(cx, key), args, ps)
+                if let Some(args2) = ordered {
+                    mut_overlap(mut st, None, written)
+                    let f = st.node(EVar(key), nsp)
+                    st.set_type(f, t)
+                    st.set_inst(f, inst)
+                    st.rewrite(e, ECall(f, [recv] + args2))
+                    // reordered by labels, or with defaults filled in
+                    if labelled || args2.len() != args.len() {
+                        keep_order(mut st, e, written, r)
                     }
-                    return r
-                },
-                _ => {
-                    check_args(mut st, cx, fx, args)
-                    return TErr
-                },
-            }
-        },
-        None => {},
+                }
+                return r
+            },
+            _ => {
+                check_args(mut st, cx, fx, args)
+                return TErr
+            },
+        }
     }
-    match rt {
-        TNamed(n, _) if cx.sfields.contains(n) => match promote(st, cx, nsp.file, false, n, name) {
+    if let TNamed(n, _) = rt && cx.sfields.contains(n) {
+        match promote(st, cx, nsp.file, false, n, name) {
             // promoted from an embedded struct: `admin.greet()` is `admin.User.greet()`
             Path(path, _) => {
                 let (r, rt2) = embed_path(mut st, cx, recv, rt, path)
@@ -3556,8 +3438,7 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
                     return TErr
                 }
             },
-        },
-        _ => {},
+        }
     }
     match rt {
         TNamed(n, _) if cx.fns.contains(n + "::" + name) && builtins.type_name(rt).is_none() => {
@@ -3568,26 +3449,20 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
             let (inst, t) = instantiate(mut st, cx.fns.get(key) ?? env.Sig { gen: [], params: [], ret: TErr })
             st.set_inst(e, inst)
             add_bounds(mut st, cx, key, inst, nsp)
-            match cx.method_owner.get(key) {
-                Some((false, file)) if file != nsp.file => {
-                    st.report(diag.error("E0402", nsp, "method `{name}` is private to the module that defines `{n}`").note("mark it `pub fn` in {cx.path_of(file)} to use it here"))
-                },
-                _ => {},
+            if let Some((false, file)) = cx.method_owner.get(key) && file != nsp.file {
+                st.report(diag.error("E0402", nsp, "method `{name}` is private to the module that defines `{n}`").note("mark it `pub fn` in {cx.path_of(file)} to use it here"))
             }
             match t {
                 TFn([p0, ..ps], r) => {
                     st.unify_at(recv.span, p0, rt)
                     mut_receiver(mut st, cx, fx, key, recv)
                     let ordered = method_args(mut st, cx, fx, key, name, nsp, method_params(cx, key), method_defaults(cx, key), args, ps)
-                    match ordered {
-                        Some(args2) => {
-                            mut_overlap(mut st, None, written)
-                            if labelled || args2.len() != args.len() {
-                                st.rewrite(e, EMethod(recv, name, nsp, args2))
-                                keep_order(mut st, e, written, r)
-                            }
-                        },
-                        None => {},
+                    if let Some(args2) = ordered {
+                        mut_overlap(mut st, None, written)
+                        if labelled || args2.len() != args.len() {
+                            st.rewrite(e, EMethod(recv, name, nsp, args2))
+                            keep_order(mut st, e, written, r)
+                        }
                     }
                     r
                 },
@@ -3611,35 +3486,23 @@ fn bound_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
     }
     let mut found: Option[(Str, env.IfaceMethod)] = None
     for b in bs {
-        match iface_methods(st, cx, b).find(|m| m.name == name) {
-            Some(m) => {
-                found = Some((b.iface, m))
-                break
-            },
-            None => {},
+        if let Some(m) = iface_methods(st, cx, b).find(|m| m.name == name) {
+            found = Some((b.iface, m))
+            break
         }
     }
     match found {
         Some((b, m)) => {
-            match (rt, bs.find(|x| x.iface == b)) {
-                (TParam(_), Some(x)) if cx.fns.contains(default_of(b, name)) => {
-                    st.defaults[e.id] = (b, x.args)
-                },
-                _ => {},
+            if let (TParam(_), Some(x)) = (rt, bs.find(|x| x.iface == b)) && cx.fns.contains(default_of(b, name)) {
+                st.defaults[e.id] = (b, x.args)
             }
-            match bs.find(|x| x.iface == b) {
-                Some(x) if cx.fns.contains(via_of(b, name)) && !st.cur_fn.contains("$via") => {
-                    st.vias[e.id] = (b, x.args)
-                },
-                _ => {},
+            if let Some(x) = bs.find(|x| x.iface == b) && cx.fns.contains(via_of(b, name)) && !st.cur_fn.contains("$via") {
+                st.vias[e.id] = (b, x.args)
             }
             // which method runs is known only once `T` is: E0118 links
             // this call to every method of that name (env.dispatch_mark)
-            match rt {
-                TParam(_) => {
-                    st.uses_here = [(nsp, env.dispatch_mark() + name, [("self", rt)])] + st.uses_here
-                },
-                _ => {},
+            if let TParam(_) = rt {
+                st.uses_here = [(nsp, env.dispatch_mark() + name, [("self", rt)])] + st.uses_here
             }
             let names = match cx.param_names.get(b + "::" + name) {
                 Some(ns) => Ok(ns),
@@ -3651,15 +3514,12 @@ fn bound_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
             // `mut self`: the receiver is a place the caller may change
             mut_receiver_if(mut st, cx, fx, cx.iface_takes_mut_self(b, name), recv)
             let ordered = method_args(mut st, cx, fx, "", name, nsp, names, [], args, m.params)
-            match ordered {
-                Some(args2) => {
-                    mut_overlap(mut st, None, written)
-                    if labelled {
-                        st.rewrite(e, EMethod(recv, name, nsp, args2))
-                        keep_order(mut st, e, written, m.ret)
-                    }
-                },
-                _ => {},
+            if let Some(args2) = ordered {
+                mut_overlap(mut st, None, written)
+                if labelled {
+                    st.rewrite(e, EMethod(recv, name, nsp, args2))
+                    keep_order(mut st, e, written, m.ret)
+                }
             }
             m.ret
         },
@@ -3692,11 +3552,8 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
             if name == "unwrap_or" && option_or_result {
                 // `x.unwrap_or(d)` is written `x ?? d`
                 let mut d = diag.error("E0105", nsp, "there is no `unwrap_or`; write `value ?? default`").note("`??` gives the value inside a `Some` or `Ok`, or the default otherwise, evaluating the default only then")
-                match args {
-                    [dflt] => {
-                        d = d.fix("write it with `??`", ast.merge(recv.span, e.span), with_default(st, cx, e, recv, dflt))
-                    },
-                    _ => {},
+                if let [dflt] = args {
+                    d = d.fix("write it with `??`", ast.merge(recv.span, e.span), with_default(st, cx, e, recv, dflt))
                 }
                 st.report(d)
                 check_args(mut st, cx, fx, args)
@@ -3768,11 +3625,8 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
         },
     }
     if st.no_wait > 0 {
-        match waits(rt, name) {
-            Some(what) => {
-                update_waits(mut st, nsp, "`{name}` on `{st.show(rt)}` {what}")
-            },
-            None => {},
+        if let Some(what) = waits(rt, name) {
+            update_waits(mut st, nsp, "`{name}` on `{st.show(rt)}` {what}")
         }
     }
     match (name, rt) {
@@ -3847,56 +3701,44 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
             let idx = args[args.len() - 1]
             match st.subst.repr(m.result) {
                 TSimd(_, k) if st.same_lanes(k, n) => {},
-                TSimd(_, k) => match st.simd_unfit(l, k) {
-                    Some((msg, notes)) => {
-                        let mut d = diag.error("E0201", idx.span, msg)
-                        for x in notes {
-                            d = d.note(x)
-                        }
-                        st.report(d)
-                    },
-                    None => {},
-                },
-                _ => {},
-            }
-            match (st.subst.repr(n), env.form(st.rewrites, idx)) {
-                (TLen(n), EList(es)) => {
-                    let top = if name == "shuffle" { n } else { 2 * n }
-                    for x in es {
-                        let v = match env.form(st.rewrites, x) {
-                            EInt(v) => Some(v),
-                            EUn(Neg, y) => match env.form(st.rewrites, y) {
-                                EInt(v) => Some(0 - v),
-                                _ => None,
-                            },
-                            _ => None,
-                        }
-                        match v {
-                            Some(v) if v < 0 || v >= top => {
-                                let msg = if name == "shuffle" {
-                                    "lane {v} is out of range for a `Simd` of {n} lanes"
-                                } else {
-                                    "lane {v} is out of range: `shuffle_with` picks from 0 to {top - 1}, the lanes of both"
-                                }
-                                st.report(diag.error("E0201", x.span, msg))
-                            },
-                            _ => {},
-                        }
-                    }
-                },
-                _ => {},
-            }
-        },
-        (_, TSimd(_, n)) if builtins.simd_conversion(name).is_some() => {
-            match st.simd_unfit(builtins.simd_conversion(name) ?? TErr, n) {
-                Some((msg, notes)) => {
-                    let mut d = diag.error("E0201", nsp, msg)
+                TSimd(_, k) => if let Some((msg, notes)) = st.simd_unfit(l, k) {
+                    let mut d = diag.error("E0201", idx.span, msg)
                     for x in notes {
                         d = d.note(x)
                     }
                     st.report(d)
                 },
-                None => {},
+                _ => {},
+            }
+            if let (TLen(n), EList(es)) = (st.subst.repr(n), env.form(st.rewrites, idx)) {
+                let top = if name == "shuffle" { n } else { 2 * n }
+                for x in es {
+                    let v = match env.form(st.rewrites, x) {
+                        EInt(v) => Some(v),
+                        EUn(Neg, y) => match env.form(st.rewrites, y) {
+                            EInt(v) => Some(0 - v),
+                            _ => None,
+                        },
+                        _ => None,
+                    }
+                    if let Some(v) = v && (v < 0 || v >= top) {
+                        let msg = if name == "shuffle" {
+                            "lane {v} is out of range for a `Simd` of {n} lanes"
+                        } else {
+                            "lane {v} is out of range: `shuffle_with` picks from 0 to {top - 1}, the lanes of both"
+                        }
+                        st.report(diag.error("E0201", x.span, msg))
+                    }
+                }
+            }
+        },
+        (_, TSimd(_, n)) if builtins.simd_conversion(name).is_some() => {
+            if let Some((msg, notes)) = st.simd_unfit(builtins.simd_conversion(name) ?? TErr, n) {
+                let mut d = diag.error("E0201", nsp, msg)
+                for x in notes {
+                    d = d.note(x)
+                }
+                st.report(d)
             }
         },
         ("put_simd", TBytes) => match args.map(|a| st.subst.repr(st.type_of(a))) {
@@ -3907,11 +3749,8 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
             _ => {},
         },
         // on a list, the number of lanes must be known to write them
-        ("put_simd", TList(_)) => match args.map(|a| st.subst.repr(st.type_of(a))) {
-            [_, TSimd(_, n)] if is_var(st.subst.repr(n)) => {
-                st.report(diag.error("E0207", args[1].span, "`put_simd` writes a `Simd` whose number of lanes is not known here; say it: `let v: Simd[Int, 4] = splat(1)`"))
-            },
-            _ => {},
+        ("put_simd", TList(_)) => if let [_, TSimd(_, n)] = args.map(|a| st.subst.repr(st.type_of(a))) && is_var(st.subst.repr(n)) {
+            st.report(diag.error("E0207", args[1].span, "`put_simd` writes a `Simd` whose number of lanes is not known here; say it: `let v: Simd[Int, 4] = splat(1)`"))
         },
         _ => {},
     }
@@ -4188,11 +4027,8 @@ fn check_fn_args(mut st: env.State, cx: env.Cx, fx: env.Fx, passed_to: Option[St
                     st.report(d)
                 }
                 // a function parameter passed on: pure if the callee is, there
-                match (passed_to, desc) {
-                    (Some(g), EVar(_)) => {
-                        st.arg_of = Some((g, k))
-                    },
-                    _ => {},
+                if let (Some(g), EVar(_)) = (passed_to, desc) {
+                    st.arg_of = Some((g, k))
                 }
                 expect(mut st, cx, fx, a, p)
                 st.arg_of = None
@@ -4300,11 +4136,8 @@ fn overlaps(a: (Str, List[PStep]), b: (Str, List[PStep])) -> Bool {
     }
     let mut k = 0
     while k < a.1.len() && k < b.1.len() {
-        match (a.1[k], b.1[k]) {
-            (PName(x), PName(y)) if x != y => {
-                return false
-            },
-            _ => {},
+        if let (PName(x), PName(y)) = (a.1[k], b.1[k]) && x != y {
+            return false
         }
         k = k + 1
     }
@@ -4432,11 +4265,8 @@ fn mut_overlap(mut st: env.State, changed: Option[ast.Expr], parts: List[ast.Exp
     // a loop, not a closure over `st`: every call's arguments come here
     let mut own = first
     for x in parts {
-        match env.form(st.rewrites, x) {
-            EMut(_) => {
-                own = own + place_at(st, x, true)
-            },
-            _ => {},
+        if let EMut(_) = env.form(st.rewrites, x) {
+            own = own + place_at(st, x, true)
         }
     }
     let mut seen: List[Changed] = []
@@ -4468,21 +4298,18 @@ fn mut_overlap(mut st: env.State, changed: Option[ast.Expr], parts: List[ast.Exp
     // an index of a `mut` place assigning a variable another index of it
     // reads: the backends would find different places
     for x in parts {
-        match env.form(st.rewrites, x) {
-            EMut(p) => {
-                let ixs = place_indexes(st.rewrites, p)
-                let rw = st.rewrites
-                for (k, i) in ixs.with_index() {
-                    for a in assigned_in(st, i) {
-                        let (sp, path) = a
-                        let name = path.0
-                        if ixs.with_index().any(|m| m.0 != k && reads(rw, name, m.1)) {
-                            st.report(diag.error("E0214", sp, "this assigns a variable that another index of the same `mut` place reads").note("assign it before the call, on its own line"))
-                        }
+        if let EMut(p) = env.form(st.rewrites, x) {
+            let ixs = place_indexes(st.rewrites, p)
+            let rw = st.rewrites
+            for (k, i) in ixs.with_index() {
+                for a in assigned_in(st, i) {
+                    let (sp, path) = a
+                    let name = path.0
+                    if ixs.with_index().any(|m| m.0 != k && reads(rw, name, m.1)) {
+                        st.report(diag.error("E0214", sp, "this assigns a variable that another index of the same `mut` place reads").note("assign it before the call, on its own line"))
                     }
                 }
-            },
-            _ => {},
+            }
         }
     }
 }
@@ -4517,11 +4344,8 @@ fn error_conversion(mut st: env.State, cx: env.Cx, file: Int, e: types.Ty) -> Op
         },
         TNamed(n, _) if (cx.structs.contains(n) || cx.enums.contains(n)) && n != "Option" && n != "Result" => {
             let ct = st.subst.repr(e)
-            match st.held(ct) {
-                Some(h) => {
-                    return Some(h)
-                },
-                None => {},
+            if let Some(h) = st.held(ct) {
+                return Some(h)
             }
             if st.subst.has_fn(ct) || st.subst.has_chan(ct) {
                 return Some(st.holds_fn_through(ct) ?? "`{st.show(ct)}` holds a function or channel")
@@ -4647,11 +4471,8 @@ fn check_try_ok(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context:
     let t = check_expr(mut st, cx, fx, x)
     match st.subst.repr(t) {
         TErr => {
-            match context {
-                Some(c) => {
-                    let _ = check_expr(mut st, cx, fx, c)
-                },
-                None => {},
+            if let Some(c) = context {
+                let _ = check_expr(mut st, cx, fx, c)
             }
             TErr
         },
@@ -4661,17 +4482,14 @@ fn check_try_ok(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context:
                 TNamed("Result", [_, fe]) if is_dyn_error(st, fe) || ctxd => {
                     if is_dyn_error(st, fe) {
                         let why = error_conversion(mut st, cx, sp.file, e)
-                        match why {
-                            Some(why) => {
-                                let hint = if st.held(e).is_some() || st.subst.has_fn(e) || st.subst.has_chan(e) {
-                                    "an error cannot carry authority: keep capabilities, functions and channels out of the error type"
-                                } else {
-                                    "give it a method `fn message(self: " + st.show(e) + ") -> Str`"
-                                }
-                                let d = diag.error("E0202", sp, "`?` cannot turn an error of type `{st.show(e)}` into `dyn Error`").note(why).note(hint)
-                                st.report(d)
-                            },
-                            None => {},
+                        if let Some(why) = why {
+                            let hint = if st.held(e).is_some() || st.subst.has_fn(e) || st.subst.has_chan(e) {
+                                "an error cannot carry authority: keep capabilities, functions and channels out of the error type"
+                            } else {
+                                "give it a method `fn message(self: " + st.show(e) + ") -> Str`"
+                            }
+                            let d = diag.error("E0202", sp, "`?` cannot turn an error of type `{st.show(e)}` into `dyn Error`").note(why).note(hint)
+                            st.report(d)
                         }
                     }
                 },
@@ -4806,11 +4624,8 @@ fn check_bin_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, op: as
         Some(m) => Some(m),
         None => flag_op(op),
     }
-    match called {
-        Some(m) if user_op(st, cx, ta, m) => {
-            return user_bin(mut st, cx, fx, e, op, m, a, b, ta)
-        },
-        _ => {},
+    if let Some(m) = called && user_op(st, cx, ta, m) {
+        return user_bin(mut st, cx, fx, e, op, m, a, b, ta)
     }
     match op {
         And | Or => {
@@ -5096,12 +4911,7 @@ fn user_op(st: env.State, cx: env.Cx, t: types.Ty, m: Str) -> Bool {
 // or a `Shared`, no parameter is `mut`, and no type parameter has a bound
 // but `Ordered` or `Key`, whose methods it could call.
 fn op_problem(st: env.State, cx: env.Cx, key: Str, m: Str, rt: types.Ty) -> Option[Str] {
-    let s = match cx.fns.get(key) {
-        Some(s) => s,
-        None => {
-            return None
-        },
-    }
+    let s = cx.fns.get(key)?
     let ps = s.params
     let want = if m == "neg" { 0 } else { 1 }
     let bounds = (cx.fn_cur_bounds.get(key) ?? []).flat_map(|b| b.bounds)
@@ -5424,11 +5234,8 @@ fn check_safe(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, base: ast.
 // replaced; the same field errors as a struct literal, minus "missing".
 fn check_with(mut st: env.State, cx: env.Cx, fx: env.Fx, base: ast.Expr, fields: List[ast.FieldInit], sp: ast.Span, want: Option[types.Ty]) -> types.Ty {
     let bt = check_expr(mut st, cx, fx, base)
-    match (st.subst.repr(bt), want) {
-        (TVar(_), Some(w)) => {
-            st.unify_at(base.span, w, bt)
-        },
-        _ => {},
+    if let (TVar(_), Some(w)) = (st.subst.repr(bt), want) {
+        st.unify_at(base.span, w, bt)
     }
     match st.subst.repr(bt) {
         TNamed(name, _) if env.device_of(cx, name).is_some() => {
@@ -5614,12 +5421,9 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, s: ast.Ex
     let mut arms = arms
     let mut changed = false
     for (i, arm) in arms.with_index() {
-        match errsets.pattern(cx, st.subst, scrutinee, arm.pat) {
-            Some(p) => {
-                changed = true
-                arms[i] = { arm with pat: p }
-            },
-            None => {},
+        if let Some(p) = errsets.pattern(cx, st.subst, scrutinee, arm.pat) {
+            changed = true
+            arms[i] = { arm with pat: p }
         }
     }
     for (i, ap) in arm_plats.with_index() {
@@ -5643,11 +5447,8 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, s: ast.Ex
                 }
             }
         }
-        match arm.guard {
-            Some(g) => {
-                expect(mut st, cx, inside, g, TBool)
-            },
-            None => {},
+        if let Some(g) = arm.guard {
+            expect(mut st, cx, inside, g, TBool)
         }
         check_arm(mut st, cx, inside, form, arm, want, result)
     }
@@ -5660,19 +5461,16 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, s: ast.Ex
     // arms, whose patterns may then not fit their type)
     let file = if st.cur_fn.contains("$") { -1 } else { sp.file }
     if st.error_count() == errors_before {
-        match (form, arms) {
-            (Condition(_) | LetElse, [arm, ..]) => {
-                // the arm for the rest was made up: say so of the pattern
-                if !exhaust.useful(cx, st.subst, file, true, [[arm.pat]], [{ arm.pat with desc: PWild }], [scrutinee]) {
-                    let (message, note) = if form == LetElse {
-                        ("this pattern always matches, so the `else` never runs", "leave the `else` out")
-                    } else {
-                        ("this pattern always matches, so the `let` decides nothing here", "to name a value, use a `let` statement")
-                    }
-                    st.report(diag.warning("W0002", arm.pat.span, message).note(note))
+        if let (Condition(_) | LetElse, [arm, ..]) = (form, arms) {
+            // the arm for the rest was made up: say so of the pattern
+            if !exhaust.useful(cx, st.subst, file, true, [[arm.pat]], [{ arm.pat with desc: PWild }], [scrutinee]) {
+                let (message, note) = if form == LetElse {
+                    ("this pattern always matches, so the `else` never runs", "leave the `else` out")
+                } else {
+                    ("this pattern always matches, so the `let` decides nothing here", "to name a value, use a `let` statement")
                 }
-            },
-            _ => {},
+                st.report(diag.warning("W0002", arm.pat.span, message).note(note))
+            }
         }
         let mut before: List[List[ast.Pat]] = []
         for arm in arms {
@@ -5745,7 +5543,7 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, s: ast.Ex
 }
 
 // Where the line holding byte `i` of `src` starts: after the last newline
-// at or before `i`, as OCaml's String.rindex_from finds it.
+// at or before `i`.
 fn line_start_before(src: Str, i: Int) -> Int {
     if i < 0 || i >= src.len() {
         return 0
@@ -5798,7 +5596,7 @@ fn check_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: ast.Pat)
             st.unify_at(p.span, t, TBool)
             fx
         },
-        PTuple(ps) if ps.any(exhaust.is_rest) => match st.subst.repr(t) {
+        PTuple(ps) if ps.any(ast.is_rest) => match st.subst.repr(t) {
             // `(a, ..)`: the tuple's size comes from its type
             TNamed(n, ts) if ast.is_tuple_name(n) => {
                 if ps.len() - 1 > ts.len() {
@@ -5903,10 +5701,7 @@ fn check_struct_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: a
         }
         fx = check_pat(mut st, cx, fx, ft, f.pat)
         for q in exhaust.alternatives(f.pat) {
-            match q.desc {
-                PInt(k) => check_bit_number(mut st, cx, name, f.name, k, ft, q.span),
-                _ => {},
-            }
+            if let PInt(k) = q.desc { check_bit_number(mut st, cx, name, f.name, k, ft, q.span) }
         }
     }
     let missing = decl.filter(|f| !seen.contains(f.0))
@@ -6046,12 +5841,9 @@ fn check_variant_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: 
                         return all_err(mut st, cx, fx, args)
                     },
                     [] => {
-                        match type_named(cx, v, p.span.file) {
-                            Some(n) => {
-                                st.report(not_member(st, n, v, p.span, rt))
-                                return all_err(mut st, cx, fx, args)
-                            },
-                            None => {},
+                        if let Some(n) = type_named(cx, v, p.span.file) {
+                            st.report(not_member(st, n, v, p.span, rt))
+                            return all_err(mut st, cx, fx, args)
                         }
                         let cands = match rt {
                             TNamed(n, _) if cx.variants.contains(n) => (cx.variants.get(n) ?? []).map(|x| x.0),
@@ -6079,7 +5871,7 @@ fn check_variant_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: 
     st.unify_at(p.span, t, TNamed(en, targs))
     let inst = gen.zip(targs)
     let ptys = payload.map(|x| st.subst.subst(inst, x))
-    let rest = args.any(exhaust.is_rest)
+    let rest = args.any(ast.is_rest)
     let given = args.len() - (if rest { 1 } else { 0 })
     if (rest && given > ptys.len()) || (!rest && given != ptys.len()) {
         let k = ptys.len()
@@ -6118,21 +5910,15 @@ fn check_select(mut st: env.State, cx: env.Cx, fx: env.Fx, arms: List[ast.SelArm
     }
     let rt = st.fresh()
     for a in arms {
-        match a.guard {
-            Some(g) => {
-                expect(mut st, cx, fx, g, TBool)
-            },
-            None => {},
+        if let Some(g) = a.guard {
+            expect(mut st, cx, fx, g, TBool)
         }
         let mut inside = fx.push()
         match a.op {
             SelRecv(b, ch) => {
                 let el = chan_el(mut st, cx, fx, ch)
-                match b {
-                    Some(name) => {
-                        inside = inside.bind(name.text, env.Var { ty: types.opt(el), mutable: false, span: name.span, kind: KPat })
-                    },
-                    None => {},
+                if let Some(name) = b {
+                    inside = inside.bind(name.text, env.Var { ty: types.opt(el), mutable: false, span: name.span, kind: KPat })
                 }
             },
             SelSend(ch, v) => {
@@ -6264,11 +6050,8 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
             }
             // known before the name is bound: `let c = c.only("z")` narrows the old `c`
             if !m {
-                match known_foreign(st, fx, e) {
-                    Some(s) => {
-                        st.foreign_known = [((n, nsp), s)] + st.foreign_known
-                    },
-                    None => {},
+                if let Some(s) = known_foreign(st, fx, e) {
+                    st.foreign_known = [((n, nsp), s)] + st.foreign_known
                 }
             }
             (false, fx.bind(n, env.Var { ty: t, mutable: m, span: nsp, kind: KLet }))
@@ -6294,12 +6077,8 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
                 _ => lt,
             }
             expect(mut st, cx, fx, rhs, want)
-            match env.form(st.rewrites, lhs) {
-                EField(r, f, _) => match st.subst.repr(st.type_of(r)) {
-                    TNamed(n, _) => check_bit_literal(mut st, cx, n, f, rhs),
-                    _ => {},
-                },
-                _ => {},
+            if let EField(r, f, _) = env.form(st.rewrites, lhs) {
+                if let TNamed(n, _) = st.subst.repr(st.type_of(r)) { check_bit_literal(mut st, cx, n, f, rhs) }
             }
             (false, fx)
         },

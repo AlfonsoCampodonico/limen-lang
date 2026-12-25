@@ -254,12 +254,9 @@ pub fn connect(net: Net, rand: Rand, address: Str, weak_login: Bool = false) -> 
     }
     let conn = net.connect("{host}:{u.port ?? 5432}")?
     if !plain {
-        match start_tls(conn, u.host) {
-            Ok(_) => {},
-            Err(e) => {
-                conn.close()
-                return Err(e)
-            },
+        if let Err(e) = start_tls(conn, u.host) {
+            conn.close()
+            return Err(e)
         }
     }
     let state = atomic(ready())
@@ -1172,9 +1169,8 @@ pub fn scratch(net: Net, rand: Rand, address: Str, body: fn(Str), weak_login: Bo
         Ok(row) => row.flat_map(|r| r.text("name")) ?? "",
         Err(e) => panic(why("naming a database", e)),
     }
-    match db.exec(raw("CREATE DATABASE {ident(name).text}")) {
-        Ok(_) => {},
-        Err(e) => panic(why("making a database", e)),
+    if let Err(e) = db.exec(raw("CREATE DATABASE {ident(name).text}")) {
+        panic(why("making a database", e))
     }
     defer {
         let _ = db.exec(raw("DROP DATABASE {ident(name).text} WITH (FORCE)"))
@@ -1273,7 +1269,7 @@ pub fn is_null(self: Row, name: Str) -> Bool {
 // ---------- structs as rows ----------
 //
 // As in `sql`: the compiler writes these for each struct they are used
-// with (src/derive.ml). The bodies here never run.
+// with (selfhost/derive.lmn). The bodies here never run.
 
 // The struct `T` read from `row`, each field from the column of its name.
 pub fn decode[T](row: Row) -> Result[T, IoError] {

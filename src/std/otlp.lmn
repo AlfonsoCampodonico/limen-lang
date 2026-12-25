@@ -425,10 +425,7 @@ pub fn push_until(self: Metrics, ep: Endpoint, stop: Chan[()], failed: fn(IoErro
             stop.recv() => { going = false },
             self.clock.after(every_ms) => {},
         }
-        match self.push(ep) {
-            Err(e) => failed(e),
-            _ => {},
-        }
+        if let Err(e) = self.push(ep) { failed(e) }
     }
 }
 
@@ -490,10 +487,7 @@ fn field_value(f: log.Field) -> AnyValue {
     if !f.bare {
         return text_value(f.value)
     }
-    match f.value.parse_int() {
-        Some(n) => { return AnyValue { value: Some(IntValue(n)) } },
-        None => {},
-    }
+    if let Some(n) = f.value.parse_int() { return AnyValue { value: Some(IntValue(n)) } }
     if f.value == "true" || f.value == "false" {
         return AnyValue { value: Some(BoolValue(f.value == "true")) }
     }
@@ -632,9 +626,6 @@ pub fn export_until(self: Logs, ep: Endpoint, res: Resource, stop: Chan[()], fai
             stop.recv() => { going = false },
             self.clock.after(every_ms) => {},
         }
-        match self.flush(ep, res) {
-            Err(e) => failed(e),
-            _ => {},
-        }
+        if let Err(e) = self.flush(ep, res) { failed(e) }
     }
 }

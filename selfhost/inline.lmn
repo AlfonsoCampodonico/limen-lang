@@ -262,16 +262,12 @@ fn rewrite(n: Names) -> irmap.Rewrite {
 fn parts(mut self: Inline, atoms: List[ir.Atom], n: Names, mut out: List[ir.Stmt]) -> Names {
     let mut n = n
     for a in atoms {
-        match a {
-            V(v) => match n.places.get(v.id) {
-                Some((w, steps)) if !steps.is_empty() && !n.atoms.contains(v.id) => {
-                    let t = self.var("$t", v.ty)
-                    out.push(Let(t, Get(V(w), w.ty, steps)))
-                    n.atoms[v.id] = V(t)
-                },
-                _ => {},
-            },
-            _ => {},
+        if let V(v) = a {
+            if let Some((w, steps)) = n.places.get(v.id) && !steps.is_empty() && !n.atoms.contains(v.id) {
+                let t = self.var("$t", v.ty)
+                out.push(Let(t, Get(V(w), w.ty, steps)))
+                n.atoms[v.id] = V(t)
+            }
         }
     }
     n
@@ -565,11 +561,8 @@ pub fn program(p: ir.Program, kept: Map[Str, Bool]) -> ir.Program {
     let mut self = Inline { small: map(), next, size: 0, within: [], gone_in: map() }
     for f in p.fns {
         let single = times.get(f.fname) == Some(1) && !kept.contains(f.fname)
-        match shaped(f, if single { once() } else { always() }) {
-            Some(s) => {
-                self.small[f.fname] = s
-            },
-            None => {},
+        if let Some(s) = shaped(f, if single { once() } else { always() }) {
+            self.small[f.fname] = s
         }
     }
     let mut fns: List[ir.Fn] = []

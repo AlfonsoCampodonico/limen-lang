@@ -111,14 +111,10 @@ pub fn pattern(cx: env.Cx, s: types.Subst, t: types.Ty, p: ast.Pat) -> Option[as
         _ => {},
     }
     let ty = s.repr(t)
-    match ty {
-        TNamed(n, ms) if ast.is_errors_name(n) => match for_member(cx, s, ms, p) {
-            Some(q) => {
-                return Some(pattern(cx, s, t, q) ?? q)
-            },
-            None => {},
-        },
-        _ => {},
+    if let TNamed(n, ms) = ty && ast.is_errors_name(n) {
+        if let Some(q) = for_member(cx, s, ms, p) {
+            return Some(pattern(cx, s, t, q) ?? q)
+        }
     }
     match (p.desc, ty) {
         (PVariant(q, v, ps), TNamed(n, targs)) => {

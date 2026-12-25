@@ -3785,12 +3785,11 @@ fn hub_of(core: Core, clock: Clock, send: fn(Train) -> Str, whence: fn(Int) -> S
             poke()
             return
         }
-        match chans.get().get(k) {
-            Some(ch) => select {
+        if let Some(ch) = chans.get().get(k) {
+            select {
                 ch.send(()) => (),
                 _ => (),
-            },
-            None => (),
+            }
         }
     }
     let busy = atomic(0)
@@ -3825,7 +3824,7 @@ fn hub_of(core: Core, clock: Clock, send: fn(Train) -> Str, whence: fn(Int) -> S
     }
     Hub {
         with: |f, me| take(f, me, false),
-        rest: |me| take(|mut c: Core| got(0), me, true),
+        rest: |me| take(|mut _c: Core| got(0), me, true),
         ticket: || tickets.add(1),
         drop: |me| {
             if busy.compare_and_set(me, 0) {
@@ -4362,7 +4361,7 @@ fn settle(self: Connection) {
         // the task is being cancelled
         (self.hubs[0].wake)(-2)
     }
-    let _ = self.act(|mut c: Core| got(0))
+    let _ = self.act(|mut _c: Core| got(0))
     done = true
 }
 

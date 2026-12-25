@@ -59,14 +59,8 @@ fn main(root: Root) {
             s.hear(e)
             s.frame(0.0)
         }
-        match root.fs.write("signin.ppm", window.picture(f, s, 480, 340, 2.0, 0x101114, root.args().contains("--gpu")).to_str()) {
-            Ok(_) => {},
-            Err(e) => root.stderr.print("{e}"),
-        }
+        if let Err(e) = root.fs.write("signin.ppm", window.picture(f, s, 480, 340, 2.0, 0x101114, root.args().contains("--gpu")).to_str()) { root.stderr.print("{e}") }
         return
     }
-    match window.run(f, "Sign in", first, channel(1), view, step, 480.0, 340.0, 0x101114) {
-        Ok(_) => {},
-        Err(e) => root.stderr.print(e),
-    }
+    if let Err(e) = window.run(f, "Sign in", first, channel(1), view, step, 480.0, 340.0, 0x101114) { root.stderr.print(e) }
 }

@@ -61,9 +61,8 @@ pub fn check(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
         if ["root", "then"].contains(name) {
             st.report(refuse(d.span, "a function named `{name}` cannot be exported", if name == "root" { "`root` holds the capabilities JavaScript passes" } else { "JavaScript would take what holds it for a promise" }))
         }
-        match names.get(name) {
-            Some(other) if other != d.name || d.plat.is_none() => st.report(refuse(d.span, "two exported functions are named `{name}`", "JavaScript sees one name for each function, without its module: rename one of `{other}` and `{d.name}`")),
-            _ => {},
+        if let Some(other) = names.get(name) && (other != d.name || d.plat.is_none()) {
+            st.report(refuse(d.span, "two exported functions are named `{name}`", "JavaScript sees one name for each function, without its module: rename one of `{other}` and `{d.name}`"))
         }
         names[name] = d.name
         for (p, t) in d.params.zip(sig.params) {
@@ -80,17 +79,15 @@ pub fn check(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                     continue
                 },
                 TFn(ps, r) => {
-                    match passes(cx, st, ps, r, d.span.file) {
-                        Some(why) => st.report(refuse(p.ty.span, "`{name}` cannot be exported: {st.show(t)} does not cross from JavaScript", why)),
-                        None => {},
+                    if let Some(why) = passes(cx, st, ps, r, d.span.file) {
+                        st.report(refuse(p.ty.span, "`{name}` cannot be exported: {st.show(t)} does not cross from JavaScript", why))
                     }
                     continue
                 },
                 _ => {},
             }
-            match crosses(cx, st, t, true, d.span.file, []) {
-                Some(why) => st.report(refuse(p.ty.span, "`{name}` cannot be exported: {st.show(t)} does not cross from JavaScript", why)),
-                None => {},
+            if let Some(why) = crosses(cx, st, t, true, d.span.file, []) {
+                st.report(refuse(p.ty.span, "`{name}` cannot be exported: {st.show(t)} does not cross from JavaScript", why))
             }
         }
         let at = match d.ret {
@@ -99,9 +96,8 @@ pub fn check(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
         }
         let ret = st.subst.repr(sig.ret)
         if ret != TUnit {
-            match crosses(cx, st, ret, false, d.span.file, []) {
-                Some(why) => st.report(refuse(at, "`{name}` cannot be exported: {st.show(ret)} does not cross to JavaScript", why)),
-                None => {},
+            if let Some(why) = crosses(cx, st, ret, false, d.span.file, []) {
+                st.report(refuse(at, "`{name}` cannot be exported: {st.show(ret)} does not cross to JavaScript", why))
             }
         }
     }
@@ -111,17 +107,11 @@ pub fn check(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
 // with goes the way of a result, and what it returns that of a parameter.
 fn passes(cx: env.Cx, st: env.State, ps: List[types.Ty], r: types.Ty, file: Int) -> Option[Str] {
     for p in ps {
-        match st.subst.repr(p) {
-            TMut(_) => {
-                return Some("it takes a `mut` parameter, and a value is copied on its way out: have it return the new one")
-            },
-            _ => {},
+        if let TMut(_) = st.subst.repr(p) {
+            return Some("it takes a `mut` parameter, and a value is copied on its way out: have it return the new one")
         }
-        match crosses(cx, st, p, false, file, []) {
-            Some(why) => {
-                return Some("it takes {st.show(p)}: {why}")
-            },
-            None => {},
+        if let Some(why) = crosses(cx, st, p, false, file, []) {
+            return Some("it takes {st.show(p)}: {why}")
         }
     }
     if is_unit(st, r) {
@@ -177,35 +167,26 @@ fn crosses(cx: env.Cx, st: env.State, t: types.Ty, inward: Bool, file: Int, seen
             }
             let inside = |xs: List[types.Ty]| {
                 for x in xs {
-                    match crosses(cx, st, x, inward, file, seen + [t]) {
-                        Some(w) => {
-                            return Some(w)
-                        },
-                        None => {},
+                    if let Some(w) = crosses(cx, st, x, inward, file, seen + [t]) {
+                        return Some(w)
                     }
                 }
                 None
             }
-            match cx.structs.get(n) {
-                Some(s) => {
-                    if s.foreign.is_some() {
-                        return Some("`{n}` is a C struct")
+            if let Some(s) = cx.structs.get(n) {
+                if s.foreign.is_some() {
+                    return Some("`{n}` is a C struct")
+                }
+                if s.bits.is_some() {
+                    return Some("`{n}` is a `bits` type: pass its integer, `x.to_bits()`, and make it again with `{n}.from_bits(n)`")
+                }
+                if !ast.is_tuple_name(n) && s.span.file != cx.prelude_file {
+                    if let Some(f) = s.fields.find(|f| !ast.shows(s, file, f.name)) {
+                        return Some("field `{f.name}` of `{n}` is private, and JavaScript would see it")
                     }
-                    if s.bits.is_some() {
-                        return Some("`{n}` is a `bits` type: pass its integer, `x.to_bits()`, and make it again with `{n}.from_bits(n)`")
-                    }
-                    if !ast.is_tuple_name(n) && s.span.file != cx.prelude_file {
-                        match s.fields.find(|f| !ast.shows(s, file, f.name)) {
-                            Some(f) => {
-                                return Some("field `{f.name}` of `{n}` is private, and JavaScript would see it")
-                            },
-                            None => {},
-                        }
-                    }
-                    let sub = s.generics.zip(args)
-                    return inside((cx.sfields.get(n) ?? []).map(|f| st.subst.subst(sub, f.1)))
-                },
-                None => {},
+                }
+                let sub = s.generics.zip(args)
+                return inside((cx.sfields.get(n) ?? []).map(|f| st.subst.subst(sub, f.1)))
             }
             match cx.enums.get(n) {
                 Some(e) => {
@@ -255,11 +236,8 @@ fn builtin_names() -> List[Str] {
 }
 
 fn type_name(mut self: Writer, n: Str) -> Str {
-    match self.names.get(n) {
-        Some(x) => {
-            return x
-        },
-        None => {},
+    if let Some(x) = self.names.get(n) {
+        return x
     }
     let mut x = env.short(n)
     // the main file's types keep their names
@@ -321,11 +299,8 @@ fn converter(mut self: Writer, t: types.Ty) -> Str {
         },
         TNamed(n, args) => {
             let shown = self.st.show(t)
-            match self.made.get(shown) {
-                Some(x) => {
-                    return x
-                },
-                None => {},
+            if let Some(x) = self.made.get(shown) {
+                return x
             }
             let base = self.type_name(n)
             let name = "$" + (if args.is_empty() { base } else { "{base}_{self.made.len()}" })
@@ -436,16 +411,13 @@ fn declare(mut self: Writer, n: Str) {
     self.declared[n] = true
     let name = self.type_name(n)
     let head = |gen: List[Str]| if gen.is_empty() { name } else { "{name}<{gen.join(", ")}>" }
-    match self.cx.structs.get(n) {
-        Some(s) => {
-            let mut out = self.comment(s.span, "") + "export interface {head(s.generics)} \{\n"
-            for (f, t) in s.fields.zip(self.cx.sfields.get(n) ?? []) {
-                out = out + self.comment(f.span, "  ") + "  {property(ast.field_key(f))}: {self.typed(t.1)};\n"
-            }
-            self.decls.push(out + "}\n")
-            return
-        },
-        None => {},
+    if let Some(s) = self.cx.structs.get(n) {
+        let mut out = self.comment(s.span, "") + "export interface {head(s.generics)} \{\n"
+        for (f, t) in s.fields.zip(self.cx.sfields.get(n) ?? []) {
+            out = out + self.comment(f.span, "  ") + "  {property(ast.field_key(f))}: {self.typed(t.1)};\n"
+        }
+        self.decls.push(out + "}\n")
+        return
     }
     let e = self.cx.enums[n]
     let vs = self.cx.variants.get(n) ?? []

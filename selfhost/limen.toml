@@ -1,5 +1,4 @@
-# The Limen compiler written in Limen, and the tools that compare it
-# with the OCaml one. Its files embed the standard library's sources and the
+# The Limen compiler, written in Limen. Its files embed the standard library's sources and the
 # C runtime from src/ and the specification, SPEC.md (selfhost/sources.lmn),
 # and the stylesheet and mark `doc --html` writes (selfhost/doc.lmn), so the
 # compiler binary reads nothing of its own at run time.

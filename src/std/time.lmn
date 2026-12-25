@@ -489,11 +489,8 @@ pub fn zone(clock: Clock, name: Str) -> Result[Zone, IoError] {
         return Err(Failed("time: `` is not a zone name"))
     }
     if name.starts_with("+") || name.starts_with("-") {
-        match parse_offset(name) {
-            Ok(m) => {
-                return Ok(fixed_zone(m))
-            },
-            Err(_) => (),
+        if let Ok(m) = parse_offset(name) {
+            return Ok(fixed_zone(m))
         }
     }
     let data = clock.zone_data(name)?
@@ -831,21 +828,15 @@ fn zone_at(z: Zone, t: Int) -> (Int, Bool, Str) {
     let n = z.changes.len()
     if n == 0 || t < z.changes[0] {
         if n == 0 && !z.rule.is_empty() {
-            match parse_rule(z.rule) {
-                Some(r) => {
-                    return rule_at(r, t)
-                },
-                None => (),
+            if let Some(r) = parse_rule(z.rule) {
+                return rule_at(r, t)
             }
         }
         return (z.offsets[0], z.dst[0], z.abbrs[0])
     }
     if t >= z.changes[n - 1] && !z.rule.is_empty() {
-        match parse_rule(z.rule) {
-            Some(r) => {
-                return rule_at(r, t)
-            },
-            None => (),
+        if let Some(r) = parse_rule(z.rule) {
+            return rule_at(r, t)
         }
     }
     // the last change at or before t

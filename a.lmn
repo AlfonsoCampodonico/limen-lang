@@ -1,4 +1,0 @@
-fn main(root: Root) -> Int {
-    root.stdout.print("a {root.args()}")
-    3
-}

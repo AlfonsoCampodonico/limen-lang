@@ -160,10 +160,7 @@ pub fn run[S, M](f: Foreign, title: Str, first: S, inbox: Chan[M], view: fn(S) -
                 },
             },
         }
-        match s.taken() {
-            Some(text) => drawn_copy(f, text),
-            None => {},
-        }
+        if let Some(text) = s.taken() { drawn_copy(f, text) }
         if s.over_text() != bar {
             bar = !bar
             drawn_pointer(f, if bar { 1 } else { 0 })

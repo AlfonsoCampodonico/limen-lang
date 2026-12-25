@@ -405,11 +405,8 @@ pub fn unary(path: Str, run: fn(Bytes, List[http.Header]) -> Result[Bytes, Statu
                     return Err(status(Internal, "the request holds no message"))
                 },
             }
-            match c.recv()? {
-                Some(_) => {
-                    return Err(status(Internal, "the request holds more than one message"))
-                },
-                None => {},
+            if let Some(_) = c.recv()? {
+                return Err(status(Internal, "the request holds more than one message"))
             }
             let resp = run(req, c.metadata)?
             c.send(resp)

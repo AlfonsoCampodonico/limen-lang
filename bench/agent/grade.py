@@ -7,7 +7,7 @@ expected output."""
 import os, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-LIMEN = os.path.join(ROOT, "..", "..", "_build", "default", "bin", "main.exe")
+LIMEN = os.path.join(ROOT, "..", "..", "_build", "limen")
 sol_dir = sys.argv[1]
 native = "--native" in sys.argv[2:]
 tasks = sorted(os.listdir(os.path.join(ROOT, "tasks")))

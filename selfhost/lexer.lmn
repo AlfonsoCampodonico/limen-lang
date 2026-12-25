@@ -1,7 +1,5 @@
-// The Limen lexer, written in Limen: the first piece of a compiler that
-// compiles itself. It turns source text into the same tokens as
-// src/lexer.ml, and selfhost/check.sh compares the two on every .lmn file
-// in the repository.
+// The lexer: it turns source text into tokens.
+use naming
 
 // A piece of a string literal: text, or the source of an interpolation
 // `{...}` with the offset where it starts.
@@ -71,12 +69,8 @@ fn is_digit(b: Int) -> Bool {
     b >= 48 && b <= 57
 }
 
-fn is_ident_start(b: Int) -> Bool {
-    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95
-}
-
 fn is_ident(b: Int) -> Bool {
-    is_ident_start(b) || is_digit(b)
+    naming.starts_name(b) || is_digit(b)
 }
 
 // The symbol the byte `b` is on its own, or "".
@@ -509,9 +503,8 @@ pub struct Comment {
     pub text: Str,
 }
 
-// The tokens of `src` and its comments, in order, as the OCaml lexer's
-// `comments` has them for a file (an interpolation's code, lexed apart,
-// adds none).
+// The tokens of `src` and its comments, in order (an interpolation's code,
+// lexed apart, adds none).
 pub fn lex_comments(src: Str) -> Result[(List[Token], List[Comment]), LexError] {
     let bs = src.bytes()
     let n = bs.len()
@@ -600,7 +593,7 @@ pub fn lex_comments(src: Str) -> Result[(List[Token], List[Comment]), LexError] 
                 }
             }
             nl = false
-        } else if is_ident_start(c) {
+        } else if naming.starts_name(c) {
             let lo = i
             while i < n && is_ident(bs[i]) {
                 i = i + 1

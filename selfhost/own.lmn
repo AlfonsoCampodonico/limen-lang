@@ -1,5 +1,5 @@
-// Ownership, as src/own.ml decides it: where the IR retains a value and
-// where it releases one (Perceus-style, without reuse).
+// Ownership: where the IR retains a value and where it releases one
+// (Perceus-style, without reuse).
 //
 // 1. Backward liveness over the structured IR (loops iterate to a
 //    fixpoint).
@@ -15,7 +15,6 @@ use grow
 use intset
 use ir
 use par
-use types
 
 // A statement with what is live after it, and its blocks so annotated.
 struct Ann {
@@ -92,15 +91,12 @@ fn live_block(refs: List[Int], pin: List[Int], stmts: List[ir.Stmt], out: List[I
     }
     let mut blk = live_seq(refs, pin, ss, intset.union(out, pin), ex)
     for l in links.reverse() {
-        match l.1 {
-            If(c, a, _) => {
-                let ba = live_block(refs, pin, a, l.2, ex)
-                let ann = Ann { s: l.1, out: l.2, sub: IfSub(ba, blk) }
-                let lin = intset.union(pin, intset.union(ids([c]), intset.union(ba.lin, blk.lin)))
-                let pre = live_seq(refs, pin, l.0, lin, ex)
-                blk = ABlock { stmts: pre.stmts + [ann], lin: pre.lin }
-            },
-            _ => {},
+        if let If(c, a, _) = l.1 {
+            let ba = live_block(refs, pin, a, l.2, ex)
+            let ann = Ann { s: l.1, out: l.2, sub: IfSub(ba, blk) }
+            let lin = intset.union(pin, intset.union(ids([c]), intset.union(ba.lin, blk.lin)))
+            let pre = live_seq(refs, pin, l.0, lin, ex)
+            blk = ABlock { stmts: pre.stmts + [ann], lin: pre.lin }
         }
     }
     blk
@@ -205,11 +201,8 @@ fn drops(self: Fwd, set: List[Int]) -> List[ir.Stmt] {
 fn consume(atoms: List[ir.Atom], live_after: List[Int], borrowed: List[Int], mut owned: List[Int]) -> List[ir.Atom] {
     let mut count: Map[Int, Int] = map()
     for a in atoms {
-        match ir.atom_var(a) {
-            Some(v) => {
-                count[v.id] = (count.get(v.id) ?? 0) + 1
-            },
-            None => {},
+        if let Some(v) = ir.atom_var(a) {
+            count[v.id] = (count.get(v.id) ?? 0) + 1
         }
     }
     let mut out: List[ir.Atom] = []
@@ -374,15 +367,12 @@ fn fwd_block(self: Fwd, b: ABlock, mut owned: List[Int], ex: Exits) -> List[ir.S
             break
         }
         let last = b.stmts[n - 1]
-        match (last.s, last.sub) {
-            (If(c, _, _), IfSub(ba, bb)) => {
-                // both branches start from what is owned before the `if`
-                let mut oa = owned
-                let sa = self.fwd_block(ba, mut oa, ex)
-                links.push((acc, c, sa, oa, last.out))
-                b = bb
-            },
-            _ => {},
+        if let (If(c, _, _), IfSub(ba, bb)) = (last.s, last.sub) {
+            // both branches start from what is owned before the `if`
+            let mut oa = owned
+            let sa = self.fwd_block(ba, mut oa, ex)
+            links.push((acc, c, sa, oa, last.out))
+            b = bb
         }
     }
     for l in links.reverse() {
@@ -583,15 +573,11 @@ fn views(b: ABlock, kept: List[Int]) -> List[Int] {
 // `held_by` gets each candidate's holder, `from` what it is read from.
 fn candidates(b: ABlock, bad: Map[Int, Bool], mut held_by: Map[Int, Int], mut from: Map[Int, Int]) {
     for a in b.stmts {
-        match a.s {
-            Let(v, Get(x, _, _)) | Let(v, Payload(x, _, _, _)) | Let(v, Use(x)) | Let(v, Prim("map_at", _, [x, _], _)) if can_borrow(v) && !bad.contains(v.id) => match ir.atom_var(x) {
-                Some(s) => {
-                    held_by[v.id] = held_by.get(s.id) ?? s.id
-                    from[v.id] = s.id
-                },
-                None => {},
-            },
-            _ => {},
+        if let Let(v, Get(x, _, _)) | Let(v, Payload(x, _, _, _)) | Let(v, Use(x)) | Let(v, Prim("map_at", _, [x, _], _)) = a.s && can_borrow(v) && !bad.contains(v.id) {
+            if let Some(s) = ir.atom_var(x) {
+                held_by[v.id] = held_by.get(s.id) ?? s.id
+                from[v.id] = s.id
+            }
         }
         match a.sub {
             NoSub => {},
@@ -627,9 +613,9 @@ fn changed_by(s: ir.Stmt) -> List[Int] {
 fn refuse(self: Lent, b: ABlock, mut bad: Map[Int, Bool]) {
     for a in b.stmts {
         let used = match a.s {
-            Let(_, r) | Init(_, r) | Set(_, r, _) => rhs_uses(r),
-            Mutate(_, steps, m) => ids(ir.mut_atoms(m) + ir.step_atoms(steps)),
-            Return(x) | If(x, _, _) | Scope(x, _) => ids([x]),
+            Let(_, r) | Init(_, r) | Set(_, r, _) => ir.consumed(r) + ir.borrowed(r),
+            Mutate(_, steps, m) => ir.mut_atoms(m) + ir.step_atoms(steps),
+            Return(x) | If(x, _, _) | Scope(x, _) => [x],
             _ => [],
         }
         // what is owned is released before a `return`; nothing is used at a
@@ -639,12 +625,16 @@ fn refuse(self: Lent, b: ABlock, mut bad: Map[Int, Bool]) {
             _ => a.out,
         }
         let changed = changed_by(a.s)
-        for d in intset.union(used, out) {
-            match self.held_by.get(d) {
-                Some(h) => if changed.contains(h) || changed.contains(d) || !(intset.mem(out, h) || intset.mem(self.kept, h)) {
-                    bad[d] = true
-                },
-                None => {},
+        let let_go = |d: Int| match self.held_by.get(d) {
+            Some(h) => changed.contains(h) || changed.contains(d) || !(intset.mem(out, h) || intset.mem(self.kept, h)),
+            None => false,
+        }
+        for x in used {
+            if let Some(v) = ir.atom_var(x) && let_go(v.id) { bad[v.id] = true }
+        }
+        for d in out {
+            if let_go(d) {
+                bad[d] = true
             }
         }
         match a.sub {
@@ -769,23 +759,17 @@ fn aliases(stmts: List[ir.Stmt], mut out: Map[Int, Int]) {
 }
 
 fn use_atom(cand: Cand, a: ir.Atom, mut out: List[Int]) {
-    match a {
-        V(v) => {
-            let id = cand.alias.get(v.id) ?? v.id
-            if intset.mem(cand.ids, id) {
-                out = intset.add(out, id)
-            }
-        },
-        _ => {},
+    if let V(v) = a {
+        let id = cand.alias.get(v.id) ?? v.id
+        if intset.mem(cand.ids, id) {
+            out = intset.add(out, id)
+        }
     }
 }
 
 fn call_uses(pos: Map[Str, List[Bool]], cand: Cand, n: Str, args: List[ir.Arg], mut out: List[Int]) {
     for x in borrowed_args(pos, n, args).zip(args) {
-        match x.1 {
-            ByValue(a) if !x.0 => use_atom(cand, a, mut out),
-            _ => {},
-        }
+        if let ByValue(a) = x.1 && !x.0 { use_atom(cand, a, mut out) }
     }
 }
 
@@ -794,11 +778,8 @@ fn consumed_in(pos: Map[Str, List[Bool]], cand: Cand, stmts: List[ir.Stmt], mut 
     for s in stmts {
         // another name of the value, changed in place, needs it whole
         for id in changed_by(s) {
-            match cand.alias.get(id) {
-                Some(x) if intset.mem(cand.ids, x) => {
-                    out = intset.add(out, x)
-                },
-                _ => {},
+            if let Some(x) = cand.alias.get(id) && intset.mem(cand.ids, x) {
+                out = intset.add(out, x)
             }
         }
         match s {
@@ -832,12 +813,11 @@ fn consumed_rhs(pos: Map[Str, List[Bool]], cand: Cand, r: ir.Rhs, mut out: List[
         CallMut(n, args) => call_uses(pos, cand, n, args, mut out),
         MkClosure(_, _, xs) => {
             for a in xs {
-                match a {
-                    V(v) => match v.ty {
+                if let V(v) = a {
+                    match v.ty {
                         TNamed(..) => {},
                         _ => use_atom(cand, a, mut out),
-                    },
-                    _ => {},
+                    }
                 }
             }
         },
@@ -849,35 +829,17 @@ fn consumed_rhs(pos: Map[Str, List[Bool]], cand: Cand, r: ir.Rhs, mut out: List[
     }
 }
 
-// A value passed where the same call changes it is the callee's own: its
-// parameter is no longer borrowed.
-fn conflicts_in(pos: Map[Str, List[Bool]], params: Map[Str, List[ir.Var]], stmts: List[ir.Stmt], mut bor: Map[Str, List[Int]], mut changed: Bool) {
-    for s in stmts {
-        match s {
-            Let(_, CallMut(n, args)) | Init(_, CallMut(n, args)) | Set(_, CallMut(n, args), _) => {
-                let places = place_vars(args)
-                for (j, x) in borrowed_args(pos, n, args).zip(args).with_index() {
-                    match x.1 {
-                        ByValue(V(v)) if x.0 && intset.mem(places, v.id) => {
-                            let pv = params[n][j]
-                            let cur = bor[n]
-                            if intset.mem(cur, pv.id) {
-                                changed = true
-                                bor[n] = intset.remove(cur, pv.id)
-                            }
-                        },
-                        _ => {},
-                    }
-                }
-            },
-            If(_, a, b) | Guard(_, a, b) => {
-                conflicts_in(pos, params, a, mut bor, mut changed)
-                conflicts_in(pos, params, b, mut bor, mut changed)
-            },
-            Loop(b) | Scope(_, b) => conflicts_in(pos, params, b, mut bor, mut changed),
-            _ => {},
-        }
+// The arguments a call to `n` would borrow while it changes them: the
+// callee has to own those, by position.
+fn kept_whole(pos: Map[Str, List[Bool]], n: Str, args: List[ir.Arg]) -> List[Int] {
+    let places = place_vars(args)
+    if places.is_empty() {
+        return []
     }
+    borrowed_args(pos, n, args).zip(args).with_index().filter(|x| match x.1 {
+        (true, ByValue(V(v))) => intset.mem(places, v.id),
+        _ => false,
+    }).map(|x| x.0)
 }
 
 // The calls in `stmts`, passing what is borrowed as it is.
@@ -916,7 +878,7 @@ fn mark_rhs(pos: Map[Str, List[Bool]], r: ir.Rhs) -> ir.Rhs {
 // `known`, when `p` is one unit of a program: the borrowed parameters, by
 // position, of the functions other units may call and of the others' that
 // this one calls (`lent`).
-pub fn borrows(p: ir.Program, known: Option[Map[Str, List[Bool]]] = None) -> ir.Program {
+pub fn borrows(p: ir.Program, known: Option[Map[Str, List[Bool]]] = None, tasks: Bool = true) -> ir.Program {
     let known = known ?? map()
     let mut owning: Map[Str, Bool] = map()
     owning[p.main] = true
@@ -947,30 +909,61 @@ pub fn borrows(p: ir.Program, known: Option[Map[Str, List[Bool]]] = None) -> ir.
         bor[f.fname] = intset.of_list((ps + f.captures.filter(can_borrow)).map(|v| v.id))
         params[f.fname] = f.params
     }
-    let mut pos = known
-    let mut changed = true
-    while changed {
-        changed = false
-        for f in p.fns {
-            if named(f) {
-                let b = bor[f.fname]
-                pos[f.fname] = f.params.map(|v| intset.mem(b, v.id))
+    // who calls whom: what a function consumes is asked again only when a
+    // function it calls has come to consume more
+    let calls = par.map(p.fns, |f| {
+        let mut cs: List[(Str, List[ir.Arg])] = []
+        calls_in(f.body, mut cs)
+        cs
+    }, tasks)
+    let mut callers: Map[Str, List[Int]] = map()
+    for (k, cs) in calls.with_index() {
+        for n in cs.map(|c| c.0).sort().distinct() {
+            if !callers.contains(n) {
+                callers[n] = []
             }
-        }
-        for (k, f) in p.fns.with_index() {
-            let b = bor[f.fname]
-            let mut c = intset.empty()
-            consumed_in(pos, Cand { ids: b, alias: alias[k] }, f.body, mut c)
-            if !c.is_empty() {
-                changed = true
-                bor[f.fname] = intset.diff(b, c)
-            }
-        }
-        for f in p.fns {
-            conflicts_in(pos, params, f.body, mut bor, mut changed)
+            callers[n].push(k)
         }
     }
-    let fns = p.fns.map(|f| { f with body: mark_block(pos, f.body), borrowed: bor[f.fname] })
+    // once is enough for the calls that change what they also pass: a call
+    // borrows less and less as `pos` shrinks
+    let mut pos = known
+    for f in p.fns {
+        if named(f) {
+            pos[f.fname] = f.params.map(|v| intset.mem(bor[f.fname], v.id))
+        }
+    }
+    for (n, args) in calls.flat_map(|cs| cs) {
+        for i in kept_whole(pos, n, args) {
+            if let Some(vs) = params.get(n) {
+                bor[n] = intset.remove(bor[n], vs[i].id)
+                pos[n][i] = false
+            }
+        }
+    }
+    let mut todo = (0..<p.fns.len()).map(|k| k)
+    while !todo.is_empty() {
+        let found = par.map(todo, |k| {
+            let f = p.fns[k]
+            let mut c = intset.empty()
+            consumed_in(pos, Cand { ids: bor[f.fname], alias: alias[k] }, f.body, mut c)
+            (k, c)
+        }, tasks)
+        let mut again: Map[Int, Bool] = map()
+        for (k, c) in found {
+            let f = p.fns[k]
+            let left = intset.diff(bor[f.fname], c)
+            bor[f.fname] = left
+            if !c.is_empty() && named(f) {
+                pos[f.fname] = f.params.map(|v| intset.mem(left, v.id))
+                for j in callers.get(f.fname) ?? [] {
+                    again[j] = true
+                }
+            }
+        }
+        todo = again.keys().sort()
+    }
+    let fns = par.map(p.fns, |f| { f with body: mark_block(pos, f.body), borrowed: bor[f.fname] }, tasks)
     { p with fns }
 }
 
@@ -1009,10 +1002,7 @@ pub fn lends(p: ir.Program) -> Lends {
             pos[n] = args.map(|_| true)
             let places = place_vars(args)
             for (j, a) in args.with_index() {
-                match a {
-                    ByValue(V(v)) if intset.mem(places, v.id) => owned.push((n, j)),
-                    _ => {},
-                }
+                if let ByValue(V(v)) = a && intset.mem(places, v.id) { owned.push((n, j)) }
             }
         }
         if f.is_closure {
@@ -1038,12 +1028,8 @@ pub fn lends(p: ir.Program) -> Lends {
         }
         for (n, args) in calls {
             for (j, a) in args.with_index() {
-                match a {
-                    ByValue(V(v)) => match at.get(alias.get(v.id) ?? v.id) {
-                        Some(i) => passes.push(((f.fname, i), (n, j))),
-                        None => {},
-                    },
-                    _ => {},
+                if let ByValue(V(v)) = a {
+                    if let Some(i) = at.get(alias.get(v.id) ?? v.id) { passes.push(((f.fname, i), (n, j))) }
                 }
             }
         }
@@ -1145,7 +1131,7 @@ pub fn lent(all: List[Lends]) -> Map[Str, List[Bool]] {
 // With `tasks` false (limen eval, which the WebAssembly build of the
 // playground runs, where there are no tasks) the functions go one at a time.
 pub fn program(p: ir.Program, tasks: Bool = true, known: Option[Map[Str, List[Bool]]] = None) -> ir.Program {
-    let p = borrows(p, known)
+    let p = borrows(p, known, tasks)
     // function by function, on every core
     { p with fns: par.map(p.fns, |f| placed(f, true), tasks) }
 }

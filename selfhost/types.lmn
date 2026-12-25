@@ -1,16 +1,13 @@
-// Types as the checker sees them, and unification, as src/types.ml has
-// them.
+// Types as the checker sees them, and unification.
 //
-// The OCaml checker's type variables are mutable cells: unifying one
-// links it to a type, and every type that holds the variable sees the
-// link. A Limen value cannot change under its holders, so here a
-// variable is a number and the links live in a substitution, `Subst`, that
-// the checker threads through everything it does. `repr` follows a
-// variable's links the way OCaml's `repr` follows its cells, so a type
-// read through the substitution is the type OCaml would see at that
-// moment, and what the checker records about an expression (its type, a
-// generic function's type arguments) is read through the final
-// substitution when the program has been checked.
+// Unifying a type variable links it to a type, and every type that holds the
+// variable must see the link. A Limen value cannot change under its holders,
+// so a variable is a number and the links live in a substitution, `Subst`,
+// that the checker threads through everything it does. `repr` follows a
+// variable's links, so a type is read as it is known at that moment. What the
+// checker records about an expression (its type, a generic function's type
+// arguments) is read through the final substitution when the program has been
+// checked.
 use ast
 
 pub enum Ty {
@@ -169,8 +166,8 @@ pub fn repr(self: Subst, t: Ty) -> Ty {
 }
 
 // Link every variable on the way from `t` to its representative straight
-// to it, as OCaml's repr does to its cells, so a long chain of variables
-// (`a ?? b ?? c ...` makes one) is not walked again on every use.
+// to it, so a long chain of variables (`a ?? b ?? c ...` makes one) is not
+// walked again on every use.
 fn compress(self: Subst, t: Ty) -> Subst {
     let mut on_way: List[Int] = []
     let mut t = t
@@ -265,11 +262,8 @@ pub fn find_map[X](self: Subst, t: Ty, f: fn(Ty) -> Option[X]) -> Option[X] {
         Some(x) => Some(x),
         None => {
             for c in self.children(t) {
-                match self.find_map(c, f) {
-                    Some(x) => {
-                        return Some(x)
-                    },
-                    None => {},
+                if let Some(x) = self.find_map(c, f) {
+                    return Some(x)
                 }
             }
             None
@@ -319,8 +313,7 @@ fn occurs(self: Subst, v: Int, t: Ty) -> Bool {
 }
 
 // Make `a` and `b` the same type, linking variables where needed. False
-// when they cannot be; the links made before the mismatch was found stay,
-// as they do in OCaml, where the cells were already written.
+// when they cannot be; the links made before the mismatch was found stay.
 pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
     let s = self.compress(a).compress(b)
     let a = s.repr(a)
@@ -347,7 +340,7 @@ pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
         (TList(x), TList(y)) | (TGroup(x), TGroup(y)) | (TChan(x), TChan(y)) | (TShared(x), TShared(y)) => s.unify(x, y),
         (TAtomic, TAtomic) => (true, s),
         (TMut(x), TMut(y)) => s.unify(x, y),
-        // the length first, as OCaml does
+        // the length first
         (TArray(x, n), TArray(y, m)) => s.unify_all([n, x], [m, y]),
         (TSimd(x, n), TSimd(y, m)) => s.unify_all([n, x], [m, y]),
         (TLen(n), TLen(m)) if n == m => (true, s),
@@ -529,11 +522,8 @@ pub fn with_authority(self: Subst, names: List[Str], fields: Map[Str, List[(Str,
         if !w.found.is_empty() {
             table[n] = w.found
         }
-        match w.func {
-            Some(p) => {
-                holders[n] = p
-            },
-            None => {},
+        if let Some(p) = w.func {
+            holders[n] = p
         }
     }
     { self with authority: table, fn_holders: holders }
@@ -712,11 +702,8 @@ pub fn refused(self: Subst, p: Policy, t: Ty) -> Option[Found] {
         return Some(Itself)
     }
     for rank in 0..<4 {
-        match self.find_map(t, |u| if self.refused_rank(p, u) == rank && self.reach(p, u) == Deep { Some(self.repr(u)) } else { None }) {
-            Some(u) => {
-                return Some(Inside(u))
-            },
-            None => {},
+        if let Some(u) = self.find_map(t, |u| if self.refused_rank(p, u) == rank && self.reach(p, u) == Deep { Some(self.repr(u)) } else { None }) {
+            return Some(Inside(u))
         }
     }
     None
@@ -790,5 +777,47 @@ pub fn zonk(self: Subst, env: List[(Str, Ty)], t: Ty) -> Ty {
         TMut(a) => TMut(self.zonk(env, a)),
         TNamed(n, args) => TNamed(n, all(args)),
         other => other,
+    }
+}
+
+// The bytes a `Simd` lane of type `l` takes in memory.
+pub fn lane_size(l: Ty) -> Int {
+    match l {
+        TInt | TFloat => 8,
+        TFloat32 => 4,
+        TFixed(_, b) => b / 8,
+        _ => 1,
+    }
+}
+
+pub fn is_list(t: Ty) -> Bool {
+    match t {
+        TList(_) => true,
+        _ => false,
+    }
+}
+
+// The types a loop can keep in a register and that need no release.
+pub fn is_plain_number(t: Ty) -> Bool {
+    match t {
+        TInt | TFloat | TBool | TUnit => true,
+        _ => false,
+    }
+}
+
+// The types C keeps as a number, a Bool or a vector.
+pub fn is_scalar(t: Ty) -> Bool {
+    match t {
+        TInt | TFloat | TFloat32 | TBool | TUnit | TFixed(_, _) | TSimd(_, _) => true,
+        _ => false,
+    }
+}
+
+// The named types and arrays a type holds by value (lists, strings and
+// closures are pointers).
+pub fn by_value(t: Ty) -> List[Ty] {
+    match t {
+        TNamed(..) | TArray(..) => [t],
+        _ => [],
     }
 }

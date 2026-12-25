@@ -1,6 +1,6 @@
-// Diagnostics: what went wrong, where, and what to do about it, as the
-// OCaml compiler's src/diag.ml has them. A span names its file by number;
-// the loaded program's file table turns the number into a path.
+// Diagnostics: what went wrong, where, and what to do about it. A span names
+// its file by number; the loaded program's file table turns the number into a
+// path.
 use ast
 
 pub struct Diag {
@@ -48,8 +48,8 @@ pub struct Source {
     pub text: Str,
 }
 
-// The span OCaml calls Span.dummy, for a problem with no place in any
-// file: file number -1, which the file table has no entry for.
+// The span of a problem with no place in any file: file number -1, which the
+// file table has no entry for.
 pub fn nowhere() -> ast.Span {
     ast.Span { file: -1, lo: 0, hi: 0 }
 }
@@ -59,8 +59,8 @@ pub fn path_of(files: List[Source], file: Int) -> Str {
     files.get(file).map(|s| s.path) ?? ""
 }
 
-// The line and column of offset `off` in file number `file`, counted as
-// the OCaml compiler's Source.line_col counts them.
+// The line and column of offset `off` in file number `file`, both from 1, the
+// column in bytes.
 pub fn line_col(files: List[Source], file: Int, off: Int) -> (Int, Int) {
     let text = match files.get(file) {
         Some(s) => s.text,
@@ -68,21 +68,11 @@ pub fn line_col(files: List[Source], file: Int, off: Int) -> (Int, Int) {
             return (1, off + 1)
         },
     }
-    let mut line = 1
-    let mut col = 1
-    let bs = text.bytes()
-    let n = off.min(bs.len())
-    let mut i = 0
-    while i < n {
-        if bs[i] == 10 {
-            line = line + 1
-            col = 1
-        } else {
-            col = col + 1
-        }
-        i = i + 1
+    let before = text.slice(0, off.max(0).min(text.len()))
+    match before.last_index_of("\n") {
+        Some(at) => (before.split("\n").len(), before.len() - at),
+        None => (1, before.len() + 1),
     }
-    (line, col)
 }
 
 // Where each line of each file starts, for `line_col_in`.
@@ -125,11 +115,12 @@ pub fn line_col_in(files: List[Source], starts: List[List[Int]], file: Int, off:
     (lo + 1, o - st[lo] + 1)
 }
 
-fn line_text(files: List[Source], file: Int, line: Int) -> Str {
-    match files.get(file) {
-        Some(s) => s.text.split("\n").get(line - 1) ?? "",
-        None => "",
-    }
+// The line that byte `off` of a file is in, where it is byte `col`.
+fn line_text(files: List[Source], file: Int, off: Int, col: Int) -> Str {
+    let Some(f) = files.get(file) else { return "" }
+    let start = off.max(0).min(f.text.len()) - (col - 1)
+    let rest = f.text.slice(start, f.text.len())
+    rest.slice(0, rest.index_of("\n") ?? rest.len())
 }
 
 fn repeat(s: Str, n: Int) -> Str {
@@ -144,7 +135,7 @@ pub fn render(self: Diag, files: List[Source]) -> Str {
     if file != "" {
         let (l, c) = line_col(files, self.span.file, self.span.lo)
         b = b + "  --> {file}:{l}:{c}\n"
-        let text = line_text(files, self.span.file, l)
+        let text = line_text(files, self.span.file, self.span.lo, c)
         let gutter = repeat(" ", "{l}".len())
         let (l2, c2) = line_col(files, self.span.file, self.span.hi)
         let width = if l2 == l { (c2 - c).max(1) } else { (text.len() - c + 1).max(1) }
@@ -153,18 +144,15 @@ pub fn render(self: Diag, files: List[Source]) -> Str {
     for n in self.notes {
         b = b + "  = note: {n}\n"
     }
-    match self.fix {
-        Some(f) => {
-            b = b + "  = help: {f.message}\n"
-        },
-        None => {},
+    if let Some(f) = self.fix {
+        b = b + "  = help: {f.message}\n"
     }
     b
 }
 
-// `s` as a JSON string, as the OCaml compiler's Diag.jstr writes it: the
-// quote, the backslash, newline, return and tab escaped by name, any other
-// byte under 0x20 as `\u00XX` in lower case, every other byte as it is.
+// `s` as a JSON string: the quote, the backslash, newline, return and tab
+// escaped by name, any other byte under 0x20 as `\u00XX` in lower case, every
+// other byte as it is.
 pub fn jstr(s: Str) -> Str {
     let hex = "0123456789abcdef"
     let mut out: List[Str] = ["\""]

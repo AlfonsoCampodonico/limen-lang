@@ -1,5 +1,5 @@
-// `@derive(...)` on a struct or an enum (SPEC 4), as src/deriving.ml has
-// it: what the compiler writes for a type that asks.
+// `@derive(...)` on a struct or an enum (SPEC 4): what the compiler writes
+// for a type that asks.
 //
 // `eq`, `ord` and `hash` write nothing, since Limen compares, orders and
 // keys every value by its shape: they are promises the checker holds the
@@ -17,6 +17,7 @@
 // written here (`shown`).
 use ast
 use ids
+use naming
 
 // Why a type has no default.
 pub enum Lack {
@@ -56,14 +57,6 @@ fn written_name(what: Str, n: Str) -> Str {
 // type's module.
 pub fn shape_name(n: Str) -> Str {
     written_name("shape", n)
-}
-
-// A type's name without its module: `User` of `models.User`.
-pub fn bare(n: Str) -> Str {
-    match n.last_index_of(".") {
-        Some(i) => n.slice(i + 1, n.len()),
-        None => n,
-    }
 }
 
 pub fn has(what: Str, d: Option[(List[(Str, ast.Span)], ast.Span)]) -> Bool {
@@ -279,49 +272,32 @@ fn shape_in(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: 
     match ty.desc {
         TyName(n, args) => {
             if args.is_empty() {
-                match params.find(|p| p.0 == n) {
-                    Some(p) => {
-                        return Ok(ex(sp, EVar(p.1)))
-                    },
-                    None => {},
+                if let Some(p) = params.find(|p| p.0 == n) {
+                    return Ok(ex(sp, EVar(p.1)))
                 }
-                match shape_plain(n) {
-                    Some(f) => {
-                        return Ok(call(sp, "{q}.{f}", []))
-                    },
-                    None => {},
+                if let Some(f) = shape_plain(n) {
+                    return Ok(call(sp, "{q}.{f}", []))
                 }
             }
             // a number with a unit: the number's shape, the unit given and
             // taken where a value is built and read
-            match args {
-                [ast.TyExpr { desc: TyName("#unit", _), .. }] => {
-                    let base = shape_in(t, q, params, seen, path, sp, { ty with desc: TyName(n, []) })?
-                    let x = [ast.ClosureParam { name: "n", span: sp, ty: None }]
-                    let with = ex(sp, EMeasure(ex(sp, EVar("n")), args[0]))
-                    let without = ex(sp, EMeasure(ex(sp, EVar("n")), ast.unit_type([], sp)))
-                    return Ok(call(sp, "{q}.refined", [base, ex(sp, EClosure(x, call(sp, "Ok", [with]))), ex(sp, EClosure(x, without))]))
-                },
-                _ => {},
+            if let [ast.TyExpr { desc: TyName("#unit", _), .. }] = args {
+                let base = shape_in(t, q, params, seen, path, sp, { ty with desc: TyName(n, []) })?
+                let x = [ast.ClosureParam { name: "n", span: sp, ty: None }]
+                let with = ex(sp, EMeasure(ex(sp, EVar("n")), args[0]))
+                let without = ex(sp, EMeasure(ex(sp, EVar("n")), ast.unit_type([], sp)))
+                return Ok(call(sp, "{q}.refined", [base, ex(sp, EClosure(x, call(sp, "Ok", [with]))), ex(sp, EClosure(x, without))]))
             }
             // a `Simd`: its lane type's function, for every number of lanes
-            match (n, args) {
-                ("Simd", [l, _]) => match l.desc {
-                    TyName(ln, []) if ln != "Str" && ln != "Bytes" => match shape_plain(ln) {
-                        Some(f) => {
-                            return Ok(call(sp, "{q}.simd_{f}", []))
-                        },
-                        None => {},
-                    },
-                    _ => {},
-                },
-                _ => {},
+            if let ("Simd", [l, _]) = (n, args) {
+                if let TyName(ln, []) = l.desc && ln != "Str" && ln != "Bytes" {
+                    if let Some(f) = shape_plain(ln) {
+                        return Ok(call(sp, "{q}.simd_{f}", []))
+                    }
+                }
             }
-            match shape_made(n) {
-                Some((k, f)) if k == args.len() => {
-                    return Ok(call(sp, "{q}.{f}", shapes_of(t, q, params, seen, path, sp, args)?))
-                },
-                _ => {},
+            if let Some((k, f)) = shape_made(n) && k == args.len() {
+                return Ok(call(sp, "{q}.{f}", shapes_of(t, q, params, seen, path, sp, args)?))
             }
             if ast.is_tuple_name(n) && args.len() >= 2 && args.len() <= 4 {
                 return Ok(call(sp, "{q}.tuple{args.len()}", shapes_of(t, q, params, seen, path, sp, args)?))
@@ -332,12 +308,9 @@ fn shape_in(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: 
             // a refined type: its base's shape, checked as it is built by
             // the functions the loader wrote for it, `Port$from` and
             // `Port$to`
-            match t.refined.get(n) {
-                Some(b) if args.is_empty() => {
-                    let base = shape_in(t, q, params, seen, path, sp, b)?
-                    return Ok(call(sp, "{q}.refined", [base, ex(sp, EVar(n + "$from")), ex(sp, EVar(n + "$to"))]))
-                },
-                _ => {},
+            if let Some(b) = t.refined.get(n) && args.is_empty() {
+                let base = shape_in(t, q, params, seen, path, sp, b)?
+                return Ok(call(sp, "{q}.refined", [base, ex(sp, EVar(n + "$from")), ex(sp, EVar(n + "$to"))]))
             }
             // a struct or an enum with `@derive(shape)`, and what its parts lack
             let lacks: Option[List[(Str, ast.TyExpr, Lack)]] = match (t.structs.get(n), t.enums.get(n)) {
@@ -476,7 +449,7 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
             let built = ex(sp, EStruct(n, sp, locals.with_index().map(|p| ast.FieldInit { name: p.1, span: sp, value: try_(part("from", p.1, ex(sp, EIndex(var(f), int(p.0))))) })))
             (
                 d.fields.map(|fd| let_(fd.name, shape(fd.ty))),
-                made("Type", "Struct", [str(bare(n)), ex(sp, EList(d.fields.map(described)))]),
+                made("Type", "Struct", [str(naming.without_module(n)), ex(sp, EList(d.fields.map(described)))]),
                 made("Value", "Fields", [ex(sp, EList(locals.map(|name| part("to", name, field(var(x), name)))))]),
                 ex(sp, EBlock(ast.Block { stmts: [let_(f, try_(call(sp, "{q}.fields", [var(v), int(locals.len())])))], tail: Some(call(sp, "Ok", [built])), span: sp })),
             )
@@ -497,7 +470,7 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
             })
             (
                 vs.flat_map(|c| c.1.payload.with_index().map(|a| let_(local(c.0, a.0), shape(a.1)))),
-                made("Type", "Enum", [str(bare(n)), ex(sp, EList(vs.map(|c| call(sp, "{q}.case", [str(c.1.name), ex(sp, EList(c.1.payload.with_index().map(|a| field(var(local(c.0, a.0)), "ty"))))]))))]),
+                made("Type", "Enum", [str(naming.without_module(n)), ex(sp, EList(vs.map(|c| call(sp, "{q}.case", [str(c.1.name), ex(sp, EList(c.1.payload.with_index().map(|a| field(var(local(c.0, a.0)), "ty"))))]))))]),
                 ex(sp, EMatch(var(x), to_arms)),
                 ex(sp, EBlock(ast.Block { stmts: [let_(p, try_(call(sp, "{q}.variant_of", [var(v), ex(sp, EList(d.variants.map(|c| int(c.payload.len()))))])))], tail: Some(ex(sp, EMatch(field(var(p), "0"), from_arms))), span: sp })),
             )
@@ -511,7 +484,7 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
     }
     // where its shape is already being made, it is `Type.Again`, and its
     // conversions make the shape again when a value is converted
-    let again = call(sp, "{q}.again", [str(bare(n)), ex(sp, EClosure([], call(sp, shape_name(n), params.map(|p| var(p.1)) + [ex(sp, EList([]))])))])
+    let again = call(sp, "{q}.again", [str(naming.without_module(n)), ex(sp, EClosure([], call(sp, shape_name(n), params.map(|p| var(p.1)) + [ex(sp, EList([]))])))])
     let stop = ast.Block { stmts: [ast.Stmt { desc: SReturn(Some(again)), span: sp }], tail: None, span: sp }
     let strs = te(TyName("List", [te(TyName("Str", []))]))
     let first = [ast.Stmt { desc: SExpr(ex(sp, EIf(ex(sp, EMethod(var(path), "contains", sp, [str(n)])), stop, None))), span: sp }, let_(within, ex(sp, EBin(Add, var(path), ex(sp, EList([str(n)])))))]
@@ -552,11 +525,8 @@ pub fn written(items: List[ast.Item], next: Int, shape: Option[Str]) -> (List[as
     let t = tables(items)
     let mut fns: Map[Str, Bool] = map()
     for i in items {
-        match i {
-            IFn(d) => {
-                fns[d.name] = true
-            },
-            _ => {},
+        if let IFn(d) = i {
+            fns[d.name] = true
         }
     }
     let mut out: List[ast.Item] = []
@@ -576,11 +546,8 @@ pub fn written(items: List[ast.Item], next: Int, shape: Option[Str]) -> (List[as
                 for d in ast.derived(s.derive) {
                     out = out + on_plat(one(fns, s.name, s.generics, s.bounds, s.public, d, value), s.plat)
                     // only where the program uses the shape module: nothing else calls it
-                    match shape {
-                        Some(q) if d.0 == "shape" && shapeless_fields(t, s, [s.name], d.1).is_empty() => {
-                            out = out + on_plat([shape_item(t, q, d.1, s.name, s.generics, s.bounds, s.public, Some(s), None)], s.plat)
-                        },
-                        _ => {},
+                    if let Some(q) = shape && d.0 == "shape" && shapeless_fields(t, s, [s.name], d.1).is_empty() {
+                        out = out + on_plat([shape_item(t, q, d.1, s.name, s.generics, s.bounds, s.public, Some(s), None)], s.plat)
                     }
                 }
             },
@@ -591,11 +558,8 @@ pub fn written(items: List[ast.Item], next: Int, shape: Option[Str]) -> (List[as
                 }
                 for d in ast.derived(e.derive) {
                     out = out + on_plat(one(fns, e.name, e.generics, e.bounds, e.public, d, value), e.plat)
-                    match shape {
-                        Some(q) if d.0 == "shape" && !e.variants.is_empty() && shapeless_variants(t, e, [e.name], d.1).is_empty() => {
-                            out = out + on_plat([shape_item(t, q, d.1, e.name, e.generics, e.bounds, e.public, None, Some(e))], e.plat)
-                        },
-                        _ => {},
+                    if let Some(q) = shape && d.0 == "shape" && !e.variants.is_empty() && shapeless_variants(t, e, [e.name], d.1).is_empty() {
+                        out = out + on_plat([shape_item(t, q, d.1, e.name, e.generics, e.bounds, e.public, None, Some(e))], e.plat)
                     }
                 }
             },

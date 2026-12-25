@@ -380,13 +380,10 @@ pub fn check[T](seed: Int, names: List[Str], s: shape.Of[T], body: fn(T)) -> Str
     for i in 0..<cases() {
         let size = (i / 3 + 1).min(30)
         let r = run(s, body, Source { replay: None, state: mix(seed +% i), made: [] }, size)
-        match r.failed {
-            Some(_) => {
-                let best = shrink(s, body, r, size)
-                let said = described(names, s.ty, best.input)
-                return "property failed for {said} (case {i + 1} of {cases()}): {best.failed ?? ""}"
-            },
-            None => {},
+        if let Some(_) = r.failed {
+            let best = shrink(s, body, r, size)
+            let said = described(names, s.ty, best.input)
+            return "property failed for {said} (case {i + 1} of {cases()}): {best.failed ?? ""}"
         }
     }
     ""
@@ -811,11 +808,8 @@ fn explore[T](seed: Int, names: List[Str], s: shape.Of[T], start: List[shape.Val
                 },
             }
         } else if i < start.len() { start[i] } else { smallest(t) }
-        match attempt(s, names, body, v) {
-            Some(m) => {
-                return failure(names, s, body, v, m)
-            },
-            None => {},
+        if let Some(m) = attempt(s, names, body, v) {
+            return failure(names, s, body, v, m)
         }
         if ask(6) > 0 || !from_cache {
             pool.push(v)
@@ -854,11 +848,8 @@ fn explore[T](seed: Int, names: List[Str], s: shape.Of[T], start: List[shape.Val
         if packed(names, t, v).len() > largest {
             continue
         }
-        match attempt(s, names, body, v) {
-            Some(m) => {
-                return failure(names, s, body, v, m)
-            },
-            None => {},
+        if let Some(m) = attempt(s, names, body, v) {
+            return failure(names, s, body, v, m)
         }
         if ask(6) > 0 {
             pool.push(v)

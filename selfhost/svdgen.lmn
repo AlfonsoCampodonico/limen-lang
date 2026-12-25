@@ -474,13 +474,10 @@ struct Run {
 fn fold(regs: List[Reg]) -> List[Item] {
     let mut groups: Map[Str, Map[Int, List[(Str, Reg)]]] = map()
     for r in regs {
-        match numbered(r.name) {
-            Some((before, n, rest)) => {
-                let mut g = groups.get(before) ?? map()
-                g[n] = (g.get(n) ?? []) + [(rest, r)]
-                groups[before] = g
-            },
-            None => {},
+        if let Some((before, n, rest)) = numbered(r.name) {
+            let mut g = groups.get(before) ?? map()
+            g[n] = (g.get(n) ?? []) + [(rest, r)]
+            groups[before] = g
         }
     }
     let mut items: List[Item] = []
@@ -495,10 +492,7 @@ fn fold(regs: List[Reg]) -> List[Item] {
         for (rest, _) in g[0] {
             let mut rs: List[Reg] = []
             for i in 0..<n {
-                match g[i].find(|x| x.0 == rest) {
-                    Some(x) => rs.push(x.1),
-                    None => {},
-                }
+                if let Some(x) = g[i].find(|x| x.0 == rest) { rs.push(x.1) }
             }
             if rs.len() != n {
                 continue
@@ -839,9 +833,8 @@ pub fn generate(text: Str, o: Opts) -> Result[Str, Str] {
             Some(m) => m,
             None => {
                 let mut regs: List[Reg] = []
-                match of.kid("registers") {
-                    Some(rs) => registers(rs, given(of, up), "", 0, mut regs),
-                    None => {},
+                if let Some(rs) = of.kid("registers") {
+                    registers(rs, given(of, up), "", 0, mut regs)
                 }
                 let mut kept: List[Reg] = []
                 for r in regs.sort_by(|r| r.at) {
@@ -849,12 +842,9 @@ pub fn generate(text: Str, o: Opts) -> Result[Str, Str] {
                         g.left.push("{source}.{r.name}, of {r.size * 8} bits at {hex(r.at, 2)}")
                         continue
                     }
-                    match kept.find(|k| k.at < r.at + r.size && k.at + k.size > r.at && !(k.at == r.at && k.size == r.size && (k.access == "read" && r.access == "write" || k.access == "write" && r.access == "read"))) {
-                        Some(k) => {
-                            g.left.push("{source}.{r.name}, which is where {k.name} is")
-                            continue
-                        },
-                        None => {},
+                    if let Some(k) = kept.find(|k| k.at < r.at + r.size && k.at + k.size > r.at && !(k.at == r.at && k.size == r.size && (k.access == "read" && r.access == "write" || k.access == "write" && r.access == "read"))) {
+                        g.left.push("{source}.{r.name}, which is where {k.name} is")
+                        continue
                     }
                     let asked = o.addrs.filter(|a| [unnumbered(r.name), unnumbered("{source}.{r.name}")].contains(unnumbered(a)))
                     unused = unused.filter(|a| !asked.contains(a))

@@ -48,10 +48,7 @@ fn max_text() -> Int {
 pub fn of(items: List[ast.Item], skip: Map[Int, Bool]) -> List[ast.FnDecl] {
     let mut out: List[ast.FnDecl] = []
     for i in items {
-        match i {
-            IFn(d) if d.konst.is_some() && !skip.contains(d.span.file) => out.push(d),
-            _ => {},
-        }
+        if let IFn(d) = i && d.konst.is_some() && !skip.contains(d.span.file) { out.push(d) }
     }
     out
 }
@@ -88,20 +85,14 @@ pub fn run(c: typecheck.Checked, files: List[diag.Source], decls: List[ast.FnDec
     }
     let mut at: Map[Str, Int] = map()
     for i in c.items {
-        match i {
-            IFn(d) => {
-                at[d.name] = d.span.file
-            },
-            _ => {},
+        if let IFn(d) = i {
+            at[d.name] = d.span.file
         }
     }
     let mut seen: Map[Int, Bool] = map()
     for n in uses.made {
-        match at.get(n) {
-            Some(f) => {
-                seen[f] = true
-            },
-            None => {},
+        if let Some(f) = at.get(n) {
+            seen[f] = true
         }
     }
     made.files = seen.keys().sort()

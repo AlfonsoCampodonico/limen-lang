@@ -1,5 +1,4 @@
-// File paths as text, the way OCaml's Filename module writes them on Unix,
-// so the paths the loader prints are the OCaml loader's: "./json.lmn" for a
+// File paths as text, on Unix, as messages show them: "./json.lmn" for a
 // module next to "main.lmn", "vendor/json" for a dependency.
 
 // The directory part: "a/b.lmn" is "a", "b.lmn" is ".", "/b" is "/".
@@ -39,8 +38,7 @@ pub fn is_relative(path: Str) -> Bool {
     !path.starts_with("/")
 }
 
-// The last name: "a/b.lmn" is "b.lmn", "a/b/" is "b", "/" is "/", as
-// OCaml's Filename.basename.
+// The last name: "a/b.lmn" is "b.lmn", "a/b/" is "b", "/" is "/".
 pub fn basename(path: Str) -> Str {
     let mut end = path.len()
     while end > 1 && path.slice(end - 1, end) == "/" {
