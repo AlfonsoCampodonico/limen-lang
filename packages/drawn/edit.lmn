@@ -7,6 +7,11 @@ pub enum Way {
     Letter,
     Word,
     Line,
+    // the line above or below, a page of them, and the text's start or end:
+    // where there is one line, that is its start and end
+    Row,
+    Page,
+    Whole,
 }
 
 struct Was {
@@ -24,6 +29,8 @@ pub struct Edit {
     pub marked: Option[(Int, Int)],
     past: List[Was],
     future: List[Was],
+    // a line break stays one
+    lines: Bool,
     // what the last change was, so that a run of the same is undone at once
     last: Change,
 }
@@ -34,8 +41,8 @@ enum Change {
     Erasing,
 }
 
-pub fn start(text: Str) -> Edit {
-    Edit { text: text, caret: text.len(), anchor: text.len(), marked: None, past: [], future: [], last: Other }
+pub fn start(text: Str, lines: Bool = false) -> Edit {
+    Edit { text: text, caret: text.len(), anchor: text.len(), marked: None, past: [], future: [], lines: lines, last: Other }
 }
 
 // The character at byte `i`, and how many bytes it is.
@@ -71,6 +78,12 @@ pub fn letter_end(s: Str, i: Int) -> Int {
     let (first, n) = point(s, i)
     let mut at = i + n
     let mut before = first
+    if first == 10 {
+        return at
+    }
+    if first == 13 {
+        return if s.to_bytes().get(at) == Some(10) { at + 1 } else { at }
+    }
     if flag(first) && at < s.len() {
         let (c, k) = point(s, at)
         // a flag is two of them
@@ -92,7 +105,9 @@ pub fn letter_end(s: Str, i: Int) -> Int {
 
 // The last place between two letters that is at `i` or before it.
 pub fn snap(s: Str, i: Int) -> Int {
-    let mut at = 0
+    // a line starts between two
+    let mut at = i.min(s.len()).max(0)
+    while at > 0 && s.to_bytes()[at - 1] != 10 { at = at - 1 }
     while at < s.len() {
         let next = letter_end(s, at)
         if next > i {
@@ -132,7 +147,6 @@ fn wordy(s: Str, i: Int) -> Bool {
 fn to(s: Str, from: Int, way: Way, back: Bool) -> Int {
     match way {
         Letter => if back { snap(s, from - 1) } else { letter_end(s, from) },
-        Line => if back { 0 } else { s.len() },
         Word => {
             let mut i = from
             if back {
@@ -144,6 +158,7 @@ fn to(s: Str, from: Int, way: Way, back: Bool) -> Int {
             }
             i
         },
+        _ => if back { 0 } else { s.len() },
     }
 }
 
@@ -179,20 +194,21 @@ fn swap(mut self: Edit, a: Int, b: Int, s: Str) {
     self.anchor = self.caret
 }
 
-// A field is one line: what comes in with several becomes one.
-fn flat(s: Str) -> Str {
-    s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+// Where a field is one line, what comes in with several becomes one.
+fn flat(self: Edit, s: Str) -> Str {
+    let end = if self.lines { "\n" } else { " " }
+    s.replace("\r\n", end).replace("\r", end).replace("\n", end)
 }
 
 // Puts `s` in place of what is selected, or of what was being composed.
 pub fn put(mut self: Edit, s: Str) {
-    let s = flat(s)
+    let s = self.flat(s)
     let (a, b) = self.marked ?? self.range()
     if self.marked.is_none() {
         if s == "" && a == b {
             return
         }
-        let one = a == b && letter_end(s, 0) == s.len()
+        let one = a == b && s != "\n" && letter_end(s, 0) == s.len()
         self.keep(if one { Typing } else { Other })
     }
     self.marked = None
@@ -202,7 +218,7 @@ pub fn put(mut self: Edit, s: Str) {
 // What an input method composes, with the caret `caret` bytes into it. It
 // takes the place of what it composed before; "" gives it up.
 pub fn mark(mut self: Edit, s: Str, caret: Int) {
-    let s = flat(s)
+    let s = self.flat(s)
     let (a, b) = self.marked ?? self.range()
     if self.marked.is_none() {
         self.keep(Other)
@@ -227,22 +243,27 @@ pub fn go(mut self: Edit, way: Way, back: Bool, reach: Bool) {
 }
 
 pub fn erase(mut self: Edit, way: Way, back: Bool) {
+    self.erase_to(to(self.text, self.caret, way, back), match way {
+        Letter => true,
+        _ => false,
+    })
+}
+
+// Erases what is selected, or else from the caret to `far`. `run` is for a key
+// that erases a letter: several in a row are undone at once.
+pub fn erase_to(mut self: Edit, far: Int, run: Bool) {
     let (from, end) = self.range()
     let mut a = from
     let mut b = end
     let whole = a != b
     if !whole {
-        let far = to(self.text, self.caret, way, back)
         a = a.min(far)
         b = b.max(far)
     }
     if a == b {
         return
     }
-    self.keep(match way {
-        Letter if !whole => Erasing,
-        _ => Other,
-    })
+    self.keep(if run && !whole { Erasing } else { Other })
     self.marked = None
     self.swap(a, b, "")
 }
@@ -275,12 +296,31 @@ pub fn word(mut self: Edit, at: Int) {
     if n == 0 {
         return
     }
-    let i = at.min(n - 1)
+    let mut i = at.min(n - 1)
+    // past a line's end is its last word
+    if ends(self.text, i) && i > 0 && !ends(self.text, i - 1) { i = i - 1 }
     let kind = wordy(self.text, i)
     let mut a = i
     let mut b = i
-    while a > 0 && wordy(self.text, a - 1) == kind { a = a - 1 }
-    while b < n && wordy(self.text, b) == kind { b = b + 1 }
+    while a > 0 && wordy(self.text, a - 1) == kind && !ends(self.text, a - 1) { a = a - 1 }
+    while b < n && wordy(self.text, b) == kind && !ends(self.text, b) { b = b + 1 }
+    self.last = Other
+    self.anchor = a
+    self.caret = b
+}
+
+fn ends(s: Str, i: Int) -> Bool {
+    let b = s.to_bytes().get(i)
+    b == Some(10) || b == Some(13)
+}
+
+// Selects the line at `at`, up to where it is broken by hand.
+pub fn paragraph(mut self: Edit, at: Int) {
+    let n = self.text.len()
+    let mut a = at.min(n)
+    let mut b = a
+    while a > 0 && !ends(self.text, a - 1) { a = a - 1 }
+    while b < n && !ends(self.text, b) { b = b + 1 }
     self.last = Other
     self.anchor = a
     self.caret = b
@@ -391,4 +431,17 @@ test "an arrow leaves a selection at its end" {
     e.all()
     e.go(Letter, false, false)
     assert_eq((e.caret, e.anchor), (7, 7))
+}
+
+test "with several lines, a break stays" {
+    let mut e = start("one", true)
+    e.put("\r\ntwo words\rthree")
+    assert_eq(e.text, "one\ntwo words\nthree")
+    e.word(13)
+    assert_eq(e.selected(), "words")
+    e.paragraph(6)
+    assert_eq(e.selected(), "two words")
+    assert_eq(letter_end("\r\na", 0), 2)
+    e.go(Whole, true, false)
+    assert_eq(e.caret, 0)
 }

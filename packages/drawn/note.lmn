@@ -1,0 +1,45 @@
+// A field of several lines: a note, and how long it is.
+//
+//   sh build.sh
+//   LIBRARY_PATH=build limen build note.lmn -o build/note
+//   build/note --grant ui=window --grant foreign=drawn
+//
+// `--snap` writes note.ppm without a window, with something typed.
+use drawn
+use edit
+use window
+
+fn view(s: Str) -> drawn.El[Str] {
+    let words = s.replace("\n", " ").split(" ").filter(|w| w != "").len()
+    drawn.col().full().pad(20.0).gap(10.0).fill(drawn.rgb(0x101114)).kids([
+        drawn.text("Note").font(20.0, 700),
+        drawn.area(s, "What happened today?", |s| s).label("Note").font(14.0, 400).grow(1.0).pads(12.0, 10.0).radius(8.0).fill(drawn.rgb(0x1b1d22)).border(1.0, drawn.rgb(0x34373f)),
+        drawn.text(if words == 1 { "1 word" } else { "{words} words" }).font(12.0, 400).ink(drawn.rgb(0x9a9fab)),
+    ])
+}
+
+fn step(mut s: Str, now: Str) {
+    s = now
+}
+
+fn main(root: Root) {
+    let f = root.foreign
+    if root.args().contains("--snap") {
+        let mut s = drawn.stage("", view, step, window.letters(f, 2.0), 420.0, 300.0)
+        s.frame(0.0)
+        let said = "The lines go on where there is no more room, and are broken with Enter.\n\nUp and Down keep their place along them.\nThis is the last."
+        for e in [drawn.Next, drawn.Typed(said), drawn.Go(edit.Row, true, false), drawn.Go(edit.Row, true, true), drawn.Go(edit.Row, true, true)] {
+            s.hear(e)
+            s.frame(0.0)
+        }
+        match root.fs.write("note.ppm", window.picture(f, s, 420, 300, 2.0, 0x101114, root.args().contains("--gpu")).to_str()) {
+            Ok(_) => {},
+            Err(e) => root.stderr.print("{e}"),
+        }
+        return
+    }
+    match window.run(f, "Note", "", channel(1), view, step, 420.0, 300.0, 0x101114) {
+        Ok(_) => {},
+        Err(e) => root.stderr.print(e),
+    }
+}
