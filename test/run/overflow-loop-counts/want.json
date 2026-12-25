@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "overflow-loop-counts.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "10 50 9223372036854775807 6 6 9223372036854775807\nErr(\"integer overflow\")\nErr(\"integer overflow\")\nErr(\"integer overflow\")\n",
+  "exit": 0,
+  "stderr": ""
+}

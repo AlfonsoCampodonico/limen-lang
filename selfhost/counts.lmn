@@ -1,0 +1,216 @@
+// Counting in a loop, `if b { n = n + 1 }`, without a check for overflow at
+// each step: that check is a way out of the loop, and with one in it the C
+// compiler won't take several items at a time.
+//
+// `n` starts at a number written in the program and changes only in `for`
+// loops beside its declaration, by small numbers written there, at most once
+// a round for each. A list, a text or an array has less than 2^48 items, so
+// such an `n` stays far below what an Int holds. A `for` over a range can go
+// round more often than that, but no more than 2^63 - 1 times when it starts
+// at 0 or above: there `n` has to start at 0 or below and go up by 1, in one
+// place.
+//
+// It comes after the ownership pass, in front of C generation.
+use ir
+use types
+
+// The most one round of a loop may add, and the most loops: together with
+// 2^48 rounds these stay below 2^62.
+fn most() -> Int {
+    1024
+}
+
+fn loops() -> Int {
+    8
+}
+
+enum Rounds {
+    // fewer than 2^48
+    Items,
+    // from this variable's first value up to a bound
+    From(Int),
+}
+
+// `v = v + by`, the sum in a variable `sum`
+struct Step {
+    v: Int,
+    sum: Int,
+    by: Int,
+}
+
+struct Counts {
+    // how many times each variable is written after its declaration
+    writes: Map[Int, Int],
+    // the sums that need no check
+    free: Map[Int, Bool],
+}
+
+pub fn unchecked(f: ir.Fn) -> ir.Fn {
+    let mut c = Counts { writes: map(), free: map() }
+    if !c.block(f.body) {
+        return f
+    }
+    c.written(f.body)
+    c.look(f.body)
+    if c.free.is_empty() { f } else { { f with body: c.rewritten(f.body) } }
+}
+
+// Whether there is a loop to look at.
+fn block(self: Counts, ss: List[ir.Stmt]) -> Bool {
+    ss.any(|s| match s {
+        Loop(b) => rounds(b).is_some() || self.block(b),
+        If(_, a, b) | Guard(_, a, b) => self.block(a) || self.block(b),
+        Scope(_, b) => self.block(b),
+        _ => false,
+    })
+}
+
+fn write(mut self: Counts, v: ir.Var) {
+    self.writes[v.id] = (self.writes.get(v.id) ?? 0) + 1
+}
+
+fn written(mut self: Counts, ss: List[ir.Stmt]) {
+    for s in ss {
+        match s {
+            Let(_, r) => self.places(r),
+            Init(v, r) | Set(v, r, _) => {
+                self.write(v)
+                self.places(r)
+            },
+            Mutate(v, _, _) => self.write(v),
+            If(_, a, b) | Guard(_, a, b) => {
+                self.written(a)
+                self.written(b)
+            },
+            Loop(b) | Scope(_, b) => self.written(b),
+            _ => {},
+        }
+    }
+}
+
+// The variables `r` hands to a function that may change them.
+fn places(mut self: Counts, r: ir.Rhs) {
+    let args = match r {
+        CallMut(_, xs) | CallClo(_, xs) | CallC(_, xs, _, _) => xs,
+        CallDyn(_, _, _, on, xs) => [on] + xs,
+        _ => [],
+    }
+    for a in args {
+        if let ByPlace(v, _) = a {
+            self.write(v)
+        }
+    }
+}
+
+fn look(mut self: Counts, ss: List[ir.Stmt]) {
+    let mut starts: Map[Int, Int] = map()
+    let mut steps: List[Step] = []
+    // the variables a loop over a range changes, and how it starts
+    let mut ranged: Map[Int, Int] = map()
+    let mut inside: Map[Int, Int] = map()
+    for s in ss {
+        match s {
+            Let(v, Use(AInt(n))) => {
+                starts[v.id] = n
+            },
+            Loop(b) => {
+                if let Some(r) = rounds(b) {
+                    let found = stepped(b)
+                    let mut here: Map[Int, Bool] = map()
+                    for x in found {
+                        here[x.v] = true
+                        if let From(i) = r {
+                            ranged[x.v] = starts.get(i) ?? -1
+                        }
+                    }
+                    for v in here.keys() {
+                        inside[v] = (inside.get(v) ?? 0) + 1
+                    }
+                    steps = steps + found
+                }
+                self.look(b)
+            },
+            If(_, a, b) | Guard(_, a, b) => {
+                self.look(a)
+                self.look(b)
+            },
+            Scope(_, b) => self.look(b),
+            _ => {},
+        }
+    }
+    for v in inside.keys() {
+        let own = steps.filter(|x| x.v == v)
+        let fits = match (starts.get(v), ranged.get(v)) {
+            (None, _) => false,
+            (Some(n), Some(low)) => n <= 0 && low >= 0 && own.len() == 1 && own[0].by == 1,
+            (Some(n), None) => n < 1 << 60 && own.sum_by(|x| x.by) <= most() && (inside.get(v) ?? 0) <= loops(),
+        }
+        if fits && self.writes.get(v) == Some(own.len()) {
+            for x in own {
+                self.free[x.sum] = true
+            }
+        }
+    }
+}
+
+// How often a loop goes round, for those lowering makes of a `for`: an index
+// up from its start by 1, first thing each round, until the length or the
+// bound. (`i` is lowering's own: nothing else changes it.)
+fn rounds(body: List[ir.Stmt]) -> Option[Rounds] {
+    let ss = body.take(8).filter(|s| match s {
+        Drop(_) | Line(_) => false,
+        _ => true,
+    })
+    match ss {
+        [Let(n, Prim("list_len" | "array_len" | "str_len" | "bytes_len", _, _, _)), Let(c, Bin(Ge, TInt, V(i), V(m), _)), If(V(d), out, on), Let(_, _), Set(j, Bin(WrapAdd, TInt, V(k), AInt(1), _), _), ..] if m.id == n.id && c.id == d.id && i.id == j.id && i.id == k.id && leaves(out, on) => Some(Items),
+        [Let(c, Bin(Ge, TInt, V(i), V(_), _)), If(V(d), out, on), Let(_, Use(_)), Set(j, Bin(WrapAdd, TInt, V(k), AInt(1), _), _), ..] if c.id == d.id && i.id == j.id && i.id == k.id && leaves(out, on) => Some(From(i.id)),
+        _ => None,
+    }
+}
+
+// Whether a loop ends at `out`, and goes on through an `on` that does nothing.
+fn leaves(out: List[ir.Stmt], on: List[ir.Stmt]) -> Bool {
+    let ends = match out.last() {
+        Some(Break) => true,
+        _ => false,
+    }
+    ends && on.all(|s| match s {
+        Drop(_) => true,
+        _ => false,
+    })
+}
+
+// The steps `ss` takes once at most each time it runs: those outside the
+// loops in it.
+fn stepped(ss: List[ir.Stmt]) -> List[Step] {
+    let mut out: List[Step] = []
+    let mut sums: Map[Int, Step] = map()
+    for s in ss {
+        match s {
+            Let(t, Bin(Add, TInt, V(v), AInt(n), _)) | Let(t, Bin(Add, TInt, AInt(n), V(v), _)) if n >= 0 && n <= most() => {
+                sums[t.id] = Step { v: v.id, sum: t.id, by: n }
+            },
+            Set(v, Use(V(t)), _) => {
+                if let Some(x) = sums.get(t.id) && x.v == v.id {
+                    out.push(x)
+                }
+            },
+            If(_, a, b) => {
+                out = out + stepped(a) + stepped(b)
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+fn rewritten(self: Counts, ss: List[ir.Stmt]) -> List[ir.Stmt] {
+    ss.map(|s| match s {
+        Let(t, Bin(Add, ty, a, b, sp)) if self.free.contains(t.id) => Let(t, Bin(WrapAdd, ty, a, b, sp)),
+        If(c, a, b) => If(c, self.rewritten(a), self.rewritten(b)),
+        Loop(b) => Loop(self.rewritten(b)),
+        Guard(n, a, b) => Guard(n, self.rewritten(a), self.rewritten(b)),
+        Scope(g, b) => Scope(g, self.rewritten(b)),
+        _ => s,
+    })
+}

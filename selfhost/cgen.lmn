@@ -13,6 +13,7 @@
 // every program, so cached objects are built anew, but not what it does.
 use ast
 use builtins
+use counts
 use diag
 use eval_prims
 use eval_value
@@ -27,6 +28,7 @@ use ir
 use layout
 use lower
 use pure
+use sums
 use types
 
 // The first line of the C of a program that may use TLS (Net.get,
@@ -2914,7 +2916,7 @@ fn taken(mut self: Cg, ss: List[ir.Stmt]) -> (Map[Int, ir.Rhs], Map[Int, Apart])
                         }
                     },
                     None => match r {
-                        Use(a) if !atom_ids([a]).contains(x.id) => {},
+                        Use(a) if !ir.atom_ids([a]).contains(x.id) => {},
                         _ => {
                             break
                         },
@@ -2945,7 +2947,7 @@ fn replaced(self: Cg, ss: List[ir.Stmt]) -> Map[Int, ir.Rhs] {
                 continue
             }
             let (_v, r) = match ss[i] {
-                Let(v, r) if !intset.mem(self.views, v.id) && !atom_ids([x]).contains(v.id) => (v, self.read_at(ss, i, r)),
+                Let(v, r) if !intset.mem(self.views, v.id) && !ir.atom_ids([x]).contains(v.id) => (v, self.read_at(ss, i, r)),
                 _ => {
                     continue
                 },
@@ -3180,19 +3182,19 @@ fn push_uses(mut acc: List[Int], ss: List[ir.Stmt]) {
         match s {
             Let(v, r) | Init(v, r) | Set(v, r, _) => {
                 acc.push(v.id)
-                for id in rhs_ids(r) {
+                for id in ir.rhs_ids(r) {
                     acc.push(id)
                 }
             },
             Decl(v) => acc.push(v.id),
             Mutate(v, steps, m) => {
                 acc.push(v.id)
-                for id in atom_ids(ir.step_atoms(steps) + ir.mut_atoms(m)) {
+                for id in ir.atom_ids(ir.step_atoms(steps) + ir.mut_atoms(m)) {
                     acc.push(id)
                 }
             },
             If(cnd, a, b) => {
-                for id in atom_ids([cnd]) {
+                for id in ir.atom_ids([cnd]) {
                     acc.push(id)
                 }
                 push_uses(mut acc, a)
@@ -3204,7 +3206,7 @@ fn push_uses(mut acc: List[Int], ss: List[ir.Stmt]) {
                 push_uses(mut acc, b)
             },
             Return(a) => {
-                for id in atom_ids([a]) {
+                for id in ir.atom_ids([a]) {
                     acc.push(id)
                 }
             },
@@ -3870,54 +3872,6 @@ fn signature(mut self: Cg, f: ir.Fn) -> Str {
     "{if self.exported.contains(f.fname) { "" } else { "static " }}{rt} {f.fname}({if ps.is_empty() { "void" } else { ps.join(", ") }})"
 }
 
-fn atom_ids(xs: List[ir.Atom]) -> List[Int] {
-    xs.flat_map(|a| match ir.atom_var(a) {
-        Some(v) => [v.id],
-        None => [],
-    })
-}
-
-// The variables declared in statements, and those they use.
-struct Uses {
-    declared: List[Int],
-    used: List[Int],
-}
-
-fn no_uses() -> Uses {
-    Uses { declared: [], used: [] }
-}
-
-fn join_uses(a: Uses, b: Uses) -> Uses {
-    Uses { declared: intset.union(a.declared, b.declared), used: intset.union(a.used, b.used) }
-}
-
-fn scan(ss: List[ir.Stmt]) -> Uses {
-    ss.fold(no_uses(), |acc, s| join_uses(acc, scan1(s)))
-}
-
-fn rhs_ids(r: ir.Rhs) -> List[Int] {
-    atom_ids(ir.consumed(r) + ir.borrowed(r))
-}
-
-fn scan1(s: ir.Stmt) -> Uses {
-    match s {
-        Let(v, r) => Uses { declared: [v.id], used: intset.of_list(rhs_ids(r)) },
-        Decl(v) => Uses { declared: [v.id], used: [] },
-        Init(v, r) | Set(v, r, _) => Uses { declared: [], used: intset.add(intset.of_list(rhs_ids(r)), v.id) },
-        Mutate(v, steps, m) => Uses { declared: [], used: intset.add(intset.of_list(atom_ids(ir.step_atoms(steps) + ir.mut_atoms(m))), v.id) },
-        If(cnd, a, b) => {
-            let u = join_uses(scan(a), scan(b))
-            Uses { declared: u.declared, used: intset.union(intset.of_list(atom_ids([cnd])), u.used) }
-        },
-        Loop(b) => scan(b),
-        Return(a) => Uses { declared: [], used: intset.of_list(atom_ids([a])) },
-        Drop(v) => Uses { declared: [], used: [v.id] },
-        Guard(_, h, b) => join_uses(scan(h), scan(b)),
-        Scope(_, b) => scan(b),
-        Break | Continue | GuardEnd(_) | Line(_) => no_uses(),
-    }
-}
-
 // The variables a guard needs volatile (see Cg.vols): those its deferred
 // body uses, and those declared outside its guarded statements that those
 // statements use (a write there changes a value or an owned flag that the
@@ -3957,13 +3911,13 @@ fn has_guard(ss: List[ir.Stmt]) -> Bool {
 fn vols_in(acc: List[Int], ss: List[ir.Stmt]) -> List[Int] {
     ss.fold(acc, |acc, s| match s {
         Guard(_, h, b) => {
-            let hu = scan(h).used
-            let bs = scan(b)
+            let hu = ir.scan(h).used
+            let bs = ir.scan(b)
             vols_in(vols_in(intset.union(acc, intset.union(hu, intset.diff(bs.used, bs.declared))), h), b)
         },
         Scope(_, b) => {
             // the code after a stopped body reads what the body wrote
-            let bs = scan(b)
+            let bs = ir.scan(b)
             vols_in(intset.union(acc, intset.diff(bs.used, bs.declared)), b)
         },
         If(_, a, b) => vols_in(vols_in(acc, a), b),
@@ -4965,7 +4919,19 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
     }
     // bodies first: this names every type and literal
     for f in prog.fns {
-        c.fn_body(f)
+        let f = counts.unchecked(f)
+        match if coverage || ro.profile { None } else { sums.looped(f) } {
+            // for clang alone: gcc puts such a function inside itself several
+            // times over and shares the calls, which the loop would stop
+            Some(g) => {
+                c.put("#ifdef __clang__\n")
+                c.fn_body(g)
+                c.put("#else\n")
+                c.fn_body(f)
+                c.put("#endif\n")
+            },
+            None => c.fn_body(f),
+        }
     }
     let mut protos: List[Str] = []
     for f in extern_fns + prog.fns {
