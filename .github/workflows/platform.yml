@@ -135,32 +135,6 @@ jobs:
           python3 test/run.py --limen _build/limen target
           python3 test/run.py --limen _build/limen --dir test/run --target linux-${{ runner.arch == 'ARM64' && 'arm64' || 'x86_64' }} --no-eval --shard 1/6
 
-      # TEMPORARY: why two builds of one program for a board can differ
-      - name: Same file twice
-        if: runner.os == 'Linux' && runner.arch == 'X64'
-        timeout-minutes: 10
-        run: |
-          PATH=$(dirname "$(find "$RUNNER_TEMP/zig" -path '*/ziglang/zig' -type f)"):$PWD/_build:$PATH
-          export PATH
-          mkdir -p "$RUNNER_TEMP/two/kept" "$RUNNER_TEMP/two/RP2350"
-          cp test/cli/flash/hello.lmn test/cli/flash/limen.toml "$RUNNER_TEMP/two"
-          cd "$RUNNER_TEMP/two"
-          printf 'UF2 Bootloader v1.0\r\nModel: Raspberry Pi RP2350\r\nBoard-ID: RP2350\r\n' > RP2350/INFO_UF2.TXT
-          keep() { m=$(md5sum < "$2" | cut -c1-8); echo "$1 $m $(stat -c %s "$2")"; cp "$2" "kept/$m.uf2"; [ -z "$3" ] || cp "$3" "kept/$m.elf"; }
-          nproc; env | cut -d= -f1 | sort | tr '\n' ' '
-          for i in 1 2 3 4; do
-            limen flash --target rp2350 --drive RP2350 hello.lmn > /dev/null; keep flash RP2350/program.uf2
-            limen build --target rp2350 hello.lmn > /dev/null; keep build hello.uf2 hello.elf
-            mkdir -p "/tmp/two$i"; limen build --target rp2350 hello.lmn -o "/tmp/two$i/program.elf" > /dev/null; keep elsewhere "/tmp/two$i/program.uf2" "/tmp/two$i/program.elf"
-            limen build --emit-c --target rp2350 hello.lmn -o "kept/c$i" > /dev/null; md5sum "kept/c$i"*
-          done
-
-      - uses: actions/upload-artifact@v4
-        if: runner.os == 'Linux' && runner.arch == 'X64'
-        with:
-          name: two
-          path: ${{ runner.temp }}/two/kept
-
       # limen build --target for a microcontroller: files for the Pico and the
       # Pico 2, whose start-up runs on a model of the chips, other boards, and
       # a sixth of the program tests run on QEMU's Cortex-M33, and another on
