@@ -1,0 +1,11 @@
+use alone
+use lib
+use other
+
+// ```
+// assert_eq("{lib.value(1)}", "2")
+// ```
+fn main(root: Root) {
+    let f = lib.value
+    root.stdout.print("{lib"a"} {f(1)} {lib.small(3)} {lib.pair(2).1} {lib.P { a: 2 }.twice()} {alone.name()}")
+}
