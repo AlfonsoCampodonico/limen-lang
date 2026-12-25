@@ -7484,6 +7484,7 @@ W_RT WIo Cap_accept(WCap *l) {
     }
     if (errno == EINTR || errno == ECONNABORTED || w_more_fds()) continue;
     if ((errno == EAGAIN || errno == EWOULDBLOCK) && !w_sock_closing(l)) {
+      if (__atomic_load_n(&l->drained, __ATOMIC_RELAXED)) { r = io_err(2, "listener is closed"); break; }
       if (!w_sock_claim(&l->reading, &held)) { r = io_err(2, "another task is already accepting on this listener"); break; }
       int wr = w_wait_fd(fd, 0);
       if (wr == -2) { cancelled = 1; break; }
@@ -7499,6 +7500,10 @@ W_RT WIo Cap_accept(WCap *l) {
   if (cancelled) w_cancel_unwind();
   return r;
 }
+/* From here on accept takes the connections that are waiting and fails once
+   there are none: for a server that is about to close l, which would reset
+   them. */
+W_RT void w_listen_last(WCap *l) { __atomic_store_n(&l->drained, 1, __ATOMIC_RELAXED); }
 /* One connection attempt: the connected fd, -1 with err set, or it unwinds
    if the task is cancelled. */
 W_RT int w_connect_one(struct addrinfo *a, char *err, size_t en) {
@@ -9203,10 +9208,12 @@ W_RT void w_fuzz_start(const char *dir, const char *worker, int64_t ns, int64_t 
 #ifdef LIMEN_FUZZ
 /* how often each block ran for this input, which ran at all, and the counts
    (by powers of two) seen for any input so far */
-enum { W_FUZZ_BLOCKS = 1 << 16, W_FUZZ_INTS = 256, W_FUZZ_TEXTS = 64, W_FUZZ_TEXT = 64 };
+enum { W_FUZZ_BLOCKS = 1 << 16, W_FUZZ_INTS = 4096, W_FUZZ_TEXTS = 64, W_FUZZ_TEXT = 64 };
 static uint8_t w_fuzz_ran[W_FUZZ_BLOCKS], w_fuzz_seen[W_FUZZ_BLOCKS];
 static uint32_t w_fuzz_hit[W_FUZZ_BLOCKS], w_fuzz_nhit;
 static int64_t w_fuzz_ints[W_FUZZ_INTS][2];
+static uint16_t w_fuzz_used[W_FUZZ_INTS];   /* the places of w_fuzz_ints with something in them */
+static uint32_t w_fuzz_nused;
 static struct { uint8_t la, lb; char d[2 * W_FUZZ_TEXT]; } w_fuzz_texts[W_FUZZ_TEXTS];
 static uint32_t w_fuzz_ntext;
 static int w_fuzz_on;   /* the body is running */
@@ -9242,6 +9249,10 @@ static inline void w_fuzz_int(void *pc, int64_t a, int64_t b) {
   w_fuzz_order(i, a < b, a == b);
   if (a == b) return;
   i %= W_FUZZ_INTS;
+  if (__atomic_load_n(&w_fuzz_ints[i][0], __ATOMIC_RELAXED) == __atomic_load_n(&w_fuzz_ints[i][1], __ATOMIC_RELAXED)) {
+    uint32_t k = __atomic_fetch_add(&w_fuzz_nused, 1, __ATOMIC_RELAXED);
+    if (k < W_FUZZ_INTS) w_fuzz_used[k] = (uint16_t)i;
+  }
   __atomic_store_n(&w_fuzz_ints[i][0], a, __ATOMIC_RELAXED);
   __atomic_store_n(&w_fuzz_ints[i][1], b, __ATOMIC_RELAXED);
 }
@@ -9347,12 +9358,9 @@ W_RT WStr *w_fuzz_bytes(int64_t what, int64_t i) {
   if (what == 0) return w_fuzz_item(&w_fuzz_seeds, i);
   if (what == 1) return w_fuzz_item(&w_fuzz_kept, i);
 #ifdef LIMEN_FUZZ
-  if (what == 2) {   /* two integers the body compared: the first kept from the i'th place on */
-    for (uint64_t k = 0; k < W_FUZZ_INTS; k++) {
-      int64_t *p = w_fuzz_ints[((uint64_t)i + k) % W_FUZZ_INTS];
-      if (p[0] != p[1]) return Str_from((const char *)p, 16);
-    }
-    return Str_new(0);
+  if (what == 2) {   /* two integers the body compared, each comparison as likely as any other */
+    uint32_t n = w_fuzz_nused < W_FUZZ_INTS ? w_fuzz_nused : W_FUZZ_INTS;
+    return n == 0 ? Str_new(0) : Str_from((const char *)w_fuzz_ints[w_fuzz_used[(uint64_t)i % n]], 16);
   }
   if (what == 3) {   /* two texts: the first's length, and both */
     uint32_t n = w_fuzz_ntext < W_FUZZ_TEXTS ? w_fuzz_ntext : W_FUZZ_TEXTS;
@@ -11300,6 +11308,7 @@ W_RT WCap *w_listen_again(WCap *l, int64_t n) { (void)l; (void)n; WCap *c = cap_
 W_REFUSE(WStr *, w_udp_train, (WCap *c, WStr *s, int64_t seg))
 W_REFUSE(WStr *, w_quic, (WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c))
 W_REFUSE(void, w_tls_release, (WCap *c))
+W_REFUSE(void, w_listen_last, (WCap *l))
 /* a C call that blocks blocks the program: there is one thread. One that can
    be told to stop (an SQL statement) asks now and then whether to: the
    timers that are due ring first, a deadline's among them. */

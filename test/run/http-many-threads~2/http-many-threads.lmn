@@ -33,6 +33,35 @@ fn asks(n: Int, open: fn() -> Result[Conn, IoError]) -> Int {
     good.get()
 }
 
+// How many of 40 clients that connect, and ask once the server was told to
+// stop, are answered: also those that no task had accepted yet.
+fn early(root: Root) -> Result[Int, IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let stop: Chan[()] = channel(0)
+    let mut good = 0
+    group g {
+        g.go(|| {
+            let _ = http.server(root.clock).serve_until(l, stop, hello)
+        })
+        let mut open: List[Conn] = []
+        for _ in 0..<40 {
+            if let Ok(c) = root.net.connect("localhost:{l.port()}") {
+                open.push(c)
+            }
+        }
+        stop.close()
+        for c in open {
+            let _ = c.write("GET /early HTTP/1.1\r\nHost: a\r\n\r\n")
+        }
+        for c in open {
+            if (c.read() ?? "").starts_with("HTTP/1.1 200") {
+                good = good + 1
+            }
+        }
+    }
+    Ok(good)
+}
+
 fn main(root: Root) -> Result[(), IoError] {
     let server = http.server(root.clock)
     let (cert, key) = (root.fs.read("server.pem")?, root.fs.read("server-key.pem")?)
@@ -52,6 +81,8 @@ fn main(root: Root) -> Result[(), IoError] {
         }
         root.stdout.print("after it: {asks(20, open)} answered, the port is free: {root.listen.on("127.0.0.1:{l.port()}").is_ok()}")
     }
+    // clients connected before the stop, that ask only after it
+    root.stdout.print("connected before the stop: {early(root)?} of 40 answered")
     // closed by another task
     let l = root.listen.on("127.0.0.1:0")?
     let at = "localhost:{l.port()}"
