@@ -93,43 +93,9 @@ int64_t drawn_shape(const char *text, int64_t len, double size, int64_t weight, 
 
 // ---- drawing ----
 
-static NSString *const shader = @"\
-#include <metal_stdlib>\n\
-using namespace metal;\n\
-struct Shape { packed_float4 rect, clip; float radius, edge, blur, kind; uint fill, border, uv0, uv1; };\n\
-struct V { float4 at [[position]]; float2 p, uv; float2 half_ [[flat]]; float4 clip [[flat]]; float4 how [[flat]]; float4 fill [[flat]], border [[flat]]; };\n\
-vertex V v(uint i [[vertex_id]], uint n [[instance_id]], constant Shape *all [[buffer(0)]], constant float4 &win [[buffer(1)]]) {\n\
-  constant Shape &s = all[n];\n\
-  float2 c = float2(i & 1, i >> 1), at = float2(s.rect[0], s.rect[1]), size = float2(s.rect[2], s.rect[3]);\n\
-  float out = s.kind == 1 ? 0 : s.kind == 2 ? s.blur * 1.5 : 1;\n\
-  float2 p = at - out + c * (size + 2 * out);\n\
-  V o;\n\
-  o.at = float4(p.x / win.x * 2 - 1, 1 - p.y / win.y * 2, 0, 1);\n\
-  o.p = (p - at - size / 2) * win.z; o.half_ = size / 2 * win.z;\n\
-  o.uv = mix(float2(s.uv0 & 65535, s.uv0 >> 16), float2(s.uv1 & 65535, s.uv1 >> 16), c);\n\
-  if (s.kind == 3) o.uv = float2(s.edge, s.blur);\n\
-  o.clip = float4(s.clip) * win.z; o.how = float4(s.radius * win.z, s.edge * win.z, s.blur * win.z, s.kind);\n\
-  o.fill = unpack_unorm4x8_to_float(s.fill); o.border = unpack_unorm4x8_to_float(s.border);\n\
-  return o;\n\
-}\n\
-static float far(float2 p, float2 h, float r) { r = min(r, min(h.x, h.y)); float2 q = abs(p) - h + r; return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r; }\n\
-fragment float4 f(V i [[stage_in]], texture2d<float> sheet [[texture(0)]], texture2d<float> pic [[texture(1)]]) {\n\
-  if (i.at.x < i.clip.x || i.at.y < i.clip.y || i.at.x >= i.clip.z || i.at.y >= i.clip.w) discard_fragment();\n\
-  constexpr sampler s(coord::pixel, filter::linear);\n\
-  if (i.how.w == 3) {\n\
-    constexpr sampler t(coord::normalized, filter::linear, mip_filter::linear, address::clamp_to_edge);\n\
-    return pic.sample(t, i.uv + (i.p / i.half_ / 2 + 0.5) * (1 - 2 * i.uv)) * saturate(0.5 - far(i.p, i.half_, i.how.x)) * i.fill.a;\n\
-  }\n\
-  float a, b = 0;\n\
-  if (i.how.w == 1) a = sheet.sample(s, i.uv).r;\n\
-  else {\n\
-    float d = far(i.p, i.half_, i.how.x);\n\
-    if (i.how.w == 2) { float x = d / (i.how.z * 0.7); float t = 1 / (1 + 0.47047 * abs(x)); float e = 1 - t * (0.3480242 + t * (-0.0958798 + t * 0.7478556)) * exp(-x * x); a = 0.5 * (1 - sign(x) * e); }\n\
-    else { float all = saturate(0.5 - d); a = i.how.y > 0 ? saturate(0.5 - d - i.how.y) : all; b = all - a; }\n\
-  }\n\
-  float fa = a * i.fill.a, ba = b * i.border.a;\n\
-  return float4(i.fill.rgb * fa + i.border.rgb * ba, fa + ba);\n\
-}\n";
+// lib/drawn.metal, compiled when build.sh could, else as it is: shader_data,
+// shader_data_len and SHADER_COMPILED
+#include "shader.h"
 
 typedef void (*Event)(int64_t, double, double, double, const char *);
 static Event tell_;
@@ -140,7 +106,7 @@ static NSString *name_;
 static double want_w, want_h;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
-static int wanted, opened, over;
+static int wanted, opened, over, drawable;
 static double scale_ = 2;
 
 static CAMetalLayer *layer;
@@ -427,7 +393,6 @@ static NSString *plain(id s) { return [s isKindOfClass:NSAttributedString.class]
   self.win.releasedWhenClosed = NO;
   // Here, on AppKit's thread: a layer set up on a Limen task's is never put on the screen.
   layer = [CAMetalLayer layer];
-  layer.device = gpu;
   layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
   layer.framebufferOnly = YES;
   layer.opaque = YES;
@@ -442,6 +407,14 @@ static NSString *plain(id s) { return [s isKindOfClass:NSAttributedString.class]
   link_ = [v displayLinkWithTarget:v selector:@selector(tick:)];
   link_.paused = YES;
   [link_ addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+  // there is nothing to show before the GPU can draw
+  pthread_mutex_lock(&mu);
+  while (!drawable) pthread_cond_wait(&cv, &mu);
+  int ok = drawable == 1;
+  if (!ok) { opened = 1; pthread_cond_broadcast(&cv); }
+  pthread_mutex_unlock(&mu);
+  if (!ok) return;
+  layer.device = gpu;
   [self.win center];
   [self.win makeKeyAndOrderFront:nil];
   [self.win makeFirstResponder:v];
@@ -460,7 +433,9 @@ static DrawnApp *app;
 // AppKit's (limen_rt.h, WUiHooks).
 static void h_help(const char *n) { (void)n; exit(1); }
 static void h_files(const char *(*p)(const char *, const char *)) { (void)p; }
-static void h_connect(int sandboxed) { (void)sandboxed; }
+// only with --grant ui=window, and then h_loop runs
+static int granted;
+static void h_connect(int sandboxed) { (void)sandboxed; granted = 1; }
 static void h_loop(void) {
   pthread_mutex_lock(&mu);
   while (!wanted && !over) pthread_cond_wait(&cv, &mu);
@@ -498,10 +473,9 @@ static void h_done(void) {
 }
 typedef struct { void (*help)(const char *); void (*files)(const char *(*)(const char *, const char *)); void (*connect)(int); void (*loop)(void); void (*done)(void); } Hooks;
 static const Hooks hooks = { h_help, h_files, h_connect, h_loop, h_done };
-static int hooked;
 __attribute__((constructor)) static void drawn_hook(void) {
   const Hooks **at = (const Hooks **)dlsym(RTLD_DEFAULT, "w_ui_hooks");
-  if (at) { *at = &hooks; hooked = 1; }
+  if (at) *at = &hooks;
 }
 
 static int gpu_start(void) {
@@ -509,7 +483,13 @@ static int gpu_start(void) {
   gpu = MTLCreateSystemDefaultDevice();
   if (!gpu) return 0;
   NSError *e = nil;
-  id<MTLLibrary> lib = [gpu newLibraryWithSource:shader options:nil error:&e];
+#if SHADER_COMPILED
+  dispatch_data_t data = dispatch_data_create(shader_data, shader_data_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+  id<MTLLibrary> lib = [gpu newLibraryWithData:data error:&e];
+#else
+  NSString *source = [[NSString alloc] initWithBytes:shader_data length:shader_data_len encoding:NSUTF8StringEncoding];
+  id<MTLLibrary> lib = [gpu newLibraryWithSource:source options:nil error:&e];
+#endif
   if (!lib) { fprintf(stderr, "drawn: %s\n", e.localizedDescription.UTF8String); gpu = nil; return 0; }
   MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
   d.vertexFunction = [lib newFunctionWithName:@"v"];
@@ -530,18 +510,22 @@ static int gpu_start(void) {
 
 // 0 when the window is open, 1 without the hooks (no --grant ui=window), 2 without a GPU.
 int32_t drawn_open(const char *title, double w, double h, Event event) {
-  if (!hooked) return 1;
-  @autoreleasepool {
-    if (!gpu_start()) return 2;
-    name_ = @(title);
-  }
+  if (!granted) return 1;
+  @autoreleasepool { name_ = @(title); }
   want_w = w; want_h = h; tell_ = event;
   pthread_mutex_lock(&mu);
   wanted = 1;
   pthread_cond_broadcast(&cv);
+  pthread_mutex_unlock(&mu);
+  // while AppKit starts on its thread: each takes a while
+  int ok;
+  @autoreleasepool { ok = gpu_start(); }
+  pthread_mutex_lock(&mu);
+  drawable = ok ? 1 : 2;
+  pthread_cond_broadcast(&cv);
   while (!opened) pthread_cond_wait(&cv, &mu);
   pthread_mutex_unlock(&mu);
-  return 0;
+  return ok ? 0 : 2;
 }
 
 double drawn_scale(void) { return scale_; }
