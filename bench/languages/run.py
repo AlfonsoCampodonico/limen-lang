@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""The same work in Limen, Rust, Go, PHP and Ruby: builds everything, checks that
+"""The same work in Limen, Rust, Go, Blood, .NET, PHP, Ruby and Python: builds everything, checks that
 every language gives the same answer, and times it.
 
   python3 bench/languages/run.py                  # programs, then web servers
   python3 bench/languages/run.py programs [runs]
   python3 bench/languages/run.py web [rounds] [seconds] [names]
 
-names is a comma-separated list: limen-raw,limen,rust,go,php,ruby.
+names is a comma-separated list: limen-raw,limen,rust,go,blood,dotnet,php,ruby,python.
 
-Tools come from PATH, or from LIMEN, PHP, PHP_FPM, RUBY, PUMA, NGINX and WRK.
+Tools come from PATH, or from LIMEN, BLOOD, DOTNET, PHP, PHP_FPM, RUBY, PUMA,
+PYTHON, UVICORN, NGINX and WRK.
 Rust and Go are whatever cargo, rustc and go are. Linux only, with 4 cores or
 more: the servers get CPUs 0 and 1, wrk gets 2 and 3.
 Results go to _build/bench/languages/*.json."""
@@ -25,8 +26,10 @@ def tool(name, default):
 
 
 LIMEN, PHP, FPM, RUBY = tool("LIMEN", "limen"), tool("PHP", "php"), tool("PHP_FPM", "php-fpm"), tool("RUBY", "ruby")
+BLOOD, DOTNET, PYTHON, UVICORN = tool("BLOOD", "blood"), tool("DOTNET", "dotnet"), tool("PYTHON", "python3"), tool("UVICORN", "uvicorn")
 PUMA, NGINX, WRK = tool("PUMA", "puma"), tool("NGINX", "nginx"), tool("WRK", "wrk")
 JIT = ["-d", "opcache.enable=1", "-d", "opcache.jit=tracing", "-d", "opcache.jit_buffer_size=128M"]
+SLOW = ("php", "ruby", "python", "python (jit)")  # 3 runs at most
 
 
 def run(cmd, cwd=None, **env):
@@ -52,6 +55,19 @@ def go(directory, exe, *files):
     return exe
 
 
+def blood(name, exe):
+    run(BLOOD + ["build", "--release", "-o", exe], cwd=os.path.join(HERE, "blood", name))
+    return exe
+
+
+def dotnet(name):
+    # the runtime goes with the program, so none has to be installed
+    d = os.path.join(OUT, "dotnet-" + name)
+    run(DOTNET + ["publish", "-c", "Release", "-r", "linux-x64", "--self-contained", "-o", d,
+                  os.path.join(HERE, "dotnet", name)])
+    return os.path.join(d, name)
+
+
 def out(name):
     return os.path.join(OUT, name)
 
@@ -70,21 +86,26 @@ def programs(runs):
         }
         if name == "json":
             c["rust"] = [cargo(os.path.join(suite, "rust"), "benchjson", out("json-rust"))]
-            c["go"] = [go(os.path.join(suite, "go"), out("json-go"))]
+            c["go"] = [go(os.path.join(HERE, "json-go"), out("json-go"))]
         else:
             rs, gs = ("rust/", "go/") if name == "fib" else ("", "")
             run(["rustc", "--edition", "2021", "-C", "opt-level=3", "-o", out(name + "-rust"), here + rs + name + ".rs"])
             c["rust"] = [out(name + "-rust")]
             c["go"] = [go(here, out(name + "-go"), gs + name + ".go")]
+        c["blood"] = [blood(name, out(name + "-blood"))]
+        c["dotnet"] = [dotnet(name)]
         c["php"] = PHP + ["-d", "opcache.enable_cli=1", *JIT, "-d", "memory_limit=2G", os.path.join(HERE, name + ".php")]
         c["ruby"] = RUBY + ["--yjit", os.path.join(HERE, name + ".rb")]
+        py = os.path.join(HERE, "json_.py" if name == "json" else name + ".py")
+        c["python"] = ["env", "PYTHON_JIT=0", *PYTHON, py]
+        c["python (jit)"] = ["env", "PYTHON_JIT=1", *PYTHON, py]
 
     times = {n: {l: [] for l in c} for n, c in commands.items()}
     answers = {n: {} for n in commands}
     for r in range(runs):
         for n, c in commands.items():
             for lang, cmd in c.items():
-                if lang in ("php", "ruby") and r >= 3:
+                if lang in SLOW and r >= 3:
                     continue
                 t = time.perf_counter()
                 p = sp.run(cmd, stdout=sp.PIPE, text=True, check=True)
@@ -92,7 +113,7 @@ def programs(runs):
                 answers[n][lang] = p.stdout.split()
     json.dump(times, open(out("programs.json"), "w"), indent=1)
 
-    print(f"\nseconds, the median of {runs} runs ({min(runs, 3)} for PHP and Ruby)")
+    print(f"\nseconds, the median of {runs} runs ({min(runs, 3)} for PHP, Ruby and Python)")
     langs = list(next(iter(commands.values())))
     print("| |" + "|".join(f" {l} " for l in langs) + "| same answer |\n|" + "---|" * (len(langs) + 2))
     for n in commands:
@@ -136,10 +157,16 @@ def web(rounds, seconds, names):
         "limen": lambda: [[limen(http + "/http.lmn", out("http-limen"), "clang"), *grant]],
         "rust": lambda: [[cargo(http + "/rust", "benchhttp", out("http-rust")), ADDR]],
         "go": lambda: [[go(http + "/go", out("http-go")), ADDR]],
+        # one process answers on one thread, so it gets one for each CPU, on the same port
+        "blood": lambda: [["taskset", "-c", c, blood("http", out("http-blood"))] for c in "01"],
+        "dotnet": lambda: [[dotnet("web"), ADDR]],
         "php": lambda: [FPM + (["-R"] if root else []) + ["-y", tmp + "/fpm.conf", *JIT, "-d", "opcache.validate_timestamps=0"],
                         NGINX + ["-c", tmp + "/nginx.conf"]],
         "ruby": lambda: [PUMA + ["-w", "2", "-t", "5:5", "-b", "tcp://" + ADDR, "-e", "production", "--quiet",
                                  os.path.join(HERE, "http", "config.ru")]],
+        "python": lambda: [UVICORN + ["app:app", "--app-dir", os.path.join(HERE, "http"), "--host", ADDR.split(":")[0],
+                                      "--port", ADDR.split(":")[1], "--workers", "2", "--loop", "uvloop", "--http", "httptools",
+                                      "--no-access-log", "--log-level", "warning"]],
     }
     servers = {n: make[n]() for n in names}
     env = dict(os.environ, LIMEN_THREADS="2", GOMAXPROCS="2", TOKIO_WORKER_THREADS="2", RUBYOPT="--yjit")
@@ -154,7 +181,8 @@ def web(rounds, seconds, names):
             first = first or body
             if body != first:
                 sys.exit(f"{n} answered {body!r}, not {first!r}; see {tmp}/{n}.log")
-            load("/", 2)  # warm up
+            for path in ("/", "/json"):
+                load(path, 4)  # warm up: a JIT needs a few seconds under load to settle
             for path in ("/", "/json"):
                 result[n][path].append(load(path, seconds))
             result[n]["memory_mb"].append(memory([p.pid for p in ps]))
@@ -218,4 +246,4 @@ if __name__ == "__main__":
         programs(int(a[1]) if len(a) > 1 else 7)
     if what != "programs":
         web(int(a[1]) if len(a) > 1 else 5, int(a[2]) if len(a) > 2 else 4,
-            a[3].split(",") if len(a) > 3 else ["limen-raw", "limen", "rust", "go", "php", "ruby"])
+            a[3].split(",") if len(a) > 3 else ["limen-raw", "limen", "rust", "go", "blood", "dotnet", "php", "ruby", "python"])
