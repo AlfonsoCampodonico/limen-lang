@@ -1075,7 +1075,8 @@ pub fn link(input: Input, start: Bytes) -> Result[Bytes, Str] {
         let s = objects[k].syms[i]
         if !s.hidden && s.sect != abs() && (s.kind == 1 || s.kind == 2) {
             let h = hash_of(name)
-            if libs.any(|l| find(l, name, h) >= 0) {
+            // (and a library that opens windows looks for the last one)
+            if name == "w_ui_hooks" || libs.any(|l| find(l, name, h) >= 0) {
                 taken.push((name, k, i))
             }
         }
