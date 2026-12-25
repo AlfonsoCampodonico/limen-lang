@@ -218,7 +218,7 @@ pub struct El[M] {
     key: Str,
     look: Look,
     words: Option[Words],
-    // what few elements have: at most one
+    // what few elements have
     extra: List[Extra[M]],
     press: Option[M],
     kids: List[El[M]],
@@ -228,6 +228,10 @@ enum Extra[M] {
     Typing(Field[M]),
     // and whether it fills its element, cut where it is too long
     Shows(Image, Bool),
+    // what a screen reader calls it
+    Called(Str),
+    // a switch, on or off
+    Switched(Bool),
 }
 
 // A text the user can change.
@@ -413,6 +417,18 @@ pub fn at[M](self: El[M], x: Float, y: Float) -> El[M] {
 
 pub fn fill[M](self: El[M], c: Color) -> El[M] {
     { self with look: { self.look with fill: c } }
+}
+
+// What a screen reader calls it: for a picture, a field, or a button without
+// a text in it.
+pub fn label[M](self: El[M], s: Str) -> El[M] {
+    { self with extra: self.extra + [Called(s)] }
+}
+
+// A click on it switches something, which is on or off now: for a screen
+// reader, as it cannot see that.
+pub fn switched[M](self: El[M], on: Bool) -> El[M] {
+    { self with extra: self.extra + [Switched(on)] }
 }
 
 // Its fill while the pointer is over it.
@@ -602,17 +618,23 @@ fn cleared[M](mut t: Tree[M]) {
     t.end.truncate(0)
 }
 
-fn extra_of[M](t: Tree[M], i: Int) -> Option[Extra[M]] {
-    let at = t.extra.partition_point(|x| x.0 < i)
-    let x = t.extra.get(at)?
-    if x.0 == i { Some(x.1) } else { None }
+// Where the extras of element `i`, or of the first one after it, start.
+fn extras_at[M](t: Tree[M], i: Int) -> Int {
+    t.extra.partition_point(|x| x.0 < i)
 }
 
 fn field_of[M](t: Tree[M], i: Int) -> Option[Field[M]] {
-    match extra_of(t, i)? {
-        Typing(f) => Some(f),
-        _ => None,
+    let mut at = extras_at(t, i)
+    while at < t.extra.len() && t.extra[at].0 == i {
+        match t.extra[at].1 {
+            Typing(f) => {
+                return Some(f)
+            },
+            _ => {},
+        }
+        at = at + 1
     }
+    None
 }
 
 fn flatten[M](mut t: Tree[M], e: El[M], parent: Int) {
@@ -759,7 +781,7 @@ fn lay_out[M](mut t: Tree[M], mut shapes: List[Shaped], w: Float, h: Float) {
         let l = t.look[i]
         let mut want = l.tall.to_float()
         let mut shape_of = 0.0
-        if extras > 0 && t.extra[extras - 1].0 == i {
+        while extras > 0 && t.extra[extras - 1].0 == i {
             extras = extras - 1
             match t.extra[extras].1 {
                 Shows(p, _) => { shape_of = p.height.to_float() / p.width.to_float() },
@@ -976,6 +998,39 @@ pub enum Input {
     Redo,
     // half a second passed: the caret shows, or does not
     Blink,
+    // a screen reader is here, and what it does with a part of the outline,
+    // by its name: click it, bring it in sight, and put a text in it
+    Reading,
+    Click(Int),
+    Show(Int),
+    Say(Int, Str),
+}
+
+// What a part of a window is to a screen reader.
+pub enum Role {
+    Label,
+    Button,
+    // on or off
+    Switch(Bool),
+    Entry,
+    Password,
+    Picture,
+}
+
+// One thing a screen reader stops at, in the order they are read.
+pub struct Part {
+    // the same from one view to the next
+    pub id: Int,
+    pub role: Role,
+    pub name: Str,
+    // what is in a field
+    pub value: Str,
+    pub x: Float,
+    pub y: Float,
+    pub wide: Float,
+    pub tall: Float,
+    // it has the keyboard
+    pub focused: Bool,
 }
 
 // The field that has the keyboard, for the window: its text as shown, what of
@@ -1028,6 +1083,10 @@ pub struct Stage[S, M] {
     lit: Bool,
     // for the clipboard
     copied: Option[Str],
+    // a screen reader is here: then each element has a name, and this is the next
+    reading: Bool,
+    names: List[Int],
+    unnamed: Int,
     // the shapes to draw, `shape_size` bytes each, and how many there are
     out: Bytes,
     count: Int,
@@ -1063,6 +1122,9 @@ pub fn stage[S, M](first: S, view: fn(S) -> El[M], step: fn(mut S, M), measure: 
         caret: (0.0, 0.0, 0.0),
         lit: true,
         copied: None,
+        reading: false,
+        names: [],
+        unnamed: 1,
         out: bytes_of(0, 256 * shape_size()),
         count: 0,
     }
@@ -1114,6 +1176,9 @@ fn commit[S, M](mut self: Stage[S, M]) {
     let n = t.look.len()
     let was = matched(self.tree, t)
     self.fill_fields(mut t, was)
+    if self.reading {
+        self.name_all(was)
+    }
     self.shape_all(mut t, was)
     lay_out(mut t, mut self.shapes, self.width, self.height)
     let mut tracks: List[Track] = []
@@ -1159,6 +1224,105 @@ fn commit[S, M](mut self: Stage[S, M]) {
     self.held = held
     self.focus = focus
     self.editing = self.editing && focus >= 0 && field_of(t, focus).is_some()
+}
+
+fn name_all[S, M](mut self: Stage[S, M], was: List[Int]) {
+    let mut names: List[Int] = []
+    for o in was {
+        if o >= 0 && o < self.names.len() {
+            names.push(self.names[o])
+        } else {
+            names.push(self.unnamed)
+            self.unnamed = self.unnamed + 1
+        }
+    }
+    self.names = names
+}
+
+// The window as a screen reader has it, once it has said it is `Reading`:
+// texts, what can be clicked, fields, and pictures with a label.
+pub fn outline[S, M](self: Stage[S, M]) -> List[Part] {
+    let mut parts: List[Part] = []
+    let t = self.tree
+    if self.names.len() != t.look.len() {
+        return parts
+    }
+    let mut i = 0
+    while i < t.look.len() {
+        let mut called = ""
+        let mut role: Option[Role] = if t.press[i].is_some() { Some(Button) } else if t.words[i].is_some() { Some(Label) } else { None }
+        let mut value = ""
+        let mut at = extras_at(t, i)
+        while at < t.extra.len() && t.extra[at].0 == i {
+            match t.extra[at].1 {
+                Called(s) => {
+                    called = s
+                    // (a box with a label is a thing by itself)
+                    if role.is_none() { role = Some(Label) }
+                },
+                Switched(on) => { role = Some(Switch(on)) },
+                Typing(f) => {
+                    let text = if self.editing && i == self.focus { self.text.text } else { f.value }
+                    role = Some(if f.secret { Password } else { Entry })
+                    value = seen(text, f.secret)
+                    if called == "" { called = f.hint }
+                },
+                Shows(_, _) => {
+                    if role.is_none() { role = Some(Picture) }
+                },
+            }
+            at = at + 1
+        }
+        let mut next = i + 1
+        match role {
+            Some(what) => {
+                if called == "" {
+                    called = match what {
+                        Entry => "",
+                        Password => "",
+                        // what it says inside
+                        _ => (i..<t.end[i]).flat_map(|k| match t.words[k] {
+                            Some(w) => [w.text],
+                            None => [],
+                        }).join(" "),
+                    }
+                }
+                let nameless = match what {
+                    Label => called.trim() == "",
+                    Picture => called == "",
+                    _ => false,
+                }
+                if !nameless {
+                    let (x, y, w, h) = self.on_screen(i)
+                    parts.push(Part { id: self.names[i], role: what, name: called, value: value, x: x, y: y, wide: w, tall: h, focused: i == self.focus })
+                    // what is in it has been said
+                    next = t.end[i]
+                }
+            },
+            None => {},
+        }
+        i = next
+    }
+    parts
+}
+
+// Scrolls whatever `i` is in as little as shows it.
+fn reveal[S, M](mut self: Stage[S, M], i: Int) {
+    let t = self.tree
+    let mut up = t.parent[i]
+    let mut top = t.y[i]
+    while up >= 0 {
+        if t.look[up].scrolls {
+            let to = self.scrolled[up].min(top).max(top + t.h[i] - t.h[up]).min(depth(t, up)).max(0.0)
+            if to != self.scrolled[up] {
+                self.scrolled[up] = to
+                self.dirty = true
+            }
+            top = top - to
+        }
+        top = top + t.y[up]
+        up = t.parent[up]
+    }
 }
 
 // A field's text as it is shown.
@@ -1510,6 +1674,37 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
                 self.hear(Press)
             }
         },
+        Reading => {
+            if !self.reading {
+                self.reading = true
+                self.names = []
+                self.stale = true
+            }
+        },
+        Click(name) => match self.named(name) {
+            Some(i) => {
+                if field_of(self.tree, i).is_some() {
+                    self.focused(i)
+                } else {
+                    self.sent(i)
+                }
+                self.dirty = true
+            },
+            None => {},
+        },
+        Show(name) => match self.named(name) {
+            Some(i) => self.reveal(i),
+            None => {},
+        },
+        Say(name, s) => match self.named(name) {
+            Some(i) if field_of(self.tree, i).is_some() => {
+                self.focused(i)
+                self.text.all()
+                self.text.put(s)
+                self.typed()
+            },
+            _ => {},
+        },
         Blink => {
             if self.editing {
                 self.lit = !self.lit
@@ -1522,6 +1717,10 @@ pub fn hear[S, M](mut self: Stage[S, M], e: Input) {
             }
         },
     }
+}
+
+fn named[S, M](self: Stage[S, M], name: Int) -> Option[Int] {
+    (0..<self.names.len()).find(|i| self.names[i] == name)
 }
 
 // What the field that has the keyboard hears.
@@ -1629,6 +1828,7 @@ fn moved[S, M](mut self: Stage[S, M], by: Int) {
             if self.editing {
                 self.text.all()
             }
+            self.reveal(i)
             self.dirty = true
             return
         }
@@ -1895,7 +2095,7 @@ fn paint[S, M](mut self: Stage[S, M]) {
             extras = extras + 1
         }
         let mut field = false
-        if extras < t.extra.len() && t.extra[extras].0 == i {
+        while extras < t.extra.len() && t.extra[extras].0 == i {
             match t.extra[extras].1 {
                 Typing(_) => { field = true },
                 Shows(p, cover) => {
@@ -1911,7 +2111,9 @@ fn paint[S, M](mut self: Stage[S, M]) {
                         out.put_u32_le((count - 1) * shape_size() + 56, p.id.to_uint32())
                     }
                 },
+                _ => {},
             }
+            extras = extras + 1
         }
         if l.scrolls || t.press[i].is_some() || field {
             spots.push(Spot { node: i, x0: x.max(u.x0), y0: y.max(u.y0), x1: (x + w).min(u.x1), y1: (y + h).min(u.y1) })
@@ -2160,6 +2362,43 @@ test "a picture keeps its shape, or covers and is cut" {
     assert_eq(at(picture(p).size(50.0, 50.0)), ((0.0, 12.5, 50.0, 25.0), (0.0, 0.0, 0.0, 3.0), 7, 50.0))
     // half of it is seen, the middle
     assert_eq(at(picture(p).size(50.0, 50.0).radius(4.0).cover()), ((0.0, 0.0, 50.0, 50.0), (4.0, 0.25, 0.0, 3.0), 7, 50.0))
+}
+
+test "a screen reader is told what there is, and uses it" {
+    let mut s = form()
+    assert_eq(s.outline().len(), 0)
+    s.hear(Reading)
+    s.frame(0.0)
+    let parts = s.outline()
+    assert_eq(parts.map(|p| (p.role, p.name, p.x, p.wide)), [(Entry, "Name", 0.0, 60.0), (Password, "", 0.0, 60.0), (Button, "Send", 0.0, 100.0)])
+    s.hear(Click(parts[2].id))
+    assert_eq(s.state.sent, 1)
+    s.hear(Say(parts[0].id, "Ada"))
+    s.frame(0.0)
+    assert_eq(s.state.name, "Ada")
+    // they keep their names
+    let now = s.outline()
+    assert_eq((now[0].id, now[0].value, now[0].focused), (parts[0].id, "Ada", true))
+    let e = col().full().kids([
+        row().kids([text("Lights")]).switched(true).press(Flip),
+        picture(Image { id: 1, width: 10, height: 10 }).label("A hill"),
+        picture(Image { id: 1, width: 10, height: 10 }),
+    ])
+    let mut s = still(e, 100.0, 100.0)
+    s.hear(Reading)
+    s.frame(0.0)
+    assert_eq(s.outline().map(|p| (p.role, p.name)), [(Switch(true), "Lights"), (Picture, "A hill")])
+}
+
+test "Tab brings what has the keyboard in sight" {
+    let lines = (0..<20).map(|i| box().key("r{i}").height(20.0).press(Flip))
+    let mut s = still(col().full().scroll().kids(lines), 100.0, 100.0)
+    s.hear(Before)
+    s.frame(0.0)
+    assert_eq(s.find("r19"), Some((0.0, 80.0, 100.0, 20.0)))
+    s.hear(Next)
+    s.frame(0.0)
+    assert_eq(s.find("r0"), Some((0.0, 0.0, 100.0, 20.0)))
 }
 
 test "keys follow their elements when they change places" {

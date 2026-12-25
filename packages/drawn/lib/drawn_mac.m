@@ -155,7 +155,7 @@ static CADisplayLink *link_;
 static pthread_mutex_t link_mu = PTHREAD_MUTEX_INITIALIZER;
 static int asked, running, quiet;   // a tick is asked for; the link is not paused; ticks since one was
 
-enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART };
+enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART, E_READING, E_CLICK, E_SHOW, E_SAY };
 
 // The field that has the keyboard, as the program last told: for AppKit's
 // thread only, as is all that follows.
@@ -190,9 +190,92 @@ static double bytes_of(NSString *s, NSUInteger units) {
   return (double)[[s substringToIndex:MIN(units, s.length)] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
 }
 
+// What a screen reader stops at, kept from one outline to the next by its id.
+@class DrawnView;
+@interface DrawnPart : NSAccessibilityElement
+@property uint32_t name_, what;
+@property BOOL focused;
+@property NSRect place;
+@property(copy) NSString *title, *text;
+@property(weak) DrawnView *view;
+@end
+enum { P_LABEL, P_BUTTON, P_OFF, P_ON, P_ENTRY, P_PASSWORD, P_PICTURE };
+static NSArray<DrawnPart *> *parts;
+static BOOL asked_parts;
+
 @interface DrawnView : NSView <NSTextInputClient, NSMenuItemValidation>
 @end
+@implementation DrawnPart
+- (BOOL)isAccessibilityElement { return YES; }
+- (BOOL)isAccessibilityEnabled { return YES; }
+- (id)accessibilityParent { return self.view; }
+- (NSRect)accessibilityFrame { return [self.view.window convertRectToScreen:[self.view convertRect:self.place toView:nil]]; }
+- (NSAccessibilityRole)accessibilityRole {
+  switch (self.what) {
+    case P_BUTTON: return NSAccessibilityButtonRole;
+    case P_OFF: case P_ON: return NSAccessibilityCheckBoxRole;
+    case P_ENTRY: case P_PASSWORD: return NSAccessibilityTextFieldRole;
+    case P_PICTURE: return NSAccessibilityImageRole;
+    default: return NSAccessibilityStaticTextRole;
+  }
+}
+- (NSAccessibilitySubrole)accessibilitySubrole { return self.what == P_PASSWORD ? NSAccessibilitySecureTextFieldSubrole : self.what == P_OFF || self.what == P_ON ? NSAccessibilitySwitchSubrole : nil; }
+- (NSString *)accessibilityLabel { return self.what == P_LABEL ? nil : self.title; }
+- (id)accessibilityValue {
+  switch (self.what) {
+    case P_LABEL: return self.title;
+    case P_OFF: return @0;
+    case P_ON: return @1;
+    case P_ENTRY: case P_PASSWORD: return self.text;
+    default: return nil;
+  }
+}
+- (void)setAccessibilityValue:(id)v { if ((self.what == P_ENTRY || self.what == P_PASSWORD) && [v isKindOfClass:NSString.class]) say(E_SAY, self.name_, v); }
+- (BOOL)isAccessibilityFocused { return self.focused; }
+- (void)setAccessibilityFocused:(BOOL)on { if (on && (self.what == P_ENTRY || self.what == P_PASSWORD)) tell(E_CLICK, self.name_, 0, 0); }
+- (BOOL)accessibilityPerformPress {
+  if (self.what == P_LABEL || self.what == P_PICTURE) return NO;
+  tell(E_CLICK, self.name_, 0, 0);
+  return YES;
+}
+- (BOOL)mine { return self.focused && typing; }
+- (NSInteger)accessibilityNumberOfCharacters { return (NSInteger)self.text.length; }
+- (NSRange)accessibilitySelectedTextRange { return self.mine ? field_part : NSMakeRange(0, 0); }
+- (void)setAccessibilitySelectedTextRange:(NSRange)r { if (self.mine) tell(E_PART, bytes_of(field_text, r.location), bytes_of(field_text, NSMaxRange(r)), 0); }
+- (NSString *)accessibilitySelectedText { return self.mine && NSMaxRange(field_part) <= field_text.length ? [field_text substringWithRange:field_part] : @""; }
+- (NSRange)accessibilityVisibleCharacterRange { return NSMakeRange(0, self.text.length); }
+- (NSString *)accessibilityStringForRange:(NSRange)r { return r.location <= self.text.length && r.length <= self.text.length - r.location ? [self.text substringWithRange:r] : nil; }
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)s {
+  BOOL entry = self.what == P_ENTRY || self.what == P_PASSWORD;
+  if (s == @selector(accessibilityPerformPress)) return self.what != P_LABEL && self.what != P_PICTURE;
+  if (s == @selector(setAccessibilityValue:) || s == @selector(setAccessibilityFocused:)) return entry;
+  if (s == @selector(accessibilitySelectedTextRange) || s == @selector(setAccessibilitySelectedTextRange:) || s == @selector(accessibilitySelectedText) || s == @selector(accessibilityNumberOfCharacters) || s == @selector(accessibilityVisibleCharacterRange) || s == @selector(accessibilityStringForRange:)) return entry;
+  return [super isAccessibilitySelectorAllowed:s];
+}
+// the reader moved to what is out of sight in a list
+- (NSArray<NSAccessibilityCustomAction *> *)accessibilityCustomActions {
+  return @[[[NSAccessibilityCustomAction alloc] initWithName:@"Scroll to here" target:self selector:@selector(show)]];
+}
+- (BOOL)show { tell(E_SHOW, self.name_, 0, 0); return YES; }
+@end
+
 @implementation DrawnView
+- (BOOL)isAccessibilityElement { return YES; }
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityGroupRole; }
+- (NSArray *)accessibilityChildren {
+  // nothing is made for a screen reader until one asks
+  if (!asked_parts) { asked_parts = YES; tell(E_READING, 0, 0, 0); }
+  return parts ?: @[];
+}
+- (id)accessibilityHitTest:(NSPoint)p {
+  for (DrawnPart *k in self.accessibilityChildren.reverseObjectEnumerator) if (NSPointInRect(p, k.accessibilityFrame)) return k;
+  return self;
+}
+- (id)accessibilityFocusedUIElement {
+  // (many programs ask this of any window, so it alone starts nothing)
+  for (DrawnPart *k in parts) if (k.focused) return k;
+  return self;
+}
 - (CALayer *)makeBackingLayer { return layer; }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -605,6 +688,42 @@ void drawn_editing(int64_t on, const char *text, int64_t from, int64_t to, doubl
       [blinks invalidate];
       blinks = typing ? [NSTimer scheduledTimerWithTimeInterval:0.53 target:app.view selector:@selector(blink:) userInfo:nil repeats:YES] : nil;
       [app.view.inputContext invalidateCharacterCoordinates];
+    });
+  }
+}
+
+// What a screen reader is told, as window.lmn packs it.
+void drawn_outline(const uint8_t *b, int64_t len) {
+  @autoreleasepool {
+    NSData *d = [NSData dataWithBytes:b length:(NSUInteger)len];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      const uint8_t *p = d.bytes, *end = p + d.length;
+      NSMutableDictionary<NSNumber *, DrawnPart *> *was = [NSMutableDictionary dictionary];
+      for (DrawnPart *k in parts) was[@(k.name_)] = k;
+      NSMutableArray<DrawnPart *> *now = [NSMutableArray array], *said = [NSMutableArray array];
+      DrawnPart *focus = nil;
+      while (end - p >= 36) {
+        uint32_t n[3], long_[2]; float r[4];
+        memcpy(n, p, 12); memcpy(r, p + 12, 16); memcpy(long_, p + 28, 8);
+        p += 36;
+        if ((uint64_t)(end - p) < (uint64_t)long_[0] + long_[1]) break;
+        NSString *title = [[NSString alloc] initWithBytes:p length:long_[0] encoding:NSUTF8StringEncoding] ?: @"";
+        NSString *text = [[NSString alloc] initWithBytes:p + long_[0] length:long_[1] encoding:NSUTF8StringEncoding] ?: @"";
+        p += long_[0] + long_[1];
+        DrawnPart *k = was[@(n[0])] ?: [[DrawnPart alloc] init];
+        BOOL old = k.view != nil;
+        if (old && (k.what != n[1] || ![k.text isEqual:text] || (n[1] == P_LABEL && ![k.title isEqual:title]))) [said addObject:k];
+        if (n[2] && !k.focused) focus = k;
+        k.name_ = n[0]; k.what = n[1]; k.focused = n[2] != 0;
+        k.place = NSMakeRect(r[0], r[1], r[2], r[3]);
+        k.title = title; k.text = text; k.view = app.view;
+        [now addObject:k];
+      }
+      BOOL same = parts && [parts isEqualToArray:now];
+      parts = now;
+      if (!same) NSAccessibilityPostNotification(app.view, NSAccessibilityLayoutChangedNotification);
+      for (DrawnPart *k in said) NSAccessibilityPostNotification(k, NSAccessibilityValueChangedNotification);
+      if (focus) NSAccessibilityPostNotification(focus, NSAccessibilityFocusedUIElementChangedNotification);
     });
   }
 }
