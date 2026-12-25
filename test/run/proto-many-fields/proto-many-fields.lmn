@@ -1,0 +1,39 @@
+use protobuf
+
+struct Item {
+    name: Str @field(1),
+    n: Int @field(2),
+}
+
+struct Doc {
+    title: Str @field(1),
+    items: List[Item] @field(2),
+    size: Option[Int] @field(3),
+    counts: Map[Str, Int] @field(4),
+}
+
+fn doc(n: Int) -> Doc {
+    let mut counts: Map[Str, Int] = map()
+    counts["a"] = n
+    Doc { title: "doc {n}", items: (0..<n).map(|i| Item { name: "i{i}", n: i }), size: Some(n), counts }
+}
+
+// What comes back for `a` and `b` one after the other: the last title, size
+// and count, and the items of both.
+fn joined(a: Int, b: Int) -> Bool {
+    let back: Result[Doc, Str] = protobuf.decode(protobuf.encode(doc(a)) + protobuf.encode(doc(b)))
+    back == Ok({ doc(b) with items: doc(a).items + doc(b).items })
+}
+
+fn main(root: Root) {
+    let mut wrong: List[(Int, Int)] = []
+    // under and over the 16 fields kept in a list
+    for a in 0..<12 {
+        for b in 0..<12 {
+            if !joined(a, b) {
+                wrong.push((a, b))
+            }
+        }
+    }
+    root.stdout.print("{wrong} {joined(300, 40)}")
+}

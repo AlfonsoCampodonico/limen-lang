@@ -125,20 +125,34 @@ fn insert(mut t: Table, f: Field) {
 
 // The field at `index` (1 to 61: the static table, then the dynamic one).
 fn field_at(t: Table, index: Int) -> Result[Field, Str] {
-    let st = static_table()
-    if index >= 1 && index <= st.len() {
-        return Ok(Field { name: st[index - 1].0, value: st[index - 1].1, kind: static_kinds()[index - 1] })
+    if index >= 1 && index <= 61 {
+        return Ok(static_fields()[index - 1])
     }
-    match t.entries.get(index - st.len() - 1) {
+    match t.entries.get(index - 62) {
         Some(f) => Ok(f),
         None => Err("hpack: index {index} is not in the table"),
     }
 }
 
-// The kinds of the static table's fields.
+fn name_at(t: Table, index: Int) -> Result[Str, Str] {
+    if index >= 1 && index <= 61 {
+        return Ok(static_fields()[index - 1].name)
+    }
+    field_at(t, index).map(|f| f.name)
+}
+
+// The static table's fields, with their kinds.
 @const
-fn static_kinds() -> List[Kind] {
-    static_table().map(|f| kind_of(f.0, f.1))
+fn static_fields() -> List[Field] {
+    static_table().map(|f| Field { name: f.0, value: f.1, kind: kind_of(f.0, f.1) })
+}
+
+// The field at `index`, when there is one.
+pub fn known(t: Table, index: Int) -> Option[Field] {
+    if index >= 1 && index <= 61 {
+        return Some(static_fields()[index - 1])
+    }
+    t.entries.get(index - 62)
 }
 
 // A field and what it is in a request, for `qpack`, whose blocks have the same
@@ -285,7 +299,7 @@ pub fn field(mut t: Table, b: Bytes, from: Int, to: Int, first: Bool) -> Result[
         q = p2
         s
     } else {
-        (field_at(t, i)?).name
+        name_at(t, i)?
     }
     let (value, end) = str_at(b, q, to)?
     let f = Field { name, value, kind: kind_of(name, value) }
