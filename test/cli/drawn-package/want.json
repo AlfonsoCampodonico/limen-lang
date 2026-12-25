@@ -1,0 +1,35 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "drawn-package-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/drawn/drawn.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "9 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "drawn-package-demo-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../packages/drawn/demo.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "drawn-package-grid-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../packages/drawn/grid.lmn"
+      ],
+      "exit": 0
+    }
+  ]
+}
