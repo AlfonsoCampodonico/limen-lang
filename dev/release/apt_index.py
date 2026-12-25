@@ -3,8 +3,8 @@
     python3 dev/release/apt_index.py REPO [--keep N] [--date EPOCH]
 
 REPO holds the packages under pool/ (pool/main/l/limen/limen_0.9.1_amd64.deb).
-With --keep N, only the N newest versions stay in the pool; the others are
-deleted first. Then it writes, from what is left:
+With --keep N, only the N newest versions of each package stay in the pool;
+the others are deleted first. Then it writes, from what is left:
 
     dists/stable/main/binary-ARCH/Packages and Packages.gz, for amd64 and arm64
     dists/stable/Release, listing them with their sizes and hashes
@@ -141,11 +141,13 @@ def field(fs, name):
 
 
 def prune(repo, debs, keep):
-    versions = sorted({field(fs, "Version") for _, fs in debs}, key=version_key)
-    drop = set(versions[:-keep]) if keep > 0 else set()
+    versions = {}
+    for _, fs in debs:
+        versions.setdefault(field(fs, "Package"), set()).add(field(fs, "Version"))
+    drop = {(p, v) for p, vs in versions.items() for v in sorted(vs, key=version_key)[:-keep]} if keep > 0 else set()
     kept = []
     for rel, fs in debs:
-        if field(fs, "Version") in drop:
+        if (field(fs, "Package"), field(fs, "Version")) in drop:
             os.remove(os.path.join(repo, rel))
             print(f"removed {rel}")
         else:
@@ -171,7 +173,7 @@ def write(path, data):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("repo")
-    ap.add_argument("--keep", type=int, default=0, help="keep only the N newest versions (0: all)")
+    ap.add_argument("--keep", type=int, default=0, help="keep only the N newest versions of each package (0: all)")
     ap.add_argument("--date", type=int, default=None, help="Release's Date, in seconds since 1970 (default: now)")
     a = ap.parse_args()
     repo = a.repo
@@ -216,8 +218,8 @@ def main():
         for rel, data in listed:
             lines.append(f" {fn(data).hexdigest()} {len(data):>16} {rel}")
     write(os.path.join(dist, "Release"), ("\n".join(lines) + "\n").encode("utf-8"))
-    vs = sorted({field(fs, "Version") for _, fs in debs}, key=version_key)
-    print(f"indexed {len(debs)} packages: versions {', '.join(vs)}")
+    vs = sorted({(field(fs, "Package"), field(fs, "Version")) for _, fs in debs}, key=lambda d: (d[0], version_key(d[1])))
+    print(f"indexed {len(debs)} packages: {', '.join(p + ' ' + v for p, v in vs)}")
 
 
 if __name__ == "__main__":

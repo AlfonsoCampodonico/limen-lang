@@ -76,6 +76,8 @@ pub struct Client {
     // what `operate` keeps in memory, and whether to read past it
     stores: List[Store],
     live: Bool,
+    // whether to ask for no more than the metadata of objects
+    partial: Bool,
     // the `ExecClient` this one is lent by (`lend`), and which run of its
     // plugin gave the token
     lender: Option[Lender],
@@ -196,7 +198,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
     let ns = (read_account(fs, "namespace")?).trim()
     let addr = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
     let net = trusting.only(addr)
-    Ok(Client { net, conns: http.client(net), base: "https://{addr}", ns, token_file: Some(file), token, token_ms, stores: [], live: false, lender: None, run: 0 })
+    Ok(Client { net, conns: http.client(net), base: "https://{addr}", ns, token_file: Some(file), token, token_ms, stores: [], live: false, partial: false, lender: None, run: 0 })
 }
 
 // The client through `kubectl proxy` (or any API server that needs no
@@ -204,7 +206,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
 // "default".
 pub fn proxy(net: Net, base: Str) -> Client {
     let b = if base.ends_with("/") { base.slice(0, base.len() - 1) } else { base }
-    Client { net, conns: http.client(net), base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms, stores: [], live: false, lender: None, run: 0 }
+    Client { net, conns: http.client(net), base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms, stores: [], live: false, partial: false, lender: None, run: 0 }
 }
 
 // A kubeconfig, as much of it as the client reads.
@@ -463,7 +465,7 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]
     let base = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
     let ns = given(ctx.namespace) ?? "default"
     let net = c.net.only(hostport)
-    Ok((Client { net, conns: http.client(net), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms, stores: [], live: false, lender: None, run: 0 }, c.plugin))
+    Ok((Client { net, conns: http.client(net), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms, stores: [], live: false, partial: false, lender: None, run: 0 }, c.plugin))
 }
 
 // The user's credentials: `net` presenting its client certificate, if it
@@ -663,13 +665,19 @@ fn after_401(mut self: Client) -> Result[Bool, IoError] {
 
 // Send a request with the current token; after a 401, read the token again
 // and send it once more. What it read is kept in the client.
-fn request(mut self: Client, method: Str, path: Str, content_type: Str, body: Str) -> Result[http.Response, IoError] {
+fn request(mut self: Client, method: Str, path: Str, content_type: Str, body: Str, accept: Str) -> Result[http.Response, IoError] {
     let token = self.current_token()?
-    let r = self.ask(method, path, headers(token, content_type), body)?
+    let r = self.ask(method, path, headers(token, content_type, accept), body)?
     if r.status == 401 && self.after_401()? {
-        return self.ask(method, path, headers(self.token.reveal(), content_type), body)
+        return self.ask(method, path, headers(self.token.reveal(), content_type, accept), body)
     }
     Ok(r)
+}
+
+// What to accept: an object or a list whole, or as the kind that has only the
+// metadata.
+fn accepts(self: Client, partial_kind: Str) -> Str {
+    if self.partial { "application/json;as={partial_kind};g=meta.k8s.io;v=v1" } else { "application/json" }
 }
 
 fn ask(self: Client, method: Str, path: Str, headers: List[http.Header], body: Str) -> Result[http.Response, IoError] {
@@ -677,8 +685,8 @@ fn ask(self: Client, method: Str, path: Str, headers: List[http.Header], body: S
     if url.starts_with("https://") { self.conns.request(method, url, headers, body) } else { http.request(self.net, method, url, headers, body) }
 }
 
-fn send(mut self: Client, method: Str, path: Str, content_type: Str, body: Str) -> Result[(Int, json.Value), IoError] {
-    let a = answer(method, path, self.request(method, path, content_type, body)?)?
+fn send(mut self: Client, method: Str, path: Str, content_type: Str, body: Str, accept: Str = "application/json") -> Result[(Int, json.Value), IoError] {
+    let a = answer(method, path, self.request(method, path, content_type, body, accept)?)?
     tell_stores(self, method, path, a.0, a.1)
     Ok(a)
 }
@@ -703,12 +711,12 @@ fn with_query(path: Str, query: Str) -> Str {
 
 // GET one object: `k.get("/api/v1/namespaces/default/configmaps/x")`.
 pub fn get(mut self: Client, path: Str) -> Result[(Int, json.Value), IoError] {
-    self.send("GET", path, "", "")
+    self.send("GET", path, "", "", self.accepts("PartialObjectMetadata"))
 }
 
 // GET a collection; the objects are the value's `items`.
 pub fn list(mut self: Client, path: Str) -> Result[(Int, json.Value), IoError] {
-    self.send("GET", path, "", "")
+    self.send("GET", path, "", "", self.accepts("PartialObjectMetadataList"))
 }
 
 // Delete the object at `path`; with a `uid`, only that very object: one made
@@ -813,9 +821,10 @@ pub fn watch(mut self: Client, path: Str, resource_version: Str, f: fn(Str) -> B
         }
     }
     let token = self.current_token()?
-    let mut r = http.request_lines(self.net, "GET", target, headers(token, ""), "", each)?
+    let accept = self.accepts("PartialObjectMetadata")
+    let mut r = http.request_lines(self.net, "GET", target, headers(token, "", accept), "", each)?
     if r.status == 401 && self.after_401()? {
-        r = http.request_lines(self.net, "GET", target, headers(self.token.reveal(), ""), "", each)?
+        r = http.request_lines(self.net, "GET", target, headers(self.token.reveal(), "", accept), "", each)?
     }
     match failed.get() {
         Some(s) => Ok(Watch { status: s.get("code").flat_map(|c| c.as_int()) ?? 500, resource_version: last.get(), message: status_message(s) }),
@@ -976,11 +985,11 @@ fn keep_login(self: ExecClient, p: Plugin, asks: Chan[(Int, Chan[Result[(), IoEr
     }
 }
 
-fn send(mut self: ExecClient, method: Str, path: Str, content_type: Str, body: Str) -> Result[(Int, json.Value), IoError] {
+fn send(mut self: ExecClient, method: Str, path: Str, content_type: Str, body: Str, accept: Str = "application/json") -> Result[(Int, json.Value), IoError] {
     self.fresh()?
-    let mut r = self.client.request(method, path, content_type, body)?
+    let mut r = self.client.request(method, path, content_type, body, accept)?
     if r.status == 401 && self.again()? {
-        r = self.client.request(method, path, content_type, body)?
+        r = self.client.request(method, path, content_type, body, accept)?
     }
     answer(method, path, r)
 }
@@ -991,11 +1000,11 @@ pub fn namespace(self: ExecClient) -> Str {
 }
 
 pub fn get(mut self: ExecClient, path: Str) -> Result[(Int, json.Value), IoError] {
-    self.send("GET", path, "", "")
+    self.send("GET", path, "", "", self.client.accepts("PartialObjectMetadata"))
 }
 
 pub fn list(mut self: ExecClient, path: Str) -> Result[(Int, json.Value), IoError] {
-    self.send("GET", path, "", "")
+    self.send("GET", path, "", "", self.client.accepts("PartialObjectMetadataList"))
 }
 
 pub fn delete(mut self: ExecClient, path: Str, uid: Option[Str] = None) -> Result[(Int, json.Value), IoError] {
@@ -1479,6 +1488,8 @@ pub struct Collection[T] {
     namespace: Str,
     // a labelSelector, "" for none
     labels: Str,
+    // whether it is only the metadata of the objects (`metadata`)
+    partial: Bool,
     decode: fn(json.Value) -> Result[T, Str],
     encode: fn(T) -> json.Value,
 }
@@ -1487,13 +1498,82 @@ pub struct Collection[T] {
 // `decode` and `encode` are `|v| json.from_value(v)` and `|x|
 // json.to_value(x)`, written where the type is known.
 pub fn collection[T](api: Str, kind: Str, plural: Str, namespaced: Bool, namespace: Str, decode: fn(json.Value) -> Result[T, Str], encode: fn(T) -> json.Value) -> Collection[T] {
-    Collection { api, kind, plural, namespaced, namespace, labels: "", decode, encode }
+    Collection { api, kind, plural, namespaced, namespace, labels: "", partial: false, decode, encode }
 }
 
 // Those of `self` that have these labels, a selector as kubectl's `-l`
 // takes: `"app=web"`, `"app=web,tier!=cache"`. For `all` and `send_keys`.
 pub fn labelled[T](self: Collection[T], selector: Str) -> Collection[T] {
     { self with labels: if self.labels == "" { selector } else { "{self.labels},{selector}" } }
+}
+
+// What Kubernetes keeps about an object of any kind.
+pub struct Meta {
+    pub name: Str,
+    // "" for a kind that is in none
+    pub namespace: Str,
+    pub uid: Str,
+    pub labels: Map[Str, Str],
+    pub annotations: Map[Str, Str],
+    pub finalizers: List[Str],
+    // when it was made, in RFC 3339
+    pub created: Str,
+    // whether it is deleted, and waits for its finalizers
+    pub deleting: Bool,
+    // all of it, as the API has it
+    value: json.Value,
+    ..
+}
+
+// The objects of `c` as no more than their metadata: `read`, `all`, watches
+// and what a watch keeps in memory then leave the rest at the API server.
+// They can be read, deleted, held and released, and be asked about by
+// webhooks; `put`, `add` and `put_status` need the whole object.
+pub fn metadata[T](c: Collection[T]) -> Collection[Meta] {
+    Collection { api: c.api, kind: c.kind, plural: c.plural, namespaced: c.namespaced, namespace: c.namespace, labels: c.labels, partial: true, decode: read_meta, encode: write_meta }
+}
+
+fn read_meta(v: json.Value) -> Result[Meta, Str] {
+    let value = v.get("metadata") ?? { return Err("it has no metadata") }
+    let texts = |key: Str| {
+        let mut out: Map[Str, Str] = map()
+        if let Some(json.Obj(fields)) = value.get(key) {
+            for f in fields {
+                out[f.key] = f.value.as_str() ?? ""
+            }
+        }
+        out
+    }
+    let word = |key: Str| str_in(value, key)
+    Ok(Meta {
+        name: word("name"),
+        namespace: word("namespace"),
+        uid: word("uid"),
+        labels: texts("labels"),
+        annotations: texts("annotations"),
+        finalizers: finalizers(v),
+        created: word("creationTimestamp"),
+        deleting: deleting(v),
+        value,
+    })
+}
+
+fn write_meta(m: Meta) -> json.Value {
+    let mut out = m.value
+    for (key, texts) in [("labels", m.labels), ("annotations", m.annotations)] {
+        if !texts.is_empty() || out.get(key).is_some() {
+            out = with_member(out, key, json.Obj(texts.entries().map(|e| json.field(e.0, json.Str(e.1)))))
+        }
+    }
+    if !m.finalizers.is_empty() || out.get("finalizers").is_some() {
+        out = with_member(out, "finalizers", json.Arr(m.finalizers.map(|f| json.Str(f))))
+    }
+    json.Obj([json.field("metadata", out)])
+}
+
+// A write of a whole object, which a collection of metadata cannot give.
+fn writes_whole[T](c: Collection[T]) -> Result[(), Error] {
+    if c.partial { Err(Mismatch("kube: {c.kind}: a collection from `kube.metadata` has no whole objects to write")) } else { Ok(()) }
 }
 
 // Its path in the API, for the calls that take one.
@@ -1543,6 +1623,16 @@ interface Api {
     fn replace(mut self, path: Str, manager: Str, body: json.Value) -> Result[(Int, json.Value), IoError]
     // the `Client` it is or holds, for its cache
     fn base(self) -> Client
+    // whether what it reads next is only metadata
+    fn only_metadata(mut self, yes: Bool)
+}
+
+fn only_metadata(mut self: Client, yes: Bool) {
+    self.partial = yes
+}
+
+fn only_metadata(mut self: ExecClient, yes: Bool) {
+    self.client.partial = yes
 }
 
 fn base(self: Client) -> Client {
@@ -1596,7 +1686,12 @@ fn read_from[A: Api, T](mut api: A, c: Collection[T], name: Str) -> Result[Optio
     let path = object_path(c, "", name)?
     let there = match kept_one(api.base(), c, name) {
         Some(kept) => kept,
-        None => found(api.get(path))?,
+        None => {
+            api.only_metadata(c.partial)
+            let r = api.get(path)
+            api.only_metadata(false)
+            found(r)?
+        },
     }
     match there {
         Some(v) => Ok(Some(typed(c, v)?)),
@@ -1607,7 +1702,12 @@ fn read_from[A: Api, T](mut api: A, c: Collection[T], name: Str) -> Result[Optio
 fn all_from[A: Api, T](mut api: A, c: Collection[T], owner: Option[Owner]) -> Result[List[T], Error] {
     let items = match kept_all(api.base(), c, owner) {
         Some(kept) => kept,
-        None => (said(api.list_all(c.path(), 500))?).get("items").flat_map(|l| l.as_list()) ?? [],
+        None => {
+            api.only_metadata(c.partial)
+            let r = api.list_all(c.path(), 500)
+            api.only_metadata(false)
+            (said(r)?).get("items").flat_map(|l| l.as_list()) ?? []
+        },
     }
     let mut out: List[T] = []
     for x in items {
@@ -1616,6 +1716,38 @@ fn all_from[A: Api, T](mut api: A, c: Collection[T], owner: Option[Owner]) -> Re
         }
     }
     Ok(out)
+}
+
+// What objects are looked for by, other than their name, labels and owner.
+pub struct Index[T] {
+    c: Collection[T],
+    name: Str,
+    keys: fn(T) -> List[Str],
+}
+
+// An index of `c`: `keys` gives the values an object is found by, none for one
+// that is not to be found. For `all_by`, and for `indexed` with `operate`,
+// which keeps it in memory under `name`.
+//
+//   fn by_node() -> kube.Index[k8s.Pod] {
+//       kube.index(k8s.pods(), "node", |p| match p.spec.flat_map(|s| s.node_name) {
+//           Some(n) => [n],
+//           None => [],
+//       })
+//   }
+pub fn index[T](c: Collection[T], name: Str, keys: fn(T) -> List[Str]) -> Index[T] {
+    Index { c, name, keys }
+}
+
+fn all_by_from[A: Api, T](mut api: A, i: Index[T], value: Str) -> Result[List[T], Error] {
+    if let Some(kept) = kept_by(api.base(), i, value) {
+        let mut out: List[T] = []
+        for v in kept {
+            out.push(typed(i.c, v)?)
+        }
+        return Ok(out)
+    }
+    Ok((all_from(mut api, i.c, None)?).filter(|x| (i.keys)(x).contains(value)))
 }
 
 // Whether `owner` is one of the owners of `v`, or none is asked for.
@@ -1660,6 +1792,7 @@ fn whole[T](c: Collection[T], x: T) -> json.Value {
 }
 
 fn put_to[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T, owner: Option[Owner]) -> Result[T, Error] {
+    writes_whole(c)?
     let v = whole(c, x)
     let path = path_of(c, v)?
     let body = match owner {
@@ -1692,6 +1825,7 @@ fn put_to[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T, owner: Op
 }
 
 fn add_to[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T) -> Result[T, Error] {
+    writes_whole(c)?
     let v = whole(c, x)
     let namespace = if c.namespace == "" { list_meta(v, "namespace") } else { c.namespace }
     if c.namespaced && namespace == "" {
@@ -1703,6 +1837,7 @@ fn add_to[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T) -> Result
 // The status alone, applied: a field that `manager` set before and `x` does
 // not have goes, which a merge patch would leave.
 fn put_status_to[A: Api, T](mut api: A, c: Collection[T], manager: Str, x: T) -> Result[(), Error] {
+    writes_whole(c)?
     let v = whole(c, x)
     let body = json.Obj([
         json.field("apiVersion", json.Str(c.api)),
@@ -1834,6 +1969,13 @@ pub fn all[T](mut self: Client, c: Collection[T], owner: Option[Owner] = None) -
     all_from(mut self, c, owner)
 }
 
+// The objects that the index `i` has under `value`. In `sync`, with the index
+// on a cached watch (`indexed`), that is a look into memory. Otherwise it
+// reads the whole collection and picks them.
+pub fn all_by[T](mut self: Client, i: Index[T], value: Str) -> Result[List[T], Error] {
+    all_by_from(mut self, i, value)
+}
+
 // Make `x` as given, by server-side apply (`apply`): it is made when it is
 // not there. With an `owner` it belongs to that object, and one of its name
 // that is there and does not is left alone and is a `NotOwned`; that takes a
@@ -1885,7 +2027,9 @@ pub fn event[T](mut self: Client, c: Collection[T], x: T, manager: Str, clock: C
 // of that kind the changed ones belong to. For `work`.
 pub fn send_keys[T](mut self: Client, c: Collection[T], keys: Chan[Str], clock: Clock, rand: Rand, report: fn(Str), owned_by: Str = "") {
     let mut at = cursor(c.path())
-    self.keep_following(mut at, clock, rand, report, |change| {
+    let mut k = self
+    k.only_metadata(c.partial)
+    k.keep_following(mut at, clock, rand, report, |change| {
         for key in keys_of(change, owned_by) {
             keys.send(key)
         }
@@ -1900,6 +2044,10 @@ pub fn read[T](mut self: ExecClient, c: Collection[T], name: Str) -> Result[Opti
 
 pub fn all[T](mut self: ExecClient, c: Collection[T], owner: Option[Owner] = None) -> Result[List[T], Error] {
     all_from(mut self, c, owner)
+}
+
+pub fn all_by[T](mut self: ExecClient, i: Index[T], value: Str) -> Result[List[T], Error] {
+    all_by_from(mut self, i, value)
 }
 
 pub fn put[T](mut self: ExecClient, c: Collection[T], manager: Str, x: T, owner: Option[Owner] = None) -> Result[T, Error] {
@@ -1932,7 +2080,9 @@ pub fn event[T](mut self: ExecClient, c: Collection[T], x: T, manager: Str, cloc
 
 pub fn send_keys[T](mut self: ExecClient, c: Collection[T], keys: Chan[Str], clock: Clock, rand: Rand, report: fn(Str), owned_by: Str = "") {
     let mut at = cursor(c.path())
-    self.keep_following(mut at, clock, rand, report, |change| {
+    let mut k = self
+    k.only_metadata(c.partial)
+    k.keep_following(mut at, clock, rand, report, |change| {
         for key in keys_of(change, owned_by) {
             keys.send(key)
         }
@@ -2606,8 +2756,9 @@ struct Entry {
     uid: Str,
     version: Int,
     labels: List[(Str, Str)],
-    // the uids of its owners
-    owners: List[Str],
+    // the uids of its owners, and what its indexes have it under
+    // (`index_key`)
+    under: List[Str],
     text: Str,
 }
 
@@ -2618,8 +2769,8 @@ struct Seen {
     version: Int,
     // by "namespace/name", or "name"
     parts: List[Map[Str, Entry]],
-    // by an owner's uid, the keys of what it owns
-    owned: List[Map[Str, List[Str]]],
+    // by an owner's uid or an index's key, the keys of what is under it
+    under: List[Map[Str, List[Str]]],
     // the uids of what this program deleted and the watch has not yet told of
     gone: List[Str],
 }
@@ -2630,12 +2781,12 @@ fn seen_parts() -> Int {
 
 fn nothing_seen(version: Int) -> Seen {
     let mut parts: List[Map[Str, Entry]] = []
-    let mut owned: List[Map[Str, List[Str]]] = []
+    let mut under: List[Map[Str, List[Str]]] = []
     for _ in 0..<seen_parts() {
         parts.push(map())
-        owned.push(map())
+        under.push(map())
     }
-    Seen { version, parts, owned, gone: [] }
+    Seen { version, parts, under, gone: [] }
 }
 
 fn part_of(key: Str) -> Int {
@@ -2651,45 +2802,71 @@ fn entry(self: Seen, key: Str) -> Option[Entry] {
     self.parts[part_of(key)].get(key)
 }
 
-fn owned_keys(self: Seen, uid: Str) -> List[Str] {
-    self.owned[part_of(uid)].get(uid) ?? []
+fn keys_under(self: Seen, what: Str) -> List[Str] {
+    self.under[part_of(what)].get(what) ?? []
 }
 
 fn take_out(mut self: Seen, key: Str) {
     let e = self.entry(key) ?? { return }
     self.parts[part_of(key)].remove(key)
-    for uid in e.owners {
-        let left = self.owned_keys(uid).filter(|k| k != key)
+    self.not_under(e.under, key)
+}
+
+fn not_under(mut self: Seen, all: List[Str], key: Str) {
+    for what in all {
+        let left = self.keys_under(what).filter(|k| k != key)
         if left.is_empty() {
-            self.owned[part_of(uid)].remove(uid)
+            self.under[part_of(what)].remove(what)
         } else {
-            self.owned[part_of(uid)][uid] = left
+            self.under[part_of(what)][what] = left
         }
     }
 }
 
 fn put_in(mut self: Seen, key: Str, e: Entry) {
-    let before = self.entry(key).map(|x| x.owners) ?? []
-    if before != e.owners {
-        self.take_out(key)
-        for uid in e.owners {
-            self.owned[part_of(uid)][uid] = self.owned_keys(uid) + [key]
+    let before = self.entry(key).map(|x| x.under) ?? []
+    if before != e.under {
+        self.not_under(before.filter(|u| !e.under.contains(u)), key)
+        for what in e.under.filter(|u| !before.contains(u)) {
+            let part = part_of(what)
+            if self.under[part].contains(what) {
+                self.under[part][what].push(key)
+            } else {
+                self.under[part][what] = [key]
+            }
         }
     }
     self.parts[part_of(key)][key] = e
 }
 
+// What an index called `name` has an object under for the value `value`; for
+// None, the objects it could not decode.
+fn index_key(name: Str, value: Option[Str]) -> Str {
+    match value {
+        Some(v) => "{name}\n={v}",
+        None => "{name}\n!",
+    }
+}
+
 // The key of an object, and the object as kept: without its managedFields,
 // which only the server uses. None for one without a version that is a
 // number.
-fn entry_of(v: json.Value) -> Option[(Str, Entry)] {
+fn entry_of(s: Store, v: json.Value) -> Option[(Str, Entry)] {
     let version = list_meta(v, "resourceVersion").parse_int()?
-    let meta = v.get("metadata") ?? json.Obj([])
-    let text = json.stringify(match meta {
-        json.Obj(fields) => with_member(v, "metadata", json.Obj(fields.filter(|f| f.key != "managedFields"))),
-        _ => v,
-    })
-    Some((key_of(list_meta(v, "namespace"), list_meta(v, "name")), Entry { uid: list_meta(v, "uid"), version, labels: labels_of(v), owners: owners(v).map(|r| str_in(r, "uid")), text }))
+    let meta = match v.get("metadata") ?? json.Obj([]) {
+        json.Obj(fields) => json.Obj(fields.filter(|f| f.key != "managedFields")),
+        other => other,
+    }
+    let kept = if s.partial { json.Obj([json.field("metadata", meta)]) } else { with_member(v, "metadata", meta) }
+    let mut under = owners(v).map(|r| str_in(r, "uid"))
+    for find in s.indexes {
+        for what in (find.1)(kept) {
+            if !under.contains(what) {
+                under.push(what)
+            }
+        }
+    }
+    Some((key_of(list_meta(v, "namespace"), list_meta(v, "name")), Entry { uid: list_meta(v, "uid"), version, labels: labels_of(v), under, text: json.stringify(kept) }))
 }
 
 fn key_of(namespace: Str, name: Str) -> Str {
@@ -2787,13 +2964,17 @@ struct Store {
     // "" for all of them
     namespace: Str,
     labels: Str,
+    // whether it has the metadata alone
+    partial: Bool,
+    // each index's name, and what it has an object under
+    indexes: List[(Str, fn(json.Value) -> List[Str])],
     seen: fn() -> Seen,
     change: fn(fn(Seen) -> Seen) -> Seen,
 }
 
 fn new_store(w: Watched) -> Store {
     let kept = shared(nothing_seen(-1))
-    Store { api: w.api, plural: w.plural, namespace: w.namespace, labels: w.labels, seen: || kept.get(), change: |f| kept.update(|s| f(s)) }
+    Store { api: w.api, plural: w.plural, namespace: w.namespace, labels: w.labels, partial: w.partial, indexes: w.indexes, seen: || kept.get(), change: |f| kept.update(|s| f(s)) }
 }
 
 // Whether the labels fit a selector.
@@ -2812,7 +2993,7 @@ fn store_of[T](k: Client, c: Collection[T], namespace: Str) -> Option[(Store, Se
         return None
     }
     for s in k.stores {
-        let there = s.api == c.api && s.plural == c.plural && (s.namespace == "" || s.namespace == namespace)
+        let there = s.api == c.api && s.plural == c.plural && (c.partial || !s.partial) && (s.namespace == "" || s.namespace == namespace)
         if there && (s.labels == "" || s.labels == c.labels || c.labels.starts_with(s.labels + ",")) {
             let now = (s.seen)()
             if now.version >= 0 {
@@ -2833,22 +3014,38 @@ fn kept_one[T](k: Client, c: Collection[T], name: Str) -> Option[Option[json.Val
     }
 }
 
-// The object `v` of `c`, as the cache has it.
+// The object `v` of `c`, as the cache has it, which may be its metadata alone.
 fn kept_at[T](k: Client, c: Collection[T], v: json.Value) -> Option[json.Value] {
     let namespace = if c.namespace == "" { list_meta(v, "namespace") } else { c.namespace }
-    kept_one(k, { c with namespace: namespace }, list_meta(v, "name"))?
+    kept_one(k, { c with namespace: namespace, partial: true }, list_meta(v, "name"))?
 }
 
 // The objects of `c` from the cache, of one owner if it is given, by
 // namespace and name as the API server gives them.
 fn kept_all[T](k: Client, c: Collection[T], owner: Option[Owner]) -> Option[List[json.Value]] {
     let (_, now) = store_of(k, c, c.namespace)?
+    let keys = owner.map(|o| now.keys_under(o.uid))
+    chosen(c, now, keys)
+}
+
+// The objects that the index `i` has under `value`, and those it could not
+// decode, for the caller to say so.
+fn kept_by[T](k: Client, i: Index[T], value: Str) -> Option[List[json.Value]] {
+    let (s, now) = store_of(k, i.c, i.c.namespace)?
+    if !s.indexes.any(|x| x.0 == i.name) {
+        return None
+    }
+    chosen(i.c, now, Some(now.keys_under(index_key(i.name, Some(value))) + now.keys_under(index_key(i.name, None))))
+}
+
+// Those of `c` among the objects with these keys, or among all.
+fn chosen[T](c: Collection[T], now: Seen, keys: Option[List[Str]]) -> Option[List[json.Value]] {
     let start = if c.namespace == "" { "" } else { c.namespace + "/" }
     let mut found: List[(Str, Str)] = []
     let mut look: List[(Str, Entry)] = []
-    match owner {
-        Some(o) => {
-            for key in now.owned_keys(o.uid) {
+    match keys {
+        Some(some) => {
+            for key in some {
                 if let Some(e) = now.entry(key) {
                     look.push((key, e))
                 }
@@ -2888,14 +3085,13 @@ fn tell_stores(k: Client, method: Str, path: Str, code: Int, v: json.Value) {
     let api = if p.api_group == "" { p.version } else { "{p.api_group}/{p.version}" }
     let went = method == "DELETE" && !deleting(v)
     let uid = if list_meta(v, "uid") != "" { list_meta(v, "uid") } else { v.get("details").map(|d| str_in(d, "uid")) ?? "" }
-    let made = entry_of(v)
     for s in k.stores {
         if s.api != api || s.plural != p.plural || (s.namespace != "" && s.namespace != p.namespace) {
             continue
         }
         if went {
             let _ = (s.change)(|now| removed(now, key_of(p.namespace, p.name), uid))
-        } else if let Some((key, e)) = made {
+        } else if let Some((key, e)) = entry_of(s, v) {
             let ours = fits(s.labels, e.labels) ?? true
             let _ = (s.change)(|now| wrote(now, key, e, ours))
         }
@@ -2945,10 +3141,10 @@ fn keep_filled(mut api: Client, path: Str, store: Store, clock: Clock, rand: Ran
 fn keep_change(store: Store, change: Change) {
     match change {
         Listed(_) => (),
-        Added(v) | Modified(v) => if let Some((key, e)) = entry_of(v) {
+        Added(v) | Modified(v) => if let Some((key, e)) = entry_of(store, v) {
             let _ = (store.change)(|s| told_of(s, key, e))
         },
-        Deleted(v) => if let Some((key, e)) = entry_of(v) {
+        Deleted(v) => if let Some((key, e)) = entry_of(store, v) {
             let _ = (store.change)(|s| told_gone(s, key, e))
         },
     }
@@ -2973,7 +3169,7 @@ fn fill(mut api: Client, path: Str, store: Store, send: fn(Change)) -> Result[St
             return Err(Failed(if message == "" { "kube: GET {path}: {code}" } else { "kube: GET {path}: {code} {message}" }))
         }
         for x in v.get("items").flat_map(|i| i.as_list()) ?? [] {
-            let (key, e) = entry_of(x) ?? { return Err(Failed("kube: GET {path}: an object whose resourceVersion is not a number cannot be cached")) }
+            let (key, e) = entry_of(store, x) ?? { return Err(Failed("kube: GET {path}: an object whose resourceVersion is not a number cannot be cached")) }
             fresh.put_in(key, e)
         }
         token = next_token(v)
@@ -3018,11 +3214,14 @@ pub struct Watched {
     plural: Str,
     namespace: Str,
     labels: Str,
+    // whether only the metadata is asked for
+    partial: Bool,
+    indexes: List[(Str, fn(json.Value) -> List[Str])],
 }
 
 fn watched[T](c: Collection[T], owner: Str) -> Watched {
     let namespace = if c.namespaced { c.namespace } else { "" }
-    Watched { path: c.path(), owner, syncs: true, keeps: false, api: c.api, plural: c.plural, namespace, labels: c.labels }
+    Watched { path: c.path(), owner, syncs: true, keeps: false, api: c.api, plural: c.plural, namespace, labels: c.labels, partial: c.partial, indexes: [] }
 }
 
 // The operator's own kind: a change is about the object that changed.
@@ -3043,6 +3242,25 @@ pub fn owned[T](c: Collection[T], owner: Str) -> Watched {
 // `k.live().read(...)` asks the API server.
 pub fn cached(self: Watched) -> Watched {
     { self with keeps: true }
+}
+
+// Keep the objects of this watch in memory (`cached`), with the index `i`, for
+// `k.all_by(i, value)`. A watch may have several, of different names.
+pub fn indexed[T](self: Watched, i: Index[T]) -> Watched {
+    if i.c.api != self.api || i.c.plural != self.plural {
+        panic("kube.indexed: the index {json.quote(i.name)} is of {i.c.api} {i.c.plural}, and the watch of {self.api} {self.plural}")
+    }
+    if self.partial && !i.c.partial {
+        panic("kube.indexed: the watch has only the metadata of {self.plural}, and the index {json.quote(i.name)} needs all of them: make it of `kube.metadata(...)`")
+    }
+    if self.indexes.any(|x| x.0 == i.name) {
+        panic("kube.indexed: two indexes of {self.plural} are called {json.quote(i.name)}")
+    }
+    let find = |v: json.Value| match (i.c.decode)(v) {
+        Ok(x) => (i.keys)(x).map(|key| index_key(i.name, Some(key))),
+        Err(_) => [index_key(i.name, None)],
+    }
+    { self with keeps: true, indexes: self.indexes + [(i.name, find)] }
 }
 
 // Objects to keep in memory for `sync` to read, whose changes start none.
@@ -3172,6 +3390,7 @@ fn follow_all(client: Client, watches: List[Watched], kept: List[Option[Store]],
             }
             g.go(|| {
                 let mut k = client
+                k.partial = w.partial
                 match store {
                     Some(s) => keep_filled(mut k, w.path, s, clock, rand, report, send, || {
                         if left.add(-1) == 0 {
@@ -3229,8 +3448,8 @@ pub struct Ask[T] {
     ..
 }
 
-// A function the API server asks, from `check` or `change`, and the path it
-// asks at.
+// A function the API server asks, from `check`, `change` or `convert`, and the
+// path it asks at.
 pub struct Hook {
     path: Str,
     changes: Bool,
@@ -3239,6 +3458,14 @@ pub struct Hook {
     // from the `request` of an AdmissionReview to a JSON Patch, [] for none,
     // or why not
     answer: fn(json.Value) -> Result[List[json.Value], Str],
+    // for `convert`, what it makes of an object of one version in another
+    steps: List[Step],
+}
+
+struct Step {
+    from: Str,
+    to: Str,
+    convert: fn(json.Value) -> Result[json.Value, Str],
 }
 
 // Say whether an object of `c` may be as `ask` has it. The text of an `Err` is
@@ -3250,7 +3477,7 @@ pub fn check[T](c: Collection[T], f: fn(Ask[T]) -> Result[(), Str]) -> Hook {
             f(ask)?
         }
         Ok([])
-    } }
+    }, steps: [] }
 }
 
 // Say how an object of `c` should be: `f` gives it back as it is, or changed.
@@ -3263,7 +3490,70 @@ pub fn change[T](c: Collection[T], f: fn(Ask[T]) -> Result[T, Str]) -> Hook {
         let there = q.get("object") ?? json.Null
         // a deleted object cannot be changed
         Ok(if there == json.Null { [] } else { differences(there, (c.encode)(ask.object), (c.encode)(new), "") })
+    }, steps: [] }
+}
+
+// Convert objects between two versions of a kind of one's own, `a` and `b`,
+// when its CustomResourceDefinition has several. The API server keeps each
+// object in one version and asks for the one that a client wants, at
+// `/convert/` and the kind's group and plural, `/convert/example.com/sites`.
+// With three versions, two of these are enough: what has no function of its
+// own goes by way of the version between.
+//
+// The metadata stays as it is, but for labels and annotations that the
+// function sets. Whatever one version cannot say is lost on the way there and
+// back, unless the function keeps it in an annotation.
+pub fn convert[A, B](a: Collection[A], b: Collection[B], up: fn(A) -> Result[B, Str], down: fn(B) -> Result[A, Str]) -> Hook {
+    let (api_group, _) = cut_at(a.api, "/") ?? ("", "")
+    if api_group == "" || !b.api.starts_with(api_group + "/") || a.plural != b.plural || a.api == b.api {
+        panic("kube.convert: {a.api} {a.plural} and {b.api} {b.plural} are not two versions of one kind of your own")
+    }
+    if a.partial || b.partial {
+        panic("kube.convert: {a.plural}: it takes whole objects, and one of the collections is from `kube.metadata`")
+    }
+    Hook { path: "/convert/{api_group}/{a.plural}", changes: false, api: a.api, plural: a.plural, answer: |_| Ok([]), steps: [step(a, b, up), step(b, a, down)] }
+}
+
+fn step[A, B](from: Collection[A], to: Collection[B], f: fn(A) -> Result[B, Str]) -> Step {
+    Step { from: from.api, to: to.api, convert: |v| {
+        let name = key_of(list_meta(v, "namespace"), list_meta(v, "name"))
+        let failed = |e: Str| "{from.kind} {name}, from {from.api} to {to.api}: {e}"
+        let old = (from.decode)(v).map_error(failed)?
+        let new = whole(to, f(old).map_error(failed)?)
+        // the API server takes no other change to the metadata
+        let mut meta = v.get("metadata") ?? json.Obj([])
+        for key in ["labels", "annotations"] {
+            if let Some(x) = new.get("metadata").flat_map(|m| m.get(key)) && x != json.Null {
+                meta = with_member(meta, key, x)
+            }
+        }
+        Ok(with_member(new, "metadata", meta))
     } }
+}
+
+// `v` in the version `to`, by the fewest steps there are.
+fn converted(steps: List[Step], v: json.Value, to: Str) -> Result[json.Value, Str] {
+    let from = str_in(v, "apiVersion")
+    if from == to {
+        return Ok(v)
+    }
+    let mut ways: List[(Str, List[Step])] = [(from, [])]
+    let mut i = 0
+    while i < ways.len() {
+        let (at, way) = ways[i]
+        for s in steps.filter(|s| s.from == at && !ways.any(|w| w.0 == s.to)) {
+            if s.to == to {
+                let mut out = v
+                for each in way + [s] {
+                    out = (each.convert)(out)?
+                }
+                return Ok(out)
+            }
+            ways.push((s.to, way + [s]))
+        }
+        i = i + 1
+    }
+    Err("nothing converts {from} to {to}")
 }
 
 // None for a deleted object that does not decode: it may go.
@@ -3366,14 +3656,15 @@ pub struct Webhooks {
 //
 // The API server asks what a ValidatingWebhookConfiguration (for `check`) and
 // a MutatingWebhookConfiguration (for `change`) say, each called
-// `configuration`, or as the Service is when that is "". Those are in the
+// `configuration`, or as the Service is when that is "", and for `convert`
+// the `spec.conversion` of the CustomResourceDefinition. Those are in the
 // program's manifest, all but the `caBundle`.
 //
 // The certificate is made here, for 90 days, and kept in the Secret
 // `SERVICE-certificate`, which all replicas share; its authority is written as
 // the `caBundle`. After 60 days there is a new one, which is used once the API
 // server knows both. It takes `get`, `create` and `update` of that Secret, and
-// `get` and `patch` of the configurations. With a `certificate`, from
+// `get` and `patch` of the configurations and the definitions. With a `certificate`, from
 // `certificate_files`, none of that is done, and none of it is needed.
 //
 // `GET /ready` on the same address says 200, for the pod's readinessProbe.
@@ -3407,7 +3698,8 @@ pub fn answer(self: Client, webhooks: Webhooks, clock: Clock, rand: Rand, stop: 
 
 // `run` until `stop`, and the hooks answered as long. A program told to stop
 // answers for 3 s more, until the API server has heard that its pod is no
-// longer behind the Service.
+// longer behind the Service, and closes each connection after its answer: the
+// API server would go on using one that stays open.
 fn with_webhooks(k: Client, webhooks: Option[Webhooks], clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str), run: fn(Chan[()]) -> Result[(), IoError]) -> Result[(), IoError] {
     let Some(w) = webhooks else { return run(stop) }
     let quit: Chan[()] = channel(0)
@@ -3438,7 +3730,7 @@ fn with_webhooks(k: Client, webhooks: Option[Webhooks], clock: Clock, rand: Rand
             done.close()
         })
         g.go(|| {
-            if let Err(e) = answer_all(k, w, clock, rand, done, report) {
+            if let Err(e) = answer_all(k, w, clock, rand, quit, done, report) {
                 result.set(Err(e))
                 failed.close()
             }
@@ -3447,7 +3739,7 @@ fn with_webhooks(k: Client, webhooks: Option[Webhooks], clock: Clock, rand: Rand
     result.get()
 }
 
-fn answer_all(k: Client, w: Webhooks, clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str)) -> Result[(), IoError] {
+fn answer_all(k: Client, w: Webhooks, clock: Clock, rand: Rand, quit: Chan[()], stop: Chan[()], report: fn(Str)) -> Result[(), IoError] {
     let mut k = k.live()
     let mut said = ""
     let mut failed = 0
@@ -3474,7 +3766,19 @@ fn answer_all(k: Client, w: Webhooks, clock: Clock, rand: Rand, stop: Chan[()], 
     let ended: Chan[()] = channel(0)
     let _ = group g interleaved until ended.recv() {
         g.go(|| {
-            result.set(http.server(clock).serve_until(l, stop, |r| answer_hook(w.hooks, r)))
+            let mut server = http.server(clock)
+            if w.hooks.any(|h| !h.steps.is_empty()) {
+                // all the objects of a list are converted in one request
+                server.max_body = 256MiB
+            }
+            result.set(server.serve_until(l, stop, |r| {
+                let a = answer_hook(w.hooks, r)
+                let ending = select {
+                    quit.recv() => true,
+                    _ => false,
+                }
+                if ending { { a with headers: a.headers + [http.Header { name: "Connection", value: "close" }] } } else { a }
+            }))
             ended.close()
         })
         let first = pair
@@ -3507,8 +3811,12 @@ fn answer_hook(hooks: List[Hook], r: http.Request) -> http.Response {
     if path == "/ready" {
         return http.text(200, "ok\n")
     }
+    let steps = hooks.filter(|h| h.path == path).flat_map(|h| h.steps)
+    if !steps.is_empty() {
+        return answer_conversion(steps, q_of(r))
+    }
     let Some(h) = hooks.find(|h| h.path == path) else { return http.text(404, "nothing answers {path}\n") }
-    let Some(q) = json.parse(r.body).ok().flat_map(|v| v.get("request")) else { return http.text(400, "not an AdmissionReview\n") }
+    let Some(q) = q_of(r) else { return http.text(400, "not an AdmissionReview\n") }
     let mut fields = [json.field("uid", q.get("uid") ?? json.Null)]
     match (h.answer)(q) {
         Ok(patch) => {
@@ -3531,6 +3839,38 @@ fn answer_hook(hooks: List[Hook], r: http.Request) -> http.Response {
         json.field("apiVersion", json.Str("admission.k8s.io/v1")),
         json.field("kind", json.Str("AdmissionReview")),
         json.field("response", json.Obj(fields)),
+    ])))
+}
+
+// The `request` of a review.
+fn q_of(r: http.Request) -> Option[json.Value] {
+    json.parse(r.body).ok().flat_map(|v| v.get("request"))
+}
+
+// The answer to a ConversionReview: all of its objects converted, or none.
+fn answer_conversion(steps: List[Step], q: Option[json.Value]) -> http.Response {
+    let Some(q) = q else { return http.text(400, "not a ConversionReview\n") }
+    let to = str_in(q, "desiredAPIVersion")
+    let mut out: List[json.Value] = []
+    let mut result = [json.field("status", json.Str("Success"))]
+    for v in q.get("objects").flat_map(|l| l.as_list()) ?? [] {
+        match converted(steps, v, to) {
+            Ok(x) => out.push(x),
+            Err(why) => {
+                out = []
+                result = [json.field("status", json.Str("Failure")), json.field("message", json.Str(why))]
+                break
+            },
+        }
+    }
+    http.json(200, json.stringify(json.Obj([
+        json.field("apiVersion", json.Str("apiextensions.k8s.io/v1")),
+        json.field("kind", json.Str("ConversionReview")),
+        json.field("response", json.Obj([
+            json.field("uid", q.get("uid") ?? json.Null),
+            json.field("convertedObjects", json.Arr(out)),
+            json.field("result", json.Obj(result)),
+        ])),
     ])))
 }
 
@@ -3557,10 +3897,17 @@ fn tend(mut k: Client, w: Webhooks, l: Listener, used: (Str, Str), clock: Clock,
         let s = held_secret(mut k, w, clock, rand)?
         let bundle = [s.cert, s.next, s.old].filter(|c| c != "").join("")
         for changes in [false, true] {
-            let paths = w.hooks.filter(|h| h.changes == changes).map(|h| h.path)
+            let paths = w.hooks.filter(|h| h.steps.is_empty() && h.changes == changes).map(|h| h.path)
             if !paths.is_empty() {
                 let plural = if changes { "mutatingwebhookconfigurations" } else { "validatingwebhookconfigurations" }
                 let _ = trust(mut k, w, "/apis/admissionregistration.k8s.io/v1/{plural}/{w.configuration}", paths, bundle)?
+            }
+        }
+        let mut told: List[Str] = []
+        for h in w.hooks.filter(|h| !h.steps.is_empty()) {
+            if !told.contains(h.path) {
+                told.push(h.path)
+                trust_conversion(mut k, w, h, bundle)?
             }
         }
         // the API server knows the next one by now, so it can be used
@@ -3606,6 +3953,32 @@ fn trust(mut k: Client, w: Webhooks, path: Str, paths: List[Str], bundle: Str) -
         Some(p) => Err("{path}: no webhook in it asks {p} of the Service {w.service} in {k.ns}"),
         None => Ok(()),
     }
+}
+
+// Write `bundle` as the caBundle of the conversion in the
+// CustomResourceDefinition that `h` is for.
+fn trust_conversion(mut k: Client, w: Webhooks, h: Hook, bundle: Str) -> Result[(), Str] {
+    let (api_group, _) = cut_at(h.api, "/") ?? ("", "")
+    let path = "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/{h.plural}.{api_group}"
+    let (code, v) = k.get(path).map_error(|e| e.message())?
+    if code >= 300 {
+        return Err(failure("GET", path, code, v))
+    }
+    let to = v.get("spec").flat_map(|s| s.get("conversion")).flat_map(|c| c.get("webhook")).flat_map(|x| x.get("clientConfig")) ?? json.Null
+    let service = to.get("service") ?? json.Null
+    if str_in(service, "name") != w.service || str_in(service, "namespace") != k.ns || str_in(service, "path") != h.path {
+        return Err("{path}: its spec.conversion does not ask {h.path} of the Service {w.service} in {k.ns}")
+    }
+    let encoded = json.Str(base64.encode(bundle.to_bytes()))
+    if to.get("caBundle") == Some(encoded) {
+        return Ok(())
+    }
+    let mut body = json.Obj([json.field("caBundle", encoded)])
+    for key in ["clientConfig", "webhook", "conversion", "spec"] {
+        body = json.Obj([json.field(key, body)])
+    }
+    let (code, v) = k.patch(path, "webhooks", body).map_error(|e| e.message())?
+    if code >= 300 { Err(failure("PATCH", path, code, v)) } else { Ok(()) }
 }
 
 fn failure(method: Str, path: Str, code: Int, v: json.Value) -> Str {
@@ -3820,7 +4193,9 @@ fn time_in(tag: Int, b: Bytes) -> Option[Int[ms]] {
 // `webhooks` are asked about each object before it is kept, those of
 // `kube.change` first, as a cluster does. When `role` has
 // webhook configurations in it, they say which operations a hook is asked
-// about, and one that none of them names is a panic.
+// about, and one that none of them names is a panic. With `kube.convert` an
+// object is given in the version it is asked for in, and kept in the one that
+// the last `convert` goes up to, so what a conversion loses is lost here too.
 //
 // `body` gets two clients of it: the first is the operator's, the second is
 // for what others do, such as making the App. With a `role`, a manifest with
@@ -3842,23 +4217,35 @@ pub fn fake(net: Net, listen: Listen, body: fn(Client, Client) -> Result[(), dyn
         Err(e) => panic("kube.fake: {e.message()}: it needs a test's `listen: virtual Listen`"),
     }
     let rules = if role == "" { None } else { Some(rules_in(role)) }
-    let hooks = asked_in(role, webhooks)
+    let hooks = asked_in(role, webhooks.filter(|h| h.steps.is_empty()))
+    let converters = webhooks.filter(|h| !h.steps.is_empty())
     let user = proxy(net, "http://kubernetes")
     let operator = { user with token: secret.hide("operator") }
     // whoever holds the cluster gives it back; with it goes a channel that is
     // closed at the next change
     let state: Chan[(Cluster, Chan[()])] = channel(1)
-    state.send((Cluster { objects: [], version: 1, made: 0, log: [], admit: |_, _, _, v| Ok(v) }, channel(0)))
+    state.send((Cluster { objects: [], version: 1, made: 0, log: [], keep: |_, v| Ok(v), show: |_, v| Ok(v), admit: |_, _, _, v| Ok(v) }, channel(0)))
     let done: Chan[()] = channel(0)
     let result: Shared[Option[Result[(), dyn Error]]] = shared(None)
+    let panicked = shared("")
     let _ = group g interleaved until done.recv() {
         g.go(|| {
-            let _ = http.accept_forever(l, |c| http.serve_stream(c, |r, c| answer_fake(state, rules, hooks, r, c)))
+            let _ = http.accept_forever(l, |c| http.serve_stream(c, |r, c| answer_fake(state, rules, hooks, converters, r, c)))
         })
         g.go(|| {
-            result.set(Some(body(operator, user)))
+            // the group is ended by a panic too, such as a failed assertion
+            match catch(|| body(operator, user)) {
+                Ok(r) => result.set(Some(r)),
+                Err(why) => {
+                    let at = limen_panic_where()
+                    panicked.set(if at == "" { why } else { "{why} ({at})" })
+                },
+            }
             done.close()
         })
+    }
+    if panicked.get() != "" {
+        panic(panicked.get())
     }
     if let Some(Err(e)) = result.get() {
         panic("kube.fake: {e.message()}")
@@ -3896,6 +4283,10 @@ struct Cluster {
     version: Int,
     made: Int,
     log: List[Changed],
+    // of a kind with several versions, an object in the one it is kept in, and
+    // in the one of a path
+    keep: fn(Place, json.Value) -> Result[json.Value, Str],
+    show: fn(Place, json.Value) -> Result[json.Value, Str],
     // what the webhooks make of an object before it is kept: the operation,
     // where it is, as it was and as it would be
     admit: fn(Str, Place, Option[json.Value], json.Value) -> Result[json.Value, Str],
@@ -3976,12 +4367,36 @@ fn asked_in(manifest: Str, hooks: List[Hook]) -> List[(Hook, List[Str])] {
     out
 }
 
-fn admission(hooks: List[(Hook, List[Str])], user: Str, operation: Str, p: Place, old: Option[json.Value], new: json.Value) -> Result[json.Value, Str] {
-    let api = if p.api_group == "" { p.version } else { "{p.api_group}/{p.version}" }
+// The apiVersion of what is at `p`.
+fn api_of(p: Place) -> Str {
+    if p.api_group == "" { p.version } else { "{p.api_group}/{p.version}" }
+}
+
+// The conversions there are for the kind at `p`.
+fn steps_for(converters: List[Hook], p: Place) -> List[Step] {
+    converters.filter(|h| h.plural == p.plural && h.api.starts_with(p.api_group + "/")).flat_map(|h| h.steps)
+}
+
+fn in_version(steps: List[Step], v: json.Value, api: Str) -> Result[json.Value, Str] {
+    if steps.is_empty() || str_in(v, "apiVersion") == "" {
+        return Ok(v)
+    }
+    converted(steps, v, api).map_error(|e| "conversion webhook failed: {e}")
+}
+
+fn admission(hooks: List[(Hook, List[Str])], converters: List[Hook], user: Str, operation: Str, p: Place, old: Option[json.Value], new: json.Value) -> Result[json.Value, Str] {
+    let api = api_of(p)
+    let steps = steps_for(converters, p)
     let mut object = new
     for (h, operations) in hooks {
-        if h.api != api || h.plural != p.plural || !operations.any(|o| o == operation || o == "*") {
+        // a hook is for its own version, and is asked about the others in it
+        if h.plural != p.plural || !operations.any(|o| o == operation || o == "*") || (h.api != api && !steps.any(|s| s.to == h.api)) {
             continue
+        }
+        object = in_version(steps, object, h.api)?
+        let old = match old {
+            Some(o) => Some(in_version(steps, o, h.api)?),
+            None => None,
         }
         let gone = operation == "DELETE"
         let asked = json.Obj([
@@ -3995,6 +4410,7 @@ fn admission(hooks: List[(Hook, List[Str])], user: Str, operation: Str, p: Place
             Ok(steps) => { object = patched(object, steps) },
             Err(why) => { return Err("admission webhook {json.quote(h.path)} denied the request: {why}") },
         }
+        object = in_version(steps, object, api)?
     }
     Ok(object)
 }
@@ -4083,11 +4499,14 @@ fn missing(p: Place) -> (Int, json.Value) {
     refuse(404, "NotFound", "{kind} {json.quote(p.name)} not found")
 }
 
-fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], hooks: List[(Hook, List[Str])], r: http.Request, c: Conn) -> Result[(), IoError] {
+fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], hooks: List[(Hook, List[Str])], converters: List[Hook], r: http.Request, c: Conn) -> Result[(), IoError] {
     let (path, _) = cut_at(r.path, "?") ?? (r.path, "")
     let query = r.query()
     let asked = |key: Str| query.get(key) ?? ""
-    let reply = |a: (Int, json.Value)| http.write_response(c, http.json(a.0, json.stringify(a.1)))
+    // only the metadata of the objects, when the client accepts no more
+    let accept = r.header("Accept") ?? ""
+    let partial = accept.contains("as=PartialObjectMetadata")
+    let reply = |a: (Int, json.Value)| http.write_response(c, http.json(a.0, json.stringify(if partial && a.0 < 300 { only_meta(a.1) } else { a.1 })))
     let Some(p) = place_in(path) else { return reply(refuse(404, "NotFound", "kube.fake: no such path: {path}")) }
     let watching = r.method == "GET" && p.name == "" && ["1", "true"].contains(asked("watch"))
     let verb = match r.method {
@@ -4098,6 +4517,9 @@ fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], hook
         "DELETE" => "delete",
         _ => { return reply(refuse(405, "MethodNotAllowed", "kube.fake: {r.method} {path}")) },
     }
+    if partial && accept.contains("as=PartialObjectMetadataList") != (verb == "list") {
+        return reply(refuse(406, "NotAcceptable", "kube.fake: a {verb} cannot be answered with {accept}"))
+    }
     let limits = if r.header("Authorization").is_some() { rules } else { None }
     if let Some(rs) = limits && !allows(rs, verb, p) {
         return reply(forbidden(verb, p))
@@ -4106,8 +4528,11 @@ fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], hook
         Ok(f) => f,
         Err(e) => { return reply(refuse(400, "BadRequest", e)) },
     }
+    let steps = steps_for(converters, p)
+    let show = |p: Place, v: json.Value| in_version(steps, v, api_of(p))
     if watching {
-        return stream(state, p, matches, asked("resourceVersion"), c)
+        let seen = |v: json.Value| show(p, v).map(|x| if partial { only_meta(x) } else { x })
+        return stream(state, p, matches, seen, asked("resourceVersion"), c)
     }
     let body = if r.body.trim() == "" { json.Obj([]) } else {
         match json.parse(r.body) {
@@ -4127,11 +4552,13 @@ fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], hook
         if free {
             state.send((before, changed))
         }
-        let mut now = { before with admit: |operation, p, old, new| admission(hooks, user, operation, p, old, new) }
+        // kept in the version that the last `convert` goes up to
+        let keep = |p: Place, v: json.Value| if steps.is_empty() { Ok(v) } else { in_version(steps, v, steps[steps.len() - 2].to) }
+        let mut now = { before with keep: keep, show: show, admit: |operation, p, old, new| admission(hooks, converters, user, operation, p, old, new) }
         let a = match verb {
             "list" => now.list(p, matches),
             "get" => match now.find(p) {
-                Some(i) => (200, now.objects[i].value),
+                Some(i) => now.shown(p, 200, now.objects[i].value),
                 None => missing(p),
             },
             "create" => now.make(p, asked("fieldManager"), body),
@@ -4248,8 +4675,37 @@ fn find(self: Cluster, p: Place) -> Option[Int] {
     None
 }
 
+// The answer with an object, in the version of the path.
+fn shown(self: Cluster, p: Place, code: Int, v: json.Value) -> (Int, json.Value) {
+    match (self.show)(p, v) {
+        Ok(x) => (code, x),
+        Err(why) => refuse(500, "InternalError", why),
+    }
+}
+
+// An object, or each of a list, with its metadata alone.
+fn only_meta(v: json.Value) -> json.Value {
+    let slim = |v: json.Value| json.Obj([
+        json.field("kind", json.Str("PartialObjectMetadata")),
+        json.field("apiVersion", json.Str("meta.k8s.io/v1")),
+        json.field("metadata", v.get("metadata") ?? json.Obj([])),
+    ])
+    match v.get("items") {
+        Some(json.Arr(items)) => with_member(v, "items", json.Arr(items.map(slim))),
+        _ => slim(v),
+    }
+}
+
 fn list(self: Cluster, p: Place, matches: fn(json.Value) -> Bool) -> (Int, json.Value) {
-    let items = self.objects.filter(|k| same_kind(k.place, p) && matches(k.value)).map(|k| k.value)
+    let mut items: List[json.Value] = []
+    // by namespace and name, as a cluster gives them
+    let here = self.objects.filter(|k| same_kind(k.place, p) && matches(k.value))
+    for k in here.sort_by(|k| (k.place.namespace, k.place.name)) {
+        match (self.show)(p, k.value) {
+            Ok(v) => items.push(v),
+            Err(why) => { return refuse(500, "InternalError", why) },
+        }
+    }
     (200, json.Obj([
         json.field("kind", json.Str("List")),
         json.field("apiVersion", json.Str("v1")),
@@ -4260,7 +4716,7 @@ fn list(self: Cluster, p: Place, matches: fn(json.Value) -> Bool) -> (Int, json.
 
 // Send the changes after `from`, and go on as more come. Without a `from`,
 // what is there now comes first.
-fn stream(state: Chan[(Cluster, Chan[()])], p: Place, matches: fn(json.Value) -> Bool, from: Str, c: Conn) -> Result[(), IoError] {
+fn stream(state: Chan[(Cluster, Chan[()])], p: Place, matches: fn(json.Value) -> Bool, show: fn(json.Value) -> Result[json.Value, Str], from: Str, c: Conn) -> Result[(), IoError] {
     http.write_head(c, 200, [http.Header { name: "Content-Type", value: "application/json" }])?
     let chosen = |v: json.Value| if matches(v) { Some(v) } else { None }
     let mut seen = from.parse_int() ?? -1
@@ -4268,7 +4724,13 @@ fn stream(state: Chan[(Cluster, Chan[()])], p: Place, matches: fn(json.Value) ->
         let (now, changed) = state.recv() ?? { return Ok(()) }
         state.send((now, changed))
         let mut out = ""
-        let line = |kind: Str, v: json.Value| json.stringify(json.Obj([json.field("type", json.Str(kind)), json.field("object", v)])) + "\n"
+        let line = |kind: Str, v: json.Value| {
+            let (kind, v) = match show(v) {
+                Ok(x) => (kind, x),
+                Err(why) => ("ERROR", refuse(500, "InternalError", why).1),
+            }
+            json.stringify(json.Obj([json.field("type", json.Str(kind)), json.field("object", v)])) + "\n"
+        }
         if seen < 0 {
             for k in now.objects {
                 if same_kind(k.place, p) && matches(k.value) {
@@ -4353,11 +4815,15 @@ fn store_new(mut self: Cluster, p: Place, writer: Str, body: json.Value) -> (Int
         Ok(v) => v,
         Err(why) => { return refuse(403, "Forbidden", why) },
     }
+    let value = match (self.keep)(p, value) {
+        Ok(v) => v,
+        Err(why) => { return refuse(500, "InternalError", why) },
+    }
     let mut fields: Map[Str, List[List[Str]]] = map()
     fields[writer] = leaves(without_member(body, "status"), [])
     self.objects.push(Kept { place: p, value, fields })
     self.note(p, None, Some(value))
-    (201, value)
+    self.shown(p, 201, value)
 }
 
 // PUT and PATCH, of an object or of its status.
@@ -4385,7 +4851,10 @@ fn write(mut self: Cluster, p: Place, method: Str, content_type: Str, manager: S
         None => { return missing(p) },
     }
     let kept = self.objects[i]
-    let old = kept.value
+    let old = match (self.show)(p, kept.value) {
+        Ok(v) => v,
+        Err(why) => { return refuse(500, "InternalError", why) },
+    }
     for key in ["uid", "resourceVersion"] {
         let want = list_meta(body, key)
         if want != "" && want != list_meta(old, key) {
@@ -4439,7 +4908,7 @@ fn write(mut self: Cluster, p: Place, method: Str, content_type: Str, manager: S
     }
     value = with_member(value, "metadata", if status { old.get("metadata") ?? meta } else { meta })
     if !status {
-        value = match (self.admit)("UPDATE", kept.place, Some(old), value) {
+        value = match (self.admit)("UPDATE", { p with sub: "" }, Some(old), value) {
             Ok(v) => v,
             Err(why) => { return refuse(403, "Forbidden", why) },
         }
@@ -4465,13 +4934,17 @@ fn write(mut self: Cluster, p: Place, method: Str, content_type: Str, manager: S
         value = with_meta(value, "generation", json.Int(n + 1))
     }
     value = with_meta(value, "resourceVersion", json.Str("{self.version}"))
+    let value = match (self.keep)(p, value) {
+        Ok(v) => v,
+        Err(why) => { return refuse(500, "InternalError", why) },
+    }
     self.objects[i] = Kept { place: kept.place, value, fields }
     if deleting(value) && finalizers(value).is_empty() {
         self.gone(i, old)
     } else {
         self.note(kept.place, Some(old), Some(value))
     }
-    (200, value)
+    self.shown(p, 200, value)
 }
 
 fn drop(mut self: Cluster, p: Place, options: json.Value) -> (Int, json.Value) {
@@ -4484,11 +4957,15 @@ fn drop(mut self: Cluster, p: Place, options: json.Value) -> (Int, json.Value) {
     if want != "" && want != list_meta(value, "uid") {
         return refuse(409, "Conflict", "the UID in the precondition ({want}) does not match the UID in record ({list_meta(value, "uid")})")
     }
-    if let Err(why) = (self.admit)("DELETE", p, None, value) {
+    let there = match (self.show)(p, value) {
+        Ok(v) => v,
+        Err(why) => { return refuse(500, "InternalError", why) },
+    }
+    if let Err(why) = (self.admit)("DELETE", p, None, there) {
         return refuse(403, "Forbidden", why)
     }
     self.end(i)
-    (200, match self.find(p) {
+    self.shown(p, 200, match self.find(p) {
         Some(i) => self.objects[i].value,
         None => value,
     })

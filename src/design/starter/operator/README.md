@@ -55,6 +55,11 @@ renews it. `deploy.yaml` then needs:
 MutatingWebhookConfiguration. In a test, `kube.fake(..., webhooks: hooks())`
 refuses what the cluster would.
 
+When `crd.yaml` gets a second version, `kube.convert` among the hooks converts
+between the two: `limen gen crd.yaml --version v1` writes the types of each.
+The definition then needs a `spec.conversion` that asks the Service at
+`/convert/example.com/apps`, and the ClusterRole `get` and `patch` of it.
+
 ## Run it from here
 
 With a cluster in your kubeconfig, such as one from `kind create cluster`:

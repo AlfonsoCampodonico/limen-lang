@@ -4136,6 +4136,34 @@ k.watch("/apis/limen.dev/v1/staticsites", version, |line| ...)?
   - No `sync` starts before the first list of every kept collection is there. An operator with a `lease` reads them when it leads.
   - Only `list` and `watch` are needed on a kind that is only read, not `get`.
   - An object is kept as its JSON text without `managedFields`, and decoded at each read. 10,000 pods of 3 KB take about 35 MB, and a read of one about 50 µs.
+- **Indexes.** `kube.index(c, name, keys)` is a `kube.Index[T]`: `keys: fn(T) -> List[Str]` gives the values that an object is found by. `k.all_by(index, value) -> Result[List[T], kube.Error]` gives the objects that have `value` among them, by namespace and name:
+
+  ```
+  fn by_node() -> kube.Index[k8s.Pod] {
+      kube.index(k8s.pods(), "node", |p| match p.spec.flat_map(|s| s.node_name) {
+          Some(n) => [n],
+          None => [],
+      })
+  }
+
+  let watches = [kube.watch(site.sites()).cached(), kube.cached(k8s.pods()).indexed(by_node())]
+  // in `sync`
+  let there = k.all_by(by_node(), "node-1")?
+  ```
+
+  - `.indexed(index)` on a watch keeps its objects in memory, as `.cached()` does, and the index with them, by its `name`. A watch may have several of different names. An index of another kind than the watch, or a name twice, is a panic.
+  - Without that, as from `k.live()` or outside `operate`, `all_by` reads the whole collection of the index and picks, so the answer is the same.
+  - An object that does not decode as a `T` is in no index, and makes each `all_by` of it a `Mismatch` rather than be missing without a word.
+- **Only the metadata.** `kube.metadata(c)` is the collection `c` as `kube.Meta`: `name`, `namespace` (`""` for a kind in none), `uid`, `labels`, `annotations`, `finalizers`, `created` (RFC 3339) and `deleting`. The API server then sends no more than the metadata, for `k.read`, `k.all`, `k.send_keys` and the watches of `operate`, which with `.cached()` keep no more either:
+
+  ```
+  let watches = [kube.watch(site.sites()).cached(), kube.owned(kube.metadata(k8s.deployments()), "Site").cached()]
+  ```
+
+  - `k.put` with an `owner` needs no more than this in memory to know the object as the owner's.
+  - A read of whole objects of a kind that is kept as metadata is asked of the API server.
+  - `k.remove`, `k.hold`, `k.release`, `k.event` and `kube.owner` take a `Meta` too. `k.put`, `k.add` and `k.put_status` do not: they are a `Mismatch`, since the fields that are missing would be taken away.
+  - `kube.check` and `kube.change` (below) take such a collection as well, for a rule or a label on any kind: `kube.change(kube.metadata(k8s.pods()), |ask| { let mut m = ask.object; m.labels["team"] = "web"; Ok(m) })`.
 - **Webhooks.** The API server can ask a program about an object before it keeps it. `kube.check(c, f)` says whether an object of the collection `c` may be so, and `kube.change(c, f)` how it should be:
 
   ```
@@ -4172,11 +4200,33 @@ k.watch("/apis/limen.dev/v1/staticsites", version, |line| ...)?
         timeoutSeconds: 5
     ```
   - Every replica answers, whether it leads or not. Told to stop, a program answers for 3 s more. `GET /ready` over HTTPS on the same address is a 200, for the pod's `readinessProbe`.
-  - `kube.webhooks(listen, addr, service, hooks, configuration = "", certificate = None)`: `service` is the name of the Service in the program's own namespace. The program makes its certificate (ECDSA on P-256, for `SERVICE.NAMESPACE.svc`, valid for 90 days), keeps it in the Secret `SERVICE-certificate`, which the replicas share, and writes its authority as the `caBundle` of the webhooks that lead to the Service. After 60 days it makes the next one, has the API server trust both, and an hour later uses it, with no restart. That takes `create` of secrets, `get` and `update` of that one, and `get` and `patch` of the two configurations.
+  - `kube.webhooks(listen, addr, service, hooks, configuration = "", certificate = None)`: `service` is the name of the Service in the program's own namespace. The program makes its certificate (ECDSA on P-256, for `SERVICE.NAMESPACE.svc`, valid for 90 days), keeps it in the Secret `SERVICE-certificate`, which the replicas share, and writes its authority as the `caBundle` of the webhooks that lead to the Service. After 60 days it makes the next one, has the API server trust both, and an hour later uses it, with no restart. That takes `create` of secrets, `get` and `update` of that one, and `get` and `patch` of the two configurations, and of the CustomResourceDefinition for `kube.convert`.
   - `certificate: Some(kube.certificate_files(fs, "/certs"))` uses the files `tls.crt` and `tls.key` of a directory instead, such as a mounted Secret of cert-manager's, and needs none of those permissions. A renewed file is used within a minute. cert-manager then writes the `caBundle`.
   - What goes wrong with the certificate or a configuration goes to `report`, and is tried again. Not being able to listen ends `operate` with that error.
   - `k.answer(webhooks, clock, rand, stop, report)` is for a program that has webhooks and nothing to sync.
-  - For a rule about one object of a kind of one's own, a validation rule in its CustomResourceDefinition needs no webhook. There are no conversion webhooks.
+  - For a rule about one object of a kind of one's own, a validation rule in its CustomResourceDefinition needs no webhook.
+- **Versions of a kind.** `kube.convert(a, b, up, down)` among the webhooks converts between two versions of a kind of one's own, for a CustomResourceDefinition that serves both. `a` and `b` are its collections, `up: fn(A) -> Result[B, Str]` and `down: fn(B) -> Result[A, Str]`:
+
+  ```
+  kube.convert(v1.sites(), v2.sites(), |old| Ok(to_v2(old)), |new| Ok(to_v1(new)))
+  ```
+
+  - `limen gen crd.yaml --version v1` writes the types of one version, so each has a file.
+  - With three versions, two `kube.convert` are enough: `v1` becomes `v3` by way of `v2`.
+  - The API server asks at `/convert/GROUP/PLURAL`, which the definition says; the program writes the `caBundle`:
+
+    ```yaml
+    spec:
+      conversion:
+        strategy: Webhook
+        webhook:
+          conversionReviewVersions: [v1]
+          clientConfig: { service: { name: site-operator, namespace: site-operator, path: /convert/example.com/sites, port: 9443 } }
+    ```
+  - The metadata stays as it is, but for the labels and annotations of what the function gives. One that is there stays when the function gives `None` for all of them; an empty map takes them away.
+  - The API server keeps an object in one version. What another cannot say is lost when somebody writes the object in that one, so a function keeps it in an annotation and takes it from there on the way back. The status is part of that: each version needs it, in its struct and in its schema, with `subresources: { status: {} }`.
+  - An object that does not decode, or an `Err` of a function, fails the request, with the object's name in the message; that of a list fails the whole list. While no replica answers, a request that needs a conversion fails.
+  - Objects made in an old version are kept so until they are written again. Before a version is taken out of the definition, write each once.
 - `kube.fake(net, listen, body, role = "", webhooks = [])`, for tests, runs an API server in memory on the test's virtual network (section 12) while `body: fn(kube.Client, kube.Client) -> Result[(), dyn Error]` runs. The first client is the operator's, the second is for what others do, such as making the resource. An `Err` of `body` is a panic, so the test fails with its message.
 
   ```
@@ -4194,7 +4244,7 @@ k.watch("/apis/limen.dev/v1/staticsites", version, |line| ...)?
 
   - It holds objects of any kind and answers every call of a client: `get`, lists with `labelSelector` and with `metadata.name` or `metadata.namespace` in a `fieldSelector`, `create` (`generateName` too), server-side apply with the fields of each manager, merge patches, `PUT`, `/status` apart from the rest, conflicts by `uid` and `resourceVersion`, finalizers, and deleting what a deleted object owned. A watch sends each change until `body` ends. `operate`, leases and Events work on it. Its address is `kubernetes:80`, for a test's `Faults`.
   - `role` is a manifest, YAML with any number of documents, that has a `ClusterRole` or a `Role` in it. The first client may then do only what the rules allow, all of them as if bound to it, a `Role`'s in its own namespace, and an apply that makes an object needs `create` as well as `patch`, as in a cluster. Anything else is a 403 whose message is the rule that is missing: ``the role does not let it get services in the namespace shop: no rule has apiGroups: [""], resources: ["services"], verbs: ["get"]``. Only the calls that the test makes are checked. The second client may do everything, and so may both without a `role`.
-  - `webhooks` is a list of `kube.check` and `kube.change`, asked about each object before it is kept, as a cluster asks them: a refusal is a 403 with the hook's text. When the manifest in `role` has webhook configurations, they say which operations each is asked about, and a hook that none of them names fails the test. No certificate is needed.
+  - `webhooks` is a list of `kube.check` and `kube.change`, asked about each object before it is kept, as a cluster asks them: a refusal is a 403 with the hook's text. When the manifest in `role` has webhook configurations, they say which operations each is asked about, and a hook that none of them names fails the test. With `kube.convert` among them, an object is given in the version of the collection it is asked for with, and kept in the one that the last `kube.convert` goes up to (`b`), so what a conversion loses is lost in the test too. No certificate is needed.
   - It is not a cluster: no schema is checked and nothing defaulted, a namespace need not exist, and no controller runs, so a Deployment gets no pods and a test writes the status it wants to see (`user.put_status`). An applied list replaces the one that is there, but for `ownerReferences` and `finalizers`; a cluster merges some lists by a key, such as containers by name.
 - `k.send_keys(c, keys, clock, rand, report, owned_by = "")` follows `c` for good, as `keep_following` does, and sends the key of each object there is and of each that changes on the channel `keys`, for `kube.work`: `"namespace/name"`, or `"name"` for a kind in no namespace. With `owned_by: "Site"` it sends the keys of the `Site`s that own the object, from its owner references. An operator so watches its own kind and the kinds it makes, one task for each.
 - `kube.Error` is `NoAnswer(IoError)` (no answer, or one that is not JSON), `Refused(Int, Str, Str)` (the HTTP status of 300 or more, with the reason and message of the server's answer: `Refused(409, "Conflict", "...")`), `NotOwned(Str)` and `Mismatch(Str)` (the object does not decode as `T`, or has no name or namespace where the call needs one). `e.message()` is a line for a person.

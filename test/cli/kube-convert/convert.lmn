@@ -1,0 +1,277 @@
+// A kind with three versions: `kube.convert` in `kube.fake`, over HTTPS, and
+// the certificate it needs in the CustomResourceDefinition.
+use http
+use json
+use kube
+
+struct Meta {
+    name: Str,
+    namespace: Option[Str],
+    labels: Option[Map[Str, Str]],
+    annotations: Option[Map[Str, Str]],
+}
+
+// v1alpha1: how many, as text
+struct Alpha {
+    metadata: Meta,
+    spec: AlphaSpec,
+    status: Option[Status],
+}
+
+struct AlphaSpec {
+    size: Str,
+}
+
+// v1beta1: as a number
+struct Beta {
+    metadata: Meta,
+    spec: BetaSpec,
+    status: Option[Status],
+}
+
+struct BetaSpec {
+    replicas: Int,
+}
+
+// v1: with a host, which the others keep in an annotation
+struct Site {
+    metadata: Meta,
+    spec: SiteSpec,
+    status: Option[Status],
+}
+
+struct SiteSpec {
+    replicas: Int,
+    host: Str,
+}
+
+struct Status {
+    ready: Int,
+}
+
+fn alphas(ns: Str = "d") -> kube.Collection[Alpha] {
+    kube.collection("x.dev/v1alpha1", "Site", "sites", true, ns, |v| json.from_value(v), |x| json.to_value(x))
+}
+
+fn betas(ns: Str = "d") -> kube.Collection[Beta] {
+    kube.collection("x.dev/v1beta1", "Site", "sites", true, ns, |v| json.from_value(v), |x| json.to_value(x))
+}
+
+fn sites(ns: Str = "d") -> kube.Collection[Site] {
+    kube.collection("x.dev/v1", "Site", "sites", true, ns, |v| json.from_value(v), |x| json.to_value(x))
+}
+
+fn to_beta(a: Alpha) -> Result[Beta, Str] {
+    let n = a.spec.size.parse_int() ?? { return Err("spec.size: {json.quote(a.spec.size)} is not a number") }
+    Ok(Beta { metadata: a.metadata, spec: BetaSpec { replicas: n }, status: a.status })
+}
+
+fn to_alpha(b: Beta) -> Result[Alpha, Str] {
+    Ok(Alpha { metadata: b.metadata, spec: AlphaSpec { size: "{b.spec.replicas}" }, status: b.status })
+}
+
+fn to_site(b: Beta) -> Result[Site, Str] {
+    let mut notes = b.metadata.annotations ?? map()
+    let host = notes.get("x.dev/host") ?? "{b.metadata.name}.example.com"
+    notes.remove("x.dev/host")
+    Ok(Site { metadata: { b.metadata with annotations: Some(notes) }, spec: SiteSpec { replicas: b.spec.replicas, host }, status: b.status })
+}
+
+fn from_site(s: Site) -> Result[Beta, Str] {
+    let mut notes = s.metadata.annotations ?? map()
+    notes["x.dev/host"] = s.spec.host
+    // what else it says of the metadata is not listened to
+    Ok(Beta { metadata: { s.metadata with name: "other", annotations: Some(notes) }, spec: BetaSpec { replicas: s.spec.replicas }, status: s.status })
+}
+
+fn hooks() -> List[kube.Hook] {
+    [
+        kube.convert(alphas(), betas(), to_beta, to_alpha),
+        kube.convert(betas(), sites(), to_site, from_site),
+    ]
+}
+
+fn meta(name: Str) -> Meta {
+    Meta { name, namespace: Some("d"), labels: None, annotations: None }
+}
+
+fn one[T](x: Option[T]) -> T {
+    x ?? panic("it is not there")
+}
+
+test "each client has its own version" (net: virtual Net, listen: virtual Listen) {
+    kube.fake(net, listen, |_, user| {
+        let mut user = user
+        // the answer is in the version asked for
+        let made = user.add(alphas(), "me", Alpha { metadata: meta("web"), spec: AlphaSpec { size: "3" }, status: None })?
+        assert_eq(made.spec.size, "3")
+        let s = one(user.read(sites(), "web")?)
+        assert_eq((s.spec, s.metadata.name), (SiteSpec { replicas: 3, host: "web.example.com" }, "web"))
+        // what v1beta1 has no field for comes back as it was
+        user.put(sites(), "me", { s with spec: SiteSpec { replicas: 4, host: "shop.dev" } })?
+        let b = one(user.read(betas(), "web")?)
+        assert_eq(b.spec.replicas, 4)
+        assert_eq(b.metadata.annotations.flat_map(|a| a.get("x.dev/host")), Some("shop.dev"))
+        user.put(betas(), "you", { b with spec: BetaSpec { replicas: 5 } })?
+        let s = one(user.read(sites(), "web")?)
+        assert_eq(s.spec, SiteSpec { replicas: 5, host: "shop.dev" })
+        assert_eq((s.metadata.annotations ?? map()).get("x.dev/host"), None)
+        user.put_status(betas(), "op", { b with status: Some(Status { ready: 2 }) })?
+        assert_eq((user.all(sites(""))?).map(|s| s.status), [Some(Status { ready: 2 })])
+        // a write in the oldest version keeps it
+        user.put(alphas(), "they", Alpha { metadata: meta("web"), spec: AlphaSpec { size: "6" }, status: None })?
+        let s = one(user.read(sites(), "web")?)
+        assert_eq((s.spec, s.status), (SiteSpec { replicas: 6, host: "shop.dev" }, Some(Status { ready: 2 })))
+        // the metadata alone needs no conversion
+        assert_eq((user.all(kube.metadata(alphas("")))?).map(|m| m.name), ["web"])
+        let a = one(user.read(alphas(), "web")?)
+        assert(user.remove(alphas(), a)?)
+        assert((user.read(sites(), "web")?).is_none())
+        Ok(())
+    }, webhooks: hooks())
+}
+
+test "a watch is in the version it asks for" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    kube.fake(net, listen, |k, user| {
+        let mut user = user
+        user.add(alphas(), "me", Alpha { metadata: meta("a"), spec: AlphaSpec { size: "1" }, status: None })?
+        user.add(sites(), "me", Site { metadata: meta("b"), spec: SiteSpec { replicas: 2, host: "b" }, status: None })?
+        let saw: Shared[List[Str]] = shared([])
+        let _ = group g {
+            g.go(|| {
+                let mut k = k
+                let _ = k.watch(betas("").path(), "", |line| {
+                    let v = json.parse(line) ?? json.Null
+                    let b: Result[Beta, Str] = json.from_value(v.get("object") ?? json.Null)
+                    let _ = saw.update(|s| s + [b.map(|b| "{b.metadata.name} {b.spec.replicas}") ?? line])
+                    saw.get().len() < 3
+                })
+            })
+            g.go(|| {
+                clock.sleep(1s)
+                let mut user = user
+                let _ = user.put(alphas(), "me", Alpha { metadata: meta("a"), spec: AlphaSpec { size: "9" }, status: None })
+            })
+        }
+        assert_eq(saw.get(), ["a 1", "b 2", "a 9"])
+        Ok(())
+    }, webhooks: hooks())
+}
+
+test "a hook for one version is asked about all of them" (net: virtual Net, listen: virtual Listen) {
+    let most = kube.check(sites(), |ask| if ask.object.spec.replicas > 5 { Err("spec.replicas: at most 5") } else { Ok(()) })
+    let fill = kube.change(sites(), |ask| Ok({ ask.object with spec: { ask.object.spec with replicas: ask.object.spec.replicas.max(1) } }))
+    kube.fake(net, listen, |_, user| {
+        let mut user = user
+        let made = user.add(alphas(), "me", Alpha { metadata: meta("a"), spec: AlphaSpec { size: "0" }, status: None })?
+        assert_eq(made.spec.size, "1")
+        match user.put(alphas(), "me", Alpha { metadata: meta("a"), spec: AlphaSpec { size: "6" }, status: None }) {
+            Ok(_) => panic("it took it"),
+            Err(e) => assert(e.message().ends_with("denied the request: spec.replicas: at most 5")),
+        }
+        Ok(())
+    }, webhooks: hooks() + [fill, most])
+}
+
+test "what does not convert is an error with its name" (net: virtual Net, listen: virtual Listen) {
+    kube.fake(net, listen, |_, user| {
+        let mut user = user
+        match user.add(alphas(), "me", Alpha { metadata: meta("a"), spec: AlphaSpec { size: "big" }, status: None }) {
+            Ok(_) => panic("it took it"),
+            Err(e) => assert(e.message().ends_with(`conversion webhook failed: Site d/a, from x.dev/v1alpha1 to x.dev/v1beta1: spec.size: "big" is not a number`)),
+        }
+        Ok(())
+    }, webhooks: hooks())
+}
+
+test "two collections that are not versions of one kind are a panic" {
+    let maps: kube.Collection[json.Value] = kube.collection("v1", "ConfigMap", "configmaps", true, "", |v| Ok(v), |x| x)
+    let r = catch(|| kube.convert(maps, sites(), |_| Err(""), |_| Err("")))
+    match r {
+        Ok(_) => panic("it took them"),
+        Err(e) => assert_eq(e.message(), "kube.convert: v1 configmaps and x.dev/v1 sites are not two versions of one kind of your own"),
+    }
+}
+
+fn definition() -> json.Value {
+    json.parse(`{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"sites.x.dev"},"spec":{"group":"x.dev","conversion":{"strategy":"Webhook","webhook":{"conversionReviewVersions":["v1"],"clientConfig":{"service":{"name":"app","namespace":"default","path":"/convert/x.dev/sites"}}}}}}`) ?? panic("not JSON")
+}
+
+fn review(to: Str, sizes: List[Str]) -> Str {
+    let objects = sizes.with_index().map(|x| `{"apiVersion":"x.dev/v1alpha1","kind":"Site","metadata":{"name":"sI","uid":"uI","managedFields":[1]},"spec":{"size":"SIZE"}}`.replace("I\"", "{x.0}\"").replace("SIZE", x.1))
+    `{"apiVersion":"apiextensions.k8s.io/v1","kind":"ConversionReview","request":{"uid":"7","desiredAPIVersion":"TO","objects":[ALL]}}`.replace("TO", to).replace("ALL", objects.join(","))
+}
+
+// Answer the hooks at `addr` while `body` runs, two minutes in.
+fn answering(net: Net, listen: Listen, clock: Clock, rand: Rand, addr: Str, files: Option[kube.Certificate], body: fn(kube.Client) -> Result[(), dyn Error]) {
+    kube.fake(net, listen, |k, user| {
+        let mut user = user
+        user.create("/apis/apiextensions.k8s.io/v1/customresourcedefinitions", "me", definition())?
+        let quit: Chan[()] = channel(0)
+        let said: Shared[List[Str]] = shared([])
+        let ended: Shared[Result[(), Str]] = shared(Err("it did not end"))
+        group g {
+            g.go(|| {
+                let w = kube.webhooks(listen, addr, "app", hooks(), certificate: files)
+                let _ = k.answer(w, clock, rand, quit, |line| {
+                    let _ = said.update(|s| s + [line])
+                })
+            })
+            g.go(|| {
+                clock.sleep(2min)
+                ended.set(body(user).map_error(|e| e.message()))
+                quit.close()
+            })
+        }
+        ended.get()?
+        assert_eq(said.get(), ["webhooks: answering on {addr}"])
+        Ok(())
+    }, role: role())
+}
+
+fn role() -> Str {
+    `
+kind: ClusterRole
+rules:
+  - { apiGroups: [apiextensions.k8s.io], resources: [customresourcedefinitions], resourceNames: [sites.x.dev], verbs: [get, patch] }
+---
+kind: Role
+rules:
+  - { apiGroups: [""], resources: [secrets], verbs: [create] }
+  - { apiGroups: [""], resources: [secrets], resourceNames: [app-certificate], verbs: [get, update] }
+`
+}
+
+test "the definition gets the operator's certificate" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    answering(net, listen, clock, rand, "app.default.svc:9443", None, |user| {
+        let mut user = user
+        let (_, crd) = user.get("/apis/apiextensions.k8s.io/v1/customresourcedefinitions/sites.x.dev")?
+        let (_, secret) = user.get("/api/v1/namespaces/default/secrets/app-certificate")?
+        let conversion = one(crd.get("spec").flat_map(|s| s.get("conversion")))
+        assert_eq(conversion.get("strategy"), Some(json.Str("Webhook")))
+        let to = one(conversion.get("webhook").flat_map(|w| w.get("clientConfig")))
+        assert(to.get("service").is_some())
+        assert_eq(to.get("caBundle"), one(secret.get("data")).get("tls.crt"))
+        Ok(())
+    })
+}
+
+test "the API server is answered over HTTPS" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand, fs: virtual Fs) {
+    fs.write("tls.crt", embed("tls.crt")) ?? panic("not written")
+    fs.write("tls.key", embed("tls.key")) ?? panic("not written")
+    answering(net, listen, clock, rand, "127.0.0.1:9443", Some(kube.certificate_files(fs)), |_| asked(net))
+}
+
+fn asked(net: Net) -> Result[(), dyn Error] {
+    let trusting = net.trusting(embed("ca.crt"))?
+    let ask = |body: Str| http.post(trusting, "https://127.0.0.1:9443/convert/x.dev/sites", "application/json", body)
+    let r = ask(review("x.dev/v1", ["1", "2"]))?
+    assert_eq(r.body, `{"apiVersion":"apiextensions.k8s.io/v1","kind":"ConversionReview","response":{"uid":"7","convertedObjects":[OBJECTS],"result":{"status":"Success"}}}`.replace("OBJECTS", [1, 2].map(|n| `{"metadata":{"name":"sI","uid":"uI","managedFields":[1],"annotations":{}},"spec":{"replicas":N,"host":"sI.example.com"},"apiVersion":"x.dev/v1","kind":"Site"}`.replace("sI", "s{n - 1}").replace("uI", "u{n - 1}").replace("N", "{n}")).join(",")))
+    // one that fails is a failure of all
+    let r = ask(review("x.dev/v1", ["1", "x"]))?
+    assert_eq(r.body, `{"apiVersion":"apiextensions.k8s.io/v1","kind":"ConversionReview","response":{"uid":"7","convertedObjects":[],"result":{"status":"Failure","message":"Site s1, from x.dev/v1alpha1 to x.dev/v1beta1: spec.size: \"x\" is not a number"}}}`)
+    let r = ask(review("x.dev/v3", ["1"]))?
+    assert(r.body.contains("nothing converts x.dev/v1alpha1 to x.dev/v3"))
+    assert_eq((ask("no")?).status, 400)
+    Ok(())
+}
