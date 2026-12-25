@@ -8,10 +8,12 @@ set -eu
 lib=$1 to=$2.$$
 trap 'rm -rf "$to"' EXIT
 
-# DIR/$1 is a directory of its own, with a link for each thing in LIB/$1
+# DIR/$1 is a directory of its own, with a link for each thing in LIB/$1.
+# What it is in comes first: seen through a link, $1 is LIB's own directory,
+# and what `put` writes there would change Zig itself.
 own() {
-  [ ! -d "$to/$1" ] || [ -L "$to/$1" ] || return 0
   case $1 in */*) own "${1%/*}" ;; esac
+  [ -L "$to/$1" ] || return 0
   rm -f "$to/$1"
   mkdir "$to/$1"
   for f in "$lib/$1"/*; do
