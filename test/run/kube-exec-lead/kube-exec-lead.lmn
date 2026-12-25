@@ -1,0 +1,270 @@
+use base64
+use http
+use json
+use kube
+use time
+
+// Leader election and a whole operator with an `ExecClient`, whose user
+// signs in through an exec plugin, on an API server that keeps one Lease and
+// knows three Boxes. It takes the tokens in `good`, and answers 401 to any
+// other.
+
+struct Cluster {
+    good: List[Str],
+    // those it was sent
+    used: List[Str],
+    // the Lease, "" before it is made
+    lease: Str,
+    version: Int,
+    // how many requests had a token that was not good
+    refused: Int,
+}
+
+fn whole(c: Cluster) -> json.Value {
+    let v = json.parse(c.lease) ?? json.Null
+    json.Obj([
+        json.field("metadata", json.Obj([json.field("resourceVersion", json.Str("{c.version}"))])),
+        json.field("spec", v.get("spec") ?? json.Null),
+    ])
+}
+
+fn answer(state: Shared[Cluster], r: http.Request, c: Conn) -> Result[(), IoError] {
+    let say = |code: Int, v: Str| http.write_response(c, http.json(code, v))
+    let token = (r.header("Authorization") ?? "").replace("Bearer ", "")
+    state.update(|s| if s.used.contains(token) { s } else { { s with used: s.used + [token] } })
+    if !state.get().good.contains(token) {
+        state.update(|s| { s with refused: s.refused + 1 })
+        return say(401, `{"kind":"Status","message":"Unauthorized"}`)
+    }
+    if r.path.contains("/leases") {
+        if r.method == "GET" {
+            let now = state.get()
+            return if now.lease == "" { say(404, `{"kind":"Status","message":"no lease"}`) } else { say(200, json.stringify(whole(now))) }
+        }
+        return say(200, json.stringify(whole(state.update(|s| { s with lease: r.body, version: s.version + 1 }))))
+    }
+    if r.path.contains("watch=") {
+        // nothing changes
+        http.write_head(c, 200, [])?
+        http.write_chunk(c, `{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"8"}}}` + "\n")?
+        let _ = c.read()
+        return Ok(())
+    }
+    if r.path.starts_with("/apis/x.dev/v1/boxes") {
+        let box = |n: Str| `{"metadata":{"name":"` + n + `","namespace":"ops"}}`
+        return say(200, `{"metadata":{"resourceVersion":"7"},"items":[` + ["a", "b", "c"].map(box).join(",") + "]}")
+    }
+    say(200, `{"metadata":{"name":"one","namespace":"ops"}}`)
+}
+
+fn port(env: Env) -> Str {
+    env.get("KUBERNETES_SERVICE_PORT") ?? "0"
+}
+
+fn tls_on(root: Root) -> Result[Listener, IoError] {
+    root.listen.on_tls("127.0.0.1:{port(root.env)}", root.fs.read("server.pem")?, root.fs.read("server-key.pem")?)
+}
+
+fn b64(fs: Fs, name: Str) -> Result[Str, IoError] {
+    Ok(base64.encode_str(fs.read(name)?))
+}
+
+// A kubeconfig with one cluster `k`, one user `u` and one context `c`
+// (the current one), the cluster's and the user's lines given.
+fn kubeconfig(server: Str, cluster: List[Str], user: List[Str], ns: Str) -> Str {
+    let c = cluster.map(|l| "\n    {l}").join("")
+    let u = if user.len() == 0 { " \{}" } else { user.map(|l| "\n    {l}").join("") }
+    let n = if ns == "" { "" } else { "\n    namespace: {ns}" }
+    """
+    apiVersion: v1
+    kind: Config
+    current-context: c
+    clusters:
+    - name: k
+      cluster:
+        server: {server}{c}
+    users:
+    - name: u
+      user:{u}
+    contexts:
+    - name: c
+      context:
+        cluster: k
+        user: u{n}
+    preferences: \{}
+    """
+}
+
+fn server(root: Root) -> Str {
+    "https://127.0.0.1:{port(root.env)}"
+}
+
+fn runs(fs: Fs) -> Int {
+    (fs.read("runs") ?? "").split("\n").filter(|l| l != "").len()
+}
+
+// An ExecCredential of client.authentication.k8s.io/`api` with a token;
+// `expiry` "" for none.
+fn cred(api: Str, token: Str, expiry: Str) -> Str {
+    let e = if expiry == "" { "" } else { ",\"expirationTimestamp\":\"{expiry}\"" }
+    "\{\"apiVersion\":\"client.authentication.k8s.io/{api}\",\"kind\":\"ExecCredential\",\"status\":\{\"token\":\"{token}\"{e}}}"
+}
+
+// A kubeconfig user whose token comes from the plugin.
+fn exec_user(root: Root, api: Str) -> List[Str] {
+    let a = root.args()
+    ["exec:", "  apiVersion: client.authentication.k8s.io/{api}", "  command: sh", "  args:", "  - {a[a.len() - 1]}/plugin.sh"]
+}
+
+fn exec_client(root: Root, name: Str) -> Result[kube.ExecClient, IoError] {
+    kube.from_config_exec(root.fs, name, "", root.net, root.exec, root.clock)
+}
+
+// The exec plugin: run N takes `secs` seconds when N is past 1, makes `tN`
+// and says that it is good until the N-th of `expiries` (the last past them).
+fn plugin(fs: Fs, secs: Str, expiries: List[Str]) -> Result[(), IoError] {
+    let mut i = 0
+    for e in expiries {
+        i = i + 1
+        fs.write("out{i}", cred("v1", "t{i}", e))?
+    }
+    fs.write("runs", "")?
+    fs.write("plugin.sh", """
+        d=$(dirname "$0")
+        echo run >> "$d/runs"
+        n=$(wc -l < "$d/runs" | tr -d ' ')
+        if [ "$n" -gt 1 ]; then sleep {secs}; fi
+        cat "$d/out$n"
+        """)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    fs.write("config", kubeconfig(server(root), [ca], exec_user(root, "v1"), "ops"))?
+    let state = shared(Cluster { good: [], used: [], lease: "", version: 0, refused: 0 })
+    let l = tls_on(root)?
+    let done: Chan[()] = channel(0)
+    let _ = group g until done.recv() {
+        g.go(|| {
+            let _ = http.accept_forever(l, |c| http.serve_stream(c, |r, c| answer(state, r, c)))
+        })
+        g.go(|| {
+            for line in cases(root, state) ?? ["failed"] {
+                root.stdout.print(line)
+            }
+            done.close()
+        })
+    }
+    Ok(())
+}
+
+// Who the Lease says leads.
+fn holder(state: Shared[Cluster]) -> Str {
+    whole(state.get()).get("spec").flat_map(|s| s.get("holderIdentity")).flat_map(|h| h.as_str()) ?? "none"
+}
+
+fn sync(client: kube.ExecClient, synced: Shared[List[Str]], enough: Chan[()], namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error] {
+    let mut k = client
+    let (code, _) = k.get("/apis/x.dev/v1/namespaces/{namespace}/box/{name}")?
+    let all = synced.update(|l| l + ["{namespace}/{name} {code}"])
+    if all.len() == 3 { enough.close() }
+    Ok(kube.Synced)
+}
+
+fn cases(root: Root, state: Shared[Cluster]) -> Result[List[Str], IoError] {
+    let fs = root.fs
+    let clock = root.clock
+    let far = "2999-01-01T00:00:00Z"
+    let mut out: List[Str] = []
+    let said: Shared[List[Str]] = shared([])
+    let report = |line: Str| {
+        said.update(|l| l + [line])
+        ()
+    }
+
+    // the first token is refused, so the plugin runs again
+    plugin(fs, "0", [far, far])?
+    state.update(|s| { s with good: ["t2"] })
+    let mut k = exec_client(root, "config")?
+    let mut lease = kube.lease("ops", "boxes", "one", 3s)
+    let stop: Chan[()] = channel(0)
+    out.push("wait_to_lead: {k.wait_to_lead(mut lease, clock, stop, report)}, {holder(state)} leads, runs {runs(fs)}")
+    // another replica waits, and is told to stop
+    let mut other = kube.lease("ops", "boxes", "two", 3s)
+    let mut led = true
+    let _ = group g {
+        g.go(|| {
+            clock.sleep(1s)
+            stop.close()
+        })
+        g.go(|| {
+            let mut mine = k
+            let mut l = lease
+            let r = mine.keep_leading(mut l, clock, stop, report)
+            report("keep_leading: {r.is_ok()}")
+        })
+        g.go(|| {
+            let mut mine = k
+            let mut l = other
+            report("two leads: {mine.wait_to_lead(mut l, clock, stop, |_| ())}")
+        })
+    }
+    out.push(said.get().sort().join(", "))
+    out.push("{if holder(state) == "" { "nobody" } else { holder(state) }} leads, runs {runs(fs)}")
+
+    // a plugin slower than a renewal may be: the leader goes on with the
+    // token it has, which is good for 90 s more, until there is a new one
+    said.set([])
+    plugin(fs, "4", [time.iso(clock.now_ms() + 90s), far])?
+    state.update(|s| { s with good: ["t1", "t2"], used: [], lease: "", refused: 0 })
+    let slow = exec_client(root, "config")?
+    let halt: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| {
+            clock.sleep(7s)
+            halt.close()
+        })
+        g.go(|| {
+            let mut mine = slow
+            let mut l = kube.lease("ops", "boxes", "slow", 3s)
+            let led = mine.lead(mut l, clock.now_ms())
+            let r = mine.keep_leading(mut l, clock, halt, report)
+            report("led {led}, kept {r.is_ok()}")
+        })
+    }
+    out.push("slow plugin: {said.get().join(", ")}, runs {runs(fs)}, used {state.get().used.join(" and ")}")
+
+    // a whole operator, whose first token is too old to use: its workers and
+    // its watch share what one more run gives
+    said.set([])
+    plugin(fs, "1", ["2000-01-01T00:00:00Z", far, far, far, far])?
+    state.update(|s| { s with good: ["t2"], refused: 0 })
+    let op = exec_client(root, "config")?
+    let boxes = kube.collection("x.dev/v1", "Box", "boxes", true, "", |v: json.Value| Ok(v), |x: json.Value| x)
+    let synced: Shared[List[Str]] = shared([])
+    let enough: Chan[()] = channel(0)
+    let r = op.operate([kube.watch(boxes)], clock, root.rand, enough, report, |k, ns, name| sync(k, synced, enough, ns, name), lease: Some(kube.lease("ops", "op", "op", 3s)), leading: Some(|now| report("leading {now}")))
+    out.push("operate: {r.is_ok()}, {synced.get().sort().join(", ")}")
+    out.push(said.get().join(", "))
+    out.push("runs {runs(fs)}, refused {state.get().refused}")
+
+    // without a lease too: one 401 for each request under way at most, and
+    // one run for all of them
+    plugin(fs, "1", [far, far, far, far, far])?
+    state.update(|s| { s with refused: 0 })
+    let many = exec_client(root, "config")?
+    let codes = group g {
+        for _ in 0..<8 {
+            g.go(|| {
+                let mut mine = many
+                match mine.get("/api") {
+                    Ok((code, _)) => code,
+                    Err(_) => 0,
+                }
+            })
+        }
+    }
+    out.push("eight at once: {codes}, runs {runs(fs)}")
+    Ok(out)
+}
