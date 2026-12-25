@@ -1,0 +1,331 @@
+// A function that ends by adding to what it returns for something smaller,
+// as `fib(n - 1) + fib(n - 2)` does, made a loop that keeps a running total:
+// half of fib's calls go, and `xs[i] + total(xs, i + 1)` takes no stack.
+//
+// clang does this to a `+` that wraps. It does not to one that panics on
+// overflow, since adding in another order could panic where the program
+// would not, or the other way round. The loop here panics exactly where the
+// program does. Written out, the function works out
+//
+//     t1 + (t2 + (t3 + (... + last)))
+//
+// from the inside. While every term so far is 0 or more, each sum is at
+// least the one inside it, so if any of them is too large the outermost is,
+// and the total of the terms plus `last` says whether to panic. A term below
+// 0, or a total that no longer fits, ends that: the loop then makes the call
+// it had left out and adds in the program's order.
+//
+// The total is kept 2^63 too high, in a UInt64: adding a term then carries
+// just when the term is below 0 or the total does not fit, one test for both.
+//
+// It comes after the ownership pass, and only where nothing is retained,
+// released or moved between the call and the `return`.
+use ast
+use ir
+use types
+
+// The most statements a function may have: its body is written twice, and in
+// a larger one the call is not what takes the time.
+fn most() -> Int {
+    40
+}
+
+// The total's type
+fn wide() -> types.Ty {
+    TFixed(false, 64)
+}
+
+// 2^63 as a UInt64, by its bits
+fn high() -> ir.Atom {
+    AInt(1 << 63)
+}
+
+struct Sum {
+    f: ir.Fn,
+    total: ir.Var,
+    // the next variable's id
+    next: Int,
+    // where the additions are: one place, or a panic could name the wrong one
+    places: List[ast.Span],
+    // whether the body being written is the first, before there is a total
+    first: Bool,
+}
+
+// `return term + f(args)`: what comes before the call, the call, the sum.
+struct Added {
+    before: List[ir.Stmt],
+    term: ir.Atom,
+    args: List[ir.Atom],
+    // the call, the addition and the return, as they were
+    rest: List[ir.Stmt],
+    place: ast.Span,
+}
+
+// `f` as a loop, if it has that shape.
+pub fn looped(f: ir.Fn) -> Option[ir.Fn] {
+    if f.is_closure || !f.captures.is_empty() || f.ret != TInt || f.params.any(|p| p.by_ref) || room(f.body, most()) < 0 {
+        return None
+    }
+    let body = returns(plain(f.body))?
+    let last = f.params.fold(highest(body), |n, p| n.max(p.id))
+    let total = ir.Var { id: last + 1, name: "total", ty: wide(), by_ref: false }
+    let mut s = Sum { f, total, next: last + 2, places: [], first: true }
+    if let Some((tests, end)) = s.split(body) {
+        // the tests, then a loop of the end and the tests again: the call is
+        // written once, which a processor guesses best
+        let e = s.added(end)?
+        s.places.push(e.place)
+        s.first = false
+        let round = s.kept(e.before) + s.step(e)
+        return Some({ f with body: tests + [Decl(total), Init(total, Use(high())), Loop(round + s.kept(tests))] })
+    }
+    let once = s.turned(body)?
+    if s.places.is_empty() || s.places.any(|p| p != s.places[0]) {
+        return None
+    }
+    s.first = false
+    let again = s.turned(body)?
+    Some({ f with body: [Decl(total)] + once + [Loop(again)] })
+}
+
+// How many of `left` statements are still free after `ss`: below 0 when it is
+// too large, or holds one that must stay as it is, or that a debugger follows
+// line by line. (It stops there, so it goes no deeper than `left`.)
+fn room(ss: List[ir.Stmt], left: Int) -> Int {
+    let mut left = left
+    for s in ss {
+        left = left - 1
+        if left < 0 {
+            return left
+        }
+        left = match s {
+            If(_, a, b) => room(b, room(a, left)),
+            Loop(b) => room(b, left),
+            Guard(..) | GuardEnd(_) | Scope(..) | Line(_) => -1,
+            _ => left,
+        }
+    }
+    left
+}
+
+fn highest(ss: List[ir.Stmt]) -> Int {
+    ss.fold(0, |n, s| match s {
+        Let(v, _) | Decl(v) => n.max(v.id),
+        If(_, a, b) => n.max(highest(a)).max(highest(b)),
+        Loop(b) => n.max(highest(b)),
+        _ => n,
+    })
+}
+
+fn is_number(t: types.Ty) -> Bool {
+    match t {
+        TInt | TFloat | TFloat32 | TBool | TFixed(_, _) => true,
+        _ => false,
+    }
+}
+
+// `ss` without the releases of numbers, which do nothing.
+fn plain(ss: List[ir.Stmt]) -> List[ir.Stmt] {
+    ss.filter(|s| match s {
+        Drop(v) => !is_number(v.ty),
+        _ => true,
+    }).map(|s| match s {
+        If(c, a, b) => If(c, plain(a), plain(b)),
+        Loop(b) => Loop(plain(b)),
+        _ => s,
+    })
+}
+
+// ---------- the ends of a body ----------
+
+// `ss` with the `return` of a value that the branches before it made put in
+// those branches.
+fn returns(ss: List[ir.Stmt]) -> Option[List[ir.Stmt]] {
+    match (ss.get(ss.len() - 2), ss.last()) {
+        (Some(If(c, a, b)), Some(Return(V(r)))) if ss.any(|s| declares(s, r)) => {
+            let x = into(a, r)?
+            let y = into(b, r)?
+            Some(ss.take(ss.len() - 2).filter(|s| !declares(s, r)) + [If(c, x, y)])
+        },
+        _ => Some(ss),
+    }
+}
+
+fn declares(s: ir.Stmt, r: ir.Var) -> Bool {
+    match s {
+        Decl(v) => v.id == r.id,
+        _ => false,
+    }
+}
+
+// A branch that ends by giving `r` its value, which it now returns.
+fn into(ss: List[ir.Stmt], r: ir.Var) -> Option[List[ir.Stmt]] {
+    let before = ss.take(ss.len() - 1)
+    match ss.last()? {
+        Init(v, Use(a)) if v.id == r.id => returns(before + [Return(a)]),
+        Init(v, x) if v.id == r.id => Some(before + [Let(v, x), Return(V(v))]),
+        If(c, a, b) => {
+            let x = into(a, r)?
+            let y = into(b, r)?
+            Some(before + [If(c, x, y)])
+        },
+        Return(_) => returns(ss),
+        Let(_, Panic(..)) => Some(ss),
+        _ => None,
+    }
+}
+
+// ---------- the loop ----------
+
+fn var(mut self: Sum, name: Str, t: types.Ty) -> ir.Var {
+    self.next = self.next + 1
+    ir.Var { id: self.next - 1, name, ty: t, by_ref: false }
+}
+
+// `ss` with the total added to what it returns, and each end that adds to
+// a call of the function itself left open: what follows goes round again.
+fn turned(mut self: Sum, ss: List[ir.Stmt]) -> Option[List[ir.Stmt]] {
+    match ss.last()? {
+        Return(_) => match self.added(ss) {
+            Some(a) => Some(self.kept(a.before) + self.step(a)),
+            None => Some(self.kept(ss)),
+        },
+        If(c, a, b) => {
+            let before = self.kept(ss.take(ss.len() - 1))
+            let x = self.turned(a)?
+            let y = self.turned(b)?
+            Some(before + [If(c, x, y)])
+        },
+        Let(_, Panic(..)) => Some(self.kept(ss)),
+        _ => None,
+    }
+}
+
+// `ss` as tests that return, one after the other, and the one end that adds
+// to a call, when nothing the tests declare is read there.
+fn split(self: Sum, ss: List[ir.Stmt]) -> Option[(List[ir.Stmt], List[ir.Stmt])] {
+    let mut tests: List[ir.Stmt] = []
+    let mut ss = ss
+    while let Some(If(c, a, b)) = ss.last() {
+        tests = tests + ss.take(ss.len() - 1)
+        if self.closed(a) {
+            tests.push(If(c, a, []))
+            ss = b
+        } else if self.closed(b) {
+            tests.push(If(c, [], b))
+            ss = a
+        } else {
+            return None
+        }
+    }
+    let known = ir.scan(tests).declared
+    if self.added(ss).is_none() || ir.scan(ss).used.any(|v| known.contains(v)) { None } else { Some((tests, ss)) }
+}
+
+// Whether every end of `ss` returns, and none by adding to a call.
+fn closed(self: Sum, ss: List[ir.Stmt]) -> Bool {
+    match ss.last() {
+        Some(If(_, a, b)) => self.closed(a) && self.closed(b),
+        Some(Return(_)) => self.added(ss).is_none(),
+        Some(Let(_, Panic(..))) => true,
+        _ => false,
+    }
+}
+
+fn added(self: Sum, ss: List[ir.Stmt]) -> Option[Added] {
+    let n = ss.len() - 3
+    if n < 0 {
+        return None
+    }
+    match (ss[n], ss[n + 1], ss[n + 2]) {
+        (Let(t, Call(name, args)), Let(r, Bin(Add, TInt, a, b, place)), Return(V(v))) if name == self.f.fname && v.id == r.id && args.with_index().all(|x| self.can_stay(x.0, x.1)) => {
+            let term = match (is_var(a, t), is_var(b, t)) {
+                (true, false) => b,
+                (false, true) => a,
+                _ => { return None },
+            }
+            Some(Added { before: ss.take(n), term, args, rest: ss.skip(n), place })
+        },
+        _ => None,
+    }
+}
+
+fn is_var(a: ir.Atom, v: ir.Var) -> Bool {
+    match ir.atom_var(a) {
+        Some(w) => w.id == v.id,
+        None => false,
+    }
+}
+
+// Whether the next round can take this argument: a number, or what the
+// parameter already holds.
+fn can_stay(self: Sum, i: Int, a: ir.Atom) -> Bool {
+    let p = self.f.params[i]
+    match a {
+        VDup(_) => false,
+        _ => is_var(a, p) || is_number(p.ty),
+    }
+}
+
+fn step(mut self: Sum, a: Added) -> List[ir.Stmt] {
+    self.places.push(a.place)
+    let bits = self.var("bits", wide())
+    let odd = self.var("odd", TBool)
+    let mut out: List[ir.Stmt] = [Let(bits, Prim("int_to_uint64", TInt, [a.term], a.place))]
+    if self.first {
+        out.push(Let(odd, Bin(Lt, TInt, a.term, AInt(0), a.place)))
+        out.push(If(V(odd), a.rest, []))
+        out.push(Init(self.total, Bin(BitXor, wide(), V(bits), high(), a.place)))
+    } else {
+        let next = self.var("next", wide())
+        out.push(Let(next, Bin(WrapAdd, wide(), V(self.total), V(bits), a.place)))
+        out.push(Let(odd, Bin(Lt, wide(), V(next), V(self.total), a.place)))
+        out.push(If(V(odd), self.kept(a.rest), []))
+        out.push(Set(self.total, Use(V(next)), false))
+    }
+    // all of them read before any is set
+    let mut sets: List[ir.Stmt] = []
+    for (i, x) in a.args.with_index() {
+        let p = self.f.params[i]
+        if !is_var(x, p) {
+            let t = self.var("arg", p.ty)
+            out.push(Let(t, Use(x)))
+            sets.push(Set(p, Use(V(t)), false))
+        }
+    }
+    out + sets
+}
+
+// `ss` with the total added to each value it returns.
+fn kept(mut self: Sum, ss: List[ir.Stmt]) -> List[ir.Stmt] {
+    if self.first {
+        return ss
+    }
+    let mut out: List[ir.Stmt] = []
+    for s in ss {
+        match s {
+            Return(a) => {
+                // the place is filled in by the first body, written before
+                let place = self.places[0]
+                let bits = self.var("bits", wide())
+                let sum = self.var("sum", TInt)
+                let all = self.var("all", TInt)
+                out.push(Let(bits, Bin(BitXor, wide(), V(self.total), high(), place)))
+                out.push(Let(sum, Prim("fixed_to_int", wide(), [V(bits)], place)))
+                out.push(Let(all, Bin(Add, TInt, V(sum), a, place)))
+                out.push(Return(V(all)))
+            },
+            If(c, a, b) => {
+                let x = self.kept(a)
+                let y = self.kept(b)
+                out.push(If(c, x, y))
+            },
+            Loop(b) => {
+                let x = self.kept(b)
+                out.push(Loop(x))
+            },
+            _ => out.push(s),
+        }
+    }
+    out
+}

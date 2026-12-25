@@ -1,0 +1,89 @@
+// A function that ends by adding to a call of itself becomes a loop in a
+// release build (selfhost/sums.lmn): it gives and panics as written.
+fn total(xs: List[Int], i: Int) -> Int {
+    if i == xs.len() { return 0 }
+    xs[i] + total(xs, i + 1)
+}
+
+// the call on the left, and something other than 0 to end with
+fn onto(xs: List[Int], i: Int, end: Int) -> Int {
+    if i == xs.len() { end } else { onto(xs, i + 1, end) + xs[i] }
+}
+
+// two ends that add, so the loop has a first round of its own
+fn evens(xs: List[Int], i: Int, end: Int) -> Int {
+    let x = if i < xs.len() { xs[i] } else { 0 }
+    match xs.len() - i {
+        0 => end,
+        1 => x,
+        _ => x + evens(xs, i + 2, end),
+    }
+}
+
+fn fib(n: Int) -> Int {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+// arguments that change places
+fn swap(a: Int, b: Int, n: Int) -> Int {
+    if n == 0 { return a * 10 + b }
+    a + swap(b, a, n - 1)
+}
+
+// the sum of `xs` and `end` from the last on, or None when one is too large
+fn slow(xs: List[Int], end: Int) -> Option[Int] {
+    let mut s = end
+    for x in xs.reverse() {
+        let r = x +% s
+        if x >= 0 == (s >= 0) && r >= 0 != (x >= 0) { return None }
+        s = r
+    }
+    Some(s)
+}
+
+fn pick(k: Int) -> Int {
+    match k % 9 {
+        0 => 9223372036854775807,
+        1 => -9223372036854775807 - 1,
+        2 => 4611686018427387904,
+        3 => -4611686018427387904,
+        4 => 1,
+        5 => -1,
+        6 => 0,
+        7 => 4611686018427387903,
+        _ => k,
+    }
+}
+
+fn main(root: Root) {
+    let mut seed = 12345
+    let mut fits = 0
+    let mut panics = 0
+    for round in 0..<2000 {
+        let mut xs: List[Int] = []
+        for _ in 0..<round % 7 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            xs.push(pick(seed >> 7))
+        }
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let end = pick(seed >> 7)
+        let mut half: List[Int] = []
+        for (i, x) in xs.with_index() {
+            if i % 2 == 0 { half.push(x) }
+        }
+        let last = if xs.len() % 2 == 0 { end } else { 0 }
+        for (want, got) in [(slow(xs, 0), catch(|| total(xs, 0))), (slow(xs, end), catch(|| onto(xs, 0, end))), (slow(half, last), catch(|| evens(xs, 0, end)))] {
+            match (want, got) {
+                (Some(a), Ok(b)) if a == b => {
+                    fits = fits + 1
+                },
+                (None, Err("integer overflow")) => {
+                    panics = panics + 1
+                },
+                _ => root.stdout.print("{xs} {end}: {want}, {got}"),
+            }
+        }
+    }
+    root.stdout.print("{fits + panics} sums, some too large: {panics > 500}")
+    root.stdout.print("{fib(20)} {swap(1, 2, 5)} {total([3, -4, 5], 0)}")
+}
