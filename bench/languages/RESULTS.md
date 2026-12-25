@@ -14,6 +14,27 @@ compiled with SDK 10.0.116 against 11.0.1's reference assemblies and run on
 
 ## Web servers
 
+The run that the post uses, with all nine servers in it. p99 is in ms and memory
+in MB. It is separate from everything else on this page, and its machine isn't
+written down here.
+
+| | GET /json, req/s | lowest to highest | p99 | GET /, req/s | p99 | memory |
+|---|---|---|---|---|---|---|
+| blood | 368,893 | 285,874 to 400,463 | 0.26 | 381,845 | 0.21 | 2 |
+| limen-raw | 362,185 | 299,134 to 388,612 | 0.21 | 366,081 | 0.21 | 2 |
+| limen | 319,088 | 236,730 to 353,619 | 0.33 | 357,800 | 0.25 | 2 |
+| rust | 170,204 | 161,525 to 179,938 | 0.62 | 178,977 | 0.60 | 3 |
+| dotnet | 106,996 | 99,745 to 121,216 | 4.06 | 113,705 | 4.27 | 80 |
+| go | 103,432 | 93,015 to 108,708 | 3.02 | 111,633 | 3.06 | 14 |
+| python | 52,946 | 49,731 to 56,124 | 2.13 | 68,122 | 1.72 | 66 |
+| ruby | 47,738 | 42,300 to 48,731 | 3.49 | 48,513 | 4.56 | 83 |
+| php | 31,170 | 30,230 to 31,757 | 2.88 | 31,323 | 2.77 | 23 |
+
+`blood` and `limen-raw` are 2% apart, which is less than either moves from one
+round to the next.
+
+### Another run, on the machine above
+
 `python3 bench/languages/run.py web 5 4`: the median of 5 rounds of 4 s, on two
 cores, with 64 connections. p99 is in ms and memory in MB.
 
