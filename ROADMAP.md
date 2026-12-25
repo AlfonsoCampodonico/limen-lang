@@ -1018,8 +1018,8 @@ frames can hang or crash the program, and the debug backend does better.
 - WebAssembly: programs build with `--target wasi-wasm32`, with TypeScript
   bindings for `@export` functions, functions passed from JavaScript, HTTP
   through `fetch`, WebSockets, SQLite, and files the browser keeps between
-  visits (SPEC 17). Left: databases too large to hold in memory (the
-  origin's private file system, from a worker).
+  visits, in memory while the page is open or, from a worker, left on the
+  disk for databases larger than memory (SPEC 17).
 - Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
   under Wayland) is in, experimental, with menus, toolbars, sidebars,
   images, drawings, canvases that hear the keys and the pointer, several windows, file dialogs that grant the file

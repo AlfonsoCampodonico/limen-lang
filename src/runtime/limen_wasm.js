@@ -493,7 +493,7 @@ class Connection {
   close() { this.abort.abort(); this.socket?.close(); }
 }
 
-// The files behind root.fs: in memory while the program works on them, and
+// The files behind root.fs, without the option `disk`: in memory while the program works on them, and
 // kept in IndexedDB between visits. The program sees them through WASI. A
 // call that takes root.fs has them to itself among the origin's pages (a
 // Web Lock) until it is over, and its promise is settled once what it wrote
@@ -502,7 +502,7 @@ class Connection {
 // SQLite's journal makes whole again.
 const block = 32768;
 const settled = (request) => new Promise((ok, no) => { request.onsuccess = () => ok(request.result); request.onerror = () => no(request.error); });
-const E = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, ISDIR: 31, NOENT: 44, NOSPC: 51, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55, NOTSUP: 58, NOTCAPABLE: 76 };
+const E = { SUCCESS: 0, BADF: 8, EXIST: 20, INVAL: 28, IO: 29, ISDIR: 31, NAMETOOLONG: 37, NOENT: 44, NOSPC: 51, NOSYS: 52, NOTDIR: 54, NOTEMPTY: 55, NOTSUP: 58, NOTCAPABLE: 76 };
 
 class Files {
   constructor(name) {
@@ -634,10 +634,24 @@ class Files {
     this.touch(node);
   }
   touch(node) { node.time = Date.now(); this.changed = true; }
+  // fills `into` from the file: how many bytes there were
+  read(node, at, into) {
+    const b = node.data.subarray(Math.min(at, node.size), Math.min(at + into.length, node.size));
+    into.set(b);
+    return b.length;
+  }
+  // `node` has another path, and what had it, if anything, is no more
+  moved(node, old) { if (old) this.drop(old); this.at.set(node.path, node); this.changed = true; }
+  // what the program asks to be safe now: the end of the call sees to it
+  sync() {}
+  closed() {}
+  // while a call goes on; the call that wrote says when it cannot be
+  meanwhile() { if (this.changed) this.save().catch(() => {}); }
   // the path from a directory, or an error's number
   find(fd, name) {
     const from = this.fds.get(fd)?.node;
     if (!from) return E.BADF;
+    if (name.length > 1000) return E.NAMETOOLONG;
     const parts = from.path === "" ? [] : from.path.split("/");
     for (const p of name.split("/")) {
       if (p === "" || p === ".") continue;
@@ -661,7 +675,7 @@ class Files {
   wasi(memory) {
     const view = () => new DataView(memory()), text = (at, len) => decoder.decode(new Uint8Array(memory(), at, len));
     const entry = (f) => (fd, at, len, ...more) => { const p = this.find(fd, text(at, len)); return typeof p === "number" ? p : f(p, ...more); };
-    const known = (f) => (fd, ...more) => { const o = this.fds.get(fd); return o ? f(o, ...more) : E.BADF; };
+    const known = (f) => (fd, ...more) => { const o = this.fds.get(fd); return o ? f(o, ...more, fd) : E.BADF; };
     const file = (f) => known((o, ...more) => (o.node.dir ? E.ISDIR : f(o, ...more)));
     const stat = (n, at) => {
       const v = view(), time = BigInt(Math.floor(n.time)) * 1000000n;
@@ -678,7 +692,7 @@ class Files {
       return E.SUCCESS;
     };
     // moves bytes between a file and the program's pieces of memory: how
-    // many, or -1 when there is no room
+    // many, or -1 when there is no room, or a file could not be read
     const move = (o, iovs, n, at, done, writing) => {
       const v = view(), { node } = o;
       let total = 0;
@@ -688,10 +702,10 @@ class Files {
           if (len > 0) try { this.write(node, at + total, new Uint8Array(memory(), p, len)); } catch { return -1; }
           total += len;
         } else {
-          const b = node.data.subarray(Math.min(at + total, node.size), Math.min(at + total + len, node.size));
-          new Uint8Array(memory(), p, b.length).set(b);
-          total += b.length;
-          if (b.length < len) break;
+          let got;
+          try { got = this.read(node, at + total, new Uint8Array(memory(), p, len)); } catch { return -1; }
+          total += got;
+          if (got < len) break;
         }
       }
       v.setUint32(done, total, true);
@@ -700,16 +714,17 @@ class Files {
     const along = (writing) => file((o, iovs, n, done) => {
       if (writing && o.append) o.at = o.node.size;
       const total = move(o, iovs, n, o.at, done, writing);
-      if (total < 0) return E.NOSPC;
+      if (total < 0) return writing ? E.NOSPC : E.IO;
       o.at += total;
       return E.SUCCESS;
     });
-    const there = (writing) => file((o, iovs, n, at, done) => (move(o, iovs, n, Number(at), done, writing) < 0 ? E.NOSPC : E.SUCCESS));
+    const there = (writing) => file((o, iovs, n, at, done) => (move(o, iovs, n, Number(at), done, writing) >= 0 ? E.SUCCESS : writing ? E.NOSPC : E.IO));
     const fine = known(() => E.SUCCESS);
+    const sync = known((o) => { try { this.sync(o.node); return E.SUCCESS; } catch { return E.IO; } });
     return {
       fd_read: along(false), fd_write: along(true), fd_pread: there(false), fd_pwrite: there(true),
-      fd_sync: fine, fd_datasync: fine, fd_advise: fine, fd_fdstat_set_flags: known((o, flags) => { o.append = (flags & 1) !== 0; return E.SUCCESS; }),
-      fd_close: (fd) => (this.fds.delete(fd) ? E.SUCCESS : E.BADF),
+      fd_sync: sync, fd_datasync: sync, fd_advise: fine, fd_fdstat_set_flags: known((o, flags) => { o.append = (flags & 1) !== 0; return E.SUCCESS; }),
+      fd_close: known((o, fd) => { this.fds.delete(fd); this.closed(o.node); return E.SUCCESS; }),
       fd_seek: file((o, by, from, done) => {
         const at = Number(by) + (from === 0 ? 0 : from === 1 ? o.at : o.node.size);
         if (at < 0) return E.INVAL;
@@ -799,14 +814,12 @@ class Files {
         if (old) {
           if (old.dir !== n.dir) return old.dir ? E.ISDIR : E.NOTDIR;
           if (old.dir && this.within(to).length > 0) return E.NOTEMPTY;
-          this.drop(old);
         }
         for (const x of [n, ...(n.dir ? this.within(from) : [])]) {
           this.at.delete(x.path);
           x.path = to + x.path.slice(from.length);
-          this.at.set(x.path, x);
+          this.moved(x, x === n ? old : undefined);
         }
-        this.changed = true;
         return E.SUCCESS;
       })(fd, at, len),
       path_readlink: entry((p) => (this.at.has(p) ? E.INVAL : E.NOENT)),
@@ -815,6 +828,277 @@ class Files {
   }
 }
 
+// The files behind root.fs with the option `disk`: in the origin's private
+// file system, read and written there a piece at a time, so they may be
+// larger than memory. Only a worker may do that without waiting, with a
+// handle that takes a wait to get and that one page has at a time. So the
+// program's files are the origin's under numbers, each beginning with a head
+// that has its path, and they stay open; a few with no head are open for the
+// files the program makes, which cannot wait. A page keeps them all open
+// between calls until another asks for them.
+const page = 4096, head = 2 * page, spares = 16;
+
+class Disk extends Files {
+  constructor(name) {
+    if (typeof FileSystemSyncAccessHandle === "undefined") throw new Error("disk: only a dedicated worker, on a page over HTTPS or from localhost, can read files without waiting: call load there");
+    super(name);
+    this.key = `limen-disk:${name}`; // the lock's name, and the channel's
+    this.folder = `limen-${encodeURIComponent(name)}`;
+    this.forget();
+  }
+  forget() {
+    this.spare = [];                 // the files open that the program has none in
+    this.unsafe = new Set();         // those written since they were last flushed
+    this.touched = new Set();        // the nodes whose head has an old time
+    this.stamp = 0;                  // the last head written
+    this.number = 0;                 // the last file's name
+    this.filling = null;
+  }
+
+  // ---- between calls and pages ----
+  async enter() {
+    this.users++;
+    try { await (this.held ??= this.hold()); } catch (e) { this.users--; throw e; }
+  }
+  leave() {
+    if (--this.users > 0) return;
+    if (this.asked) this.yield();
+    // one that asked before this page listened waits for the lock all the same
+    else navigator.locks.query().then(({ pending }) => { if (pending.some((l) => l.name === this.key)) this.yield(); });
+  }
+  yield() {
+    if (this.users > 0 || !this.held) this.asked = true;
+    else if (this.filling) this.filling.catch(() => {}).then(() => this.yield());
+    else this.let();
+  }
+  let() {
+    for (const s of this.open) s.file.close();
+    this.open = null;
+    this.channel.close();
+    this.release?.();
+    this.release = this.held = null;
+    this.asked = false;
+  }
+  async hold() {
+    this.open = new Set();
+    this.channel = new BroadcastChannel(this.key);
+    this.channel.onmessage = () => this.yield();
+    try {
+      await new Promise((ok, no) => {
+        navigator.locks.request(this.key, () => new Promise((release) => { this.release = release; ok(); })).catch(no);
+        this.channel.postMessage("");
+      });
+      this.dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(this.folder, { create: true });
+      await this.find_all();
+    } catch (e) { this.let(); throw e; }
+  }
+  async find_all() {
+    this.clear();
+    this.forget();
+    const names = [];
+    for await (const n of this.dir.keys()) names.push(n);
+    // written once the first visit has begun with what IndexedDB kept
+    const begun = names.includes("begun");
+    const found = await Promise.all(names.filter((n) => n !== "begun").map((n) => this.slot(n)));
+    for (const s of found) {
+      const h = begun ? this.heads(s) : null;
+      if (!h) { this.empty(s); continue; }
+      this.stamp = Math.max(this.stamp, h.stamp);
+      this.next = Math.max(this.next, h.id + 1);
+      // two with one path: a rename that was cut short
+      const old = this.at.get(h.path);
+      if (old && old.stamp > h.stamp) { this.empty(s); continue; }
+      if (old) this.empty(old.slot);
+      this.at.set(h.path, { ...h, size: h.dir ? 0 : Math.max(0, s.file.getSize() - head), slot: s, data: new Uint8Array(0), dirty: new Set() });
+    }
+    for (const n of [...this.at.values()]) for (let p = n.path; (p = p.slice(0, Math.max(0, p.lastIndexOf("/")))) !== "";) if (!this.at.has(p)) this.add(p, true);
+    await this.fill();
+    if (!begun) {
+      const before = new Files(this.name.slice("limen:".length));
+      await before.enter();
+      try { for (const n of before.at.values()) if (n.path !== "") this.add(n.path, n.dir, { time: n.time, size: n.size, data: n.data }); } finally { before.leave(); }
+      await this.keep();
+      await this.dir.getFileHandle("begun", { create: true });
+    }
+    for (const o of this.fds.values()) o.node = this.at.get(o.node.path) ?? o.node;
+  }
+
+  // ---- the files as the browser has them ----
+  async slot(name) {
+    const { open } = this, h = await this.dir.getFileHandle(name, { create: true });
+    this.number = Math.max(this.number, Number(name));
+    for (let tries = 0; ; tries++) {
+      try {
+        const s = { name, file: await h.createSyncAccessHandle(), second: false };
+        if (this.open === open) { open.add(s); return s; }
+        // another could not be opened, and the files were let go meanwhile
+        s.file.close();
+        throw new Error("the files are closed");
+      } catch (e) {
+        // a page that is closing lets the lock go before its files, and
+        // Safari has another name for one that is open
+        if (!["NoModificationAllowedError", "InvalidStateError"].includes(e.name) || tries === 50) throw e;
+        await new Promise((ok) => setTimeout(ok, 100));
+      }
+    }
+  }
+  // As many without a head as the program may need before it next waits.
+  fill() {
+    return this.filling ??= (async () => {
+      try {
+        const want = spares + this.homeless().length - this.spare.length;
+        const made = await Promise.all(Array.from({ length: Math.max(0, want) }, () => this.slot(String(++this.number))));
+        this.spare.push(...made);
+        for (const n of this.homeless()) if (this.spare.length > 0) this.house(n);
+        while (this.spare.length > 4 * spares) {
+          const s = this.spare.pop();
+          s.file.close();
+          this.open.delete(s);
+          this.unsafe.delete(s);
+          await this.dir.removeEntry(s.name);
+        }
+      } finally { this.filling = null; }
+    })();
+  }
+  // Those still in memory: made when no file was left. SQLite's lock is a
+  // directory, which nobody has once the page is gone.
+  roams(n) { return !n.slot && n.path !== "" && !(n.dir && n.path.endsWith(".lock") && this.at.has(n.path.slice(0, -5))); }
+  homeless() { return [...this.at.values()].filter((n) => this.roams(n)); }
+  house(node) {
+    const { data, size } = node, s = this.spare.pop();
+    node.slot = s;
+    node.data = new Uint8Array(0);
+    try {
+      this.name_it(node);
+      s.file.truncate(head);
+      if (size > 0) this.put(s, 0, data.subarray(0, size));
+    } catch (e) {
+      node.slot = null;
+      node.data = data;
+      this.empty(s);
+      throw e;
+    }
+  }
+  empty(s) {
+    if (s.file.getSize() > 0) { s.file.truncate(0); this.unsafe.add(s); }
+    s.second = false;
+    this.spare.push(s);
+  }
+  // A head is written twice over, in turns, so one cut short leaves the
+  // other: its sum, when (a count), the file's number, time and path.
+  name_it(node) {
+    const b = new Uint8Array(page), v = new DataView(b.buffer), path = encoder.encode(node.path), s = node.slot;
+    node.stamp = ++this.stamp;
+    v.setFloat64(8, node.stamp, true);
+    v.setFloat64(16, node.id, true);
+    v.setFloat64(24, node.time, true);
+    v.setUint16(32, node.dir ? 1 : 0, true);
+    v.setUint16(34, path.length, true);
+    b.set(path, 36);
+    v.setUint32(0, 0x4e4d494c, true);
+    v.setUint32(4, this.sum(b), true);
+    this.put(s, (s.second ? page : 0) - head, b);
+    s.second = !s.second;
+    this.touched.delete(node);
+  }
+  heads(s) {
+    let best = null;
+    for (const second of [false, true]) {
+      const b = new Uint8Array(page), v = new DataView(b.buffer);
+      if (s.file.read(b, { at: second ? page : 0 }) < page || v.getUint32(0, true) !== 0x4e4d494c || v.getUint32(4, true) !== this.sum(b)) continue;
+      const stamp = v.getFloat64(8, true);
+      if (best && best.stamp > stamp) continue;
+      s.second = !second;
+      best = { stamp, id: v.getFloat64(16, true), time: v.getFloat64(24, true), dir: v.getUint16(32, true) === 1, path: decoder.decode(b.subarray(36, 36 + v.getUint16(34, true))) };
+    }
+    return best;
+  }
+  sum(b) {
+    let h = 0x811c9dc5;
+    for (let i = 8; i < b.length; i++) h = Math.imul(h ^ b[i], 0x01000193);
+    return h >>> 0;
+  }
+  put(s, at, b) {
+    this.unsafe.add(s);
+    this.changed = true;
+    for (let n = 0; n < b.length;) {
+      const some = s.file.write(n === 0 ? b : b.subarray(n), { at: head + at + n });
+      if (!(some > 0)) throw new Error("no room");
+      n += some;
+    }
+  }
+  flush(s) { if (this.unsafe.has(s)) { s.file.flush(); this.unsafe.delete(s); } }
+
+  // ---- what they hold ----
+  async keep() {
+    if (!this.changed) return;
+    this.changed = false;
+    try {
+      await this.filling;
+      while (this.homeless().length > 0) await this.fill();
+      for (const n of this.touched) if (n.slot) this.name_it(n);
+      this.touched.clear();
+      for (const s of [...this.unsafe]) this.flush(s);
+      this.changed = false;
+    } catch (e) {
+      this.changed = true;
+      throw new Error(`the program's files could not be kept: ${e?.message || e}`, { cause: e });
+    }
+  }
+  meanwhile() { if (this.users > 0 && this.release && (this.spare.length < spares / 2 || this.homeless().length > 0)) this.fill().catch(() => {}); }
+  add(path, dir, more) {
+    const node = super.add(path, dir, more);
+    // one that does not fit now is in memory, until the call's end says so
+    if (this.spare?.length > 0 && this.roams(node)) try { this.house(node); } catch { /* the end tries again */ }
+    return node;
+  }
+  write(node, at, b) {
+    if (!node.slot) return super.write(node, at, b);
+    this.put(node.slot, at, b);
+    node.size = Math.max(node.size, at + b.length);
+    this.touch(node);
+  }
+  resize(node, size) {
+    if (!node.slot) return super.resize(node, size);
+    node.slot.file.truncate(head + size);
+    this.unsafe.add(node.slot);
+    node.size = size;
+    this.touch(node);
+  }
+  read(node, at, into) {
+    if (!node.slot) return super.read(node, at, into);
+    const n = Math.max(0, Math.min(into.length, node.size - at));
+    return n === 0 ? 0 : node.slot.file.read(into.subarray(0, n), { at: head + at });
+  }
+  touch(node) { super.touch(node); if (node.slot) this.touched.add(node); }
+  // An open file goes on without its path, until it is closed.
+  drop(node) {
+    if (this.at.get(node.path) === node) this.at.delete(node.path);
+    node.gone = true;
+    this.closed(node);
+  }
+  closed(node) {
+    if (!node.gone || !node.slot || [...this.fds.values()].some((o) => o.node === node)) return;
+    this.touched.delete(node);
+    this.empty(node.slot);
+    node.slot = null;
+    this.changed = true;
+  }
+  moved(node, old) {
+    this.at.set(node.path, node);
+    this.changed = true;
+    if (node.slot) this.name_it(node);
+    if (!old) return;
+    // the old one goes once the new one is sure to be there
+    if (node.slot) this.flush(node.slot);
+    this.drop(old);
+  }
+  sync(node) {
+    if (node.slot) this.flush(node.slot);
+    // a directory: the names in it
+    if (node.dir) for (const s of [...this.unsafe]) this.flush(s);
+  }
+}
 
 const compile = async (source) => {
   if (source instanceof WebAssembly.Module) return source;
@@ -838,7 +1122,7 @@ const compile = async (source) => {
 const start = async (own, source, { stdout = (l) => console.log(l), stderr = (l) => console.error(l), fetch = (url, init) => globalThis.fetch(url, init), webSocket = (url, protocols) => {
   if (typeof WebSocket === "undefined") throw refuse("this JavaScript has no WebSocket: pass load one, options.webSocket");
   return new WebSocket(url, protocols);
-}, files: name = own } = {}) => {
+}, files: name = own, disk = false } = {}) => {
   const module = await compile(source);
   let wasm, memory;
   const view = () => new DataView(memory.buffer);
@@ -903,7 +1187,7 @@ const start = async (own, source, { stdout = (l) => console.log(l), stderr = (l)
     sched_yield: () => SUCCESS,
     proc_exit(code) { throw new Error(`the program exited with status ${code}`); },
   };
-  const files = new Files(name), kept = files.wasi(() => memory.buffer);
+  const files = disk ? new Disk(name) : new Files(name), kept = files.wasi(() => memory.buffer);
   for (const [f, there] of Object.entries(kept)) {
     const here = wasi[f];
     wasi[f] = f.startsWith("fd_") ? (fd, ...more) => (fd > 2 ? there(fd, ...more) : here ? here(fd, ...more) : BADF) : there;
@@ -1070,7 +1354,7 @@ const start = async (own, source, { stdout = (l) => console.log(l), stderr = (l)
       if (dead) return;
       if (performance.now() > until) { wait = 0; break; }
     }
-    if (files.changed) files.save().catch(() => {});   // the call that wrote says so
+    files.meanwhile();
     if (calls.size > 0) {
       if (wait >= 0) timer = setTimeout(pump, Math.min(Math.ceil(wait), 0x7fffffff));
       else if (wait === -1) {   // and not waiting for fetch, which calls again
