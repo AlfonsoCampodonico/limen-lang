@@ -15,6 +15,9 @@ fn main(root: Root) {
     out.print("{path.make_link(fs, "sub/made", "x")} {path.make_link(fs, "a.txt", "x")} {path.make_link(fs, "e", "")}")
     out.print("{path.make_link(fs, "far", "../../far")} {fs.read_link("far")} {fs.list("far")} {path.write_new(fs, "far/x", "x")}")
     out.print("{path.make_link(fs, "../l", "x")} {path.make_link(fs.read_only(), "l3", "x")}")
+    // a link goes, wherever it leads, and what it leads to stays
+    out.print("{fs.remove("far")} {fs.remove("up")} {fs.remove("dangling")} {fs.remove("sub/made")} {fs.read("a.txt")} {fs.read_link("up")}")
+    out.print("{fs.remove("up")} {fs.remove("sub/../../x")} {fs.remove("")}")
     // of many at once one makes it
     let won = group g {
         for i in 0..<50 { g.go(|| path.write_new(fs, "lock", "{i}").is_ok()) }

@@ -1558,10 +1558,11 @@ static int w_fs_entry(const char *top, const char *root, const char *rel, size_t
   return w_fs_at(top, root, rel, len, check & W_FS_CREATE, at, e);
 }
 
-/* A file or an empty directory; never the root. */
+/* A file or an empty directory; never the root. A link goes wherever it
+   leads: it is an entry of a directory inside, and what it names stays. */
 static int w_fs_remove(const char *top, const char *root, const char *rel, size_t len, WFsErr *e) {
   WFsAt at;
-  if (w_fs_entry(top, root, rel, len, W_FS_FOLLOW | W_FS_EXIST, &at, e) != 0) return -1;
+  if (w_fs_entry(top, root, rel, len, W_FS_EXIST, &at, e) != 0) return -1;
   if (at.is_root) { w_fs_at_free(&at); e->kind = 1; snprintf(e->msg, sizeof e->msg, "fs: cannot remove the granted directory itself"); return -1; }
   struct stat st;
   int rc = fstatat(at.dfd, at.name, &st, AT_SYMLINK_NOFOLLOW);
