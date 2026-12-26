@@ -199,7 +199,8 @@ pub enum Mutation {
     // "set" for `b[i] = x`, with its arguments, which it borrows. On a Str,
     // "push_all" alone (selfhost/grow.lmn)
     // (push_slice(b, i, j) is push_all(b.slice(i, j)), which lowering never
-    // writes: selfhost/grow.lmn)
+    // writes: selfhost/grow.lmn; nor push_int(s, n), which adds a whole
+    // number as it prints to a Str: selfhost/pieces.lmn)
     MBytes(Str, List[Atom], ast.Span),
     // a list: keep the first n items
     MTruncate(Atom, ast.Span),
