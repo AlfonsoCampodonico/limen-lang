@@ -1,0 +1,12 @@
+#!/bin/sh
+# The C compiler, but the first time it links, the cache's objects it is
+# given are gone, as when another build prunes them between this build's
+# finding them and its link.
+link=yes
+for a; do [ "$a" = -c ] && link=no; done
+if [ $link = yes ] && [ -e lose ]; then
+  for a; do
+    case $a in */own-cache/*.o) rm -f "$a"; rm -f lose; echo >> lost ;; esac
+  done
+fi
+exec /usr/bin/cc "$@"

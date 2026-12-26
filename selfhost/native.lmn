@@ -349,8 +349,7 @@ fn object(self: Builder, name: Str, text: Str, ext: Str, flags: List[Str]) -> Re
         },
     }
     let o = paths.concat(dir, key + ".o")
-    if fs.exists(n.in_fs(o)) {
-        let _ = fs.touch(n.in_fs(o))
+    if n.found(fs, o) {
         return Ok(o)
     }
     // under names of its own until it is whole
@@ -539,8 +538,7 @@ pub fn take(self: Builder, k: Kept, exe: Str) -> Option[Str] {
         return None
     }
     let cached = paths.concat(dir, k.key)
-    if fs.exists(n.in_fs(cached)) && self.copy(cached, exe) {
-        let _ = fs.touch(n.in_fs(cached))
+    if n.found(fs, cached) && self.copy(cached, exe) {
         return Some(exe)
     }
     None
@@ -619,7 +617,7 @@ fn prune_objects(self: Setting, fs: Fs, dir: Str) {
 
 // How long an entry of the cache is safe from pruning after it was last
 // written or used, in milliseconds. Builds share the cache: one may have
-// found an object, and touched it, while another that runs beside it
+// found an object (`found`), while another that runs beside it
 // writes enough newer ones to push it out of the newest `keep`, before the
 // first links it ("cannot find <hash>.o"). Within this time of the cache's
 // newest entry, nothing is removed, however many there are: the cache may
@@ -632,6 +630,11 @@ fn prune_grace_ms() -> Int {
 // used within prune_grace_ms() of the newest. The newest entry stands for
 // the time now (the build pruning has just written or touched its own),
 // so that the file system's clock is the only one used.
+//
+// Reading the times of a large cache takes a while, and removing what is old
+// longer, so an entry's time is read again just before it goes: another build
+// may have found it since. One found between those two steps is lost all the
+// same, which the build that wanted it sees (`lost`).
 fn prune_by(self: Setting, fs: Fs, dir: Str, kind: fn(Str) -> Bool, keep: Int) {
     let at = self.in_fs(dir)
     let names = match fs.list(at) {
@@ -649,10 +652,44 @@ fn prune_by(self: Setting, fs: Fs, dir: Str, kind: fn(Str) -> Bool, keep: Int) {
     let newest_first = names.sort_by(|n| 0 - time(n))
     let recent = time(newest_first[0]) - prune_grace_ms()
     for n in newest_first.skip(keep) {
-        if time(n) < recent {
+        if time(n) < recent && self.older(fs, paths.concat(dir, n), recent) {
             let _ = fs.remove(paths.concat(at, n))
         }
     }
+}
+
+// Whether `path` was last written or used before `ms`, as its time is now.
+fn older(self: Setting, fs: Fs, path: Str, ms: Int) -> Bool {
+    match fs.info(self.in_fs(path)) {
+        Ok(i) => clocks.modified_ms(i) < ms,
+        Err(_) => false,
+    }
+}
+
+// Whether the cache has the file `path`, used from now on: its time is now,
+// which keeps it from being pruned. Touching a file that has just been pruned
+// makes an empty one, which no file of the cache looked for here is, so an
+// empty one is removed and was not found.
+fn found(self: Setting, fs: Fs, path: Str) -> Bool {
+    let at = self.in_fs(path)
+    if !fs.exists(at) {
+        return false
+    }
+    let _ = fs.touch(at)
+    match fs.info(at) {
+        Ok(i) if i.size > 0 => true,
+        Ok(_) => {
+            let _ = fs.remove(at)
+            false
+        },
+        Err(_) => false,
+    }
+}
+
+// Whether one of `files`, which a build found in the cache or put there, is
+// gone: what a build that failed asks, to be done again if so.
+pub fn lost(self: Setting, fs: Fs, files: List[Str]) -> Bool {
+    files.any(|f| !fs.exists(self.in_fs(f)))
 }
 
 fn run_cc(self: Setting, exec: Exec, argv: List[Str]) -> Result[(), Str] {
@@ -1454,8 +1491,7 @@ fn run_all(self: Setting, exec: Exec, cmds: List[List[Str]]) -> Result[(), Str] 
 fn cached_file(self: Builder, dir: Str, name: Str, tmp: Str, make: fn(Str) -> Bool) -> Option[Str] {
     let n = self.setting
     let path = paths.concat(dir, name)
-    if self.fs.exists(n.in_fs(path)) {
-        let _ = self.fs.touch(n.in_fs(path))
+    if n.found(self.fs, path) {
         return Some(path)
     }
     if self.publish(path, tmp, make) { Some(path) } else { None }
@@ -1544,6 +1580,17 @@ fn program_header(self: Builder, dir: Str, text: Str, cflags: List[Str], tmp: St
 // Objects and the precompiled header live in the cache when the Fs reaches
 // one; the rest goes in `tmp`.
 fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, defines: Str, tmp: Str, shared: Str, pieces: List[Str], exe: Str) -> Result[(), Str] {
+    let mut used: List[Str] = []
+    let made = self.split_once(cflags, libs, prefix, defines, tmp, shared, pieces, exe, mut used)
+    // a build beside this one may have pruned what this one found
+    if made.is_err() && self.setting.lost(self.fs, used) {
+        return self.split_once(cflags, libs, prefix, defines, tmp, shared, pieces, exe, mut used)
+    }
+    made
+}
+
+// `build_split`, which adds the files it takes from the cache to `used`.
+fn split_once(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, defines: Str, tmp: Str, shared: Str, pieces: List[Str], exe: Str, mut used: List[Str]) -> Result[(), Str] {
     let (n, exec, fs) = (self.setting, self.exec, self.fs)
     let dir = self.usable_cache()
     let obj_argv = |c: Str, o: Str| n.compiler() + self.opt() + cflags + c_flags() + ["-c", "-o", o, c]
@@ -1554,10 +1601,7 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
     // objects stay) never takes the runtime every build links while builds
     // that run beside this one write newer pieces
     let rt_cached = match dir {
-        Some(d) if fs.exists(n.in_fs(paths.concat(d, rt_key))) => {
-            let _ = fs.touch(n.in_fs(paths.concat(d, rt_key)))
-            Some(paths.concat(d, rt_key))
-        },
+        Some(d) if n.found(fs, paths.concat(d, rt_key)) => Some(paths.concat(d, rt_key)),
         _ => None,
     }
     // the declarations, precompiled where the compiler can
@@ -1576,6 +1620,10 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
         (Some(_), Some(d)) if pieces.len() > 1 => self.program_header(d, decls + "\n" + shared + "\n", cflags, tmp),
         _ => None,
     }
+    used = [rt_cached, pch, program_pch].flat_map(|f| match f {
+        Some(p) => [p],
+        None => [],
+    })
     let use_pch = match (program_pch, pch) {
         (Some(p), _) | (None, Some(p)) => ["-include-pch", p],
         (None, None) => [],
@@ -1618,9 +1666,9 @@ fn build_split(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, d
     for (i, text) in pieces.with_index() {
         let source = head + text
         let key = keys[i]
-        if let Some(d) = dir && fs.exists(n.in_fs(paths.concat(d, key))) {
-            let _ = fs.touch(n.in_fs(paths.concat(d, key)))
+        if let Some(d) = dir && n.found(fs, paths.concat(d, key)) {
             objs.push(paths.concat(d, key))
+            used.push(paths.concat(d, key))
             continue
         }
         let f = paths.concat(tmp, "piece{i}.c")
@@ -1734,14 +1782,8 @@ fn unit_entry(self: Builder, dir: Str, entry: Str, ctx: Str, ours: Map[Str, Str]
         return None
     }
     let objs = words.skip(1).map(|k| paths.concat(dir, k))
-    for o in objs {
-        if !fs.exists(n.in_fs(o)) {
-            return None
-        }
-    }
-    for o in objs {
-        // used now: the newest, so pruning by age keeps it
-        let _ = fs.touch(n.in_fs(o))
+    if !objs.all(|o| n.found(fs, o)) {
+        return None
     }
     let mut calls: List[Str] = []
     let mut requests: List[Str] = []
@@ -1829,10 +1871,7 @@ fn keep_blobs(self: Builder, g: Got, dir: Str, tmp: Str) -> Bool {
     let (n, fs) = (self.setting, self.fs)
     for (o, key) in g.blobs {
         let at = paths.concat(dir, key)
-        if fs.exists(n.in_fs(at)) {
-            // used now, as unit_entry touches what it finds
-            let _ = fs.touch(n.in_fs(at))
-        } else if !self.publish_text(at, o, tmp) {
+        if !n.found(fs, at) && !self.publish_text(at, o, tmp) {
             return false
         }
     }
@@ -2062,9 +2101,8 @@ fn thunk_objects(self: Builder, plan: List[Got], thunks: fn(List[ir.Fn]) -> Str,
                 Err(_) => "",
             }
             let key = line.split(" ").skip(1).join("")
-            if key != "" && fs.exists(n.in_fs(paths.concat(dir, key))) {
+            if key != "" && n.found(fs, paths.concat(dir, key)) {
                 let _ = fs.touch(n.in_fs(at))
-                let _ = fs.touch(n.in_fs(paths.concat(dir, key)))
                 covered[t] = key
                 if line.starts_with("tls ") {
                     thunk_got.tls = true
@@ -2228,7 +2266,7 @@ fn helpers_at(self: Builder, dir: Str, tmp: Str) -> Option[Map[Str, Str]] {
     let name = paths.basename(runtime).replace(".o", "-helpers")
     let (at, list) = (paths.concat(dir, name + ".o"), paths.concat(dir, name))
     let text = match fs.read(n.in_fs(list)) {
-        Ok(t) if fs.exists(n.in_fs(at)) => t,
+        Ok(t) if t == "" || n.found(fs, at) => t,
         _ => {
             let file = fs.read(n.in_fs(n.var("LIMEN_BIN"))) ?? ""
             let all = object_in(file, helpers_mark() + runtime_source(self.runtime).1 + " ") ?? "\n"
@@ -2263,7 +2301,6 @@ fn helpers_at(self: Builder, dir: Str, tmp: Str) -> Option[Map[Str, Str]] {
             _ => {},
         }
     }
-    let _ = fs.touch(n.in_fs(at))
     Some(names)
 }
 
@@ -2314,7 +2351,7 @@ fn held(self: Builder, dir: Str, tmp: Str, mark: Str, what: Str) -> Option[Str] 
     let key = runtime_source(self.runtime).1
     let name = hash.md5_hex("prebuilt 1\0{key}\0{bin}\0{info.size}\0{clocks.modified_ms(info)}".to_bytes()) + what
     let at = paths.concat(dir, name + ".o")
-    if fs.exists(n.in_fs(at)) {
+    if n.found(fs, at) {
         return Some(at)
     }
     // that it has none is remembered too: its file is large to search
@@ -2367,8 +2404,7 @@ fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)],
     let mut missing: List[(Str, Str)] = []
     for (text, key) in texts.sort_by(|x| -x.0.len()) {
         let at = paths.concat(dir, key)
-        if fs.exists(n.in_fs(at)) {
-            let _ = fs.touch(n.in_fs(at))
+        if n.found(fs, at) {
             continue
         }
         missing.push((text, key))
@@ -2415,11 +2451,7 @@ fn compiled(self: Builder, dir: Str, plan: List[Got], entries: List[(Str, Str)],
             (paths.concat(dir, maker.cache_key(rt_text, rt_argv("prog.c", "prog.o") + if parts { runtime_parts("prog.o", "prog.o") } else { [] }) + ".o"), parts)
         },
     }
-    let rt_made = !fs.exists(n.in_fs(rt))
-    if !rt_made {
-        // kept from pruning while other builds write newer objects
-        let _ = fs.touch(n.in_fs(rt))
-    }
+    let rt_made = !n.found(fs, rt)
     let rt_c = paths.concat(tmp, "runtime.c")
     let rt_o = paths.concat(tmp, "runtime.o")
     if rt_made && !self.write(rt_c, rt_text) {
@@ -2720,8 +2752,7 @@ pub fn link_release(self: Builder, made: Released, libs: List[Str], exe: Str) ->
         },
     }
     let cached = paths.concat(dir, kept.key)
-    if fs.exists(n.in_fs(cached)) && self.copy(cached, exe) {
-        let _ = fs.touch(n.in_fs(cached))
+    if n.found(fs, cached) && self.copy(cached, exe) {
         return Ok(Some(kept))
     }
     self.link_units(objs, tls_libs, libs, exe, false)?
@@ -3049,8 +3080,7 @@ fn compile_c(self: Builder, c_text: Str, libs: List[Str], exe: Str) -> Result[Op
     let key = digest(text + "\0" + context)
     let kept = Kept { key, context, run: false, tls: c_text.starts_with(tls_marker()), libs }
     let cached = paths.concat(dir, key)
-    if fs.exists(n.in_fs(cached)) && self.copy(cached, exe) {
-        let _ = fs.touch(n.in_fs(cached))
+    if n.found(fs, cached) && self.copy(cached, exe) {
         return Ok(Some(kept))
     }
     self.compile(c_text, text, cflags, all_libs, exe)?
@@ -3179,8 +3209,7 @@ pub fn build_wasm(self: Builder, c_text: Str, exe: Str, lib: Bool) -> Result[(),
     } else { None }
     let key = digest(c_text + "\0" + self.context(argv("prog.c", "prog") + (if waits { opt + [binaryen ?? ""] } else { [] })))
     let kept = self.usable_cache().map(|d| (d, paths.concat(d, key)))
-    if let Some((_, at)) = kept && fs.exists(n.in_fs(at)) && self.copy(at, exe) {
-        let _ = fs.touch(n.in_fs(at))
+    if let Some((_, at)) = kept && n.found(fs, at) && self.copy(at, exe) {
         return Ok(())
     }
     if waits && binaryen.is_none() {
@@ -3383,7 +3412,10 @@ fn prune_runs(self: Setting, fs: Fs, dir: Str) {
     let recent = time(newest_first[0]) - prune_grace_ms()
     for name in newest_first.skip(run_keep()) {
         if time(name) < recent {
-            gitdeps.remove_all(fs, paths.concat(at, name))
+            // out of its place in one step: a run finds all of it or nothing
+            let gone = paths.concat(at, name + ".old")
+            let _ = fs.rename(paths.concat(at, name), gone)
+            gitdeps.remove_all(fs, gone)
         }
     }
 }
