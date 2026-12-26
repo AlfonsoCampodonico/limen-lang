@@ -2509,8 +2509,8 @@ pub struct Folder {
 
 // Ask for a folder, or None when the user picks none. With `kinds`, endings as
 // for `open_file`, the user can also pick such a file, which gives the folder it
-// is in. The folder is the program's until it ends. On macOS; elsewhere it
-// takes a program started with --no-sandbox.
+// is in. The folder is the program's until it ends. With `kinds` Linux's dialog
+// takes only such a file, and iOS's only a folder.
 pub fn open_folder(ui: Ui, title: Str, kinds: List[Str]) -> Result[Option[Folder], IoError] {
     if !ui.allows("files") {
         return Err(Denied("ui: files the user picks are not granted (--grant ui=files)"))

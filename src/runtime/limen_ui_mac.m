@@ -3667,7 +3667,7 @@ static void ui_pop(LimenUi *u, NSArray<NSString *> *f) {
 @property (weak) LimenUi *of;
 @property int ident;
 @property NSInteger row;
-@property NSString *title;
+@property NSString *says;   // that row's text
 @end
 @implementation LimenAside
 - (void)menuNeedsUpdate:(NSMenu *)m {
@@ -3687,7 +3687,7 @@ static void ui_pop(LimenUi *u, NSArray<NSString *> *f) {
   ui_asked_free(f);
   self.ident = u.ident;
   self.row = row;
-  self.title = title;
+  self.says = title;
   NSUInteger i = 0;
   ui_menu(self, all, &i, YES, @selector(took:));
   [self owns:self];
@@ -3703,7 +3703,7 @@ static void ui_pop(LimenUi *u, NSArray<NSString *> *f) {
     } else if (it.action) it.target = self;
   }
 }
-- (void)took:(NSMenuItem *)it { ui_took(self.ident, self.row < 0 ? "m" : "r", self.row, self.title.UTF8String, (int)it.tag, ((NSString *)it.representedObject).UTF8String); }
+- (void)took:(NSMenuItem *)it { ui_took(self.ident, self.row < 0 ? "m" : "r", self.row, self.says.UTF8String, (int)it.tag, ((NSString *)it.representedObject).UTF8String); }
 @end
 static void ui_asks(LimenUi *u, NSString *what) {
   u.asks = what;

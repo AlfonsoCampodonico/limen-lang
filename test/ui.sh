@@ -109,18 +109,44 @@ if [ "$(uname -s)" = Darwin ]; then steps="2000 s2;2500 l2;3000 li0;3500 l1;4000
 else steps="2000 s2;2500 s0" want='false 2 ["May", "June"] false'; fi
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/places.lmn" "1000 s0;1500 s0;$steps;5500 q") || { echo "ui: the places failed"; exit 1; }
 [ "$said" = "$want" ] || { echo "ui: the places are $said"; exit 1; }
+# the field in the toolbar, a line's menu, one around a widget, and the buttons
+# beside a line, which on Linux are in its menu
+if [ "$(uname -s)" = Darwin ]; then steps="2500 Sw0 1 0-;2900 Sw0 0 0" want='["open pear", "keep pear", "drop apple", "about"] p'
+else steps="2500 rw0 1;2700 i 3;2900 rw0 0;3100 i 1" want='["open pear", "keep pear", "drop apple", "about"] p'; fi
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/aside.lmn" "1000 F p;1600 rw0 1;2000 i 0;$steps;3400 rl0;3800 i 0;4300 q") || { echo "ui: the menus failed"; exit 1; }
+[ "$said" = "$want" ] || { echo "ui: the menus left $said"; exit 1; }
 # folders the user picks while the sandbox is on: one, one by a note in it, and
-# none. Linux's sandbox takes no more folders once it is on
+# none. Linux's dialog for notes takes no folder
 mkdir -p "$tmp/pick/one" "$tmp/pick/two"
 touch "$tmp/pick/beside.md" "$tmp/pick/two/a.md"
-said=$(UI_PICK="$tmp/pick/one;$tmp/pick/two/a.md;" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/folder.lmn" "1000 cb0;2500 cb0;4000 cb0;5000 q") || { echo "ui: the folders failed"; exit 1; }
-if [ "$(uname -s)" = Darwin ]; then
-  want=$(printf -- '- true written false\na.md true written false\nnothing')
-  [ "$said" = "$want" ] || { echo "ui: the folders said $said"; exit 1; }
-  [ "$(cat "$tmp/pick/two/new.md")" = written ] || { echo "ui: nothing in the picked folder"; exit 1; }
-else
-  case "$said" in "refused "*) ;; *) echo "ui: the folders said $said"; exit 1 ;; esac
-fi
+one="$tmp/pick/one;"
+[ "$(uname -s)" = Darwin ] || one=
+said=$(UI_PICK="$one$tmp/pick/two/a.md;;" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/folder.lmn" "1000 cb0;2500 cb0;4000 cb0;5000 q") || { echo "ui: the folders failed"; exit 1; }
+if [ -n "$one" ]; then want=$(printf -- '- true written false\na.md true written false\nnothing')
+else want=$(printf 'a.md true written false\nnothing\nnothing'); fi
+[ "$said" = "$want" ] || { echo "ui: the folders said $said"; exit 1; }
+[ "$(cat "$tmp/pick/two/new.md")" = written ] || { echo "ui: nothing in the picked folder"; exit 1; }
+# all that can be done in one, which on Linux the helper does
+mkdir "$tmp/pick/three"
+echo no > "$tmp/pick/secret.txt"
+ln -s ../secret.txt "$tmp/pick/three/out"
+said=$(UI_PICK="$tmp/pick/three;" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/folder_work.lmn" "1000 cb0;4000 q") || { echo "ui: the work in a folder failed"; exit 1; }
+want='write ok
+append ok
+read one two
+again ok three
+make_dir ok failed
+copy ok three
+rename ok
+under ok c.txt,d.txt
+executable ok
+remove ok failed
+list a.txt,out,sub
+out denied denied denied
+read only denied
+beside denied
+at once 40 true'
+[ "$said" = "$want" ] || { echo "ui: the work in a folder said $said"; exit 1; }
 # screen readers and the desktop's style, each over a D-Bus session of its own
 if [ -n "$weston" ]; then
   dbus-run-session -- sh "$root/test/ui_reader.sh" "$limen" 2> "$tmp/bus.log" || { cat "$tmp/bus.log"; exit 1; }
