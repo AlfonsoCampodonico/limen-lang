@@ -371,8 +371,15 @@ kubeconfig.
   operator's workers don't each run it, and a leader runs it ahead of time,
   so a slow plugin doesn't cost it the lease. `k.lend` hands out a plain
   `Client` whose login it keeps fresh, so one operator runs in a pod and from
-  any kubeconfig, and its `sync` can start no program. Open: a try on a real
-  EKS and GKE cluster, whose plugins may want to write a cache.
+  any kubeconfig, and its `sync` can start no program. Tried on k3s with
+  the real `aws` and `gke-gcloud-auth-plugin`: the variables a kubeconfig
+  sets for its plugin (`AWS_PROFILE`) are compared with the program's, and
+  `folder` grants go with `exec`, for `~/.aws` and `~/.config/gcloud`.
+- cert-manager (done): an operator with its certificates, renewed while it
+  runs, and an object moved to a new version by a server-side apply, for
+  which the API server has parts of objects converted.
+  `test/integration/cluster.sh` tries all of it on any cluster, with writes
+  in two versions during rolling restarts. Open: a run of it on EKS and GKE.
 
 ## 0.9: installing and sharing
 

@@ -48,11 +48,13 @@
 //   kubectl apply -f examples/k8s/hello-site.yaml       (in another terminal)
 //
 // A kubeconfig that signs in by running a program (EKS, GKE) needs that
-// granted too, with what it reads. For EKS, `.kube` last, since root.fs is the
-// last directory:
+// granted too, with what it reads. For EKS, and then for GKE:
 //
-//   --grant fs=$HOME/.aws:ro --grant fs=$HOME/.kube:ro --grant net=HOST:443
-//   --grant 'exec=aws eks get-token' --grant env=HOME --grant env=AWS_PROFILE
+//   --grant fs=$HOME/.kube:ro --grant folder=aws=$HOME/.aws --grant net=HOST:443
+//   --grant exec=aws --grant env=HOME --grant env=AWS_PROFILE
+//
+//   --grant fs=$HOME/.kube:ro --grant folder=gcloud=$HOME/.config/gcloud
+//   --grant net=HOST:443 --grant exec=gke-gcloud-auth-plugin --grant env=HOME
 //
 // `-- once` makes one pass and exits. The tests need no cluster:
 //
@@ -275,7 +277,7 @@ fn main(root: Root) -> Result[(), IoError] {
     // (--grant fs=$HOME/.kube:ro)
     match root.env.get("KUBERNETES_SERVICE_HOST") {
         Some(host) => run(root, log, kube.in_cluster(root.fs.read_only(), root.env, root.net)?, "the API server at {host}"),
-        None => (kube.from_config_exec(root.fs.read_only(), "config", "", root.net, root.exec, root.clock)?).lend(log, |k| run(root, log, k, "the kubeconfig's current context")),
+        None => (kube.from_config_exec(root.fs.read_only(), "config", "", root.net, root.exec, root.clock, env: Some(root.env))?).lend(log, |k| run(root, log, k, "the kubeconfig's current context")),
     }
 }
 

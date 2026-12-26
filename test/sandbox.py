@@ -396,6 +396,35 @@ for name, extra, ex, want in [("sandbox-exec-native", ["--native"], "echo", "Ok(
     code, o, e = cli(["run"] + extra + [sexec] + grant + ["--grant", "exec=" + ex])
     ok(name, code == 0 and o == want, "%d %r %r" % (code, o, e))
 
+# nor one written into a folder; and a started program reads the folders, and
+# writes in those that are not read-only. macOS opens the user's own temporary
+# directory to them whatever TMPDIR says, so the files are not in it
+apart = os.path.realpath(tempfile.mkdtemp(prefix="limen-sandbox-", dir="/tmp"))
+for d in ["more", "rest", "tmp"]:
+    os.mkdir(os.path.join(apart, d))
+for f, text in [("more/payload", "#!/bin/sh\necho escaped\n"), ("rest/a.txt", "rest"), ("secret.txt", "secret")]:
+    with open(os.path.join(apart, f), "w") as h:
+        h.write(text)
+os.chmod(os.path.join(apart, "more/payload"), 0o755)
+sfold = put("sbox/execfolder.lmn", """foreign "c" {
+    fn execl(path: Str, arg0: Str, ..., end: Int) -> Int32
+}
+
+fn main(root: Root) {
+    let at = root.args()[0]
+    let cat = |f: Str| root.exec.run("cat", [at + f]).map(|p| p.stdout.trim())
+    root.stdout.print("{cat("rest/a.txt")} {cat("secret.txt")}")
+    let put = |f: Str| root.exec.run("cp", [at + "rest/a.txt", at + f]).map(|p| p.code == 0)
+    root.stdout.print("{put("more/c.txt")} {put("rest/c.txt")}")
+    let r = execl(root.foreign, at + "more/payload", "payload", 0)
+    root.stdout.print("refused {r}")
+}
+""")
+code, o, e = cli(["run", sfold, "--grant", "foreign=c", "--grant", "exec=cat", "--grant", "exec=cp", "--grant", "folder=more=" + os.path.join(apart, "more"),
+                  "--grant", "folder=rest=" + os.path.join(apart, "rest") + ":ro", "--", apart + "/"], {"TMPDIR": os.path.join(apart, "tmp")})
+ok("sandbox-exec-folder", code == 0 and o == "Ok(\"rest\") Ok(\"\")\nOk(true) Ok(false)\nrefused -1\n", "%d %r %r" % (code, o, e))
+shutil.rmtree(apart, ignore_errors=True)
+
 # nor when the Fs directory or the temporary directory lies inside a system
 # location that may start programs (Homebrew's prefix, /usr/local, /opt):
 # C writes a script there and cannot start it
@@ -457,7 +486,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i + 2 < argc; i += 3) {
     char *rw[2] = { argv[i + 2][0] ? argv[i + 2] : NULL, NULL };
     int r = argv[i][0] == 'c' ? w_sb_chain(argv[i + 1]) : argv[i][0] == 't' ? w_sb_tree(argv[i + 1]) : 0;
-    if (argv[i][0] == 's') { char *s = w_sb_sealed(argv[i + 1], rw); r = s != NULL; free(s); }
+    if (argv[i][0] == 's') { char *s = w_sb_sealed(argv[i + 1], rw, 2); r = s != NULL; free(s); }
     printf("%d", r);
   }
   printf("\n");

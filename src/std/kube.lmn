@@ -20,10 +20,10 @@
 // which holds the `Exec` and a `Clock`, so that `Client` holds neither and
 // code taking a `Client` needs no `exec` or `clock`:
 //
-//   // the grants above and --grant exec=aws; a real plugin also reads
-//   // its environment, so grant that too:
-//   //   --grant 'exec=aws eks get-token' --grant env=HOME --grant env=AWS_PROFILE
-//   let mut k = kube.from_config_exec(root.fs.read_only(), "config", "", root.net, root.exec, root.clock)?
+//   // the grants above and --grant exec=aws; a real plugin also reads its
+//   // environment and its own files, so grant those too:
+//   //   --grant env=HOME --grant env=AWS_PROFILE --grant folder=aws=$HOME/.aws
+//   let mut k = kube.from_config_exec(root.fs.read_only(), "config", "", root.net, root.exec, root.clock, env: Some(root.env))?
 //
 // `kube.proxy(net, "http://127.0.0.1:8001")` goes through `kubectl proxy`,
 // which holds the credentials.
@@ -255,6 +255,7 @@ struct ExecEntry {
 
 struct EnvVar {
     name: Str,
+    value: Option[Str],
 }
 
 // The ExecCredential an exec plugin prints.
@@ -271,10 +272,11 @@ struct ExecStatus {
     key: Option[secret.Secret[Str]] @key("clientKeyData"),
 }
 
-// The Exec and Clock an exec plugin runs with.
+// The Exec and Clock an exec plugin runs with, and the variables it gets.
 struct Runner {
     exec: Exec,
     clock: Clock,
+    env: Option[Env],
 }
 
 // The user's credentials: `net` presenting its client certificate, the
@@ -365,8 +367,13 @@ pub fn from_config(fs: Fs, path: Str, context: Str, net: Net) -> Result[Client, 
 // fresh credential is kept in the client (its request methods take `mut
 // self`) and used until it expires or a 401 comes. The plugin runs first
 // here, when the client is made.
-pub fn from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec, clock: Clock) -> Result[ExecClient, IoError] {
-    let (client, plugin) = load_config(fs, path, context, net, Some(Runner { exec, clock }))?
+//
+// The plugin gets the variables granted with `--grant env=NAME` and no others.
+// A kubeconfig can ask for some, as `aws eks update-kubeconfig --profile` has
+// it ask for AWS_PROFILE: with `env`, the program's, that is fine when they are
+// granted and have the values it asks for, and an `Err` that says so otherwise.
+pub fn from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec, clock: Clock, env: Option[Env] = None) -> Result[ExecClient, IoError] {
+    let (client, plugin) = load_config(fs, path, context, net, Some(Runner { exec, clock, env }))?
     let newest: Shared[Option[Login]] = shared(None)
     let turn: Chan[()] = channel(1)    // full while a copy runs the plugin
     let mut k = ExecClient {
@@ -514,9 +521,18 @@ fn credentials(fs: Fs, dir: Str, name: Str, entry: Option[UserEntry], net: Net, 
             return Err(Failed("kube: {me} gets its token from `{x.command}`; use kube.from_config_exec with an Exec granted for it"))
         },
     }
-    let env = (x.env ?? []).map(|v| "`{v.name}`")
-    if env.len() > 0 {
-        return Err(Failed("kube: {me}'s exec plugin sets env {env.join(", ")}, which Limen does not pass to it; set them in the environment and grant each with --grant env=NAME instead"))
+    let unlike = (x.env ?? []).filter(|v| match r.env {
+        Some(env) => env.get(v.name) != Some(v.value ?? ""),
+        None => true,
+    })
+    if !unlike.is_empty() {
+        let names = unlike.map(|v| "`{v.name}`").join(", ")
+        let how = if r.env.is_some() {
+            "start the program with each as it is there, and with {unlike.map(|v| "--grant env={v.name}").join(" ")}"
+        } else {
+            "give kube.from_config_exec the program's `env`, which must have them"
+        }
+        return Err(Failed("kube: {me}'s exec plugin needs {names} set as the kubeconfig does, and Limen passes on only what the program has: {how}"))
     }
     let api = given(x.api_version) ?? ""
     if api != "" && !known_api(api) {
@@ -923,7 +939,7 @@ fn again(mut self: ExecClient) -> Result[Bool, IoError] {
 //   let run = |k: kube.Client| k.operate(watches, clock, rand, stop, log, sync, lease: lease)
 //   match env.get("KUBERNETES_SERVICE_HOST") {
 //       Some(_) => run(kube.in_cluster(fs, env, net)?)?,
-//       None => (kube.from_config_exec(fs, "config", "", net, exec, clock)?).lend(log, run)?,
+//       None => (kube.from_config_exec(fs, "config", "", net, exec, clock, env: Some(env))?).lend(log, run)?,
 //   }
 //
 // The `Client` is for `body`: used later, it goes on with the last
@@ -3517,6 +3533,10 @@ pub fn change[T](c: Collection[T], f: fn(Ask[T]) -> Result[T, Str]) -> Hook {
 // The metadata stays as it is, but for labels and annotations that the
 // function sets. Whatever one version cannot say is lost on the way there and
 // back, unless the function keeps it in an annotation.
+//
+// A server-side apply in another version than the one before asks about part
+// of an object. What the type needs and the object lacks is then "", 0 or
+// empty, so a function has to take those.
 pub fn convert[A, B](a: Collection[A], b: Collection[B], up: fn(A) -> Result[B, Str], down: fn(B) -> Result[A, Str]) -> Hook {
     let (api_group, _) = cut_at(a.api, "/") ?? ("", "")
     if api_group == "" || !b.api.starts_with(api_group + "/") || a.plural != b.plural || a.api == b.api {
@@ -3532,8 +3552,8 @@ fn step[A, B](from: Collection[A], to: Collection[B], f: fn(A) -> Result[B, Str]
     Step { from: from.api, to: to.api, convert: |v| {
         let name = key_of(list_meta(v, "namespace"), list_meta(v, "name"))
         let failed = |e: Str| "{from.kind} {name}, from {from.api} to {to.api}: {e}"
-        let old = (from.decode)(v).map_error(failed)?
-        let new = whole(to, f(old).map_error(failed)?)
+        let (old, without) = filled(from, v).map_error(failed)?
+        let new = whole(to, f(old).map_error(|e| failed(if without.is_empty() { e } else { "{e} (asked about a part of it, without {without.map(|p| "`{p}`").join(", ")})" }))?)
         // the API server takes no other change to the metadata
         let mut meta = v.get("metadata") ?? json.Obj([])
         for key in ["labels", "annotations"] {
@@ -3543,6 +3563,85 @@ fn step[A, B](from: Collection[A], to: Collection[B], f: fn(A) -> Result[B, Str]
         }
         Ok(with_member(new, "metadata", meta))
     } }
+}
+
+// `v` as a `T`, and the paths of what it lacks for that. A server-side apply in
+// another version than the one before asks for the conversion of an object
+// without the fields that its manager had set, required ones among them. The
+// API server only looks at which fields come back, not at their values, so
+// what is missing is the least that `T` takes: "", 0, false, nothing in it.
+fn filled[T](c: Collection[T], v: json.Value) -> Result[(T, List[Str]), Str] {
+    let first = match (c.decode)(v) {
+        Ok(x) => { return Ok((x, [])) },
+        Err(e) => e,
+    }
+    let mut v = v
+    let mut why = first
+    let mut missing: List[Str] = []
+    let mut left: List[json.Value] = []
+    for _ in 0..<1000 {
+        let path = why.split("`").get(1) ?? ""
+        if why == "`{path}` is missing" {
+            missing.push(path)
+            left = [json.Arr([]), json.Bool(false), json.Int(0), json.Str(""), json.Obj([])]
+        } else if missing.last() != Some(path) {
+            // what is wrong is something that the object has
+            return Err(why)
+        }
+        let x = match least(why) {
+            Some(x) => x,
+            None => left.pop() ?? { return Err(first) },
+        }
+        let Some(more) = with_at(v, path.split("."), x) else { return Err(first) }
+        // the same again would go on for ever
+        if more == v {
+            return Err(first)
+        }
+        v = more
+        match (c.decode)(v) {
+            Ok(x) => { return Ok((x, missing)) },
+            Err(e) => { why = e },
+        }
+    }
+    Err(first)
+}
+
+// What `why` says would do, when it says so: the first name of an enum, or the
+// least number or length of a type with a range.
+fn least(why: Str) -> Option[json.Value] {
+    if let Some((_, names)) = cut_at(why, "expected one of `") {
+        return Some(json.Str(names.split("`")[0]))
+    }
+    let bound = |what: Str| {
+        let (_, rest) = cut_at(why, "expected {what} ")?
+        let word = ["from ", "at least ", "at most "].find(|w| rest.replace("of ", "").starts_with(w))?
+        let number = rest.replace("of ", "").slice(word.len(), rest.replace("of ", "").len())
+        number.replace(",", " ").split(" ")[0].parse_int()
+    }
+    match (bound("a whole number"), bound("a length")) {
+        (Some(n), _) => Some(json.Int(n)),
+        (_, Some(n)) => Some(json.Str((0..<n).map(|_| "x").join(""))),
+        _ => None,
+    }
+}
+
+// `v` with `x` at `path`, such as ["spec", "ports[0]", "name"]. None when there
+// is no such place.
+fn with_at(v: json.Value, path: List[Str], x: json.Value) -> Option[json.Value] {
+    let Some(name) = path.first() else { return Some(x) }
+    let rest = path.skip(1)
+    let (key, index) = cut_at(name, "[") ?? (name, "")
+    let json.Obj(_) = v else { return None }
+    if index == "" {
+        return Some(with_member(v, key, with_at(if rest.is_empty() { json.Null } else { v.get(key)? }, rest, x)?))
+    }
+    let i = index.replace("]", "").parse_int()?
+    let mut items = v.get(key)?.as_list()?
+    if i < 0 || i >= items.len() {
+        return None
+    }
+    items[i] = with_at(items[i], rest, x)?
+    Some(with_member(v, key, json.Arr(items)))
 }
 
 // `v` in the version `to`, by the fewest steps there are.

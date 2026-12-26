@@ -2553,7 +2553,7 @@ bool g_no_sandbox;
    may reach it from now on. */
 static const char *w_folder_picked(const char *token, const char *dir) {
   static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-  if (g_nexec > 0) return "a folder cannot be picked together with an exec grant";   /* as for the folder grants */
+  if (g_nexec > 0) return "a folder cannot be picked together with an exec grant";   /* what Exec may start is settled by then */
   const char *why = g_no_sandbox ? NULL : w_sandbox_widen(token);
   if (why) return why;
   pthread_mutex_lock(&mu);
@@ -2914,9 +2914,6 @@ W_RT void w_init(int argc, char **argv) {
     if (strcmp(argv[i], "--grant") != 0 || i + 1 >= argc) w_usage("unknown argument");
     w_grant(argv[++i]);
   }
-  /* what Exec may start is kept apart from what the Fs can write (see
-     limen_sandbox.h), which counts on one directory */
-  if (g_nfolders > 0 && g_nexec > 0) w_usage("folder grant: not together with an exec grant");
   /* restrict the whole process to the grants (limen_sandbox.h), before any
      thread starts; --no-sandbox turns it off, for debugging */
 #ifndef LIMEN_ONE

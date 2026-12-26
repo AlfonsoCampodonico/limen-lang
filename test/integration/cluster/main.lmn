@@ -1,0 +1,176 @@
+// The operator that cluster.sh runs in a real cluster, to try what depends on
+// the cluster: signing in, the lease, kept collections, webhooks and
+// conversion, all while its pods are replaced. For a Probe it makes a
+// ConfigMap with the hosts in it.
+//
+//   main                 the operator, in a pod or from a kubeconfig
+//   main write SECONDS   write Probes in both versions meanwhile, and count
+//                        what fails
+//   main sizes           how many pods and events the cluster has
+use k8s
+use kube
+use log
+use v1
+use v2
+
+fn manager() -> Str {
+    "cluster-probe"
+}
+
+// ---------- the two versions ----------
+
+// v1 has room for one host, so all of them are in an annotation there.
+fn all_hosts() -> Str {
+    "limen.dev/hosts"
+}
+
+fn to_v2(old: v1.Probe) -> Result[v2.Probe, Str] {
+    let kept = old.metadata?.annotations?.get(all_hosts()).map(|t| t.split(",")) ?? []
+    // whoever changed the host in v1 meant it
+    let hosts = match old.spec.host {
+        Some(h) if kept.first() == Some(h) => Some(kept),
+        Some(h) => Some([h]),
+        None => None,
+    }
+    Ok(v2.probe(v2.probe_spec(old.spec.size, hosts), metadata: old.metadata, status: old.status.map(|s| v2.probe_status(s.message))))
+}
+
+fn to_v1(new: v2.Probe) -> Result[v1.Probe, Str] {
+    let hosts = new.spec.hosts ?? []
+    let mut meta = new.metadata ?? k8s.object_meta()
+    let mut notes = meta.annotations ?? map()
+    if hosts.len() > 1 {
+        notes[all_hosts()] = hosts.join(",")
+    }
+    meta.annotations = Some(notes)
+    Ok(v1.probe(v1.probe_spec(new.spec.size, hosts.first()), metadata: Some(meta), status: new.status.map(|s| v1.probe_status(s.message))))
+}
+
+// ---------- webhooks ----------
+
+fn hooks() -> List[kube.Hook] {
+    [
+        kube.convert(v1.probes(), v2.probes(), to_v2, to_v1),
+        kube.change(v2.probes(), |ask| Ok(with_host(ask.object))),
+        kube.check(v2.probes(), |ask| if ask.object.spec.size > 50 { Err("spec.size: at most 50") } else { Ok(()) }),
+    ]
+}
+
+fn with_host(p: v2.Probe) -> v2.Probe {
+    let hosts = p.spec.hosts ?? []
+    if hosts.is_empty() {
+        { p with spec: { p.spec with hosts: Some(["{p.metadata?.name ?? "none"}.example.com"]) } }
+    } else {
+        p
+    }
+}
+
+// ---------- the operator ----------
+
+fn sync(client: kube.Client, namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error] {
+    let mut k = client
+    let Some(p) = k.read(v2.probes(namespace), name)? else { return Ok(kube.Synced) }
+    let mut data = map()
+    data["hosts"] = (p.spec.hosts ?? []).join(",")
+    data["size"] = "{p.spec.size}"
+    let made = k8s.config_map(metadata: Some(k8s.object_meta(name: Some(name), namespace: Some(namespace))), data: Some(data))
+    k.put(k8s.configmaps(), manager(), made, owner: Some(kube.owner(v2.probes(), p)))?
+    let s = v2.probe_status(message: Some("size {p.spec.size}"))
+    if p.status != Some(s) {
+        k.put_status(v2.probes(), manager(), { p with status: Some(s) })?
+    }
+    Ok(kube.Synced)
+}
+
+fn operate(root: Root, l: log.Logger, k: kube.Client) -> Result[(), dyn Error] {
+    let lease = root.env.get("POD_NAME").map(|pod| kube.lease(k.namespace(), manager(), pod))
+    // with CERTIFICATE=files the certificate is cert-manager's, mounted as
+    // the folder `certs`; else the operator makes its own
+    let certificate = match root.env.get("CERTIFICATE") {
+        Some("files") => Some(kube.certificate_files(root.folder("certs"))),
+        _ => None,
+    }
+    let addr = "0.0.0.0:{root.env.get("WEBHOOK_PORT") ?? "9443"}"
+    let webhooks = kube.webhooks(root.listen, addr, manager(), hooks(), certificate: certificate)
+    let ns = k.namespace()
+    let watches = [kube.watch(v2.probes(ns)).cached(), kube.owned(k8s.configmaps(ns), "Probe").cached()]
+    let answers = root.env.get("POD_NAME").map(|_| webhooks)
+    k.operate(watches, root.clock, root.rand, root.signals.stop_requested(), |line| l.info(line), sync, lease: lease, webhooks: answers)?
+    Ok(())
+}
+
+// ---------- the other end ----------
+
+fn write(k: kube.Client, clock: Clock, out: Stdout, seconds: Int) -> Result[(), dyn Error] {
+    let mut k = k
+    let ns = k.namespace()
+    let meta = |name: Str| Some(k8s.object_meta(name: Some(name), namespace: Some(ns)))
+    let end = clock.now_ms() + seconds * 1000ms
+    let mut n = 0
+    let mut bad = 0
+    let mut longest = 0ms
+    while clock.now_ms() < end {
+        let began = clock.now_ms()
+        let name = "written-{n % 5}"
+        let size = n % 50
+        let r: Result[(), Str] = if n % 2 == 0 {
+            apply_to(mut k, ns, name, size)
+        } else {
+            k.put(v1.probes(), "cluster-write", v1.probe(v1.probe_spec(size, Some("{name}.v1.example.com")), metadata: meta(name))).map(|_| ()).map_error(|e| e.message())
+        }
+        if let Err(e) = r {
+            bad = bad + 1
+            out.print("failed: {e}")
+        }
+        n = n + 1
+        longest = longest.max(clock.now_ms() - began)
+        clock.sleep(20ms)
+    }
+    out.print("{n} writes, {bad} failed, the longest {longest}")
+    if bad > 0 { Err(Failed("{bad} writes failed")) } else { Ok(()) }
+}
+
+fn apply_to(mut k: kube.Client, ns: Str, name: Str, size: Int) -> Result[(), Str] {
+    let p = v2.probe(v2.probe_spec(size, Some(["{name}.v2.example.com", "second.example.com"])), metadata: Some(k8s.object_meta(name: Some(name), namespace: Some(ns))))
+    k.put(v2.probes(), "cluster-write", p).map(|_| ()).map_error(|e| e.message())
+}
+
+fn sizes(k: kube.Client, out: Stdout) -> Result[(), dyn Error] {
+    let mut k = k
+    let (pods, events, nodes) = (k.all(k8s.pods())?, k.all(k8s.events())?, k.all(k8s.nodes())?)
+    out.print("{pods.len()} pods, {events.len()} events, {nodes.len()} nodes")
+    Ok(())
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let l = log.to_stdout(root.stdout).json().with_clock(root.clock)
+    let args = root.args()
+    let run = |k: kube.Client| match args.first() {
+        Some("write") => write(k, root.clock, root.stdout, args.get(1).flat_map(|s| s.parse_int()) ?? 10),
+        Some("sizes") => sizes(k, root.stdout),
+        _ => operate(root, l, k),
+    }
+    match root.env.get("KUBERNETES_SERVICE_HOST") {
+        Some(_) => run(kube.in_cluster(root.fs.read_only(), root.env, root.net)?)?,
+        None => (kube.from_config_exec(root.fs.read_only(), "config", "", root.net, root.exec, root.clock, env: Some(root.env))?).lend(|line| l.info(line), run)?,
+    }
+    Ok(())
+}
+
+// ---------- tests ----------
+
+test "a version holds what the other cannot say" (net: virtual Net, listen: virtual Listen) {
+    kube.fake(net, listen, |k, user| {
+        let mut user = user
+        let two = v2.probe(v2.probe_spec(3, Some(["a", "b"])), metadata: Some(k8s.object_meta(name: Some("x"), namespace: Some("limen-probe"))))
+        user.add(v2.probes(), "test", two)?
+        sync(k, "limen-probe", "x")?
+        let old = user.read(v1.probes("limen-probe"), "x")? ?? panic("no Probe")
+        assert_eq(old.spec.host, Some("a"))
+        user.put(v1.probes(), "test", { old with spec: { old.spec with size: 4 } })?
+        let new = user.read(v2.probes("limen-probe"), "x")? ?? panic("no Probe")
+        assert_eq((new.spec.size, new.spec.hosts), (4, Some(["a", "b"])))
+        assert_eq(new.status?.message, Some("size 3"))
+        Ok(())
+    }, webhooks: hooks())
+}

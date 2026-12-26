@@ -1,0 +1,28 @@
+# The webhooks' certificate from cert-manager: an authority of its own, and a
+# certificate that it signs.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: { name: selfsigned, namespace: limen-probe }
+spec: { selfSigned: {} }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: cluster-probe-ca, namespace: limen-probe }
+spec:
+  isCA: true
+  commonName: cluster-probe-ca
+  secretName: cluster-probe-ca
+  issuerRef: { name: selfsigned }
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: { name: cluster-probe-ca, namespace: limen-probe }
+spec: { ca: { secretName: cluster-probe-ca } }
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: cluster-probe, namespace: limen-probe }
+spec:
+  secretName: cluster-probe-tls
+  dnsNames: [cluster-probe.limen-probe.svc]
+  issuerRef: { name: cluster-probe-ca }

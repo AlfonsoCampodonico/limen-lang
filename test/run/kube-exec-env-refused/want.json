@@ -1,10 +1,10 @@
 {
   "kind": "out",
   "file": "kube-exec-env-refused.lmn",
-  "grants": ["net=127.0.0.1", "listen=127.0.0.1:23010", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "exec=sh", "fs=@FIXTURE@"],
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:23010", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "env=AWS_REGION", "exec=sh", "fs=@FIXTURE@"],
   "args": ["@FIXTURE@"],
-  "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "23010"},
-  "stdout": "Err(Failed(\"kube: user `u`'s exec plugin sets env `AWS_PROFILE`, `AWS_REGION`, which Limen does not pass to it; set them in the environment and grant each with --grant env=NAME instead\")) runs 0\nOk(\"default\") runs 1\nOk(\"default\") runs 1\n",
+  "env": {"AWS_REGION": "eu-west-1", "KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "23010"},
+  "stdout": "Err(Failed(\"kube: user `u`'s exec plugin needs `AWS_PROFILE`, `AWS_REGION` set as the kubeconfig does, and Limen passes on only what the program has: give kube.from_config_exec the program's `env`, which must have them\")) runs 0\nErr(Failed(\"kube: user `u`'s exec plugin needs `AWS_PROFILE` set as the kubeconfig does, and Limen passes on only what the program has: start the program with each as it is there, and with --grant env=AWS_PROFILE\"))\nOk(\"default\") runs 1\nOk(\"default\")\nOk(\"default\") runs 1\nOk(\"default\")\nOk(\"default\") runs 3\n",
   "stderr": "",
   "exit": 0
 }

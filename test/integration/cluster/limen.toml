@@ -1,0 +1,5 @@
+[package]
+name = "cluster-probe"
+
+[dependencies]
+k8s = { path = "../../../packages/k8s" }

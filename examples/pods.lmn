@@ -8,7 +8,7 @@
 //     --grant net=HOST:PORT -- [CONTEXT [NAMESPACE]]
 //
 // A user whose token comes from an exec plugin needs that granted too, with
-// what it reads: --grant 'exec=aws eks get-token' --grant env=HOME. Or let
+// what it reads: --grant exec=aws --grant folder=aws=$HOME/.aws --grant env=HOME. Or let
 // `kubectl proxy` hold the credentials:
 //
 //   limen run examples/pods.lmn --grant ui=window --grant net=127.0.0.1:8001 \
@@ -512,7 +512,7 @@ fn main(root: Root) -> Result[(), IoError] {
             k.lines(path, f)
         })
     } else {
-        let k = kube.from_config_exec(root.fs.read_only(), "config", from, root.net, root.exec, root.clock)?
+        let k = kube.from_config_exec(root.fs.read_only(), "config", from, root.net, root.exec, root.clock, env: Some(root.env))?
         (|mut c: kube.Cursor, f: fn(kube.Change) -> Bool| {
             let mut k = k
             k.follow(mut c, f)
