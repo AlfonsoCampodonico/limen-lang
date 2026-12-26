@@ -555,7 +555,7 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
   NSImage *is = ui_icon(names, text);
   if ([self.tools[i + 3] containsString:@"t"] && is) {
     NSString *full = [[names componentsSeparatedByString:@" "].firstObject stringByAppendingString:@".fill"];
-    is = ui_dyed([NSImage imageWithSystemSymbolName:full accessibilityDescription:text] ?: is, ui_ink(UI_ACCENT, nil));
+    is = ui_dyed([NSImage imageWithSystemSymbolName:full accessibilityDescription:text] ?: is, ui_ink(UI_ACCENT, NSColor.controlAccentColor));
   }
   it.image = is;
   it.enabled = [self.tools[i + 3] containsString:@"u"];

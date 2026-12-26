@@ -105,8 +105,8 @@ want=$(printf 'way 1\nfruit\npears\nfigs\nnew')
 # a section pressed to put its places away and back, and the menus of a place
 # and of the section
 # (which only the script for macOS brings up)
-if [ "$(uname -s)" = Darwin ]; then steps="2000 s2;2500 l2;3000 li0;3500 l1;4000 li3;4500 l0;5000 li0" want='true 2 ["June", "June too", "new"]'
-else steps="2000 s2;2500 s0" want='false 2 ["May", "June"]'; fi
+if [ "$(uname -s)" = Darwin ]; then steps="2000 s2;2500 l2;3000 li0;3500 l1;4000 li3;4500 l0;5000 li0;5200 bFavorite" want='true 2 ["June", "June too", "new"] true'
+else steps="2000 s2;2500 s0" want='false 2 ["May", "June"] false'; fi
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/places.lmn" "1000 s0;1500 s0;$steps;5500 q") || { echo "ui: the places failed"; exit 1; }
 [ "$said" = "$want" ] || { echo "ui: the places are $said"; exit 1; }
 # folders the user picks while the sandbox is on: one, one by a note in it, and
