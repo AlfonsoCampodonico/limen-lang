@@ -2148,6 +2148,9 @@ typedef struct {
   struct WFdTimer *tm[2];               /* the deadlines of the reader and the writer, once one had any */
   uint8_t rready, wready, registered, ended;
   int16_t home;                         /* the worker's number, and one more; 0 if not chosen yet */
+  int16_t queued;                       /* the worker, and one more, whose ring holds an answer for it (w_uring_queue) */
+  int32_t room;                         /* what may still be queued for it before its room is looked at again */
+  char *rest; int64_t rest_n;           /* what of such an answer the socket had no room for */
   int lock;
 } WFdState;
 W_RT void w_fd_event(int fd, int readable, int writable);

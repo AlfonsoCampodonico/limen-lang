@@ -2310,7 +2310,13 @@ W_RT void w_dyn_own(WDyn **d, const WElem *e) {
   *d = n;
 }
 W_RT WCap *cap_new(int kind) { WCap *c = (WCap *)w_alloc_k(sizeof(WCap), WK_CAP); memset(c, 0, sizeof *c); c->rc = 1; c->kind = kind; c->fd = -1; return c; }
-W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->train) w_udp_train_free(c->train); if (c->kept) w_kept_drop(c->kept); if (c->fd >= 0) w_sock_release_fd(c->fd); w_free(c); }
+static void w_sock_close_now(WCap *c);
+#ifndef LIMEN_ONE
+static void w_uring_last(WCap *c);
+#else
+#define w_uring_last(c) ((void)0)
+#endif
+W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->train) w_udp_train_free(c->train); if (c->kept) w_kept_drop(c->kept); if (c->fd >= 0) { w_uring_last(c); w_sock_release_fd(c->fd); } w_free(c); }
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
 W_RT void Cap_show(WBuf *b, WCap *c, bool top) {
   (void)top;
@@ -2389,7 +2395,7 @@ W_RT void Cap_revoke(WCap *k) {
   WRevoke *r = k->rv;
   if (!r || __atomic_exchange_n(&r->off, 1, __ATOMIC_ACQ_REL)) return;
   pthread_mutex_lock(&w_rv_lock);
-  for (WCap *c = w_revocable_socks; c; c = c->rnext) if (w_rv_under(c->rv, r)) Cap_sock_close(c);
+  for (WCap *c = w_revocable_socks; c; c = c->rnext) if (w_rv_under(c->rv, r)) w_sock_close_now(c);   /* with the lock held: it must not wait */
   pthread_mutex_unlock(&w_rv_lock);
 }
 char **g_hosts;
@@ -2779,6 +2785,15 @@ static bool w_built_grants(char **within) {
    tests) they are the command line's. */
 __attribute__((weak)) char **limen_app_args(int *argc, char **argv) { (void)argc; return argv; }
 #endif
+#if defined(__linux__) && !defined(LIMEN_ONE) && defined(__has_include)
+#if __has_include(<linux/io_uring.h>)
+#include <linux/io_uring.h>
+#if defined(IORING_SETUP_R_DISABLED) && defined(__NR_io_uring_register)
+#define W_UR   /* answers sent in batches, see w_uring_queue */
+static void w_uring_init(void);
+#endif
+#endif
+#endif
 W_RT void w_init(int argc, char **argv) {
 #if LIMEN_IOS
   argv = limen_app_args(&argc, argv);
@@ -2825,6 +2840,9 @@ W_RT void w_init(int argc, char **argv) {
   free(within);
   if (g_ui_files && w_ui_hooks) w_ui_hooks->files(w_folder_picked);
   if (g_ui && w_ui_hooks) w_ui_hooks->connect(!g_no_sandbox);   /* the display, which the sandbox puts out of reach */
+#ifdef W_UR
+  w_uring_init();   /* before the sandbox, which refuses new rings */
+#endif
   if (!g_no_sandbox) {
     int *ports = (int *)w_raw(sizeof(int) * (size_t)(2 * (g_nhosts + g_nlisten) + 1));
     WPorts tcp_out = w_grant_ports(g_hosts, g_nhosts, false, ports), udp_out = w_grant_ports(g_hosts, g_nhosts, true, ports + g_nhosts);
@@ -4502,6 +4520,9 @@ static int w_last_asleep;   /* where to start looking for a sleeping worker */
 W_RT WFiber *w_poll_net(WWorker *w);
 W_RT int w_io_waiting(void);
 static WFiber *w_sleep(WWorker *w, int is_main, int looked, int *counted);
+static void w_uring_flush(WWorker *w);
+static void w_uring_tick(WWorker *w);
+static void w_uring_settle(int fd);
 int64_t w_io_waiters;
 int w_main_done;
 /* reserved, not committed: a stack takes memory only as deep as it is used.
@@ -5182,6 +5203,7 @@ W_RT WFiber *w_find_work(WWorker *w, int look) {
      take long, sockets and timers are looked at before each of them */
   if (++w->tick % W_GLOBAL_EVERY == 0 || w->task_ns > W_SHARE_NS) {
     uint32_t turn = w->tick % W_GLOBAL_EVERY ? 1 : w->tick / W_GLOBAL_EVERY;
+    w_uring_tick(w);
     for (uint32_t i = 0; i < 3; i++) {
       switch ((turn + i) % 3) {
       case 0: f = w_global_some(w); break;
@@ -5193,6 +5215,7 @@ W_RT WFiber *w_find_work(WWorker *w, int look) {
   }
   if ((f = w_take(w))) return f;
   if ((f = w_global_pop())) return f;
+  w_uring_flush(w);   /* the answers of all that ran, before waiting for more to do */
   if ((f = w_poll_net(w))) return f;
   if ((f = w_yielded_pop(w, false))) return f;
   if (!look) return NULL;
@@ -5775,6 +5798,9 @@ static void *w_monitor(void *arg) {
       uint32_t r = __atomic_load_n(&v->ran, __ATOMIC_RELAXED);
       if (r != ran[i]) { ran[i] = r; continue; }
       wait = W_MONITOR_FAST_NS;
+#ifndef LIMEN_ONE
+      w_uring_flush(v);   /* answers that wait behind a task that takes long */
+#endif
       w_tm_ring(&v->tm, now, NULL);
       int64_t at = __atomic_load_n(&v->tm.next, __ATOMIC_ACQUIRE);
       if (at < next) next = at;
@@ -7376,6 +7402,184 @@ static void w_mem_free(int fd) {
   free(e->buf); free(e->host); free(e->back); free(e->way);
   memset(e, 0, sizeof *e);
 }
+
+/* ---------- answers sent in batches (with LIMEN_URING=1) ----------
+   A short write to a plain connection is copied into the worker's io_uring
+   and sent with the others' when the worker has run what was ready, before it
+   looks for more: one system call for all of them. The writer goes on at once,
+   so a failure shows at its next read or write. Without io_uring (an older
+   Linux, or a container that refuses it) nothing is queued. */
+#ifdef W_UR
+#include <linux/sock_diag.h>
+#define W_UR_N 256
+#define W_UR_BYTES 2048
+#define W_UR_COST 8192      /* the most of a socket's buffer that such a write takes, with what the system keeps beside it */
+typedef struct {
+  int fd, lock; unsigned n, age;     /* the lock: the worker's, the monitor's, and of who closes a socket */
+  unsigned *sq_tail, *sq_mask, *sq_array, *cq_head, *cq_tail, *cq_mask;
+  struct io_uring_sqe *sqes; struct io_uring_cqe *cqes;
+  struct { int fd; unsigned len; } q[W_UR_N];
+  char buf[W_UR_N][W_UR_BYTES];
+} WUring;
+static WUring *w_urings[W_MAX_WORKERS];
+static int w_uring_on;
+static WUring *w_uring_make(void) {
+  struct io_uring_params p;
+  memset(&p, 0, sizeof p);
+  p.flags = IORING_SETUP_R_DISABLED;
+  int fd = (int)syscall(__NR_io_uring_setup, W_UR_N, &p);
+  if (fd < 0) return NULL;
+  if (!(p.features & IORING_FEAT_SINGLE_MMAP)) { close(fd); return NULL; }
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  /* it can send on a socket the program has, and nothing else: a ring could
+     otherwise open sockets and files behind the sandbox */
+  struct io_uring_restriction only;
+  memset(&only, 0, sizeof only);
+  only.opcode = IORING_RESTRICTION_SQE_OP; only.sqe_op = IORING_OP_SEND;
+  if (syscall(__NR_io_uring_register, fd, IORING_REGISTER_RESTRICTIONS, &only, 1) < 0
+      || syscall(__NR_io_uring_register, fd, IORING_REGISTER_ENABLE_RINGS, NULL, 0) < 0) { close(fd); return NULL; }
+  size_t sq = p.sq_off.array + p.sq_entries * sizeof(unsigned), cq = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+  char *m = (char *)mmap(NULL, sq > cq ? sq : cq, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+  void *s = mmap(NULL, p.sq_entries * sizeof(struct io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+  if (m == (char *)MAP_FAILED || s == MAP_FAILED) { close(fd); return NULL; }
+  WUring *r = (WUring *)w_raw(sizeof *r);
+  r->fd = fd; r->n = r->age = 0; r->lock = 0;
+  r->sq_tail = (unsigned *)(m + p.sq_off.tail); r->sq_mask = (unsigned *)(m + p.sq_off.ring_mask); r->sq_array = (unsigned *)(m + p.sq_off.array);
+  r->cq_head = (unsigned *)(m + p.cq_off.head); r->cq_tail = (unsigned *)(m + p.cq_off.tail); r->cq_mask = (unsigned *)(m + p.cq_off.ring_mask);
+  r->cqes = (struct io_uring_cqe *)(m + p.cq_off.cqes); r->sqes = (struct io_uring_sqe *)s;
+  return r;
+}
+static void w_uring_init(void) {
+  const char *e = getenv("LIMEN_URING");
+  if (!e || *e != '1' || w_virtual) return;
+  long n = w_pool_size();
+  for (long i = 0; i < n; i++) if (!(w_urings[i] = w_uring_make())) break;
+  w_uring_on = w_urings[0] != NULL;
+}
+/* What the ring did not send, to a client that does not read: left with the
+   socket, for the connection's own task, which is told to look (w_uring_finish) */
+static void w_uring_rest(int fd, const char *b, size_t n) {
+  WFdState *st = w_fd_known(fd);
+  w_fd_lock(st);
+  st->rest = (char *)w_realloc(st->rest, (size_t)st->rest_n + n);
+  memcpy(st->rest + st->rest_n, b, n);
+  __atomic_store_n(&st->rest_n, st->rest_n + (int64_t)n, __ATOMIC_RELEASE);
+  w_fd_unlock(st);
+  w_fd_event(fd, 1, 0);
+}
+static bool w_uring_left(int fd) {
+  if (!w_uring_on || fd < 0 || w_is_mem(fd)) return false;
+  WFdState *st = w_fd_known(fd);
+  return st && __atomic_load_n(&st->rest_n, __ATOMIC_ACQUIRE) > 0;
+}
+/* Send that, waiting for room: -2 if the task was cancelled. */
+static int w_uring_finish(int fd) {
+  if (!w_uring_left(fd)) return 0;
+  WFdState *st = w_fd_known(fd);
+  w_fd_lock(st);
+  char *b = st->rest; int64_t n = st->rest_n, at = 0;
+  st->rest = NULL; __atomic_store_n(&st->rest_n, 0, __ATOMIC_RELEASE);
+  w_fd_unlock(st);
+  int r = 0;
+  while (at < n) {
+    ssize_t k = send(fd, b + at, (size_t)(n - at), MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (k >= 0) { at += k; continue; }
+    if (errno == EINTR) continue;
+    if ((errno != EAGAIN && errno != EWOULDBLOCK) || (r = w_wait_fd(fd, 1)) < 0) break;   /* the next read or write says what failed */
+  }
+  free(b);
+  return r == -2 ? -2 : 0;
+}
+static void w_uring_send(WUring *r) {
+  if (!r->n) return;
+  unsigned n = r->n, left = n, got = 0;
+  int sent[W_UR_N];
+  for (unsigned i = 0; i < n; i++) sent[i] = -EAGAIN;
+  unsigned tail = *r->sq_tail;
+  for (unsigned i = 0; i < n; i++) {
+    struct io_uring_sqe *e = &r->sqes[i];
+    memset(e, 0, sizeof *e);
+    e->opcode = IORING_OP_SEND; e->fd = r->q[i].fd; e->addr = (uint64_t)(uintptr_t)r->buf[i]; e->len = r->q[i].len;
+    e->msg_flags = MSG_NOSIGNAL | MSG_DONTWAIT; e->user_data = i;
+    r->sq_array[(tail + i) & *r->sq_mask] = i;
+  }
+  __atomic_store_n(r->sq_tail, tail + n, __ATOMIC_RELEASE);
+  while (got < n) {
+    long k = syscall(__NR_io_uring_enter, r->fd, left, n - got, IORING_ENTER_GETEVENTS, NULL, (size_t)0);
+    if (k < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) w_fatal_c("io_uring stopped working", strerror(errno));
+    if (k > 0) left -= (unsigned)k;
+    unsigned h = *r->cq_head, t = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+    for (; h != t; h++, got++) { struct io_uring_cqe *e = &r->cqes[h & *r->cq_mask]; sent[e->user_data] = e->res; }
+    __atomic_store_n(r->cq_head, h, __ATOMIC_RELEASE);
+  }
+  for (unsigned i = 0; i < n; i++) {
+    int fd = r->q[i].fd;
+    if (sent[i] == -EAGAIN || sent[i] == -EINTR) sent[i] = 0;
+    /* before `queued` is cleared: until then nobody closes fd */
+    if (sent[i] >= 0 && (unsigned)sent[i] < r->q[i].len) w_uring_rest(fd, r->buf[i] + sent[i], r->q[i].len - (unsigned)sent[i]);
+    __atomic_store_n(&w_fd_known(fd)->queued, 0, __ATOMIC_RELEASE);
+  }
+  r->age = 0;
+  __atomic_store_n(&r->n, 0, __ATOMIC_RELAXED);
+}
+static void w_uring_flush(WWorker *w) {
+  WUring *r = w_urings[w->id];
+  if (!r || !__atomic_load_n(&r->n, __ATOMIC_RELAXED)) return;
+  while (__atomic_exchange_n(&r->lock, 1, __ATOMIC_ACQUIRE)) sched_yield();
+  w_uring_send(r);
+  __atomic_store_n(&r->lock, 0, __ATOMIC_RELEASE);
+}
+/* A worker whose ring is never empty sends what it has now and then too. */
+static void w_uring_tick(WWorker *w) {
+  WUring *r = w_urings[w->id];
+  if (r && __atomic_load_n(&r->n, __ATOMIC_RELAXED) && (++r->age >= 4 || w->task_ns > W_SHARE_NS)) w_uring_flush(w);
+}
+/* Before anything else is done with fd: what is queued for it is sent. */
+static void w_uring_settle(int fd) {
+  if (!w_uring_on || fd < 0 || w_is_mem(fd)) return;
+  WFdState *st = w_fd_known(fd);
+  int k = st ? __atomic_load_n(&st->queued, __ATOMIC_ACQUIRE) : 0;
+  if (k) w_uring_flush(W_LD(&w_workers[k - 1]));   /* whoever sends it now is done when this returns */
+  while (st && __atomic_load_n(&st->queued, __ATOMIC_ACQUIRE)) sched_yield();
+}
+static int w_uring_queue(int fd, const char *b, int64_t n) {
+  if (!w_uring_on) return 0;
+  if (n <= 0 || n > W_UR_BYTES || fd >= W_MAX_FD || w_is_mem(fd)) return 0;
+  WWorker *w = w_self();
+  WFdState *st = w_fd_known(fd);
+  if (!w || !st || !st->registered) return 0;
+  WUring *r = w_urings[w->id];
+  if (!r) return 0;
+  /* only where the socket has room for all of it: asked of the system when
+     what it had last time is used up, not for each answer */
+  if (st->room < W_UR_COST) {
+    uint32_t m[SK_MEMINFO_VARS];
+    socklen_t sz = sizeof m;
+    memset(m, 0, sizeof m);
+    if (getsockopt(fd, SOL_SOCKET, SO_MEMINFO, m, &sz) < 0) return 0;
+    int64_t left = (int64_t)m[SK_MEMINFO_SNDBUF] - (int64_t)m[SK_MEMINFO_WMEM_QUEUED];
+    st->room = left < 0 ? 0 : left > 1 << 20 ? 1 << 20 : (int32_t)left;
+    if (st->room < W_UR_COST) return 0;
+  }
+  st->room -= W_UR_COST;
+  w_mon_start();
+  while (__atomic_exchange_n(&r->lock, 1, __ATOMIC_ACQUIRE)) sched_yield();
+  if (r->n == W_UR_N) w_uring_send(r);
+  memcpy(r->buf[r->n], b, (size_t)n);
+  r->q[r->n].fd = fd; r->q[r->n].len = (unsigned)n;
+  __atomic_store_n(&st->queued, (int16_t)(w->id + 1), __ATOMIC_RELEASE);
+  __atomic_store_n(&r->n, r->n + 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&r->lock, 0, __ATOMIC_RELEASE);
+  return 1;
+}
+#elif !defined(LIMEN_ONE)
+static void w_uring_flush(WWorker *w) { (void)w; }
+static void w_uring_tick(WWorker *w) { (void)w; }
+static void w_uring_settle(int fd) { (void)fd; }
+static bool w_uring_left(int fd) { (void)fd; return false; }
+static int w_uring_finish(int fd) { (void)fd; return 0; }
+static int w_uring_queue(int fd, const char *b, int64_t n) { (void)fd; (void)b; (void)n; return 0; }
+#endif
 static WFdState *w_fd_state(int fd) { return w_is_mem(fd) ? &w_mem_end(fd)->st : w_fd_known(fd); }
 
 /* Take the tasks waiting on fd that can go on: the reader in *wr and the
@@ -7518,6 +7722,7 @@ static WFiber *w_sleep(WWorker *w, int is_main, int looked, int *counted) {
   /* write out what was printed before going idle, so output is not held
      while the program waits */
   fflush(stdout);
+  w_uring_flush(w);
   w->slept++;
   __atomic_store_n(&w_last_asleep, w->id, __ATOMIC_RELAXED);
   __atomic_store_n(&w->state, W_ASLEEP, __ATOMIC_SEQ_CST);
@@ -7701,6 +7906,7 @@ W_RT void w_fd_wake_all(int fd) { w_fd_event(fd, 1, 1); }
    number starts clean. */
 W_RT void w_sock_release_fd(int fd) {
   if (w_is_mem(fd)) { w_mem_free(fd); return; }
+  w_uring_settle(fd);
   WFdState *st = w_fd_known(fd);
   if (st) {
     w_fd_lock(st);
@@ -7708,6 +7914,7 @@ W_RT void w_sock_release_fd(int fd) {
     st->home = 0;
     st->r = st->w = NULL; st->rt = st->wt = NULL;
     st->rready = st->wready = st->registered = 0;
+    free(st->rest); st->rest = NULL; st->rest_n = 0; st->room = 0;
     __atomic_store_n(&st->ended, 0, __ATOMIC_RELEASE);   /* w_conn_drained reads it without the lock */
     w_fd_unlock(st);
   }
@@ -7734,7 +7941,33 @@ W_RT void w_sock_leave(WCap *c) {
     w_sock_really_close(c);
 }
 W_RT int w_sock_closing(WCap *c) { return __atomic_load_n(&c->closing, __ATOMIC_SEQ_CST); }
+#ifndef LIMEN_ONE
+/* What a batch left of c's answers, sent by its reader or by who closes it.
+   A writer that is there does it itself: two at once would mix their data. */
+static int w_uring_rest_of(WCap *c, int fd) {
+  int held = 0;
+  if (!w_uring_left(fd) || !w_sock_claim(&c->writing, &held)) return 0;
+  int r = w_uring_finish(fd);
+  w_sock_unclaim(&c->writing, held);
+  return r;
+}
+/* What is still to be sent on c goes before it is closed, where a task can wait for it. */
+static void w_uring_last(WCap *c) {
+  WWorker *w = w_self();
+  WFiber *f = w ? w->current : NULL;
+  if (c->kind != CAP_CONN || !f || f->in_cb || f->in_update) return;
+  int fd = w_sock_enter(c);
+  if (fd < 0) return;
+  w_uring_settle(fd);
+  w_uring_rest_of(c, fd);
+  w_sock_leave(c);
+}
+#endif
 W_RT void Cap_sock_close(WCap *c) {
+  if (!__atomic_load_n(&c->closing, __ATOMIC_SEQ_CST)) w_uring_last(c);
+  w_sock_close_now(c);
+}
+static void w_sock_close_now(WCap *c) {
   if (__atomic_exchange_n(&c->closing, 1, __ATOMIC_SEQ_CST)) return;
   int fd = __atomic_load_n(&c->fd, __ATOMIC_SEQ_CST);
   if (fd >= 0) {
@@ -7743,7 +7976,7 @@ W_RT void Cap_sock_close(WCap *c) {
 #else
     if (c->tls && c->kind == CAP_CONN) w_tls_close_notify(c);
     if (w_is_mem(fd)) { w_mem_shut(fd); w_fd_wake_all(fd); }
-    else shutdown(fd, SHUT_RDWR);
+    else { w_uring_settle(fd); shutdown(fd, SHUT_RDWR); }
     if (!w_is_mem(fd)) w_fd_wake_all(fd);
 #endif
   }
@@ -8166,6 +8399,9 @@ W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
   char err[300];
   for (;;) {
     int dir = 0;
+#ifndef LIMEN_ONE
+    if (w_uring_rest_of(c, fd) == -2) { cancelled = 1; break; }
+#endif
     /* the thread's own buffer: a waiting task holds none */
     char *buf = w_read_buf();
     ssize_t n = w_conn_drained(c, fd) ? -1 : w_conn_step(c, fd, 0, buf, W_READ_BYTES, &dir, err, sizeof err);
@@ -8220,7 +8456,14 @@ W_RT WIo Cap_conn_write_until(WCap *c, WStr *s, int64_t at, int64_t ms) {
   /* a writer holds the slot from its first byte: a second writer that sent
      part of its data before finding the slot taken would mix the two */
   if (!w_sock_claim(&c->writing, &held)) { w_sock_leave(c); return io_err(2, "another task is already writing this connection"); }
-  while (off < s->len || (c->tls && w_tls_holds(c))) {
+#ifndef LIMEN_ONE
+  if (!c->tls) {
+    w_uring_settle(fd);
+    if (w_uring_finish(fd) == -2) cancelled = 1;
+    else if (!w_sock_closing(c) && w_uring_queue(fd, s->data, s->len)) off = s->len;
+  }
+#endif
+  while (!cancelled && (off < s->len || (c->tls && w_tls_holds(c)))) {
     if (w_sock_closing(c)) { r = io_err(2, "connection is closed"); break; }
     int dir = 1;
     ssize_t n = w_conn_step(c, fd, 1, s->data + off, (size_t)(s->len - off), &dir, err, sizeof err);
