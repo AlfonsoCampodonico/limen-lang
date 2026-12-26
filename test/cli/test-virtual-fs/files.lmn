@@ -74,3 +74,11 @@ test "path.walk goes through them" (fs: virtual Fs) {
     assert_eq(path.items(fs, "b", only: Some(["d", "x", "../b"])).map(|found| found.map(|i| i.name)), Ok(["d"]))
     assert(path.items(fs, "none").is_err())
 }
+
+test "path.write_new makes only what is not there" (fs: virtual Fs) {
+    assert_eq(path.write_new(fs, "lock", "one"), Ok(()))
+    assert(path.write_new(fs, "lock", "two").is_err())
+    assert(path.write_new(fs, "no/lock", "x").is_err())
+    assert_eq(fs.read("lock"), Ok("one"))
+    assert(path.make_link(fs, "l", "lock").is_err())
+}

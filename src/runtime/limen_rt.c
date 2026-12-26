@@ -4314,6 +4314,46 @@ W_RT WStr *w_fs_items(WCap *fs, WStr *rel, WStr *only) {
   out->data[total] = 0;
   return out;
 }
+/* What std `path.write_new` and `path.make_link` do: `data` in a file that
+   was not there or, with `link`, a link with that text. Empty when it went
+   well, else 1 for denied or 2 for failed, and why. */
+W_RT WStr *w_fs_make(WCap *fs, WStr *rel, WStr *data, int64_t link) {
+  WIo r = io_ok(NULL);
+  WFsErr e;
+  if (w_revoked(fs)) r = io_err(1, "fs: revoked");
+  else if ((fs->root || fs->named) && fs->ro) r = io_err(1, "fs: this capability is read-only");
+  else if (!fs->root) r = w_named_no(fs, rel);
+  else if (link && (!data->len || memchr(data->data, 0, (size_t)data->len))) r = io_err(2, "fs: a symbolic link needs a path to lead to");
+  else if (w_vfs_on) {
+    WVAt at;
+    if (!w_vfs_fault(fs, "write", rel, NULL, &r)) {
+      if (link) r = io_err(2, "fs: a test's memory has no symbolic links");
+      else {
+        pthread_mutex_lock(&w_vfs_mu);
+        int bad = w_vfs_at(fs, rel, W_FS_CREATE, &at, &e);
+        if (!bad) {
+          if (at.node) { bad = 1; w_fs_sys(&e, rel->data, (size_t)rel->len, EEXIST); }
+          free(at.norm);
+        }
+        pthread_mutex_unlock(&w_vfs_mu);
+        r = bad ? w_fs_fail(&e) : w_vfs_write(fs, rel, data, W_FS_WRITE);
+      }
+    }
+  } else {
+    const char *top = w_fs_top(fs->root);
+    int bad = link ? w_fs_make_link(top, fs->root, rel->data, (size_t)rel->len, data->data, &e)
+                   : w_fs_write_new(top, fs->root, rel->data, (size_t)rel->len, data->data, (size_t)data->len, &e);
+    if (bad) r = w_fs_fail(&e);
+  }
+  if (r.kind == 0) return Str_new(0);
+  WStr *out = Str_new(r.msg->len + 1);
+  out->data[0] = (char)('0' + r.kind);
+  memcpy(out->data + 1, r.msg->data, (size_t)r.msg->len);
+  out->len = r.msg->len + 1;
+  out->data[out->len] = 0;
+  Str_drop(r.msg);
+  return out;
+}
 W_RT bool Cap_fs_is_dir(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return false;
   if (!fs->root) { WNamed *a = fs->named ? w_named(rel) : NULL; return a && a->err == EISDIR; }

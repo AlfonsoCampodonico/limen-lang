@@ -1582,6 +1582,33 @@ static int w_fs_mkdir(const char *top, const char *root, const char *rel, size_t
   return 0;
 }
 
+/* A file that was not there, with these bytes and on the disk (fsync) before
+   this returns; one that is there, a link too, is left alone and an error. */
+static int w_fs_write_new(const char *top, const char *root, const char *rel, size_t len, const char *data, size_t n, WFsErr *e) {
+  WFsAt at;
+  if (w_fs_entry(top, root, rel, len, W_FS_CREATE, &at, e) != 0) return -1;
+  int fd = openat(at.dfd, at.name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY, 0666);
+  int err = fd < 0 ? errno : w_fs_write_all(fd, data, n);
+  if (fd >= 0) {
+    if (!err && fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP) err = errno;   /* some file systems have none */
+    if (close(fd) != 0 && !err) err = errno;
+    if (err) unlinkat(at.dfd, at.name, 0);
+  }
+  w_fs_at_free(&at);
+  if (err) { w_fs_sys(e, rel, len, err); return -1; }
+  return 0;
+}
+
+/* A symbolic link with this text, where nothing was. */
+static int w_fs_make_link(const char *top, const char *root, const char *rel, size_t len, const char *to, WFsErr *e) {
+  WFsAt at;
+  if (w_fs_entry(top, root, rel, len, W_FS_CREATE, &at, e) != 0) return -1;
+  int err = symlinkat(to, at.dfd, at.name) != 0 ? errno : 0;
+  w_fs_at_free(&at);
+  if (err) { w_fs_sys(e, rel, len, err); return -1; }
+  return 0;
+}
+
 /* Move `from` to `to` in one step, replacing what is at `to`; never the root. */
 static int w_fs_rename(const char *top, const char *root, const char *from, size_t fl, const char *to, size_t tl, WFsErr *e) {
   WFsAt a, b;

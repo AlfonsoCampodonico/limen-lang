@@ -1,0 +1,23 @@
+use path
+
+// A file only where nothing is, and links, which lead nowhere through `Fs`
+// that it may not go.
+fn main(root: Root) {
+    let out = root.stdout
+    let fs = root.fs
+    out.print("{path.write_new(fs, "new", "one")} {path.write_new(fs, "new", "two")} {fs.read("new")}")
+    out.print("{path.write_new(fs, "a.txt", "x")} {path.write_new(fs, "sub", "x")} {fs.read("a.txt")}")
+    // a link that is there counts, whatever it leads to
+    out.print("{path.write_new(fs, "dangling", "x")} {path.write_new(fs, "up", "x")} {fs.exists("nowhere")}")
+    out.print("{path.write_new(fs, "dl/in", "x")} {fs.read("sub/in")} {path.write_new(fs, "no/in", "x")}")
+    out.print("{path.write_new(fs, "../out", "x")} {path.write_new(fs, "", "x")} {path.write_new(fs.read_only(), "ro", "x")}")
+    out.print("{path.make_link(fs, "sub/made", "../a.txt")} {fs.read_link("sub/made")} {fs.read("sub/made")}")
+    out.print("{path.make_link(fs, "sub/made", "x")} {path.make_link(fs, "a.txt", "x")} {path.make_link(fs, "e", "")}")
+    out.print("{path.make_link(fs, "far", "../../far")} {fs.read_link("far")} {fs.list("far")} {path.write_new(fs, "far/x", "x")}")
+    out.print("{path.make_link(fs, "../l", "x")} {path.make_link(fs.read_only(), "l3", "x")}")
+    // of many at once one makes it
+    let won = group g {
+        for i in 0..<50 { g.go(|| path.write_new(fs, "lock", "{i}").is_ok()) }
+    }
+    out.print("{won.filter(|w| w).len()}")
+}
