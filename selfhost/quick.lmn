@@ -19,6 +19,7 @@ use emit
 use exhaust
 use intset
 use ir
+use layout
 use lir
 use lower
 use mc
@@ -2271,6 +2272,11 @@ fn object(mut self: Quick, size: Int, kind: Int, kids: Str) -> Int {
 fn make_enum(mut self: Quick, et: types.Ty, k: Int, vals: List[Rep], want: Int) -> Rep {
     let fs = self.m.lay.payload(et, k)
     let boxed = self.m.lay.is_boxed(et)
+    if boxed && fs.is_empty() && k < layout.bare() {
+        let s = self.sym_at("w_bare")
+        let p = self.lea(at_reg(s, 16 * k))
+        return RWords([p])
+    }
     if boxed {
         let n = self.m.lay.box_size(et)
         let kids = self.m.glue_name(et, 2)
@@ -2323,7 +2329,7 @@ fn option(mut self: Quick, t: types.Ty, u: types.Ty, r: Rep, none: Int, retain: 
 fn make_list(mut self: Quick, t: types.Ty, xs: List[ir.Atom]) -> Rep {
     let e = mc.elem_of(t)
     let es = self.size_of(e)
-    let cap = xs.len().max(4)
+    let cap = layout.list_room(xs.len(), es)
     let kids = self.m.glue_name(t, 2)
     let l = self.object(32, 2, kids)
     self.store_const(at_reg(l, 8), xs.len(), 8)

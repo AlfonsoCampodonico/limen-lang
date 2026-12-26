@@ -3064,9 +3064,23 @@ fn chosen[T](c: Collection[T], now: Seen, keys: Option[List[Str]]) -> Option[Lis
             found.push((key, e.text))
         }
     }
+    parse_all(found.sort_by(|x| x.0).map(|x| x.1))
+}
+
+// The value of each text, read some hundred at a time as one array: what
+// many objects say alike is then one Str they share (json.text_from), and
+// all the pods of a cluster take half the memory.
+fn parse_all(texts: List[Str]) -> Option[List[json.Value]] {
     let mut out: List[json.Value] = []
-    for (_, text) in found.sort_by(|x| x.0) {
-        out.push(json.parse(text).ok()?)
+    for some in texts.chunks(200) {
+        match json.parse("[{some.join(",")}]").ok()? {
+            json.Arr(vs) if vs.len() == some.len() => {
+                for v in vs {
+                    out.push(v)
+                }
+            },
+            _ => { return None },
+        }
     }
     Some(out)
 }

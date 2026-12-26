@@ -2801,7 +2801,7 @@ pub fn pair(mut self: Mc, kt: types.Ty, vt: types.Ty) -> Int {
 fn mk_list(mut self: Mc, t: types.Ty, xs: List[ir.Atom], base: Int, off: Int) {
     let TList(e) = t else { panic("mc.mk_list") }
     let es = self.size_of(e)
-    let cap = xs.len().max(4)
+    let cap = layout.list_room(xs.len(), es)
     let at = self.slot(TInt)
     asm.mov_imm(mut self.o, rdi(), 32)
     asm.mov_imm(mut self.o, x64.rsi(), 2)
@@ -4166,6 +4166,10 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
         },
         GroupJoin(g, TList(el), until) => {
             let e = self.elem(el)
+            if let TNamed("Option", [u]) = el && until && self.lay.is_boxed(el) {
+                let kids = self.glue_sym(el, 2)
+                return plan("w_group_boxes", [look(g), PutSym(e), PutNum(self.size_of(u)), PutNum(self.lay.payload(el, 0)[0].offset), PutNum(self.lay.box_size(el)), PutSym(kids)], false)
+            }
             let (size, at, tag) = match el {
                 TNamed("Option", [u]) if until => (self.size_of(u), self.lay.payload(el, 0)[0].offset, self.lay.tag_offset(el)),
                 _ => (self.size_of(el), 0, -1),
@@ -4180,7 +4184,11 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
             TChan(el) => plan("w_chan_send", [look(ch), PutAt(v, el), PutWhere(sp)], false),
             _ => None,
         },
-        Prim("chan_recv", TChan(_el), [ch], _) if !self.lay.is_boxed(t) => plan("w_chan_next", [look(ch), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.tag_offset(t))], true),
+        Prim("chan_recv", TChan(_), [ch], _) if self.lay.is_boxed(t) => {
+            let kids = self.glue_sym(t, 2)
+            plan("w_chan_next_box", [look(ch), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.box_size(t)), PutSym(kids)], true)
+        },
+        Prim("chan_recv", TChan(_el), [ch], _) => plan("w_chan_next", [look(ch), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.tag_offset(t))], true),
         Prim("chan_close", _, [ch], sp) => plan("w_chan_close", [look(ch), PutWhere(sp)], false),
         Prim("shared_new", TShared(el), [x], _) => {
             let e = self.elem(el)
@@ -4552,6 +4560,13 @@ fn zero(mut self: Mc, t: types.Ty, base: Int, off: Int) {
 fn enum_of(mut self: Mc, et: types.Ty, k: Int, held: List[Int], base: Int, off: Int) {
     let fs = self.lay.payload(et, k)
     let boxed = self.lay.is_boxed(et)
+    if boxed && fs.is_empty() && k < layout.bare() {
+        let s = obj.sym(mut self.o, "w_bare")
+        self.address(rax(), s)
+        asm.add_imm(mut self.o, rax(), 16 * k)
+        asm.store(mut self.o, base, off, rax())
+        return
+    }
     if boxed {
         // its object, as the T_mk functions of cgen make it
         let n = self.lay.box_size(et)

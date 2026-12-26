@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "option-large.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Holder { first: Some(Big { name: \"big 1\", a: 1, b: 2, c: 3, d: 0.5, tags: [\"t1\"], more: {\"n\": 1}, inner: None, last: 10 }), second: None, n: 7 }\nin 2 true false true true\nbig 2! big 2 2\n[Some(0), Some(110), Some(22), None, None]\nSome(30) None Some(\"big 2\")\ntrue false true false\nSome(None) false true\nErr(\"nothing there\")\n",
+  "stderr": "",
+  "exit": 0
+}

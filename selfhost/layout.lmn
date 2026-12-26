@@ -55,12 +55,28 @@ fn contents(self: Layout, t: types.Ty) -> List[types.Ty] {
 // The size from which an enum is boxed though it does not hold itself.
 fn large() -> Int { 128 }
 
+// The size from which what an `Option` holds is boxed.
+fn large_part() -> Int { 64 }
+
+// The room of a new list for `n` items of `size` bytes (limen_rt.h,
+// w_list_room).
+pub fn list_room(n: Int, size: Int) -> Int {
+    n.max(if size >= 128 { 1 } else if size >= 48 { 2 } else { 4 })
+}
+
+// How many variants without a payload have an object of their own in the
+// runtime, which every boxed enum shares (limen_rt.h, w_bare): making one
+// takes no memory.
+pub fn bare() -> Int { 64 }
+
 // An enum that holds itself by value is boxed: a pointer to a counted
 // object (cgen.compute_boxed). So is a large one without type parameters
 // (a syntax tree's item, a protocol's message): lists of them are copied,
 // filtered and passed on, and each copy would retain every part it holds.
-// One with type parameters is not (`Option[T]`, `Result[T, E]`), which
-// mostly wraps a value for a moment.
+// One with type parameters is not (`Result[T, E]`), which mostly wraps a
+// value for a moment. An `Option` of something large is: it is what a struct
+// has for a part that is seldom there (a container's probes), and None of
+// it is then one word and takes no memory (limen_rt.h, w_bare).
 pub fn is_boxed(mut self: Layout, t: types.Ty) -> Bool {
     if !self.is_enum(t) {
         return false
@@ -91,6 +107,7 @@ pub fn is_boxed(mut self: Layout, t: types.Ty) -> Bool {
     if !found {
         found = match t {
             TNamed(_, []) => self.enum_body(t).1.size >= large(),
+            TNamed("Option", [p]) => self.shape(p).size >= large_part(),
             _ => false,
         }
         self.boxed[k] = found

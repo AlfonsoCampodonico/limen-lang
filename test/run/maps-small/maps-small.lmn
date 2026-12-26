@@ -1,0 +1,76 @@
+// Maps of up to 8 entries have no table. Each kind of key goes over that
+// line and back, with entries removed at every place, next to a list that
+// says what has to be there.
+struct Key {
+    a: Int,
+    b: Str,
+}
+
+fn has[K: Key, V](model: List[(K, V)], k: K) -> Option[V] {
+    model.find(|e| e.0 == k).map(|e| e.1)
+}
+
+fn agree[K: Key, V](what: Str, m: Map[K, V], model: List[(K, V)], all: List[K]) {
+    if m.entries() != model || m.len() != model.len() {
+        panic("{what}: {m.len()} entries, not {model.len()}")
+    }
+    for k in all {
+        if m.get(k) != has(model, k) || m.contains(k) != has(model, k).is_some() {
+            panic("{what}: a key is not what it was")
+        }
+    }
+}
+
+fn drive[K: Key](what: Str, key: fn(Int) -> K, size: Int, steps: Int) -> Int {
+    let mut m: Map[K, Str] = map()
+    let mut model: List[(K, Str)] = []
+    let all = (0..<size).map(key)
+    let mut seed = size
+    let mut most = 0
+    for step in 0..<steps {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let k = key(seed / 65536 % size)
+        // it grows for a while, then shrinks
+        if seed / 256 % 10 < (if step / 40 % 2 == 0 { 8 } else { 2 }) {
+            let v = "{what}{step}"
+            m[k] = v
+            if has(model, k).is_some() {
+                model = model.map(|e| if e.0 == k { (k, v) } else { e })
+            } else {
+                model.push((k, v))
+            }
+        } else {
+            m.remove(k)
+            model = model.filter(|e| e.0 != k)
+        }
+        agree(what, m, model, all)
+        // a change to a copy does not show in the map
+        let mut other = m
+        other[key(size + 1)] = "other"
+        other.remove(k)
+        agree(what, m, model, all)
+        most = most.max(m.len())
+    }
+    most
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for size in [3, 8, 9, 12, 20] {
+        let ints = drive("i", |n| n - 2, size, 400)
+        let texts = drive("s", |n| "key {n}", size, 400)
+        let keys = drive("k", |n| Key { a: n % 3, b: "{n}" }, size, 400)
+        out.print("{size}: {ints} {texts} {keys}")
+    }
+    let empty: Map[Str, Int] = map()
+    out.print("{empty} {empty.len()} {empty.get("a")} {empty.keys()} {empty == map()}")
+    let mut one = empty
+    one.remove("a")
+    one["a"] = 1
+    one.remove("a")
+    out.print("{one == empty} {one}")
+    for n in 1..<10 {
+        one["{n}"] = n
+    }
+    out.print("{one}")
+}

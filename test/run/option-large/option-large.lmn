@@ -1,0 +1,72 @@
+// An Option of something large is a pointer to it, and None takes no memory.
+struct Big {
+    name: Str,
+    a: Int,
+    b: Int,
+    c: Int,
+    d: Float,
+    tags: List[Str],
+    more: Map[Str, Int],
+    inner: Option[Inner],
+    last: Int,
+}
+
+struct Inner {
+    x: Int,
+    y: Int,
+    z: Int,
+    text: Str,
+    w: (Int, Int, Int, Int, Int),
+}
+
+struct Holder {
+    first: Option[Big],
+    second: Option[Big],
+    n: Int,
+}
+
+fn big(n: Int) -> Big {
+    let inner = if n % 2 == 0 { Some(Inner { x: n, y: 2, z: 3, text: "in {n}", w: (1, 2, 3, 4, n) }) } else { None }
+    Big { name: "big {n}", a: n, b: 2, c: 3, d: 0.5, tags: ["t{n}"], more: map_of(n), inner, last: n * 10 }
+}
+
+fn map_of(n: Int) -> Map[Str, Int] {
+    let mut m: Map[Str, Int] = map()
+    m["n"] = n
+    m
+}
+
+fn maybe(n: Int) -> Option[Big] {
+    if n > 2 { None } else { Some(big(n)) }
+}
+
+fn total(n: Int) -> Option[Int] {
+    let b = maybe(n)?
+    Some(b.last + (b.inner?.x ?? 100))
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let h = Holder { first: maybe(1), second: None, n: 7 }
+    out.print("{h}")
+    let mut g = h
+    g.second = Some(big(2))
+    out.print("{g.second?.inner?.text ?? "-"} {h.second.is_none()} {g == h} {g.first == h.first} {h.second == None}")
+    if let Some(b) = g.second {
+        let mut b = b
+        b.tags.push("new")
+        b.name = b.name + "!"
+        g.first = Some(b)
+    }
+    out.print("{g.first.map(|b| b.name) ?? "-"} {g.second.map(|b| b.name) ?? "-"} {g.first.map(|b| b.tags.len()) ?? 0}")
+    out.print("{(0..<5).map(total)}")
+    let bigs = (0..<4).map(big)
+    out.print("{bigs.get(3).map(|b| b.last)} {bigs.get(4).map(|b| b.last)} {bigs.find(|b| b.a == 2).map(|b| b.name)}")
+    let mut m: Map[Int, Big] = map()
+    m[1] = big(1)
+    out.print("{m.get(1).is_some()} {m.get(2).is_some()} {m.get(1) == Some(big(1))} {m.get(1) == Some(big(2))}")
+    let nested: Option[Option[Big]] = Some(None)
+    out.print("{nested} {nested == None} {nested == Some(None)}")
+    let r = catch(|| (maybe(2).map(|b| b.a) ?? 0) + (maybe(3) ?? panic("nothing there")).a)
+    out.print("{r}")
+}

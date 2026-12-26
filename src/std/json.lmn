@@ -771,7 +771,11 @@ struct Reader {
     at: Int,
     // how many objects have been opened
     objects: Int,
+    // the names of members, and in a long document its texts too, from slot
+    // 64 on (see `text_from`)
     keys: Keys,
+    // how much keeping the texts is worth: below 0, not enough to go on
+    worth: Int,
     // see `repeated`
     seen: List[Map[(Int, Str), Bool]],
     // see `deeper`
@@ -779,7 +783,7 @@ struct Reader {
 }
 
 fn reader(s: Str, bs: Bytes) -> Reader {
-    Reader { s, bs, at: 0, objects: 0, keys: Keys { head: [], text: [] }, seen: [], depth: 0 }
+    Reader { s, bs, at: 0, objects: 0, keys: Keys { head: [], text: [] }, worth: if bs.len() < long_text() { -1 } else { 256 }, seen: [], depth: 0 }
 }
 
 fn read_levels() -> Int {
@@ -797,6 +801,9 @@ fn read_value(mut r: Reader, next: Int, depth: Int) -> Value {
     let i = next >> 8
     let b = next & 255
     if b == 34 {
+        if r.worth >= 0 {
+            return Str(text_from(mut r, i + 1))
+        }
         let mut at = i + 1
         let text = limen_json_string(mut at, r.bs)
         r.at = at
@@ -808,6 +815,45 @@ fn read_value(mut r: Reader, next: Int, depth: Int) -> Value {
     } else {
         read_scalar(mut r, i, b)
     }
+}
+
+// How many bytes make a document worth looking for texts that repeat.
+fn long_text() -> Int {
+    16384
+}
+
+// The string whose first letter is at `i`. A list of a cluster's pods says
+// `Always` and `TCP`, and the name of each setting, once for every pod. In a
+// long document those seen lately are kept, so that a text that repeats is
+// one Str its values share, which takes less memory and is made once. A
+// document whose texts are mostly new stops looking.
+fn text_from(mut r: Reader, i: Int) -> Str {
+    if r.keys.head.len() <= 64 {
+        r.keys = no_keys(64 + 512)
+    }
+    let mut head = 0
+    let mut hash = 0
+    let end = limen_json_key(mut head, mut hash, r.bs, i)
+    if end < 0 || end - i > 64 {
+        let mut at = i
+        let text = limen_json_string(mut at, r.bs)
+        r.at = at
+        return text
+    }
+    r.at = end + 1
+    let slot = 64 + hash.shift_right_unsigned(55)
+    if r.keys.head[slot] == head {
+        let text = r.keys.text[slot]
+        if text.len() == end - i && (end - i <= 8 || same(text.to_bytes(), r.bs, i)) {
+            r.worth = r.worth + 2
+            return text
+        }
+    }
+    let text = r.s.slice(i, end)
+    r.keys.head[slot] = head
+    r.keys.text[slot] = text
+    r.worth = r.worth - 1
+    text
 }
 
 // A number, `true`, `false` or `null`, whose first byte is `b`.
@@ -885,8 +931,8 @@ fn read_object(mut r: Reader, i: Int, depth: Int) -> Value {
     }
     r.objects = r.objects + 1
     let id = r.objects
-    if id == 4 {
-        r.keys = no_keys()
+    if id == 4 && r.keys.head.is_empty() {
+        r.keys = no_keys(64)
     }
     // the marks of its keys so far, in one Int, and once there are more in many
     let mut marks = 0
@@ -1040,10 +1086,11 @@ struct Keys {
     text: List[Str],
 }
 
-fn no_keys() -> Keys {
+// `size` is a power of two.
+fn no_keys(size: Int) -> Keys {
     let mut head: List[Int] = []
     let mut text: List[Str] = []
-    for _ in 0..<64 {
+    for _ in 0..<size {
         head.push(0)
         text.push("")
     }
@@ -1173,7 +1220,7 @@ fn parse_within(s: Str, limit: Int) -> Result[Value, Str] {
                 if obj {
                     objs.push([])
                     if opened == 4 {
-                        keys = no_keys()
+                        keys = no_keys(64)
                     }
                 } else {
                     arrs.push([])
@@ -2065,6 +2112,9 @@ fn get_str(mut r: Reader) -> Str {
         return ""
     }
     let mut at = (r.at >> 8) + 1
+    if r.worth >= 0 {
+        return text_from(mut r, at)
+    }
     let text = limen_json_string(mut at, r.bs)
     r.at = at
     text

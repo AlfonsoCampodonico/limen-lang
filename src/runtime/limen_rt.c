@@ -39,7 +39,8 @@
    item, gets back what it just let go of, where malloc would search, split
    and join. Their class is W_MID and more than how many steps of 16 bytes
    they are, so that a block is used for what
-   fits it: at least half of it. */
+   fits it: at least four fifths of it, or what a program keeps for long
+   would hold on to the rest. */
 #if W_POOL_ON && !defined(LIMEN_ONE)
 #define W_MID_ON 1
 #else
@@ -190,7 +191,14 @@ __attribute__((noinline)) static WStacks *w_stk_new(void) {
   return s;
 }
 static inline WStacks *w_stk_get(void) { return __builtin_expect(w_stk != NULL, 1) ? w_stk : w_stk_new(); }
-static inline size_t w_pool_class(size_t size) { return W_POOL_ON && size <= W_POOL_CLASSES * 16 ? (size + 15) / 16 : 0; }
+/* glibc puts 8 bytes of its own before a block and rounds the two up to 16
+   together, so a block of c steps has room for 8 bytes more. */
+#if defined(__GLIBC__) && defined(__LP64__)
+#define W_BLOCK_MORE 8
+#else
+#define W_BLOCK_MORE 0
+#endif
+static inline size_t w_pool_class(size_t size) { return W_POOL_ON && size <= W_POOL_CLASSES * 16 + W_BLOCK_MORE ? (size + 15 - W_BLOCK_MORE) / 16 : 0; }
 #if W_ARENA_ON
 static inline struct WArena *w_arena_of(WHdr *h) { return ((WChunk *)((uintptr_t)h & ~(uintptr_t)(W_CHUNK_BYTES - 1)))->arena; }
 static inline void w_arena_put(struct WArena *a, WHdr *h) {
@@ -408,7 +416,7 @@ __attribute__((noinline)) static WHdr *w_spare_take(WStacks *s, size_t c) {
     n = W_SPARE_BATCH;
     if (h) __atomic_fetch_sub(&w_spare_n, (int64_t)c * W_SPARE_BATCH, __ATOMIC_RELAXED);
   }
-  if (!h) return (WHdr *)malloc(c * 16);
+  if (!h) return (WHdr *)malloc(c * 16 + W_BLOCK_MORE);
   s->pool[c] = h->next; s->pool_n += (n - 1) * (int64_t)c;
   return h;
 }
@@ -423,7 +431,7 @@ static WHdr *w_mid_take(WStacks *s, size_t size, int32_t *class) {
     int32_t want = W_MID + (int32_t)(size / 16);
     for (int k = i; k < W_MID_LISTS && k <= i + 1; k++)
       for (WHdr **at = &s->mid[k], *h; (h = *at); at = &h->next)
-        if (h->size_class >= want && h->size_class - W_MID <= (want - W_MID) * 2) { *at = h->next; s->mid_n[k]--; *class = h->size_class; return h; }
+        if (h->size_class >= want && (h->size_class - W_MID) * 4 <= (want - W_MID) * 5) { *at = h->next; s->mid_n[k]--; *class = h->size_class; return h; }
     *class = want;
   }
 #endif
@@ -443,7 +451,8 @@ W_TLS_FN void *w_alloc_k(size_t n, int kind) {
   WHdr *h;
   int32_t class = (int32_t)c;
 #if W_ARENA_ON
-  if (c && s->arena) { h = w_arena_block(s->arena, c); class = -class; }
+  size_t steps = (size + 15) / 16;   /* an arena's blocks are of whole steps */
+  if (c && s->arena && steps <= W_POOL_CLASSES) { h = w_arena_block(s->arena, steps); class = -(int32_t)steps; }
   else
 #endif
   if (c && (h = s->pool[c])) { s->pool[c] = h->next; s->pool_n -= (int64_t)c; }
@@ -513,7 +522,7 @@ W_TLS_FN int64_t w_share_count(int64_t *rc, int64_t r) {
   if (h->kind == WK_LIST) n += ((WListAny *)rc)->data != NULL;
   else if (h->kind == WK_MAP) {
     WMapAny *m = (WMapAny *)rc;
-    n += (m->keys != NULL) + (m->vals != NULL) + (m->live != NULL) + (m->idx != NULL) + (m->txt != NULL);
+    n += m->idx ? 4 + (m->txt != NULL) : m->keys != NULL;
   }
   W_COUNT(s->live, -n);
   return 0;
@@ -537,7 +546,8 @@ W_TLS_FN void w_release(void *o) {
     if (h->kind == WK_LIST) w_free_buf(s, ((WListAny *)p)->data);
     else if (h->kind == WK_MAP) {
       WMapAny *m = (WMapAny *)p;
-      w_free_buf(s, m->keys); w_free_buf(s, m->vals); w_free_buf(s, m->live); w_free_buf(s, m->idx); w_free_buf(s, m->txt);
+      w_free_buf(s, m->keys);
+      if (m->idx) { w_free_buf(s, m->vals); w_free_buf(s, m->live); w_free_buf(s, m->idx); w_free_buf(s, m->txt); }
     }
     w_free_block(s, h);
     if ((h = s->rel_queue)) s->rel_queue = h->next;
@@ -763,7 +773,7 @@ W_RT void *w_brealloc(void *p, size_t n) {
   if (n > SIZE_MAX - sizeof(WHdr)) w_oom();
   size_t size = sizeof(WHdr) + (n ? n : 1), had;
   int32_t c = h->size_class;
-  had = (size_t)(c < 0 ? -c : c >= W_MID ? c - W_MID : c) * 16;
+  had = c < 0 ? (size_t)-c * 16 : c >= W_MID ? (size_t)(c - W_MID) * 16 : c ? (size_t)c * 16 + W_BLOCK_MORE : 0;
   if (size <= had) return p;
   /* a block grown into a kept one is a copy, one beyond those malloc's work */
   if (had && (c < 0 || w_pool_class(size) || (W_MID_ON && size <= W_MID_BYTES))) {
@@ -1264,11 +1274,11 @@ W_RT bool Str_parse_int(WStr *s, int64_t *out) { return lc_parse_int(s->data, (s
 static WStr *w_str_short(const char *p, int64_t n) {
   typedef uint8_t W16 __attribute__((vector_size(16)));
   static const uint8_t keep[32] = { 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255 };
-  WStr *r = Str_new(n);   /* a block is a multiple of 16 bytes: it has room for all 16 */
+  WStr *r = Str_new(n);   /* a block is 16 times c bytes, or 8 more: from 8 letters on it has room for all 16, and else for 8 */
   W16 x, k;
   memcpy(&x, p, 16); memcpy(&k, keep + 16 - n, 16);
   x &= k;
-  memcpy(r->data, &x, 16);
+  if (n < 8) memcpy(r->data, &x, 8); else memcpy(r->data, &x, 16);
   return r;
 }
 #endif
@@ -1513,10 +1523,13 @@ W_RT void w_list_share_kids(void *l, const WElem *e) {
   if (e->share) w_each(a->data, a->len, (size_t)e->size, e->share);
 }
 WListAny w_no_list = { 0, 0, 0, NULL };
+#define W_B4(n) { 0, n }, { 0, n + 1 }, { 0, n + 2 }, { 0, n + 3 }
+#define W_B16(n) W_B4(n), W_B4(n + 4), W_B4(n + 8), W_B4(n + 12)
+const WBare w_bare[W_BARE] = { W_B16(0), W_B16(16), W_B16(32), W_B16(48) };
 static WListAny *w_list_new(int64_t cap, const WElem *e) {
   WListAny *l = (WListAny *)w_alloc_k(sizeof(WListAny), WK_LIST);
   w_set_kids(l, e->kids);
-  l->rc = 1; l->len = 0; l->cap = cap > 4 ? cap : 4;
+  l->rc = 1; l->len = 0; l->cap = w_list_room(cap, (size_t)e->size);
   l->data = w_alloc(w_bytes(l->cap, (size_t)e->size));
   return l;
 }
@@ -1806,12 +1819,8 @@ static bool w_key_same(void *a, void *b, const WPair *t) {
 W_RT void *w_map_new(const WPair *t) {
   WMapAny *m = (WMapAny *)w_alloc_k(sizeof(WMapAny), WK_MAP);
   w_set_kids(m, t->kids);
-  m->rc = 1; m->len = 0; m->n = 0; m->cap = 8; m->icap = 16; m->hot = 0; m->txt = NULL;
-  m->keys = w_alloc(w_bytes(m->cap, (size_t)t->k.size));
-  m->vals = w_alloc(w_bytes(m->cap, (size_t)t->v.size));
-  m->live = w_alloc((size_t)m->cap);
-  m->idx = w_alloc(w_bytes(m->icap, sizeof(int64_t)));
-  memset(m->idx, 0xff, (size_t)m->icap * sizeof(int64_t));
+  m->rc = 1; m->len = 0; m->n = 0; m->cap = 0; m->icap = 0; m->hot = 0; m->txt = NULL;
+  m->keys = m->vals = m->live = m->idx = NULL;
   return m;
 }
 static void w_map_each(WMapAny *m, const WPair *t, void (*k)(void *), void (*v)(void *)) {
@@ -1839,6 +1848,18 @@ static uint64_t w_map_place(WMapAny *m, void *k, uint64_t h, WTxt x, const WPair
     if (e == -1 || ((uint64_t)(e ^ tag) >> W_IDX_BITS == 0 && w_map_same(m, W_IDX_AT(e), k, x, t))) return h;
   }
 }
+/* the entry of k, or -1: then h is its hash and at where it goes in idx, if there is one */
+static int64_t w_map_find(WMapAny *m, void *k, uint64_t *h, int64_t *at, WTxt *x, const WPair *t) {
+  if (!m->idx) {
+    *h = 0; *at = -1;
+    for (int64_t j = 0; j < m->n; j++)
+      if (((uint8_t *)m->live)[j] && w_key_same(w_nth(m->keys, j, t->k.size), k, t)) return j;
+    return -1;
+  }
+  *h = w_map_hash(m, k, x, t); *at = (int64_t)w_map_place(m, k, *h, *x, t);
+  int64_t e = ((int64_t *)m->idx)[*at];
+  return e == -1 ? -1 : W_IDX_AT(e);
+}
 static void w_map_index(WMapAny *m, const WPair *t) {
   uint64_t mask = (uint64_t)m->icap - 1;
   int64_t *idx = (int64_t *)m->idx;
@@ -1864,6 +1885,27 @@ static void w_map_rehash(WMapAny *m, int64_t cap, const WPair *t) {
       w++;
     }
   m->n = w;
+  if (cap <= W_MAP_SMALL) {
+    if (cap == m->cap) return;
+    WMapRoom to = w_map_room(cap, (size_t)t->k.size, (size_t)t->v.size);
+    char *p = (char *)w_alloc(to.size);
+    if (w) { memcpy(p, m->keys, (size_t)(w * t->k.size)); memcpy(p + to.vals, m->vals, (size_t)(w * t->v.size)); }
+    memset(p + to.live, 1, (size_t)w);
+    w_free(m->keys);
+    m->keys = p; m->vals = p + to.vals; m->live = p + to.live;
+    m->cap = cap;
+    return;
+  }
+  if (!m->idx) {
+    /* the first table: each part has a block of its own from here on */
+    void *keys = m->keys, *vals = m->vals;
+    m->keys = w_alloc(w_bytes(cap, (size_t)t->k.size));
+    m->vals = w_alloc(w_bytes(cap, (size_t)t->v.size));
+    m->live = w_alloc((size_t)cap);
+    if (w) { memcpy(m->keys, keys, (size_t)(w * t->k.size)); memcpy(m->vals, vals, (size_t)(w * t->v.size)); }
+    memset(m->live, 1, (size_t)w);
+    w_free(keys);
+  }
   if (cap != m->cap) {
     m->keys = w_brealloc(m->keys, w_bytes(cap, (size_t)t->k.size));
     m->vals = w_brealloc(m->vals, w_bytes(cap, (size_t)t->v.size));
@@ -1890,9 +1932,11 @@ static void w_map_rehash(WMapAny *m, int64_t cap, const WPair *t) {
 static void w_map_insert(WMapAny *m, void *k, void *v, uint64_t h, int64_t at, WTxt x, const WPair *t) {
   if (m->n == m->cap) {
     if (m->cap > (int64_t)1 << (W_IDX_BITS - 2)) w_oom();
-    w_map_rehash(m, m->len * 2 < m->cap ? m->cap : m->cap * 2, t);
+    bool had = m->idx != NULL;
+    w_map_rehash(m, w_map_more(m->cap, m->len), t);
     at = -1;
-    if (m->txt) (void)w_txt_hash(&x, *(WStr **)k);   /* it may be new */
+    if (!had && m->idx) h = w_map_hash(m, k, &x, t);
+    else if (m->txt) (void)w_txt_hash(&x, *(WStr **)k);   /* it may be new */
   }
   int64_t j = m->n++;
   memcpy(w_nth(m->keys, j, t->k.size), k, (size_t)t->k.size);
@@ -1901,6 +1945,7 @@ static void w_map_insert(WMapAny *m, void *k, void *v, uint64_t h, int64_t at, W
   if (m->txt) m->txt[j] = x;
   m->len++;
   int64_t *idx = (int64_t *)m->idx;
+  if (!idx) return;
   if (at < 0) {
     uint64_t mask = (uint64_t)m->icap - 1, i = h & mask;
     while (idx[i] != -1) i = (i + 1) & mask;
@@ -1912,7 +1957,7 @@ W_RT void w_map_unique(void **p, const WPair *t) {
   WMapAny *m = (WMapAny *)*p;
   if (w_rc_unique(&m->rc)) return;
   WMapAny *c = (WMapAny *)w_map_new(t);
-  int64_t cap = c->cap;
+  int64_t cap = m->len ? 4 : 0;
   while (cap < m->len) cap *= 2;
   if (cap != c->cap) w_map_rehash(c, cap, t);
   for (int64_t i = 0; i < m->n; i++)
@@ -1921,7 +1966,7 @@ W_RT void w_map_unique(void **p, const WPair *t) {
       if (t->k.dup) t->k.dup(k);
       if (t->v.dup) t->v.dup(v);
       WTxt x = { 0, 0 };
-      uint64_t h = w_map_hash(c, k, &x, t);
+      uint64_t h = c->idx ? w_map_hash(c, k, &x, t) : 0;
       w_map_insert(c, k, v, h, -1, x, t);
     }
   *p = c;
@@ -1930,10 +1975,9 @@ W_RT void w_map_unique(void **p, const WPair *t) {
 W_RT void *w_map_get(void *o, void *k, const WPair *t) {
   WMapAny *m = (WMapAny *)o;
   WTxt x = { 0, 0 };
-  uint64_t h = w_map_hash(m, k, &x, t);
-  int64_t e = ((int64_t *)m->idx)[w_map_place(m, k, h, x, t)];
-  if (e == -1) return NULL;
-  e = W_IDX_AT(e);
+  uint64_t h;
+  int64_t at, e = w_map_find(m, k, &h, &at, &x, t);
+  if (e < 0) return NULL;
   if (__atomic_load_n(&m->rc, __ATOMIC_RELAXED) == 1) m->hot = e + 1;
   return w_nth(m->vals, e, t->v.size);
 }
@@ -1956,10 +2000,10 @@ W_RT void w_map_put(void **p, void *k, void *v, const WPair *t) {
   m->hot = 0;
   if (e < 0 || e >= m->n || !((uint8_t *)m->live)[e] || !((m->txt && w_txt_is(&m->txt[e], *(WStr **)k)) || w_key_same(w_nth(m->keys, e, t->k.size), k, t))) {
     WTxt x = { 0, 0 };
-    uint64_t h = w_map_hash(m, k, &x, t), at = w_map_place(m, k, h, x, t);
-    e = ((int64_t *)m->idx)[at];
-    if (e == -1) { w_map_insert(m, k, v, h, (int64_t)at, x, t); return; }
-    e = W_IDX_AT(e);
+    uint64_t h;
+    int64_t at;
+    e = w_map_find(m, k, &h, &at, &x, t);
+    if (e < 0) { w_map_insert(m, k, v, h, at, x, t); return; }
   }
   void *old = w_nth(m->vals, e, t->v.size);
   if (t->k.drop) t->k.drop(k);
@@ -1970,11 +2014,10 @@ W_RT void w_map_remove(void **p, void *k, const WPair *t) {
   w_map_unique(p, t);
   WMapAny *m = (WMapAny *)*p;
   WTxt x = { 0, 0 };
-  uint64_t h = w_map_hash(m, k, &x, t), at = w_map_place(m, k, h, x, t);
-  int64_t e = ((int64_t *)m->idx)[at];
-  if (e != -1) {
-    int64_t j = W_IDX_AT(e);
-    ((int64_t *)m->idx)[at] = W_IDX_GONE;
+  uint64_t h;
+  int64_t at, j = w_map_find(m, k, &h, &at, &x, t);
+  if (j >= 0) {
+    if (m->idx) ((int64_t *)m->idx)[at] = W_IDX_GONE;
     ((uint8_t *)m->live)[j] = 0;
     m->len--;
     if (t->k.drop) t->k.drop(w_nth(m->keys, j, t->k.size));
@@ -6597,6 +6640,29 @@ W_RT void *w_group_results(WGroup *g, const WElem *e, int64_t size, int64_t at, 
   w_group_release_tasks(g);
   return l;
 }
+/* The object of a boxed enum (layout.lmn), as variant 0, of `size` bytes and
+   with what drops its payload; what it holds is still to be written. */
+static char *w_box_new(int64_t size, void (*kids)(void *)) {
+  char *o = (char *)w_alloc_k((size_t)size, WK_PLAIN);
+  *(int64_t *)o = 1; *(int32_t *)(o + 8) = 0; w_set_kids(o, kids);
+  return o;
+}
+/* w_group_results with a deadline, where the Option is boxed: its object has
+   `box` bytes, dropped by `kids` */
+W_RT void *w_group_boxes(WGroup *g, const WElem *e, int64_t size, int64_t at, int64_t box, void (*kids)(void *)) {
+  w_group_wait(g, 1);
+  w_group_reraise(g);
+  WListAny *l = w_list_new(g->n, e);
+  for (int64_t i = 0; i < g->n; i++) {
+    WTask *t = g->tasks[i];
+    if (!t || !t->keep) continue;
+    const void *o = &w_bare[1];
+    if (!t->cancelled) { char *b = w_box_new(box, kids); memcpy(b + at, t->slot, (size_t)size); o = b; }
+    ((const void **)l->data)[l->len++] = o;
+  }
+  w_group_release_tasks(g);
+  return l;
+}
 W_RT void w_catch_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t at, int64_t err, int64_t tag) {
   WCatch c;
   w_catch_init(&c);
@@ -6840,6 +6906,14 @@ W_RT void w_chan_next(void *out, WChan *c, int64_t at, int64_t tag) {
   bool ok = w_chan_recv(c, (char *)out + at);
   *(int32_t *)((char *)out + tag) = ok ? 0 : 1;
 }
+/* the same where the Option is boxed, as in w_group_boxes: the value is
+   received beside the object, since a cancellation unwinds from here */
+W_RT void w_chan_next_box(void *out, WChan *c, int64_t at, int64_t box, void (*kids)(void *)) {
+  const void *o = &w_bare[1];
+  void *v = __builtin_alloca(c->esz);
+  if (w_chan_recv(c, v)) { char *b = w_box_new(box, kids); memcpy(b + at, v, c->esz); o = b; }
+  *(const void **)out = o;
+}
 
 W_RT void w_chan_close(WChan *c, const char *where) {
   if (!w_chan_shut(c)) w_panic_c("close of a closed channel", where);
@@ -6886,7 +6960,9 @@ W_RT void w_catch_release(WCatch *c) {
       case WK_LIST: w_free(((WListAny *)o)->data); w_free(o); break;
       case WK_MAP: {
         WMapAny *m = (WMapAny *)o;
-        w_free(m->keys); w_free(m->vals); w_free(m->live); w_free(m->idx); w_free(m->txt); w_free(o);
+        w_free(m->keys);
+        if (m->idx) { w_free(m->vals); w_free(m->live); w_free(m->idx); w_free(m->txt); }
+        w_free(o);
         break;
       }
       case WK_CAP: Cap_release((WCap *)o); break;
