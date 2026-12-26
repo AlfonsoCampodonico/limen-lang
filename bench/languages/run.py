@@ -11,7 +11,7 @@ names is a comma-separated list: limen-raw,limen,rust,go,blood,dotnet,php,ruby,p
 Tools come from PATH, or from LIMEN, BLOOD, DOTNET, PHP, PHP_FPM, RUBY, PUMA,
 PYTHON, UVICORN, NGINX and WRK.
 Rust and Go are whatever cargo, rustc and go are. Linux only, with 4 cores or
-more: the servers get CPUs 0 and 1, wrk gets 2 and 3.
+more: a server gets CPU 0, wrk gets 1 to 3.
 Results go to _build/bench/languages/*.json."""
 import json, os, re, shlex, shutil, statistics as st, subprocess as sp, sys, tempfile, time, urllib.request
 
@@ -131,7 +131,8 @@ def close(a, b):
 # --- web servers ------------------------------------------------------------
 
 ADDR = "127.0.0.1:8080"
-SERVER_CPUS, CLIENT_CPUS = ["taskset", "-c", "0,1"], ["taskset", "-c", "2,3"]
+# with as many CPUs for wrk as for the server, wrk is what limits the fast ones
+SERVER_CPUS, CLIENT_CPUS = ["taskset", "-c", "0"], ["taskset", "-c", "1-3"]
 
 
 def web(rounds, seconds, names):
@@ -145,7 +146,7 @@ def web(rounds, seconds, names):
         f"[global]\ndaemonize = no\nerror_log = {tmp}/fpm.log\n[www]\n{owner}listen = {tmp}/fpm.sock\n"
         "listen.mode = 0666\nlisten.backlog = 1024\npm = static\npm.max_children = 8\n")
     open(tmp + "/nginx.conf", "w").write(
-        f"worker_processes 2; daemon off; pid {tmp}/nginx.pid; error_log {tmp}/nginx.log; {'user root;' if root else ''}\n"
+        f"worker_processes 1; daemon off; pid {tmp}/nginx.pid; error_log {tmp}/nginx.log; {'user root;' if root else ''}\n"
         "events { worker_connections 1024; }\nhttp { access_log off; keepalive_requests 1000000;\n"
         f" upstream fpm {{ server unix:{tmp}/fpm.sock; }}\n"
         f" server {{ listen {ADDR} backlog=1024; location / {{ fastcgi_pass fpm;\n"
@@ -157,19 +158,19 @@ def web(rounds, seconds, names):
         "limen": lambda: [[limen(http + "/http.lmn", out("http-limen"), "clang"), *grant]],
         "rust": lambda: [[cargo(http + "/rust", "benchhttp", out("http-rust")), ADDR]],
         "go": lambda: [[go(http + "/go", out("http-go")), ADDR]],
-        # one process answers on one thread, so it gets one for each CPU, on the same port
-        "blood": lambda: [["taskset", "-c", c, blood("http", out("http-blood"))] for c in "01"],
+        "blood": lambda: [[blood("http", out("http-blood"))]],
         "dotnet": lambda: [[dotnet("web"), ADDR]],
         "php": lambda: [FPM + (["-R"] if root else []) + ["-y", tmp + "/fpm.conf", *JIT, "-d", "opcache.validate_timestamps=0"],
                         NGINX + ["-c", tmp + "/nginx.conf"]],
-        "ruby": lambda: [PUMA + ["-w", "2", "-t", "5:5", "-b", "tcp://" + ADDR, "-e", "production", "--quiet",
+        "ruby": lambda: [PUMA + ["-w", "1", "-t", "5:5", "-b", "tcp://" + ADDR, "-e", "production", "--quiet",
                                  os.path.join(HERE, "http", "config.ru")]],
         "python": lambda: [UVICORN + ["app:app", "--app-dir", os.path.join(HERE, "http"), "--host", ADDR.split(":")[0],
-                                      "--port", ADDR.split(":")[1], "--workers", "2", "--loop", "uvloop", "--http", "httptools",
+                                      "--port", ADDR.split(":")[1], "--workers", "1", "--loop", "uvloop", "--http", "httptools",
                                       "--no-access-log", "--log-level", "warning"]],
     }
     servers = {n: make[n]() for n in names}
-    env = dict(os.environ, LIMEN_THREADS="2", GOMAXPROCS="2", TOKIO_WORKER_THREADS="2", RUBYOPT="--yjit")
+    env = dict(os.environ, LIMEN_THREADS="1", GOMAXPROCS="1", TOKIO_WORKER_THREADS="1", RUBYOPT="--yjit")
+    env.pop("NGINX", None)  # nginx reads one of its own
     result = {n: {"/": [], "/json": [], "memory_mb": []} for n in names}
     first = None
     for r in range(rounds):
@@ -193,13 +194,14 @@ def web(rounds, seconds, names):
             time.sleep(0.5)
     json.dump(result, open(out("web.json"), "w"), indent=1)
 
-    print(f"\nthe median of {rounds} rounds of {seconds} s; p99 in ms, memory in MB")
-    print("| | GET /json, req/s | lowest to highest | p99 | GET /, req/s | p99 | memory |\n|---|---|---|---|---|---|---|")
+    print(f"\nthe median of {rounds} rounds of {seconds} s; p99 in ms, memory in MB, cores busy on GET /json")
+    print("| | GET /json, req/s | lowest to highest | p99 | GET /, req/s | p99 | memory | server cores | wrk cores |\n|---|---|---|---|---|---|---|---|---|")
     for n in names:
         a, b, m = result[n]["/json"], result[n]["/"], result[n]["memory_mb"]
         rps = [x["rps"] for x in a]
         print(f"| {n} | {st.median(rps):,.0f} | {min(rps):,.0f} to {max(rps):,.0f} | {st.median(x['p99_ms'] for x in a):.2f} "
-              f"| {st.median(x['rps'] for x in b):,.0f} | {st.median(x['p99_ms'] for x in b):.2f} | {st.median(m):.0f} |"
+              f"| {st.median(x['rps'] for x in b):,.0f} | {st.median(x['p99_ms'] for x in b):.2f} | {st.median(m):.0f} "
+              f"| {st.median(x['server_cores'] for x in a):.2f} | {st.median(x['wrk_cores'] for x in a):.2f} |"
               + (" ERRORS" if any(x["errors"] for x in a + b) else ""))
 
 
@@ -213,11 +215,21 @@ def wait():
     return None
 
 
+def busy():
+    """Seconds each CPU has worked since the start, and the time now."""
+    cpus = [[int(x) for x in l.split()[1:9]] for l in open("/proc/stat") if re.match(r"cpu\d", l)]
+    return [(sum(c) - c[3] - c[4]) / os.sysconf("SC_CLK_TCK") for c in cpus], time.time()
+
+
 def load(path, seconds):
-    o = sp.run(CLIENT_CPUS + WRK + ["-t2", "-c64", f"-d{seconds}s", "--latency", f"http://{ADDR}{path}"],
+    before, start = busy()
+    o = sp.run(CLIENT_CPUS + WRK + ["-t3", "-c64", f"-d{seconds}s", "--latency", f"http://{ADDR}{path}"],
                capture_output=True, text=True, check=True).stdout
     value, unit = re.search(r"99%\s+([\d.]+)(us|ms|s)", o).groups()
-    return {"rps": float(re.search(r"Requests/sec:\s+([\d.]+)", o)[1]),
+    after, end = busy()
+    cores = [(b - a) / (end - start) for a, b in zip(before, after)]
+    return {"server_cores": cores[0], "wrk_cores": sum(cores[1:4]),
+            "rps": float(re.search(r"Requests/sec:\s+([\d.]+)", o)[1]),
             "p99_ms": float(value) * {"us": 1e-3, "ms": 1, "s": 1e3}[unit],
             "errors": "Non-2xx" in o or "Socket errors" in o}
 
