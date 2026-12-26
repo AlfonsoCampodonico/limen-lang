@@ -303,6 +303,7 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_listen_again", [Cap("Listener"), Int], Cap("Listener")),
         ("limen_listen_last", [Cap("Listener")], Unit),
         ("limen_fs_dir", [Cap("Fs"), Str], Str),
+        ("limen_fs_items", [Cap("Fs"), Str], Bytes),
         ("limen_conn_idle", [Cap("Conn")], Int),
         ("limen_eprint", [Str], Unit),
         ("limen_hold", [Int], Unit),

@@ -70,4 +70,6 @@ test "path.walk goes through them" (fs: virtual Fs) {
     assert_eq(path.walk(fs, "").map(|found| found.map(|e| e.path)), Ok(["app.conf", "b", "b/c", "b/d", "b/d/f"]))
     assert_eq(path.walk(fs, "b/d").map(|found| found.map(|e| e.path)), Ok(["b/d/f"]))
     assert(path.walk(fs, "none").is_err())
+    assert_eq(path.items(fs, "b").map(|found| found.map(|i| (i.name, i.size, i.is_dir))), Ok([("c", 0, false), ("d", 0, true)]))
+    assert(path.items(fs, "none").is_err())
 }

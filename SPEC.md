@@ -5066,7 +5066,7 @@ fn main(root: Root) {
 
 ### path
 
-Paths with `/` between their parts, as macOS and Linux write them and `Fs` takes them. Everything works on the text alone, without looking at any file, except `walk`, which lists a tree through an `Fs`.
+Paths with `/` between their parts, as macOS and Linux write them and `Fs` takes them. Everything works on the text alone, without looking at any file, except `walk` and `items`, which list a tree and one directory through an `Fs`.
 
 | Item | Meaning |
 | --- | --- |
@@ -5077,6 +5077,7 @@ Paths with `/` between their parts, as macOS and Linux write them and `Fs` takes
 | `parts(p)`, `is_absolute(p)` | the parts of the cleaned path, `["a", "b"]` for `/a/b/`; whether it starts with `/` |
 | `relative(from, to) -> Result[Str, Str]` | the path from the directory `from` to `to`: `relative("a/b", "a/c/d")` is `Ok("../c/d")`. Both must be absolute or both relative, and `from` cannot climb past more `..`s than `to` |
 | `struct Entry { path, is_dir }`, `walk(fs, dir) -> Result[List[Entry], IoError]` | every file and directory under `dir` (`""` for the whole of `fs`), depth first, each directory before what it holds, names sorted. Links are followed, but each directory is entered once (by its real path, `fs.full_path`), so a link back up the tree is listed and not entered again |
+| `struct Item { name, size, modified_ms, is_file, is_dir, is_link, is_executable }`, `items(fs, dir) -> Result[List[Item], IoError]` | what is directly in `dir` (`""` for `fs` itself), by name. As `Fs.info` tells it, but of a link itself: it is not followed, whatever it leads to. `is_executable`: its owner may run it (always `false` in a test's memory). The directory is opened once, so this is much faster than `Fs.info` on each of its files |
 
 ### uuid
 
