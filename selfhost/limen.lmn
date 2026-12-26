@@ -1434,7 +1434,7 @@ fn build_app(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, flag
             cx.out.print("{what}: " + (if m.sign.is_some() {
                 "signed by {m.sign ?? ""}; another Mac opens it without a question once Apple has notarized it (limen spec, section 17, Apps for macOS)"
             } else {
-                "`open \"{what}\"` opens it. It has no one's signature, so another Mac asks before it does (limen spec, section 17, Apps for macOS)"
+                "`open \"{what}\"` opens it. It has no one's signature, so another Mac refuses it until its user allows it in System Settings (limen spec, section 17, Apps for macOS)"
             }))
             0
         },

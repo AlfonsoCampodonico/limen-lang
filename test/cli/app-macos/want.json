@@ -154,7 +154,7 @@
         "LIMEN_CACHE": "@CASE@/cache"
       },
       "exit": 0,
-      "stdout": "out.dmg: `open \"out.dmg\"` opens it. It has no one's signature, so another Mac asks before it does (limen spec, section 17, Apps for macOS)\n./Applications\n./out.app\n./out.app/Contents/MacOS/out\n/Applications\nout.dmg\n",
+      "stdout": "out.dmg: `open \"out.dmg\"` opens it. It has no one's signature, so another Mac refuses it until its user allows it in System Settings (limen spec, section 17, Apps for macOS)\n./Applications\n./out.app\n./out.app/Contents/MacOS/out\n/Applications\nout.dmg\n",
       "stderr": ""
     },
     {
@@ -173,6 +173,23 @@
         "out.dmg: signed by Developer ID Application: A;",
         "codesign --sign Developer ID Application: A --force --options runtime --timestamp out.dmg.made/out.app\ncodesign --sign Developer ID Application: A --force --timestamp out.dmg\n"
       ]
+    },
+    {
+      "name": "what fails leaves no half of an app",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; mkdir half; cp bare.lmn half/; printf '[app]\\nicon = \"none.png\"\\n' > half/limen.toml; limen build --target macos-app half/bare.lmn -o half/half --grant ui=window; e=$?; ls half; exit $e"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "no icon at half/none.png"
+      ],
+      "stdout": "bare.lmn\nlimen.toml\n"
     },
     {
       "name": "a library another Mac may not have",

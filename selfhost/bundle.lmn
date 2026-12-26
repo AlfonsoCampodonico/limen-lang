@@ -125,8 +125,8 @@ pub fn grants(dir: Str, toml: List[(Str, Str)], flags: List[Str], on: target.Tar
 pub fn make(fs: Fs, exec: Exec, place: disk.Place, app: package.App, dir: Str, program: Str, name: Str, grants: List[Str], on: target.Target, sign: Option[Str], to: Str) -> Result[(), Str] {
     let at = place.locate(to)
     let cannot = |what: Str, e: IoError| "limen: cannot write {what}: {e.message()}"
-    // where Info.plist is, and the program
-    let (inside, program_in) = if on.is_mac_app() { ("/Contents", "/Contents/MacOS/") } else { ("", "/") }
+    // where Info.plist is
+    let inside = if on.is_mac_app() { "/Contents" } else { "" }
     if fs.exists(at) {
         // only what is an app is put another in the place of
         if !fs.is_dir(at) || !fs.exists(paths.concat(at + inside, "Info.plist")) && !(fs.list(at) ?? ["?"]).is_empty() {
@@ -135,6 +135,19 @@ pub fn make(fs: Fs, exec: Exec, place: disk.Place, app: package.App, dir: Str, p
         gitdeps.remove_all(fs, at)
     }
     fs.make_dir(at).map_error(|e| cannot(to, e))?
+    let made = fill(fs, exec, place, app, dir, program, name, grants, on, sign, to)
+    if made.is_err() {
+        // half an app looks like a whole one
+        gitdeps.remove_all(fs, at)
+    }
+    made
+}
+
+// Put into the directory `to` what an app has in it, and sign it.
+fn fill(fs: Fs, exec: Exec, place: disk.Place, app: package.App, dir: Str, program: Str, name: Str, grants: List[Str], on: target.Target, sign: Option[Str], to: Str) -> Result[(), Str] {
+    let at = place.locate(to)
+    let cannot = |what: Str, e: IoError| "limen: cannot write {what}: {e.message()}"
+    let (inside, program_in) = if on.is_mac_app() { ("/Contents", "/Contents/MacOS/") } else { ("", "/") }
     if on.is_mac_app() {
         for d in ["/Contents", "/Contents/MacOS", "/Contents/Resources"] {
             fs.make_dir(at + d).map_error(|e| cannot(to + d, e))?
