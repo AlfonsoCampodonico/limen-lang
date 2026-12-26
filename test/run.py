@@ -608,7 +608,7 @@ NOT_BOARD += """
     json-reader json-to-value-deep
     kube-work-many map-places mut-native-in-place mut-native-in-place-path
     output-order-limit proto-recursive refined-value sort-cancel
-    sort-cancel-keeps sort-leads split-long
+    sort-cancel-keeps sort-leads sort-pairs split-long
     std-arena-escapes std-arena-stops std-compress std-compress-level-from
     std-hash std-http-cors std-http-uploads std-otlp std-regex-depth std-supervisor std-trace-otlp
     tasks-many-ways text-append-many text-find toml-keys-again toml-parse-errors xc-long
