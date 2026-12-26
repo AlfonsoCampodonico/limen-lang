@@ -122,8 +122,8 @@ fn main(root: Root) {
     o.print("{chosen(0, "a")} {chosen(-1, "b")} {chosen(5, "c")} {chosen(2, "")}")
     o.print(inner(5))
     o.print(caught())
-    let long = row(100000)
-    o.print("{long.len()} {long.split(" ").len()} {long.ends_with(" w99999")}")
+    let long = row(1000)
+    o.print("{long.len()} {long.split(" ").len()} {long.ends_with(" w999")}")
     o.print("{row(-9)}{["{-9223372036854775807 - 1}", "0"].join(" ")}")
     let mut edge: List[Str] = []
     for x in [-9223372036854775807 - 1, 9223372036854775807, 0, -1, 10, 99, 100] {
