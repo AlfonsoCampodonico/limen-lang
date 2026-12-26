@@ -12,14 +12,19 @@ fn main(root: Root) {
     let out = root.stdout
     // closing it cancels the tasks and the body
     let stop: Chan[()] = channel(0)
+    let started: Chan[()] = channel(0)
     let a = group g until pick(out, stop).recv() {
         g.go(|| 1)
         g.go(|| {
             defer out.print("cleaned up")
+            started.send(())
             clock.sleep(5s)
             2
         })
-        clock.sleep(20ms)
+        // a task that is cancelled before it starts has nothing to clean up
+        started.recv()
+        // long enough for the first to end on a machine that stops for a while
+        clock.sleep(300ms)
         stop.close()
         clock.sleep(5s)
         out.print("never")
