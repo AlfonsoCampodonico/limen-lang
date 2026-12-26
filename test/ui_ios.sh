@@ -36,6 +36,20 @@ want=$(printf 'a.md 7 [é one**]\nb.md 3 [newB]')
 cells=$(drive "$root/examples/grid_app.lmn" "1500 cv0 60 30;2000 nv0 é;2600 tv0 yz;3000 ev0;3400 dv0 150 30;4200 jv0 .;4600 jv0 Tab;5000 uv0 0 100;5400 uv0 0 -100;5800 rv0 150 52;6400 iv0 0;7000 cv0 60 74;7400 gv0 60 74 150 74;7800 nv0 Backspace;8200 nv0 7;8800 nv0 Enter;9500 q") || { echo "ui_ios: the grid failed"; exit 1; }
 want=$(printf 'A1 éyz\nA2 Food\nA3 7\nB1 1200.')
 [ "$cells" = "$want" ] || { echo "ui_ios: the grid left $cells"; exit 1; }
+# the field in the toolbar, the menu of a line and of a widget, and the buttons
+# beside a line
+said=$(drive "$root/test/cli/ui-window-tests/aside.lmn" "1000 F p;1600 rw0 1;2000 i Open pear;2500 Sw0 1 0-;2900 Sw0 0 0;3400 rl0;3800 i About this;4300 q") || { echo "ui_ios: the menus failed"; exit 1; }
+[ "$said" = '["open pear", "keep pear", "drop apple", "about"] p' ] || { echo "ui_ios: the menus left $said"; exit 1; }
+# a folder the user picks
+mkdir -p "$tmp/pick/one"
+echo no > "$tmp/pick/secret.txt"
+ln -s ../secret.txt "$tmp/pick/one/out"
+said=$(UI_PICK="$tmp/pick/one;" drive "$root/test/cli/ui-window-tests/folder_work.lmn" "1000 cb0;4000 q") || { echo "ui_ios: the folder failed"; exit 1; }
+case $said in *"list a.txt,out,sub
+out denied denied denied
+read only denied
+beside denied
+at once 40 true") ;; *) echo "ui_ios: the folder said $said"; exit 1 ;; esac
 # screens over each other: one that the program keeps comes back when the user
 # leaves it; and the program is put aside
 said=$(drive "$root/test/cli/ui-window-tests/stack.lmn" "1000 ww0 1;2000 b0;3000 y;4500 tf1 x;5000 y;6000 n1;6500 n0;7000 q") || { echo "ui_ios: the screens failed"; exit 1; }

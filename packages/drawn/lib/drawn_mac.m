@@ -32,62 +32,109 @@ static uint64_t font_id(CTFontRef f, double size, double scale) {
   return (uint64_t)i << 32 | (uint64_t)(size * scale * 64);
 }
 
+// A letter as Core Text placed it.
+typedef struct { uint64_t font; CTFontRef f; CGGlyph g; CGPoint at; double wide; uint32_t byte; } Set;
+
+// `weight` is below 0 for text from right to left. The letters come in the
+// order they are read.
 int64_t drawn_shape(const char *text, int64_t len, double size, int64_t weight, double scale, uint8_t *out, int64_t cap, double *width, double *up, double *down) {
   @autoreleasepool {
     pthread_mutex_lock(&sheet_mu);
-    CTFontRef base = font_of(size, weight);
+    static Set *all; static size_t all_cap;
+    BOOL right = weight < 0;
+    CTFontRef base = font_of(size, right ? -weight : weight);
     *up = CTFontGetAscent(base); *down = CTFontGetDescent(base); *width = 0;
     NSString *str = [[NSString alloc] initWithBytes:text length:(NSUInteger)len encoding:NSUTF8StringEncoding] ?: @"";
-    NSAttributedString *as = [[NSAttributedString alloc] initWithString:str attributes:@{ (id)kCTFontAttributeName : (__bridge id)base }];
-    CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)as);
-    *width = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
     // where each UTF-16 unit is in the UTF-8 text
     NSUInteger units = str.length;
     uint32_t *at = malloc((units + 1) * sizeof *at);
     if (!at) abort();
     uint32_t b = 0;
+    BOOL turns = right;
     for (NSUInteger i = 0; i < units; i++) {
       unichar c = [str characterAtIndex:i];
       at[i] = b;
       b += c < 0x80 ? 1 : c < 0x800 ? 2 : CFStringIsSurrogateHighCharacter(c) ? 4 : CFStringIsSurrogateLowCharacter(c) ? 0 : 3;
+      if (c >= 0x590) turns = YES;
     }
-    int64_t n = 0;
+    NSMutableDictionary *how = [NSMutableDictionary dictionaryWithObject:(__bridge id)base forKey:(id)kCTFontAttributeName];
+    if (turns) {
+      // bidi.lmn has said which way it goes: Core Text is not to find its own
+      CTWritingDirection way = right ? kCTWritingDirectionRightToLeft : kCTWritingDirectionLeftToRight;
+      CTParagraphStyleSetting set = { kCTParagraphStyleSpecifierBaseWritingDirection, sizeof way, &way };
+      how[(id)kCTParagraphStyleAttributeName] = CFBridgingRelease(CTParagraphStyleCreate(&set, 1));
+      how[(id)kCTWritingDirectionAttributeName] = @[@((int)way | kCTWritingDirectionOverride)];
+    }
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:str attributes:how];
+    CTLineRef line = CTLineCreateWithAttributedString((CFAttributedStringRef)as);
+    *width = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
+    size_t n = 0;
     for (id r in (__bridge NSArray *)CTLineGetGlyphRuns(line)) {
       CTRunRef run = (__bridge CTRunRef)r;
       CTFontRef f = (CTFontRef)CFDictionaryGetValue(CTRunGetAttributes(run), kCTFontAttributeName);
       uint64_t id_ = font_id(f, size, scale);
       CFIndex count = CTRunGetGlyphCount(run);
+      if (n + (size_t)count > all_cap) { all_cap = (n + (size_t)count) * 2; all = realloc(all, all_cap * sizeof *all); if (!all) abort(); }
       for (CFIndex i = 0; i < count; i++) {
-        CGGlyph g; CGPoint p; CFIndex u;
-        CTRunGetGlyphs(run, CFRangeMake(i, 1), &g);
-        CTRunGetPositions(run, CFRangeMake(i, 1), &p);
+        CGSize wide; CFIndex u;
+        Set *l = &all[n++];
+        l->font = id_; l->f = f;
+        CTRunGetGlyphs(run, CFRangeMake(i, 1), &l->g);
+        CTRunGetPositions(run, CFRangeMake(i, 1), &l->at);
+        CTRunGetAdvances(run, CFRangeMake(i, 1), &wide);
         CTRunGetStringIndices(run, CFRangeMake(i, 1), &u);
-        uint32_t sub = sub_of(p.x, scale);
-        Slot *s = slot_of(id_, g, sub);
-        if (!s->used) {
-          CGRect box = CTFontGetBoundingRectsForGlyphs(f, kCTFontOrientationHorizontal, &g, NULL, 1);
-          int x0 = (int)floor(box.origin.x * scale) - 1, y0 = (int)floor(box.origin.y * scale) - 1;
-          int w = (int)ceil((box.origin.x + box.size.width) * scale) + 2 - x0, h = (int)ceil((box.origin.y + box.size.height) * scale) + 1 - y0, x, y;
-          if (box.size.width > 0 && sheet_take(w, h, &x, &y)) {
-            CGContextRef c = CGBitmapContextCreate(sheet + (size_t)y * SHEET + x, (size_t)w, (size_t)h, 8, SHEET, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
-            CGContextTranslateCTM(c, sub / 4.0 - x0, -y0);
-            CGContextScaleCTM(c, scale, scale);
-            CGPoint zero = CGPointZero;
-            CTFontDrawGlyphs(f, &g, &zero, 1, c);
-            CGContextRelease(c);
-            s->x = (uint16_t)x; s->y = (uint16_t)y; s->w = (uint16_t)w; s->h = (uint16_t)h;
-            s->left = (float)x0; s->top = (float)-(y0 + h);
-          }
-          s->used = 1; slots_n++;
-        }
-        if (n < cap) { Glyph o; glyph_put(&o, s, p.x, u < (CFIndex)units ? at[u] : b, scale); memcpy(out + n * 32, &o, 32); }
-        n++;
+        // a mark takes no room: what Core Text says is the way back from it
+        if (right && CTFontGetAdvancesForGlyphs(f, kCTFontOrientationHorizontal, &l->g, NULL, 1) <= 0) wide.width = 0;
+        l->wide = wide.width; l->byte = u < (CFIndex)units ? at[u] : b;
       }
+    }
+    // from right to left, the spaces at its end may be left of where Core Text
+    // starts the line: its first letter is to end at its right end
+    if (right) for (size_t k = n; k-- > 0;) if (all[k].wide > 0) {
+      double off = *width - all[k].at.x - all[k].wide;
+      for (size_t j = 0; j < n; j++) all[j].at.x += off;
+      break;
+    }
+    double pen = 0;
+    for (size_t k = 0; k < n; k++) {
+      Set *l = &all[right ? n - 1 - k : k];
+      uint32_t sub = sub_of(l->at.x, scale);
+      Slot *s = slot_of(l->font, l->g, sub);
+      if (!s->used) {
+        CGRect box = CTFontGetBoundingRectsForGlyphs(l->f, kCTFontOrientationHorizontal, &l->g, NULL, 1);
+        int x0 = (int)floor(box.origin.x * scale) - 1, y0 = (int)floor(box.origin.y * scale) - 1;
+        int w = (int)ceil((box.origin.x + box.size.width) * scale) + 2 - x0, h = (int)ceil((box.origin.y + box.size.height) * scale) + 1 - y0, x, y;
+        if (box.size.width > 0 && sheet_take(w, h, &x, &y)) {
+          CGContextRef c = CGBitmapContextCreate(sheet + (size_t)y * SHEET + x, (size_t)w, (size_t)h, 8, SHEET, NULL, (CGBitmapInfo)kCGImageAlphaOnly);
+          CGContextTranslateCTM(c, sub / 4.0 - x0, -y0);
+          CGContextScaleCTM(c, scale, scale);
+          CGPoint zero = CGPointZero;
+          CTFontDrawGlyphs(l->f, &l->g, &zero, 1, c);
+          CGContextRelease(c);
+          s->x = (uint16_t)x; s->y = (uint16_t)y; s->w = (uint16_t)w; s->h = (uint16_t)h;
+          s->left = (float)x0; s->top = (float)-(y0 + h);
+        }
+        s->used = 1; slots_n++;
+      }
+      // from right to left, a letter goes on to where the next one that takes
+      // room starts, and its marks are there
+      double end = *width;
+      if (!right) pen = l->at.x;
+      else for (size_t j = k + 1; j < n; j++) {
+        Set *next = &all[n - 1 - j];
+        if (next->wide > 0) { end = fmax(pen, *width - next->at.x - next->wide); break; }
+      }
+      if ((int64_t)k < cap) {
+        Glyph o; glyph_put(&o, s, pen, right ? *width - end : pen, l->at.x, l->byte, scale);
+        o.top -= (float)l->at.y;
+        memcpy(out + k * 32, &o, 32);
+      }
+      if (right) pen = end;
     }
     free(at);
     CFRelease(line);
     pthread_mutex_unlock(&sheet_mu);
-    return n;
+    return (int64_t)n;
   }
 }
 
@@ -121,13 +168,14 @@ static CADisplayLink *link_;
 static pthread_mutex_t link_mu = PTHREAD_MUTEX_INITIALIZER;
 static int asked, running, quiet;   // a tick is asked for; the link is not paused; ticks since one was
 
-enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART, E_READING, E_CLICK, E_SHOW, E_SAY, E_BREAK };
+enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART, E_READING, E_CLICK, E_SHOW, E_SAY, E_BREAK, E_ARROW };
 
 // The field that has the keyboard, as the program last told: for AppKit's
 // thread only, as is all that follows.
 static BOOL typing;
 static NSString *field_text = @"";
 static NSRange field_part;
+static NSUInteger field_at;   // its caret
 static NSRect field_caret;
 // what an input method is composing, and what is selected in it
 static NSString *composed;
@@ -165,6 +213,7 @@ static double bytes_of(NSString *s, NSUInteger units) {
 @property BOOL focused;
 @property NSRect place;
 @property(copy) NSString *title, *text;
+@property(copy) NSArray<NSNumber *> *lines;   // where each starts, in a field of several
 @property(weak) DrawnView *view;
 @end
 enum { P_LABEL, P_BUTTON, P_OFF, P_ON, P_ENTRY, P_PASSWORD, P_PICTURE, P_AREA };
@@ -215,11 +264,24 @@ static BOOL asked_parts;
 - (NSString *)accessibilitySelectedText { return self.mine && NSMaxRange(field_part) <= field_text.length ? [field_text substringWithRange:field_part] : @""; }
 - (NSRange)accessibilityVisibleCharacterRange { return NSMakeRange(0, self.text.length); }
 - (NSString *)accessibilityStringForRange:(NSRange)r { return r.location <= self.text.length && r.length <= self.text.length - r.location ? [self.text substringWithRange:r] : nil; }
+- (NSInteger)accessibilityLineForIndex:(NSInteger)at {
+  NSInteger n = 0;
+  for (NSNumber *k in self.lines) if (k.integerValue <= at) n++;
+  return MAX(n - 1, 0);
+}
+- (NSRange)accessibilityRangeForLine:(NSInteger)n {
+  NSUInteger all = self.text.length, i = (NSUInteger)n;
+  if (n < 0 || (n > 0 && i >= self.lines.count)) return NSMakeRange(NSNotFound, 0);
+  NSUInteger from = i < self.lines.count ? MIN(self.lines[i].unsignedIntegerValue, all) : 0, to = i + 1 < self.lines.count ? MIN(self.lines[i + 1].unsignedIntegerValue, all) : all;
+  return NSMakeRange(from, to > from ? to - from : 0);
+}
+- (NSInteger)accessibilityInsertionPointLineNumber { return self.mine ? [self accessibilityLineForIndex:(NSInteger)field_at] : 0; }
 - (BOOL)isAccessibilitySelectorAllowed:(SEL)s {
   BOOL entry = typed_in(self.what);
   if (s == @selector(accessibilityPerformPress)) return self.what != P_LABEL && self.what != P_PICTURE;
   if (s == @selector(setAccessibilityValue:) || s == @selector(setAccessibilityFocused:)) return entry;
   if (s == @selector(accessibilitySelectedTextRange) || s == @selector(setAccessibilitySelectedTextRange:) || s == @selector(accessibilitySelectedText) || s == @selector(accessibilityNumberOfCharacters) || s == @selector(accessibilityVisibleCharacterRange) || s == @selector(accessibilityStringForRange:)) return entry;
+  if (s == @selector(accessibilityLineForIndex:) || s == @selector(accessibilityRangeForLine:) || s == @selector(accessibilityInsertionPointLineNumber)) return entry;
   return [super isAccessibilitySelectorAllowed:s];
 }
 // the reader moved to what is out of sight in a list
@@ -295,14 +357,19 @@ static BOOL asked_parts;
   if (!all) {
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
     NSArray *moves = @[
-      @[@"moveLeft", @0, @1], @[@"moveBackward", @0, @1], @[@"moveRight", @0, @0], @[@"moveForward", @0, @0],
-      @[@"moveWordLeft", @1, @1], @[@"moveWordBackward", @1, @1], @[@"moveWordRight", @1, @0], @[@"moveWordForward", @1, @0],
-      @[@"moveToBeginningOfLine", @2, @1], @[@"moveToLeftEndOfLine", @2, @1], @[@"moveToBeginningOfParagraph", @2, @1], @[@"moveToBeginningOfDocument", @5, @1], @[@"moveUp", @3, @1], @[@"pageUp", @4, @1], @[@"scrollPageUp", @4, @1],
-      @[@"moveToEndOfLine", @2, @0], @[@"moveToRightEndOfLine", @2, @0], @[@"moveToEndOfParagraph", @2, @0], @[@"moveToEndOfDocument", @5, @0], @[@"moveDown", @3, @0], @[@"pageDown", @4, @0], @[@"scrollPageDown", @4, @0],
+      @[@"moveBackward", @0, @1], @[@"moveForward", @0, @0],
+      @[@"moveWordBackward", @1, @1], @[@"moveWordForward", @1, @0],
+      @[@"moveToBeginningOfLine", @2, @1], @[@"moveToBeginningOfParagraph", @2, @1], @[@"moveToBeginningOfDocument", @5, @1], @[@"moveUp", @3, @1], @[@"pageUp", @4, @1], @[@"scrollPageUp", @4, @1],
+      @[@"moveToEndOfLine", @2, @0], @[@"moveToEndOfParagraph", @2, @0], @[@"moveToEndOfDocument", @5, @0], @[@"moveDown", @3, @0], @[@"pageDown", @4, @0], @[@"scrollPageDown", @4, @0],
     ];
     for (NSArray *m in moves) {
       d[[m[0] stringByAppendingString:@":"]] = @[@(E_GO), m[1], m[2], @0];
       d[[m[0] stringByAppendingString:@"AndModifySelection:"]] = @[@(E_GO), m[1], m[2], @1];
+    }
+    // the keys that point
+    for (NSArray *m in @[@[@"moveLeft", @0, @1], @[@"moveRight", @0, @0], @[@"moveWordLeft", @1, @1], @[@"moveWordRight", @1, @0], @[@"moveToLeftEndOfLine", @2, @1], @[@"moveToRightEndOfLine", @2, @0]]) {
+      d[[m[0] stringByAppendingString:@":"]] = @[@(E_ARROW), m[1], m[2], @0];
+      d[[m[0] stringByAppendingString:@"AndModifySelection:"]] = @[@(E_ARROW), m[1], m[2], @1];
     }
     d[@"deleteBackward:"] = d[@"deleteBackwardByDecomposingPreviousCharacter:"] = @[@(E_ERASE), @0, @1, @0];
     d[@"deleteForward:"] = @[@(E_ERASE), @0, @0, @0];
@@ -662,8 +729,10 @@ void drawn_present(const uint8_t *shapes, int64_t n, int64_t ground, int64_t mor
 }
 
 // Which field has the keyboard, if any: its text, the bytes of it that are
-// selected, and where its caret is. `on` is 2 for a password's.
-void drawn_editing(int64_t on, const char *text, int64_t from, int64_t to, double x, double y, double tall) {
+// selected, and where its caret is, in it and in the window. `on` is 2 for a
+// password's.
+void drawn_editing(int64_t on, int64_t part, const char *text, int64_t from, int64_t to, int64_t caret, double x, double y, double tall) {
+  (void)part;
   @autoreleasepool {
     NSString *s = @(text) ?: @"";
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -673,6 +742,7 @@ void drawn_editing(int64_t on, const char *text, int64_t from, int64_t to, doubl
       field_text = s;
       NSUInteger a = units_of(s, from);
       field_part = NSMakeRange(a, units_of(s, to) - a);
+      field_at = units_of(s, caret);
       field_caret = NSMakeRect(x, y, 1, tall);
       if ((!typing || (secret && !romans)) && composed) { composed = nil; [NSTextInputContext.currentInputContext discardMarkedText]; }
       if (typing && romans != secret) {
@@ -697,21 +767,30 @@ void drawn_outline(const uint8_t *b, int64_t len) {
       for (DrawnPart *k in parts) was[@(k.name_)] = k;
       NSMutableArray<DrawnPart *> *now = [NSMutableArray array], *said = [NSMutableArray array];
       DrawnPart *focus = nil;
-      while (end - p >= 36) {
-        uint32_t n[3], long_[2]; float r[4];
-        memcpy(n, p, 12); memcpy(r, p + 12, 16); memcpy(long_, p + 28, 8);
-        p += 36;
-        if ((uint64_t)(end - p) < (uint64_t)long_[0] + long_[1]) break;
+      while (end - p >= 40) {
+        uint32_t n[3], long_[3]; float r[4];
+        memcpy(n, p, 12); memcpy(r, p + 12, 16); memcpy(long_, p + 28, 12);
+        p += 40;
+        if ((uint64_t)(end - p) < (uint64_t)long_[0] + long_[1] + (uint64_t)long_[2] * 4) break;
         NSString *title = [[NSString alloc] initWithBytes:p length:long_[0] encoding:NSUTF8StringEncoding] ?: @"";
         NSString *text = [[NSString alloc] initWithBytes:p + long_[0] length:long_[1] encoding:NSUTF8StringEncoding] ?: @"";
-        p += long_[0] + long_[1];
+        const uint8_t *value = p + long_[0], *starts = value + long_[1];
+        NSMutableArray<NSNumber *> *lines = [NSMutableArray array];
+        NSUInteger unit = 0;
+        for (uint32_t i = 0, byte = 0; i < long_[2]; i++) {
+          uint32_t start;
+          memcpy(&start, starts + (size_t)i * 4, 4);
+          for (; byte < start && byte < long_[1]; byte++) unit += (value[byte] & 0xc0) == 0x80 ? 0 : value[byte] >= 0xf0 ? 2 : 1;
+          [lines addObject:@(unit)];
+        }
+        p = starts + (size_t)long_[2] * 4;
         DrawnPart *k = was[@(n[0])] ?: [[DrawnPart alloc] init];
         BOOL old = k.view != nil;
         if (old && (k.what != n[1] || ![k.text isEqual:text] || (n[1] == P_LABEL && ![k.title isEqual:title]))) [said addObject:k];
         if (n[2] && !k.focused) focus = k;
         k.name_ = n[0]; k.what = n[1]; k.focused = n[2] != 0;
         k.place = NSMakeRect(r[0], r[1], r[2], r[3]);
-        k.title = title; k.text = text; k.view = app.view;
+        k.title = title; k.text = text; k.lines = lines; k.view = app.view;
         [now addObject:k];
       }
       BOOL same = parts && [parts isEqualToArray:now];

@@ -1,0 +1,119 @@
+// Runs Unicode's tests of its rules for text of both directions on `bidi`:
+//
+//   limen run bidi_check.lmn --grant fs=/usr/share/unicode:ro -- BidiTest.txt BidiCharacterTest.txt
+//
+// Debian has the files in its package unicode-data; unicode.org has them too.
+use bidi
+
+// A character of a kind, by the name the tests have for it.
+fn sample(name: Str) -> Int {
+    match name {
+        "L" => 0x61,
+        "R" => 0x5d0,
+        "AL" => 0x627,
+        "EN" => 0x31,
+        "ES" => 0x2b,
+        "ET" => 0x25,
+        "AN" => 0x661,
+        "CS" => 0x2c,
+        "NSM" => 0x300,
+        "BN" => 0xad,
+        "B" => 0x2029,
+        "S" => 0x9,
+        "WS" => 0x20,
+        "ON" => 0x21,
+        "LRE" => 0x202a,
+        "LRO" => 0x202d,
+        "RLE" => 0x202b,
+        "RLO" => 0x202e,
+        "PDF" => 0x202c,
+        "LRI" => 0x2066,
+        "RLI" => 0x2067,
+        "FSI" => 0x2068,
+        _ => 0x2069,
+    }
+}
+
+fn hex(s: Str) -> Int {
+    let mut n = 0
+    for b in s.bytes() {
+        n = n * 16 + (if b >= 65 { b - 55 } else { b - 48 })
+    }
+    n
+}
+
+fn words(s: Str) -> List[Str] {
+    s.trim().split(" ").filter(|w| w != "")
+}
+
+// `want` has "x" for what the rules take out.
+fn right(cs: List[Int], base: Int, want: List[Str], order: List[Str]) -> Bool {
+    let lv = bidi.levels(cs, cs.map(|c| bidi.kind(c)), base)
+    let mut kept: List[Int] = []
+    for i in 0..<cs.len() {
+        if want[i] != "x" {
+            if want[i] != "{lv[i]}" {
+                return false
+            }
+            kept.push(i)
+        }
+    }
+    bidi.order(kept.map(|i| lv[i])).map(|k| "{kept[k]}") == order
+}
+
+fn main(root: Root) {
+    let mut n = 0
+    let mut bad = 0
+    for path in root.args() {
+        let text = match root.fs.read(path) {
+            Ok(s) => s,
+            Err(e) => {
+                root.stderr.print("{e}")
+                return
+            },
+        }
+        let mut want: List[Str] = []
+        let mut order: List[Str] = []
+        for line in text.split("\n") {
+            if line == "" || line.starts_with("#") {
+                continue
+            }
+            if line.starts_with("@Levels:") {
+                want = words(line.slice(8, line.len()))
+                continue
+            }
+            if line.starts_with("@Reorder:") {
+                order = words(line.slice(9, line.len()))
+                continue
+            }
+            let f = line.split(";")
+            if f.len() == 2 {
+                // kinds, and for which levels: 1 for the first letter's, 2 for 0, 4 for 1
+                let cs = words(f[0]).map(|w| sample(w))
+                let ways = hex(f[1].trim())
+                for (bit, base) in [(1, bidi.level(cs)), (2, 0), (4, 1)] {
+                    if ways & bit != 0 {
+                        n = n + 1
+                        if !right(cs, base, want, order) {
+                            bad = bad + 1
+                            if bad <= 20 { root.stdout.print("{line} at {base}: not {want.join(" ")}") }
+                        }
+                    }
+                }
+            } else if f.len() == 5 {
+                let cs = words(f[0]).map(|w| hex(w))
+                let base = match f[1] {
+                    "0" => 0,
+                    "1" => 1,
+                    _ => bidi.level(cs),
+                }
+                n = n + 1
+                if "{base}" != f[2] || !right(cs, base, words(f[3]), words(f[4])) {
+                    bad = bad + 1
+                    if bad <= 20 { root.stdout.print(line) }
+                }
+            }
+        }
+    }
+    root.stdout.print("{n} tests, {bad} failed")
+}

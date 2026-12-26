@@ -4,7 +4,7 @@
 #
 # On Linux it takes a C compiler, pkg-config, and these, as Debian names them:
 #   libx11-dev libxrandr-dev libgl-dev libfontconfig-dev libfreetype-dev
-#   libharfbuzz-dev libjpeg-dev libpng-dev
+#   libharfbuzz-dev libjpeg-dev libpng-dev libdbus-1-dev
 set -e
 cd "$(dirname "$0")"
 mkdir -p build
@@ -29,8 +29,8 @@ Darwin)
     -framework AppKit -framework Carbon -framework Metal -framework QuartzCore -framework CoreText -framework ImageIO -framework CoreGraphics
   ;;
 Linux)
-  libs="x11 xrandr gl fontconfig freetype2 harfbuzz libjpeg libpng"
-  cc -O2 -Wall -Wextra -fPIC -shared -Wl,-soname,"$PWD/build/libdrawn.so" -o build/libdrawn.so lib/drawn_linux.c \
+  libs="x11 xrandr gl fontconfig freetype2 harfbuzz libjpeg libpng dbus-1"
+  cc -O2 -Wall -Wextra -fPIC -shared -Wl,-soname,"$PWD/build/libdrawn.so" -o build/libdrawn.so lib/drawn_linux.c lib/drawn_reader.c \
     $(pkg-config --cflags --libs $libs) -lm -lpthread
   ;;
 *)

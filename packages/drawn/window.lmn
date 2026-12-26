@@ -8,7 +8,7 @@ foreign "drawn" {
     fn drawn_scale() -> Float
     fn drawn_shape(text: Str, len: Int, size: Float, weight: Int, scale: Float, mut out: Bytes, cap: Int, width: Out[Float], up: Out[Float], down: Out[Float]) -> Int
     fn drawn_present(shapes: Bytes, n: Int, ground: Int, more: Int)
-    fn drawn_editing(on: Int, text: Str, from: Int, to: Int, x: Float, y: Float, tall: Float)
+    fn drawn_editing(on: Int, part: Int, text: Str, from: Int, to: Int, caret: Int, x: Float, y: Float, tall: Float)
     fn drawn_outline(parts: Bytes, len: Int)
     fn drawn_copy(text: Str)
     fn drawn_pointer(bar: Int)
@@ -20,7 +20,9 @@ foreign "drawn" {
 
 // Text as the platform sets it, for a screen of `scale` pixels a point.
 pub fn letters(f: Foreign, scale: Float) -> drawn.Measure {
-    |s: Str, size: Float, weight: Int| {
+    |s: Str, size: Float, weight: Int, right: Bool| {
+        // (C has no room for one more: below 0 is from right to left)
+        let weight = if right { -weight } else { weight }
         let cap = s.len() + 8
         let mut b = bytes_of(0, cap * drawn.glyph_size())
         let (n0, w0, u0, d0) = drawn_shape(f, s, s.len(), size, weight, scale, mut b, cap)
@@ -147,6 +149,7 @@ pub fn run[S, M](f: Foreign, title: Str, first: S, inbox: Chan[M], view: fn(S) -
                     25 => s.hear(drawn.Show(x.to_int())),
                     26 => s.hear(drawn.Say(x.to_int(), said)),
                     27 => s.hear(drawn.Break),
+                    28 => s.hear(drawn.Arrow(way(x), y > 0.0, z > 0.0)),
                     _ => {},
                 },
                 None => {
@@ -186,12 +189,13 @@ fn way(x: Float) -> edit.Way {
 
 // An outline as the window reads it, each part after the one before: its id,
 // what it is, 1 when it has the keyboard, its place as four Float32, how many
-// bytes its name and its value are, and those.
+// bytes its name and its value are and how many lines it has, those two, and
+// the byte each line starts at. All numbers are UInt32.
 fn packed(parts: List[drawn.Part]) -> Bytes {
     let mut b = bytes([])
     for p in parts {
         let at = b.len()
-        b.push_all(bytes_of(0, 36))
+        b.push_all(bytes_of(0, 40))
         b.put_u32_le(at, p.id.to_uint32())
         b.put_u32_le(at + 4, match p.role {
             Label => 0,
@@ -207,8 +211,14 @@ fn packed(parts: List[drawn.Part]) -> Bytes {
         b.put_simd(at + 12, simd(place))
         b.put_u32_le(at + 28, p.name.len().to_uint32())
         b.put_u32_le(at + 32, p.value.len().to_uint32())
+        b.put_u32_le(at + 36, p.lines.len().to_uint32())
         b.push_all(p.name.to_bytes())
         b.push_all(p.value.to_bytes())
+        let from = b.len()
+        b.push_all(bytes_of(0, p.lines.len() * 4))
+        for i in 0..<p.lines.len() {
+            b.put_u32_le(from + i * 4, p.lines[i].to_uint32())
+        }
     }
     b
 }
@@ -218,8 +228,8 @@ fn tell_field[S, M](f: Foreign, s: drawn.Stage[S, M], told: Option[drawn.Editing
     let now = s.editing()
     if now != told {
         match now {
-            Some(e) => drawn_editing(f, if e.secret { 2 } else { 1 }, e.text, e.from, e.to, e.x, e.y, e.tall),
-            None => drawn_editing(f, 0, "", 0, 0, 0.0, 0.0, 0.0),
+            Some(e) => drawn_editing(f, if e.secret { 2 } else { 1 }, e.part, e.text, e.from, e.to, e.caret, e.x, e.y, e.tall),
+            None => drawn_editing(f, 0, -1, "", 0, 0, 0, 0.0, 0.0, 0.0),
         }
     }
     now

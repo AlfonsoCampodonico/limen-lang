@@ -155,6 +155,27 @@
       "exit": 0
     },
     {
+      "name": "ui-folder-work-check",
+      "run": [
+        "limen",
+        "check",
+        "folder_work.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "ui-menus-search-and-swipes",
+      "run": [
+        "limen",
+        "test",
+        "aside.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
       "name": "ui-example",
       "run": [
         "limen",

@@ -24,7 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
+typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #define UI_NO_HELPER   // iOS shows its dialogs for the program itself
 #include "limen_ui_files.h"
@@ -45,6 +45,7 @@ static UiEvent ui_event;
 static BOOL ui_applying, ui_live;            // a batch is being done; there is a first window
 static uint64_t ui_acked, ui_nth;            // when, and which window this is
 #include "limen_ui_board.h"
+#include "limen_ui_ask.h"
 
 static NSString *ui_string(const char *p, size_t len) {
   NSString *s = [[NSString alloc] initWithBytes:p length:len encoding:NSUTF8StringEncoding];
@@ -54,7 +55,7 @@ static NSString *ui_string(const char *p, size_t len) {
 
 // A widget: what stands on the page, and the part that holds the text or the
 // rows, where that is another.
-@interface LimenUi : NSObject <UITextFieldDelegate, UITextViewDelegate, UITableViewDataSource, UITableViewDelegate>
+@interface LimenUi : NSObject <UITextFieldDelegate, UITextViewDelegate, UITableViewDataSource, UITableViewDelegate, UIContextMenuInteractionDelegate>
 @property int ident;
 @property char kind;
 @property BOOL grow, off;
@@ -67,6 +68,8 @@ static NSString *ui_string(const char *p, size_t len) {
 @property NSMutableArray<NSString *> *rows;
 @property NSMutableArray<LimenUi *> *kids;
 @property (weak) LimenUi *box;
+@property NSString *asks;              // what of it the program is to be asked for (limen_ui_ask.h)
+@property UIContextMenuInteraction *aside;
 @property NSMutableArray<NSLayoutConstraint *> *place;
 - (void)did:(int64_t)value text:(const char *)text;
 @end
@@ -98,6 +101,8 @@ static NSString *ui_flat(NSString *s) { return [s stringByTrimmingCharactersInSe
 @property NSArray<NSString *> *menus, *tools, *marks, *places;
 @property NSArray<NSString *> *searched;        // the search field's text and hint, or nothing
 @property UISearchController *search;
+@property NSArray<NSString *> *seeks;           // the toolbar's field: its text, and how often the keys were to go there
+@property int sent;                             // of those
 @property NSInteger at;
 @property UIViewController *root;               // the tabs, or the one screen
 @property NSArray<UINavigationController *> *screens;   // one for each tab, or one; none of a screen's own
@@ -386,7 +391,8 @@ static NSString *ui_key(UIKey *k) {
 }
 @end
 
-static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, int what, int whom);
+typedef void (^UiTook)(NSUInteger line, NSString *says);
+static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, UiTook took);
 
 @implementation LimenCanvas
 - (instancetype)init {
@@ -549,7 +555,8 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
 }
 - (UIMenu *)editMenuInteraction:(UIEditMenuInteraction *)m menuForConfiguration:(UIEditMenuConfiguration *)c suggestedActions:(NSArray<UIMenuElement *> *)had {
   NSUInteger i = 0;
-  return [UIMenu menuWithChildren:ui_menu(self.lines, &i, -7, board.id)];
+  int64_t whom = board.id;
+  return [UIMenu menuWithChildren:ui_menu(self.lines, &i, ^(NSUInteger n, NSString *says) { ui_event(-7, whom, (int64_t)n, says.UTF8String); })];
 }
 
 // ---------- a keyboard that is there
@@ -1032,6 +1039,61 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
   return v;
 }
 - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)i { [self did:i.row text:""]; }
+// What is beside a line that is drawn aside.
+- (UISwipeActionsConfiguration *)beside:(NSIndexPath *)i what:(const char *)what {
+  if (![self.asks containsString:@"s"] || !((UITableView *)self.inner).allowsSelection || (NSUInteger)i.row >= self.rows.count) return nil;
+  NSString *title = self.rows[(NSUInteger)i.row];
+  int n;
+  char **f = ui_ask(self.ident, i.row, what, title.UTF8String, &n);
+  NSMutableArray *all = [NSMutableArray array];
+  int64_t whom = self.ident, row = i.row;
+  for (int k = 0; k + 3 < n; k += 4) {
+    NSString *icon = ui_string(f[k], strlen(f[k])), *says = ui_string(f[k + 1], strlen(f[k + 1]));
+    // (one that destroys would take the line away itself: that is the program's to do)
+    UIContextualAction *a = [UIContextualAction contextualActionWithStyle:UIContextualActionStyleNormal title:says handler:^(UIContextualAction *x, UIView *v, void (^done)(BOOL)) {
+      ui_took(whom, what, row, title.UTF8String, k / 4, says.UTF8String);
+      done(YES);
+    }];
+    a.image = ui_icon(icon);
+    a.image.accessibilityLabel = says;
+    UiMark m = { 0 };
+    if (sscanf(f[k + 2], "%d %lf", &m.color, &m.much) == 2) a.backgroundColor = sketch_color(&m);
+    [all addObject:a];
+  }
+  ui_asked_free(f);
+  return all.count ? [UISwipeActionsConfiguration configurationWithActions:all] : nil;
+}
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)t trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)i { return [self beside:i what:"e"]; }
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)t leadingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)i { return [self beside:i what:"b"]; }
+// The menu of a line of the list, or of the widget, which the program says as
+// it is held; one that has none stands for what it is in.
+- (UIContextMenuConfiguration *)menuOf:(NSInteger)row {
+  if (row >= 0 && (NSUInteger)row < self.rows.count && [self.asks containsString:@"r"]) {
+    UIContextMenuConfiguration *c = [self lines:row title:self.rows[(NSUInteger)row]];
+    if (c) return c;
+  }
+  for (LimenUi *u = self; u; u = u.box) if ([u.asks containsString:@"m"]) {
+    UIContextMenuConfiguration *c = [u lines:-1 title:@""];
+    if (c) return c;
+  }
+  return nil;
+}
+- (UIContextMenuConfiguration *)lines:(NSInteger)row title:(NSString *)title {
+  int n;
+  const char *what = row < 0 ? "m" : "r";
+  char **f = ui_ask(self.ident, row, what, title.UTF8String, &n);
+  if (!f) return nil;
+  NSMutableArray<NSString *> *all = [NSMutableArray array];
+  for (int i = 0; i < n; i++) [all addObject:ui_string(f[i], strlen(f[i]))];
+  ui_asked_free(f);
+  int64_t whom = self.ident;
+  return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^(NSArray<UIMenuElement *> *had) {
+    NSUInteger i = 0;
+    return [UIMenu menuWithChildren:ui_menu(all, &i, ^(NSUInteger k, NSString *says) { ui_took(whom, what, row, title.UTF8String, (int)k, says.UTF8String); })];
+  }];
+}
+- (UIContextMenuConfiguration *)tableView:(UITableView *)t contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)i point:(CGPoint)p { return [self menuOf:i.row]; }
+- (UIContextMenuConfiguration *)contextMenuInteraction:(UIContextMenuInteraction *)m configurationForMenuAtLocation:(CGPoint)p { return [self menuOf:-1]; }
 // An editor's text or what is selected in it changed: said once for the two,
 // a moment later, and of what an input method is at once that is done.
 - (void)textViewDidChange:(UITextView *)t {
@@ -1573,7 +1635,7 @@ static void ui_usable(LimenUi *u) {
 
 // The lines from *i on, to the end of the menu they are in. A line between
 // others starts a group, which iOS sets apart as a menu shown in place.
-static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, int what, int whom) {
+static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, UiTook took) {
   NSMutableArray<UIMenuElement *> *all = [NSMutableArray array], *group = [NSMutableArray array];
   for (; *i * 4 + 3 < f.count; (*i)++) {
     NSString *kind = f[*i * 4], *text = f[*i * 4 + 1], *state = f[*i * 4 + 3];
@@ -1585,11 +1647,11 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
     }
     if ([kind isEqual:@"<"]) {
       (*i)++;
-      [group addObject:[UIMenu menuWithTitle:text children:ui_menu(f, i, what, whom)]];
+      [group addObject:[UIMenu menuWithTitle:text children:ui_menu(f, i, took)]];
       continue;
     }
     NSUInteger nth = *i;
-    UIAction *a = [UIAction actionWithTitle:text image:nil identifier:nil handler:^(UIAction *x) { ui_event(what, whom, (int64_t)nth, text.UTF8String); }];
+    UIAction *a = [UIAction actionWithTitle:text image:nil identifier:nil handler:^(UIAction *x) { took(nth, text); }];
     if (![state containsString:@"u"]) a.attributes = UIMenuElementAttributesDisabled;
     if ([state containsString:@"t"]) a.state = UIMenuElementStateOn;
     [group addObject:a];
@@ -1606,6 +1668,7 @@ static void ui_top(LimenWin *w) {
   int win = w.ident;
   for (NSUInteger i = 0; i * 4 + 3 < w.tools.count; i++) {
     if ([w.tools[i * 4] isEqual:@"p"]) continue;   // the title says it
+    if ([w.tools[i * 4] isEqual:@"f"]) continue;   // ui_search
     if ([w.tools[i * 4] isEqual:@"o"]) {   // the menus have them
       for (int in = 1; in && ++i * 4 + 3 < w.tools.count;) if ([w.tools[i * 4] isEqual:@"<"]) in++; else if ([w.tools[i * 4] isEqual:@">"]) in--;
       continue;
@@ -1621,7 +1684,7 @@ static void ui_top(LimenWin *w) {
   }
   if (w.menus.count) {
     NSUInteger i = 0;
-    UIBarButtonItem *b = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis"] menu:[UIMenu menuWithChildren:ui_menu(w.menus, &i, -4, win)]];
+    UIBarButtonItem *b = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"ellipsis"] menu:[UIMenu menuWithChildren:ui_menu(w.menus, &i, ^(NSUInteger n, NSString *says) { ui_event(-4, win, (int64_t)n, says.UTF8String); })]];
     b.accessibilityLabel = @"More";
     if (all.count) [all addObject:[UIBarButtonItem fixedSpaceItemOfWidth:0]];
     [all addObject:b];
@@ -1630,9 +1693,33 @@ static void ui_top(LimenWin *w) {
   top.rightBarButtonItems = all.reverseObjectEnumerator.allObjects;
 }
 
-// The search field moves with the page.
+// Those have menus of their own, and a list has its lines' (menuOf:).
+static void ui_asks(LimenUi *u, NSString *what) {
+  u.asks = what;
+  BOOL has = [what containsString:@"m"] && !strchr("fevw", u.kind);
+  if (has == (u.aside != nil)) return;
+  if (has) {
+    u.aside = [[UIContextMenuInteraction alloc] initWithDelegate:u];
+    u.outer.userInteractionEnabled = YES;
+    [u.outer addInteraction:u.aside];
+  } else {
+    [u.outer removeInteraction:u.aside];
+    u.aside = nil;
+  }
+}
+
+// What the search field has: the toolbar's text and hint, or else the ones for
+// the places. iOS has room for one such field.
+static NSArray<NSString *> *ui_sought(LimenWin *w, BOOL *tool) {
+  for (NSUInteger i = 0; i * 4 + 3 < w.tools.count; i++)
+    if ([w.tools[i * 4] isEqual:@"f"] && w.seeks.count > 1) { *tool = YES; return @[w.seeks[0], w.tools[i * 4 + 2]]; }
+  *tool = NO;
+  return w.searched;
+}
+// It moves with the page.
 static void ui_search(LimenWin *w) {
-  NSArray<NSString *> *f = w.searched;
+  BOOL tool;
+  NSArray<NSString *> *f = ui_sought(w, &tool);
   UINavigationItem *top = f.count > 1 && w.root ? ui_front(w).navigationItem : nil;
   if (!w.search && top) {
     w.search = [[UISearchController alloc] initWithSearchResultsController:nil];
@@ -1643,12 +1730,25 @@ static void ui_search(LimenWin *w) {
     UINavigationItem *i = n.viewControllers.firstObject.navigationItem;
     if (i != top && i.searchController) i.searchController = nil;
   }
-  if (!top) return;
+  if (!tool) w.sent = 0;
+  if (!top) {
+    if (w.over >= 0 && w.root.navigationItem.searchController) w.root.navigationItem.searchController = nil;
+    return;
+  }
   if (top.searchController != w.search) top.searchController = w.search;
   top.hidesSearchBarWhenScrolling = NO;
   UISearchBar *b = w.search.searchBar;
   if (![b.text isEqual:f[0]]) b.text = f[0];
   b.placeholder = f[1];
+  if (tool && w.seeks[1].intValue != w.sent) {
+    w.sent = w.seeks[1].intValue;
+    // once the bar has it
+    __weak LimenWin *me = w;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      me.search.active = YES;
+      dispatch_async(dispatch_get_main_queue(), ^{ [me.search.searchBar.searchTextField becomeFirstResponder]; });
+    });
+  }
 }
 
 // ---------- screens ----------
@@ -1802,9 +1902,11 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
 // iOS says this too when nothing was typed
 - (void)updateSearchResultsForSearchController:(UISearchController *)c {
   NSString *s = c.searchBar.text ?: @"";
-  if (ui_applying || self.searched.count < 2 || [s isEqual:self.searched[0]]) return;
-  self.searched = @[s, self.searched[1]];
-  ui_event(-8, self.ident, 0, s.UTF8String);
+  BOOL tool;
+  NSArray<NSString *> *f = ui_sought(self, &tool);
+  if (ui_applying || f.count < 2 || [s isEqual:f[0]]) return;
+  if (tool) self.seeks = @[s, self.seeks[1]]; else self.searched = @[s, self.searched[1]];
+  ui_event(-8, self.ident, tool, s.UTF8String);
 }
 // The program says where it goes: this only asks.
 - (BOOL)tabBarController:(UITabBarController *)t shouldSelectViewController:(UIViewController *)v {
@@ -1937,7 +2039,7 @@ static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'w' || op == 'g' || op == 'h' || op == 't') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'w' || op == 'g' || op == 'h' || op == 't') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     NSArray<NSString *> *rest = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
     if (op == 'w') { if (!w) ui_win_new(f[1].intValue, f[2], f[3].intValue); return; }
@@ -1951,7 +2053,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     } else if (!w) return;
     else if (op == 'X') ui_win_end(w);
     else if (op == 'C') ui_show(w, ui_get(f[2]));
-    else if (op == 'B') { w.tools = rest; ui_top(w); }
+    else if (op == 'B') { w.tools = rest; ui_top(w); ui_search(w); }
     else if (op == 'M') { w.menus = rest; ui_top(w); }
     else if (op == 'Z') w.marks = rest;
     else if (op == 'g') {}   // no files are dropped or pasted yet
@@ -1959,6 +2061,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'h' || op == 't') {}   // nor are there grips or tabs
     else if (op == 'L') ui_name(w, rest);
     else if (op == 'Q') { w.searched = rest; ui_search(w); }
+    else if (op == 'q') { w.seeks = rest; ui_search(w); }
     else if (op == 'S') ui_side(w, rest.count ? rest[0].integerValue : -1, rest.count > 1 ? [rest subarrayWithRange:NSMakeRange(1, rest.count - 1)] : @[]);
     return;
   }
@@ -1997,6 +2100,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     case 'g': ((LimenCanvas *)u.inner).grips = [f subarrayWithRange:NSMakeRange(2, f.count - 2)]; break;
     case 'j': [(LimenCanvas *)u.inner strip:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
     case 'Y': [(LimenCanvas *)u.inner heard:f[2].longLongValue]; break;
+    case 'm': ui_asks(u, f[2]); break;
     case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
     case 'G': u.grow = f[2].boolValue; if (u.box) ui_arrange(u.box); break;
     case 'I': {
@@ -2175,10 +2279,31 @@ static void ui_choose(char kind, NSString *name, NSArray<UTType *> *types, void 
   if (over) [over presentViewController:p animated:YES completion:nil]; else then(nil);
 #endif
 }
+static const char *(*ui_folder_picked)(const char *token, const char *dir);
+// A folder is the program's until it ends, with all that is in it: iOS lets the
+// app in as long as it does not say that it is done there.
+static int64_t ui_folder(NSURL *u) {
+  BOOL held = [u startAccessingSecurityScopedResource];
+  char *at = realpath(u.fileSystemRepresentation, NULL), text[1200];
+  int fd = at ? open(at, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+  const char *why = fd < 0 ? strerror(errno) : ui_folder_picked ? ui_folder_picked("", at) : "not granted";
+  if (fd >= 0) close(fd);
+  if (why) {
+    snprintf(text, sizeof text, "%s: %s", u.lastPathComponent.UTF8String, why);
+    if (held) [u stopAccessingSecurityScopedResource];
+    free(at);
+    return ui_files_keep('e', -1, strdup(text));
+  }
+  size_t n = strlen(at) + 2;
+  char *all = malloc(n);
+  if (!all) abort();
+  snprintf(all, n, "\x1f%s", at);   // no file in it was pointed at
+  free(at);
+  return ui_files_keep('d', -1, all);
+}
 int64_t limen_ui_pick(const char *kind, const char *title, const char *name, const char *kinds) {
   (void)title;   // iOS's dialogs have none
   static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;   // one dialog at a time
-  if (kind[0] == 'd') return ui_files_keep('e', -1, strdup("a folder cannot be picked on iOS yet"));
   @autoreleasepool {
     char k = kind[0];
     NSMutableArray<UTType *> *types = [NSMutableArray array];
@@ -2186,6 +2311,7 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
       UTType *t = s.length ? [UTType typeWithFilenameExtension:s] : nil;
       if (t) [types addObject:t];
     }
+    if (k == 'd') types = [NSMutableArray arrayWithObject:UTTypeFolder];   // one of its files would not bring it
     if (!types.count) [types addObject:UTTypeItem];
     NSString *called = ui_string(name, strlen(name));
     __block NSURL *got = nil;
@@ -2197,6 +2323,7 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
     dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
     pthread_mutex_unlock(&turn);
     if (!got) return ui_files_keep('n', -1, strdup(""));
+    if (k == 'd') return ui_folder(got);
     // the descriptor stays good after the access to its place has ended
     BOOL held = [got startAccessingSecurityScopedResource];
     int fd = open(got.fileSystemRepresentation, (k == 'o' ? O_RDONLY : k == 'e' ? O_RDWR : O_RDWR | O_CREAT) | O_CLOEXEC | O_NONBLOCK | O_NOCTTY, 0666);
@@ -2277,8 +2404,8 @@ static char **ui_args(int *argc, char **argv) {
 }
 static void ui_connect(int sandboxed) { (void)sandboxed; }
 static void ui_nothing(void) {}
-static void ui_no_files(const char *(*picked)(const char *token, const char *dir)) { (void)picked; }
-static void ui_help(const char *name) { (void)name; }
+static void ui_no_files(const char *(*picked)(const char *token, const char *dir), int far) { (void)far; ui_folder_picked = picked; }
+static void ui_help(const char *name, void (*allow)(const char *dir)) { (void)name; (void)allow; }
 static jmp_buf ui_out;
 static void ui_run(void) {
   pthread_mutex_lock(&ui_mu);

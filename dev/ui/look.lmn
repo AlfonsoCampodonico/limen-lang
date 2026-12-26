@@ -63,7 +63,7 @@ fn nodes(a: App) -> ui.Node[Msg] {
     ]
     ui.Column([
         ui.Heading("Nodes"),
-        ui.Grow(ui.Listed(lines, a.row, |i| Pick(i))),
+        ui.Grow(ui.Swipes(|_| [ui.Trailing(ui.Trash, "Drain", ui.Red, Nothing), ui.Leading(ui.Pause, "Pause", ui.Orange, Nothing)], ui.RowMenu(|i| [ui.Item("Show", "", Pick(i)), ui.Line, ui.Item("Drain", "", Nothing)], ui.Listed(lines, a.row, |i| Pick(i))))),
         ui.Heading("Images"),
         ui.Grow(ui.Listed([ui.Noted("registry.example/shop", "212 MB, pulled today"), ui.Noted("registry.example/cart", "98 MB, pulled last week")], None, |_| Nothing)),
         ui.Note("5 nodes, 1 not ready"),

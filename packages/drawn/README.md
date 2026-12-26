@@ -21,9 +21,18 @@ can't.
 - `signin.lmn`: fields to type in.
 - `note.lmn`: a field of several lines.
 - `edit.lmn`: the text of a field while it is edited.
+- `bidi.lmn`: which way the letters of a text go, by Unicode's rules. `bidi_check.lmn` runs Unicode's own tests.
 - `drawn.lmn`: elements, layout, springs, and what a frame draws. It needs no window, which is how its tests run.
 - `window.lmn` and `lib/`: the window, the GPU and text, through `foreign`.
 - `demo.lmn`: three switches on cards, and a button that throws them all.
 - `grid.lmn`: Rune's benchmark of 13,000 cells.
 
-Not there yet: Windows, screen readers on Linux, and right-to-left text.
+Text can go from right to left, also in one line with text that doesn't. Its first letter that has a
+direction decides where a paragraph starts. The arrow keys go where they point. A layout is not mirrored:
+`row()` starts at the left in every language.
+
+Screen readers read and use the window: VoiceOver on macOS, and Orca, over AT-SPI, on Linux. On Linux a
+process of its own (`lib/drawn_reader.c`) talks with them, because whoever is on their bus can read and use every
+other window. The program, in its sandbox, only tells it what the window shows.
+
+Not there yet: Windows.

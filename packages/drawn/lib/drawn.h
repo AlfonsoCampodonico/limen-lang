@@ -56,11 +56,14 @@ static int sheet_take(int w, int h, int *x, int *y) {
   return 1;
 }
 
-static void glyph_put(Glyph *g, const Slot *s, double pen, uint32_t at, double scale) {
-  g->pen = (float)pen; g->at = at;
+// `pen` is how far along the text a letter is, `left` where that is on screen
+// from the text's left end, `at` where its picture stands, and `byte` what it
+// is for.
+static void glyph_put(Glyph *g, const Slot *s, double pen, double left, double at, uint32_t byte, double scale) {
+  g->pen = (float)pen; g->at = byte;
   // the picture stands on whole pixels when the line does
-  double px = floor(pen * scale * 4 + 0.5) / 4;
-  g->left = (float)((floor(px) + s->left) / scale - pen);
+  double px = floor(at * scale * 4 + 0.5) / 4;
+  g->left = (float)((floor(px) + s->left) / scale - left);
   g->top = (float)(s->top / scale);
   g->wide = (float)(s->w / scale); g->tall = (float)(s->h / scale);
   g->uv0 = s->x | (uint32_t)s->y << 16; g->uv1 = (uint32_t)(s->x + s->w) | (uint32_t)(s->y + s->h) << 16;
