@@ -316,7 +316,7 @@ fn main(root: Root) -> Int {
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
             let mut file: Option[Str] = None
-            let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, to_board: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
+            let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, to_board: false, bench: false, fuzz: false, pattern: None, json: false, granted: false, sign: None }
             let mut grants: List[Str] = []
             let mut on: Option[Str] = None
             let mut i = 0
@@ -334,6 +334,11 @@ fn main(root: Root) -> Int {
                 }
                 if a == "--target" && i + 1 < rest.len() {
                     on = Some(rest[i + 1])
+                    i = i + 2
+                    continue
+                }
+                if a == "--sign" && i + 1 < rest.len() {
+                    m.sign = Some(rest[i + 1])
                     i = i + 2
                     continue
                 }
@@ -399,8 +404,11 @@ fn main(root: Root) -> Int {
             if m.quick && (m.dev || m.tests || m.emit_c || m.profile || m.on.is_some()) {
                 return die_usage(err, "--quick is a release build of a program for this machine: it goes with none of --dev, --tests, --emit-c, --profile, --coverage and --target")
             }
+            if m.sign.is_some() && !(m.app() && m.mac_app()) {
+                return die_usage(err, "--sign is for an app for a Mac: --target macos-app")
+            }
             // what a program for this machine or another gets in it; an app
-            // for iOS has them in its Info.plist
+            // has them in its Info.plist
             let built_in = !grants.is_empty() && !m.app()
             if built_in && (m.tests || m.emit_c || m.for_run || m.one_file()) {
                 return die_usage(err, "build takes --grant for a program, which then has the grants in it: not with --tests, --coverage, --emit-c or a --target for WebAssembly or a board")
@@ -1105,13 +1113,17 @@ fn one_file(self: Mode) -> Bool {
     self.wasm() || self.board().is_some()
 }
 
-// Whether the build makes an app for iOS (selfhost/bundle.lmn): not of
+// Whether the build makes an app for iOS or macOS (selfhost/bundle.lmn): not of
 // tests, which are a program alone.
 fn app(self: Mode) -> Bool {
     match self.on {
-        Some(t) => t.is_ios() && !self.tests && !self.emit_c,
+        Some(t) => (t.is_ios() || t.is_mac_app()) && !self.tests && !self.emit_c,
         None => false,
     }
+}
+
+fn mac_app(self: Mode) -> Bool {
+    self.on.map(|t| t.is_mac_app()) ?? false
 }
 
 // Whether the linked program is all the command has to make, so that it can
@@ -1165,6 +1177,8 @@ struct Mode {
     json: Bool,
     // `limen build --grant`: grants go in the program once it is linked
     granted: Bool,
+    // `--sign`: whose signature an app for a Mac has
+    sign: Option[Str],
 }
 
 // A test or benchmark `--for-test` lists: which, its number as the test
@@ -1331,12 +1345,11 @@ fn built_in_error(cx: Ctx, grants: List[Str]) -> Option[Str] {
     check_grants(cx.fs, cx.place, grants.filter(|g| !g.starts_with("fs=") && !g.starts_with("folder="))).err()
 }
 
-// Build `file` as an app for iOS: NAME.app, or `-o`. `flags` are the
-// command line's grants, after limen.toml's.
+// Build `file` as an app for iOS or macOS: NAME.app, or `-o`, which for a Mac
+// can be a disk image with the app in it, NAME.dmg. `flags` are the command
+// line's grants, after limen.toml's.
 fn build_app(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, flags: List[Str]) -> Int {
     let err = cx.err
-    let to = m.target ?? default_output(file)
-    let to = if to.ends_with(".app") { to } else { to + ".app" }
     let on = match m.on {
         Some(t) => t,
         None => {
@@ -1350,7 +1363,21 @@ fn build_app(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, flag
         },
     }
     let dir = man.map(|m| paths.dirname(m.path)) ?? ""
-    let grants = match check_grants(cx.fs, cx.place, flags.filter(|g| !g.starts_with("fs=") && !g.starts_with("folder="))).flat_map(|_| bundle.grants(dir, man.map(|m| m.grants) ?? [], flags)) {
+    let about = man.map(|m| m.app) ?? package.no_app()
+    // the Finder shows an app by its file's name, a phone by what is in it
+    let called = if on.is_mac_app() && about.name != "" && !about.name.starts_with(".") && !["/", ":", "\n", "\0"].any(|c| about.name.contains(c)) { about.name } else { default_output(file) }
+    let to = m.target ?? called
+    let image = if on.is_mac_app() && to.ends_with(".dmg") { Some(to) } else { None }
+    // the app of a disk image is made in a directory of its own
+    let staged = "{to}.made-{rand.int(0, 1 << 30)}"
+    let to = if image.is_some() {
+        paths.concat(staged, paths.basename(to).slice(0, paths.basename(to).len() - 4) + ".app")
+    } else if to.ends_with(".app") {
+        to
+    } else {
+        to + ".app"
+    }
+    let grants = match check_grants(cx.fs, cx.place, flags.filter(|g| !g.starts_with("fs=") && !g.starts_with("folder="))).flat_map(|_| bundle.grants(dir, man.map(|m| m.grants) ?? [], flags, on)) {
         Ok(gs) => gs,
         Err(why) => {
             err.print("limen: " + why)
@@ -1362,7 +1389,7 @@ fn build_app(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, flag
         match exec.run("xcrun", ["--sdk", on.apple_sdk(), "--show-sdk-path"]) {
             Ok(r) if r.code == 0 => {},
             Ok(r) => {
-                err.print("limen: building for {on.name} needs Apple's SDK for it, which comes with Xcode: install Xcode, open it once, and choose it with `sudo xcode-select -s /Applications/Xcode.app`, or for one command with DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer. xcrun says: {r.stderr.trim().split("\n")[0]}")
+                err.print("limen: building for {on.name} needs Apple's SDK for it, which comes with {if on.is_ios() { "Xcode: install Xcode, open it once, and choose it with `sudo xcode-select -s /Applications/Xcode.app`, or for one command with DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer" } else { "its command line tools: `xcode-select --install`" }}. xcrun says: {r.stderr.trim().split("\n")[0]}")
                 return 2
             },
             Err(_) => {},
@@ -1371,17 +1398,48 @@ fn build_app(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, flag
     let program = to + ".program"
     let name = paths.basename(to)
     let name = name.slice(0, name.len() - 4)
+    if image.is_some() && let Err(e) = cx.fs.make_dir(cx.place.locate(staged)) {
+        err.print("limen: cannot write {staged}: {e.message()}")
+        return 1
+    }
+    let clear = || if image.is_some() {
+        gitdeps.remove_all(cx.fs, cx.place.locate(staged))
+    }
     if let Err(code) = built(cx, exec, env, rand, file, { m with target: Some(program) }, false) {
+        clear()
         return code
     }
-    let made = bundle.make(cx.fs, exec, cx.place, man.map(|m| m.app) ?? package.no_app(), dir, program, name, grants, on, to)
+    if on.is_mac_app() {
+        for lib in bundle.foreign_libraries(exec, program) {
+            err.print("limen: warning: the app loads {lib}, which is not part of macOS: it starts only on a Mac that has it, and not at all when it is signed with --sign. A static library in $LIMEN_TARGET_LIBS/macos-arm64/lib would be in the app")
+        }
+    }
+    let made = bundle.make(cx.fs, exec, cx.place, about, dir, program, name, grants, on, m.sign, to)
     let _ = cx.fs.remove(cx.place.locate(program))
     // a development build's debug information, which a debugger finds there
     gitdeps.remove_all(cx.fs, cx.place.locate(to + ".dSYM"))
-    let _ = cx.fs.rename(cx.place.locate(program + ".dSYM"), cx.place.locate(to + ".dSYM"))
+    if image.is_some() {
+        gitdeps.remove_all(cx.fs, cx.place.locate(program + ".dSYM"))
+    } else {
+        let _ = cx.fs.rename(cx.place.locate(program + ".dSYM"), cx.place.locate(to + ".dSYM"))
+    }
+    let made = match image {
+        Some(dmg) => made.flat_map(|_| bundle.image(exec, to, name, m.sign, dmg)),
+        None => made,
+    }
+    clear()
     match made {
+        Ok(_) if on.is_mac_app() => {
+            let what = image ?? to
+            cx.out.print("{what}: " + (if m.sign.is_some() {
+                "signed by {m.sign ?? ""}; another Mac opens it without a question once Apple has notarized it (limen spec, section 17, Apps for macOS)"
+            } else {
+                "`open \"{what}\"` opens it. It has no one's signature, so another Mac refuses it until its user allows it in System Settings (limen spec, section 17, Apps for macOS)"
+            }))
+            0
+        },
         Ok(_) => {
-            let id = bundle.id(man.map(|m| m.app) ?? package.no_app(), name)
+            let id = bundle.id(about, name)
             cx.out.print("{to}: with a simulator open, `xcrun simctl install booted {to}` and `xcrun simctl launch --console-pty booted {id}` start it")
             0
         },
@@ -1617,7 +1675,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
         return Err(2)
     }
     if m.app() && !ffi.libs(c.items).contains(native.ui_lib()) {
-        err.print("limen: an app for iOS shows a screen, and this program does not use `ui`")
+        err.print("limen: an app shows a {if m.mac_app() { "window" } else { "screen" }}, and this program does not use `ui`")
         return Err(1)
     }
     if !m.emit_c && ffi.libs(c.items).contains(native.ui_lib()) {
@@ -4782,7 +4840,7 @@ fn program_toml(cx: Ctx, file: Str) -> Result[Option[package.Manifest], Int] {
 // How `run` builds: for development, kept in the cache (at `target` when
 // there is none).
 fn run_mode(target: Option[Str], profile: Bool) -> Mode {
-    Mode { target, on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, to_board: false, bench: false, fuzz: false, pattern: None, json: false, granted: false }
+    Mode { target, on: None, dev: true, quick: false, emit_c: false, tests: false, profile, coverage: false, for_run: true, for_test: false, to_board: false, bench: false, fuzz: false, pattern: None, json: false, granted: false, sign: None }
 }
 
 // `run --watch`: `args` are all of run's (selfhost/watch.lmn).
@@ -5259,7 +5317,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             continue
         }
         let dir = scratch(cx, root.env, root.rand, "limen-native-")
-        let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, to_board: false, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
+        let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, to_board: false, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false, sign: None }
         if listed_tests(f.loaded.items, m).is_empty() {
             remove_tree(cx.fs, cx.place.locate(dir))
             continue
@@ -5363,7 +5421,7 @@ fn test_cmd(cx: Ctx, root: Root, file: Str, o: TestOpts) -> Int {
     }
     let start = clocks.now_ms(root.clock)
     let dir = scratch(cx, root.env, root.rand, "limen-native-")
-    let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, to_board: false, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false }
+    let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, to_board: false, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false, sign: None }
     let b = built(cx, root.exec, root.env, root.rand, file, m, false)
     let code = match b {
         Ok(b) => run_tests(cx, root, o, file, b, start),

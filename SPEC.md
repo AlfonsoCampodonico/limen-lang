@@ -2882,7 +2882,7 @@ upat       = "_" | IDENT | tuplepat ;
   - Only the flags of `limen build` count: what `[grants]` in limen.toml gives is for `limen run`, and a dependency never adds one. `--grant none` builds a program that has its command line to itself and no grants.
   - A directory (`fs=DIR`, `folder=NAME=DIR`) is looked for when the program starts, on the machine it runs on, a relative one from the working directory.
   - Whoever runs it can take grants away, never add one, with the variable `LIMEN_GRANTS`: a list with commas between of what may stay. `LIMEN_GRANTS=none` leaves nothing. A kind stands for all of its grants (`LIMEN_GRANTS=fs,net`); a narrower grant than the program's takes its place (`net=example.com` for `net=*`, and what both permit where neither is the narrower, `net=*.svc:443` for `net=*.svc` and `net=*:443`, `fs=args:ro` for `fs=args`); and a directory keeps the files the command line names to those in it (`LIMEN_GRANTS=fs=/tmp:ro`). A program built without grants does not read it.
-  - It is not for tests, `--emit-c`, WebAssembly or a board. An app for iOS has its grants another way (below).
+  - It is not for tests, `--emit-c`, WebAssembly or a board. An app for macOS or iOS has its grants another way (below).
   - What is built in is the word of whoever built it. That a program can only do what it was given holds for code you build, or that somebody you trust built.
 - `limen build --quick FILE` is a release build made in a fraction of the time: the compiler writes optimised machine code itself instead of handing C to the C compiler. The program does the same and runs somewhat slower than one built without the flag, which stays the way to build the binary you ship. It goes with none of `--dev`, `--tests`, `--emit-c`, `--profile`, `--coverage` and `--target`.
 - **Building for another platform.** `limen build --target NAME FILE` makes a program for another system or processor than this machine's, with that platform's `@os` and `@arch` code (section 4, Platforms):
@@ -2892,6 +2892,7 @@ upat       = "_" | IDENT | tuplepat ;
   | `linux-arm64`, `linux-x86_64` | a static Linux program: one file, with its C library (musl) in it, that runs on any distribution and in an empty (`FROM scratch`) image |
   | `linux-arm64-gnu`, `linux-x86_64-gnu` | a Linux program that uses the machine's glibc, 2.28 or later (Debian 10, RHEL 8) |
   | `macos-arm64` | a macOS program for Apple silicon |
+  | `macos-app` | an app for a Mac, `NAME.app` or a disk image with it, on a Mac (Apps for macOS, below) |
   | `ios-simulator` | an app for the iPhone and iPad simulators, on a Mac with Xcode (Apps for iOS, below) |
   | `wasi-wasm32` | a WebAssembly module: a library for JavaScript when the program has `@export` functions, or else a command (WebAssembly, below) |
   | `rp2350` | a program for the RP2350, the chip of the Raspberry Pi Pico 2, with no operating system (Microcontrollers, below) |
@@ -2979,6 +2980,35 @@ upat       = "_" | IDENT | tuplepat ;
   `cpu`, `clock`, `interrupts`, `flash` and `ram` are needed. An address that is not a multiple of 4 is that of a register of one byte. In QEMU the console is the terminal, and `setup` is left out, since the chip there is ready as it is. A stack that is too deep stops the program on these chips as well, by their memory protection unit, which takes up to 512 bytes of each stack; the few made without one do not notice. A mistake in the table is E0321, and only the program's own limen.toml counts.
 
   `limen build --target qemu-m33 app.lmn` gives `app.elf` for `qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel app.elf`: its console is the terminal, its exit status QEMU's, and its memory as large as a Pico 2's. Arguments follow the program's name in `arg=`: `...,target=native,arg="app one two"`.
+- **Apps for macOS.** `limen build --target macos-app todo.lmn` makes an app of a program that uses `ui`: `todo.app`, which the Finder opens and which goes in Applications as any other does. It is built on a Mac with Apple's command line tools, for Apple silicon, and runs on macOS 14 and later. This is experimental, as `ui` is.
+
+  The `[app]` table of limen.toml says what the app is called, and has these lines, none of which it must have:
+
+  ```
+  [app]
+  name = "To do"             # in the Finder, the Dock and the menus; the program file's name unless given
+  id = "com.example.todo"    # its identifier, which no other app has
+  icon = "icon.png"          # a square picture, relative to limen.toml, 1024 pixels wide
+  version = "1.2"            # one to three numbers; 1.0 unless given
+  ```
+
+  - **A disk image.** With `-o Todo.dmg` the build makes a disk image with the app in it, and the Applications directory to drag it to. The app is called as the image is.
+  - **Grants.** Nobody starts an app with `--grant`, so they are in it: the `[grants]` of limen.toml, and those given to the build, `--grant ui=window --grant net=api.example.com`. They are readable in the app's `Contents/Info.plist` (`LimenGrants`), which its signature covers. `ui=window` has to be among them. The operating-system sandbox (section 9) holds the app to them, as it does any program.
+  - **Files.** The Finder starts an app in no directory of the user's, so an app has its own: `~/Library/Application Support/` and its `id`. A relative path is in it, and so are the directories of the `fs` and `folder` grants, which are made when the app starts: `fs = "."` is all of it. An absolute directory, or one with `..`, is refused, and so is `fs = "args"`. The user's other files the app has when they pick them in a file dialog (`ui = "files"`).
+  - **Other programs.** An `exec` grant works, but an app that the Finder starts has the short `PATH` of the system: `/usr/bin:/bin:/usr/sbin:/sbin`, without Homebrew's programs.
+  - **What is in it.** OpenSSL is, the one of `--target macos-arm64`, and SQLite is macOS's own. The build warns of any other library that is not part of macOS, since the app would not start on a Mac without it.
+  - **What it prints.** An app that the Finder started has no terminal. `Todo.app/Contents/MacOS/Todo` in one starts it with what it prints, a panic too, in sight.
+  - **Another Mac.** Without `--sign`, the app has no one's signature. It opens on the Mac that built it. On another, where it was downloaded or sent, macOS refuses it at first, and its user has to allow it in System Settings, Privacy & Security, with Open Anyway.
+  - **A signature.** With an account in Apple's Developer Program and its Developer ID certificate in the keychain, `--sign "Developer ID Application: NAME (TEAM)"` signs the app, and the disk image, as Apple asks for: with the hardened runtime and the time. Then Apple has to notarize it, and the image keeps its answer:
+
+  ```
+  limen build --target macos-app todo.lmn -o Todo.dmg --sign "Developer ID Application: NAME (TEAM)"
+  xcrun notarytool store-credentials limen            # once: the account, and a password for it
+  xcrun notarytool submit Todo.dmg --keychain-profile limen --wait
+  xcrun stapler staple Todo.dmg
+  ```
+
+  Any Mac then opens it. The Mac App Store takes no such app: it asks for its own sandbox, in which a program cannot start Limen's.
 - **Apps for iOS.** `limen build --target ios-simulator todo.lmn` makes `todo.app`, an app for the iPhone and iPad simulators, on a Mac with Xcode, whose compiler and SDK it takes. It runs on iOS 17 and later. This is experimental, as `ui` is, and a phone itself is not a target yet.
 
   The program is one that uses `ui`, with a `main` as everywhere; UIKit draws it. The `[app]` table of limen.toml says what the app is called, and has these lines, none of which it must have:
@@ -3263,7 +3293,7 @@ roots = ["../assets"]
 - `[grants]` takes `net`, `fs`, `listen`, `env`, `exec`, `foreign` and `ui`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, or `args` for the files the command line names (section 9), with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
 - `[test]` takes `net` and `env`, written as in `[grants]`: what tests that ask for `net: Net` or `env: Env` reach (section 12, Real servers).
 - `[board.NAME]` describes a microcontroller that `--target NAME` builds for (section 17, Microcontrollers). Only the program's own counts.
-- `[app]` says what the program is called as an app for iOS: `name`, `id`, `icon` and `version` (section 17, Apps for iOS). Only the program's own counts.
+- `[app]` says what the program is called as an app for macOS or iOS: `name`, `id`, `icon` and `version` (section 17, Apps for macOS and Apps for iOS). Only the program's own counts.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
 - A dependency is a directory holding `NAME.lmn`, plus any modules that file uses from the same directory. A program that lists it writes `use NAME`; the package's other modules are its own, except those its limen.toml lists: with `modules = ["s3", "util/dates"]` in its `[package]`, `use NAME/s3` is `s3.lmn` of its directory, used as `s3`, and any other `use NAME/x` is E0401. Only the modules a program uses are loaded and checked, so a package of many parts costs a program the parts it uses. `caps` holds for the whole package. It cannot be named `std`, which is the standard library's prefix (E0321).

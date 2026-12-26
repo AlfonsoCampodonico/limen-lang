@@ -2821,12 +2821,6 @@ static bool w_built_grants(char **within) {
   return true;
 }
 #endif
-#if LIMEN_IOS
-/* Nobody starts an app with arguments. The `ui` module's part, which every
-   app has, gives those that its Info.plist holds; without it (a program of
-   tests) they are the command line's. */
-__attribute__((weak)) char **limen_app_args(int *argc, char **argv) { (void)argc; return argv; }
-#endif
 #if defined(__linux__) && !defined(LIMEN_ONE) && defined(__has_include)
 #if __has_include(<linux/io_uring.h>)
 #include <linux/io_uring.h>
@@ -2838,11 +2832,16 @@ static void w_uring_init(void);
 #endif
 W_RT void w_init(int argc, char **argv) {
 #if LIMEN_IOS
-  argv = limen_app_args(&argc, argv);
   g_no_sandbox = true;   /* iOS shuts in every app itself, and has no profiles for one's own */
 #endif
 #ifndef LIMEN_ONE   /* WebAssembly has no sockets, no descriptor limit and no sandbox to enter */
   if (w_ui_hooks && argc > 0 && strncmp(argv[0], W_UI_HELP, strlen(W_UI_HELP)) == 0) w_ui_hooks->help(argv[0], w_fs_far_allow);
+  /* nobody starts an app with arguments: its Info.plist has its grants */
+  if (w_ui_hooks && w_ui_hooks->args) {
+    char **own = w_ui_hooks->args(&argc, argv);
+    g_built_in = own != argv;
+    argv = own;
+  }
   signal(SIGPIPE, SIG_IGN);   /* a peer closing a socket is an error value, not a crash */
   {
     struct rlimit rl;

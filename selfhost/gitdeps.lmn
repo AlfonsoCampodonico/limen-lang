@@ -193,8 +193,10 @@ fn remove_links(fs: Fs, path: Str) {
     }
 }
 
+// (a link that would not go is still not followed: what it points at is not
+// ours to remove)
 fn remove_rest(fs: Fs, path: Str) {
-    if fs.is_dir(path) {
+    if fs.read_link(path).is_err() && fs.is_dir(path) {
         for n in fs.list(path) ?? [] {
             remove_rest(fs, paths.concat(path, n))
         }

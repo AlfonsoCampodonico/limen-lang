@@ -93,7 +93,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
@@ -2878,5 +2878,5 @@ static void ui_help(const char *name, void (*allow)(const char *dir)) {
   if (strcmp(name, UI_STYLE_NAME) == 0) ui_style_help();
   ui_files_help(allow);
 }
-static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done };
+static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done, NULL };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

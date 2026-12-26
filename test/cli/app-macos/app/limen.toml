@@ -1,0 +1,12 @@
+[package]
+name = "counter"
+
+[grants]
+ui = ["window", "clipboard"]
+fs = "saved"
+
+[app]
+name = "Count & add"
+id = "com.example.counter"
+icon = "icon.png"
+version = "1.2"

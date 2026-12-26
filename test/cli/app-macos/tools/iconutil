@@ -1,0 +1,4 @@
+#!/bin/sh
+echo "iconutil $*" >> "$TOOLS_SAID"
+ls "$3" | sort >> "$TOOLS_SAID"
+echo icns > "$5"

@@ -21,7 +21,8 @@
 // microcontrollers, with no system, and so are the boards limen.toml describes (board.lmn).
 //
 // `ios-simulator` is an app for the iPhone and iPad simulators of Apple's
-// Xcode, whose compiler and SDK it takes (bundle.lmn).
+// Xcode, whose compiler and SDK it takes, and `macos-app` one for a Mac, made
+// with the same tools (bundle.lmn).
 //
 // Libraries besides the C library come from $LIMEN_TARGET_LIBS/NAME/include
 // and lib, NAME the target's. OpenSSL, when it is not there, is one built
@@ -50,7 +51,7 @@ pub struct Target {
 
 // (`boards`: the ones limen.toml describes)
 pub fn names(boards: List[board.Board]) -> List[Str] {
-    ["linux-arm64", "linux-x86_64", "linux-arm64-gnu", "linux-x86_64-gnu", "macos-arm64", "ios-simulator", "wasi-wasm32"] + (board.all() + boards).map(|b| b.name)
+    ["linux-arm64", "linux-x86_64", "linux-arm64-gnu", "linux-x86_64-gnu", "macos-arm64", "macos-app", "ios-simulator", "wasi-wasm32"] + (board.all() + boards).map(|b| b.name)
 }
 
 // The variables a target reads; a build's stamp includes them.
@@ -78,9 +79,9 @@ pub fn named(name: Str, boards: List[board.Board], exec: Exec, env: Env) -> Resu
         return Err("unknown target {name}: the targets are {names(boards).join(", ")}")
     }
     let parts = known.split("-")
-    let (os, arch) = if chip.is_some() { ("bare", chip.map(|b| b.arch()) ?? "") } else if parts[0] == "ios" { ("ios", "arm64") } else { (parts[0], parts[1]) }
+    let (os, arch) = if chip.is_some() { ("bare", chip.map(|b| b.arch()) ?? "") } else if parts[0] == "ios" { ("ios", "arm64") } else if known == "macos-app" { ("macos", "arm64") } else { (parts[0], parts[1]) }
     let libs = env.get("LIMEN_TARGET_LIBS") ?? ""
-    let root = if libs == "" { "" } else { libs + "/" + known }
+    let root = if libs == "" { "" } else { libs + "/" + libraries(known) }
     let t = Target { name: known, os, arch, cc: [], libs: [], root, chosen: true, board: chip }
     if let Some(c) = env.get("LIMEN_TARGET_CC") && c.trim() != "" {
         return Ok({ t with cc: c.split(" ").filter(|w| w != ""), chosen: false })
@@ -93,6 +94,9 @@ pub fn named(name: Str, boards: List[board.Board], exec: Exec, env: Env) -> Resu
     }
     if os == "ios" {
         return Ok({ t with cc: ["xcrun", "--sdk", t.apple_sdk(), "clang", "-target", "{arch}-apple-ios{ios_oldest()}-simulator"] })
+    }
+    if known == "macos-app" {
+        return Ok({ t with cc: ["xcrun", "--sdk", t.apple_sdk(), "clang", "-target", "{arch}-apple-macos{macos_oldest()}"] })
     }
     if os == "macos" && uname(exec)[0] == "Darwin" {
         return Ok({ t with cc: ["cc", "-arch", arch] })
@@ -111,6 +115,12 @@ pub fn named(name: Str, boards: List[board.Board], exec: Exec, env: Env) -> Resu
     Ok({ t with cc: ["zig", "cc", "-target", triple, "-fno-sanitize=undefined"], libs: more })
 }
 
+// The target whose C libraries those of the target `name` are: an app for a
+// Mac takes any Mac program's.
+fn libraries(name: Str) -> Str {
+    if name == "macos-app" { "macos-arm64" } else { name }
+}
+
 // The OpenSSL Limen gets for a target: static libraries this repository
 // builds and releases (dev/openssl), pinned by their sha256.
 pub fn openssl(self: Target) -> Option[fetched.Library] {
@@ -119,12 +129,12 @@ pub fn openssl(self: Target) -> Option[fetched.Library] {
         Some(l) if l.len() > name.len() + 1 => Some(l.slice(name.len() + 1, l.len())),
         _ => None,
     }
-    let (version, build, sha256) = (field("version")?, field("build")?, field(self.name)?)
+    let (version, build, sha256) = (field("version")?, field("build")?, field(libraries(self.name))?)
     let release = "openssl-{version}-{build}"
     Some(fetched.Library {
-        what: "OpenSSL {version} for {self.name}",
-        name: "openssl-" + self.name,
-        url: "https://github.com/alfonsocampodonico/limen-lang/releases/download/{release}/{release}-{self.name}.tar.gz",
+        what: "OpenSSL {version} for {libraries(self.name)}",
+        name: "openssl-" + libraries(self.name),
+        url: "https://github.com/alfonsocampodonico/limen-lang/releases/download/{release}/{release}-{libraries(self.name)}.tar.gz",
         sha256,
         make: |_| [],
         file: "include/openssl/ssl.h",
@@ -166,9 +176,19 @@ pub fn is_ios(self: Target) -> Bool {
     self.os == "ios"
 }
 
-// The SDK of Xcode's an app is built with, as `xcrun --sdk` takes it.
+// Whether the target's programs are apps for a Mac.
+pub fn is_mac_app(self: Target) -> Bool {
+    self.name == "macos-app"
+}
+
+// The SDK of Apple's an app is built with, as `xcrun --sdk` takes it.
 pub fn apple_sdk(self: Target) -> Str {
-    "iphonesimulator"
+    if self.is_ios() { "iphonesimulator" } else { "macosx" }
+}
+
+// The oldest macOS an app runs on.
+pub fn macos_oldest() -> Str {
+    "14.0"
 }
 
 // The oldest iOS an app runs on.
@@ -233,6 +253,8 @@ pub fn need(self: Target) -> Str {
         "limen: `{self.cc[0]}` (LIMEN_TARGET_CC) is not on the PATH"
     } else if self.is_ios() {
         "limen: an app for iOS is built on a Mac with Xcode, whose tools (`xcrun`) are not on the PATH"
+    } else if self.is_mac_app() {
+        "limen: an app for macOS is built on a Mac with Apple's command line tools (`xcode-select --install`), and `xcrun` is not on the PATH"
     } else if self.cc[0] == "zig" {
         "limen: building for {self.name} needs Zig, whose C compiler and C libraries it uses, and `zig` is not on the PATH: install it (brew install zig, or ziglang.org/download), or set LIMEN_TARGET_CC to a C compiler for {self.name}"
     } else {
@@ -255,7 +277,7 @@ pub fn libc(self: Target) -> Str {
 // not there.
 pub fn libs_help(self: Target) -> Str {
     if self.root == "" {
-        "set LIMEN_TARGET_LIBS to a directory that has {self.name}/include and {self.name}/lib in it (limen spec, section 17, Building for another platform)"
+        "set LIMEN_TARGET_LIBS to a directory that has {libraries(self.name)}/include and {libraries(self.name)}/lib in it (limen spec, section 17, Building for another platform)"
     } else {
         "looked in {self.root}/include and {self.root}/lib"
     }

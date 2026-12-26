@@ -24,7 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #define UI_NO_HELPER   // iOS shows its dialogs for the program itself
 #include "limen_ui_files.h"
@@ -35,6 +35,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_page.h"
 #include "limen_ui_photo.h"
 #include "limen_ui_ink.h"
+#include "limen_ui_app.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
 static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -2392,37 +2393,14 @@ static BOOL ui_aside;
   return c;
 }
 @end
-// What the runtime takes for the command line (w_init): the grants that
-// `limen build` wrote in Info.plist, then what `simctl launch` was given as
-// the program's own arguments, which can grant nothing. The app's files are
-// in its Documents, where a relative path is from now on.
-char **limen_app_args(int *argc, char **argv) {
-  NSFileManager *files = NSFileManager.defaultManager;
-  NSString *home = [files URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject.path;
-  [files createDirectoryAtPath:home withIntermediateDirectories:YES attributes:nil error:nil];
-  if (!home || chdir(home.fileSystemRepresentation) != 0) fprintf(stderr, "limen: the app has no directory of its own\n");
-  NSArray *grants = [NSBundle.mainBundle objectForInfoDictionaryKey:@"LimenGrants"];
-  if (![grants isKindOfClass:NSArray.class]) grants = @[];
-  char **to = calloc(grants.count * 2 + (size_t)*argc + 3, sizeof *to);
-  if (!to) abort();
-  int n = 0;
-  to[n++] = *argc > 0 ? argv[0] : "limen";
-  for (NSString *g in grants) {
-    if (![g isKindOfClass:NSString.class]) continue;
-    NSArray *parts = [g componentsSeparatedByString:@"="];
-    NSUInteger skip = [parts[0] isEqual:@"fs"] ? 1 : [parts[0] isEqual:@"folder"] ? 2 : 0;
-    if (skip && parts.count > skip) {
-      NSString *dir = [[parts subarrayWithRange:NSMakeRange(skip, parts.count - skip)] componentsJoinedByString:@"="];
-      if ([dir hasSuffix:@":ro"]) dir = [dir substringToIndex:dir.length - 3];
-      [files createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    }
-    to[n++] = "--grant";
-    to[n++] = strdup(g.UTF8String);
-  }
-  to[n++] = "--";
-  for (int i = 1; i < *argc; i++) to[n++] = argv[i];
-  *argc = n;
-  return to;
+// What the runtime takes for the command line (w_init). The app's files are in
+// its Documents.
+static char **ui_args(int *argc, char **argv) {
+#if TARGET_OS_MACCATALYST   // dev/ui/ios.sh gives them on the command line
+  return argv;
+#endif
+  NSString *home = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject.path;
+  return ui_app_args(ui_app_grants() ?: @[], home, argc, argv);
 }
 static void ui_connect(int sandboxed) { (void)sandboxed; }
 static void ui_nothing(void) {}
@@ -2450,5 +2428,5 @@ static void ui_done(void) {
   pthread_cond_signal(&ui_cv);
   pthread_mutex_unlock(&ui_mu);
 }
-static const WUiHooks ui_hooks = { ui_help, ui_no_files, ui_connect, ui_run, ui_done };
+static const WUiHooks ui_hooks = { ui_help, ui_no_files, ui_connect, ui_run, ui_done, ui_args };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }
