@@ -283,11 +283,12 @@ jobs:
         timeout-minutes: 5
         run: /tmp/aioquic/bin/python test/http3/interop.py _build/limen
 
-  # Short fuzz runs: JSON, the HTTP server, the readers of outside data.
+  # Short fuzz runs: JSON, the HTTP server, the readers of outside data; and
+  # network programs with LIMEN_URING=1.
   fuzz:
     needs: build
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
@@ -326,6 +327,15 @@ jobs:
           ./fw --grant listen=127.0.0.1:0 --grant net=127.0.0.1 --seed ${{ github.run_number }} -- 2000 | tee fw.log
           grep -q ", 0 problems" fw.log
           $L test fuzz/readers.lmn --fuzz --fuzz-time 5s
+
+      # writes sent in batches (LIMEN_URING=1, off by default): a server and
+      # its difficult clients, then the tests that use the network
+      - name: io_uring
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        run: |
+          python3 test/uring.py _build/limen
+          LIMEN_URING=1 python3 test/run.py --limen _build/limen --dir test/run --asan --no-eval net tls tcp http socket websocket conn server listen grpc kube
 
       - uses: actions/cache/save@v4
         if: github.ref == 'refs/heads/main' && !cancelled()
