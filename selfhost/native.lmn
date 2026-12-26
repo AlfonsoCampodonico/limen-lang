@@ -102,6 +102,15 @@ fn link_end(self: Setting, dev: Bool) -> List[Str] {
     }
 }
 
+// What a link on this machine ends with, for a program that is not for a
+// target. On Linux a program names libm only when it uses it, as gcc has it
+// on some systems and clang on none: loading it takes time at each start.
+fn link_end(self: Builder) -> List[Str] {
+    let n = self.setting
+    let as_needed = n.target.is_none() && ["", "cc", "gcc", "clang"].contains(n.var("CC")) && self.fs.exists(n.in_fs("/proc/self"))
+    (if as_needed { ["-Wl,--as-needed"] } else { [] }) + n.link_end(self.dev)
+}
+
 // A linker faster than the usual one of binutils, for a development build
 // on Linux, where linking is a good part of the time after an edit: the
 // first of these on the PATH. Not for a C compiler we know nothing of, and
@@ -371,7 +380,7 @@ fn object(self: Builder, name: Str, text: Str, ext: Str, flags: List[Str]) -> Re
 // build (`--dev`, faster to compile), no FMA contraction
 // (float results must not depend on the C compiler), wrapping integers.
 pub fn command(self: Setting, dev: Bool, cflags: List[Str], libs: List[Str], c_file: Str, exe: Str) -> List[Str] {
-    self.compiler() + (if dev { ["-O0", "-g"] } else { ["-O3"] }) + cflags + ["-fwrapv", "-ffp-contract=off", "-fstack-clash-protection", "-fexceptions", "-w", "-o", exe, c_file] + libs + self.link_end(dev)
+    self.compiler() + (if dev { ["-O0", "-g"] } else { ["-O3"] }) + cflags + ["-fwrapv", "-ffp-contract=off", "-fno-math-errno", "-fstack-clash-protection", "-fexceptions", "-w", "-o", exe, c_file] + libs + self.link_end(dev)
 }
 
 // ---------- the build cache ----------
@@ -736,9 +745,10 @@ pub struct Builder {
     pub nonce: Str,
 }
 
-// The flags every compile shares.
+// The flags every compile shares. (Nothing looks at errno after `sqrt`:
+// without that it is an instruction, and most programs do not load libm.)
 fn c_flags() -> List[Str] {
-    ["-fwrapv", "-ffp-contract=off", "-fstack-clash-protection", "-fexceptions", "-w"]
+    ["-fwrapv", "-ffp-contract=off", "-fno-math-errno", "-fstack-clash-protection", "-fexceptions", "-w"]
 }
 
 // A development build has `-g` too, which keeps the C's `#line`
@@ -1640,7 +1650,7 @@ fn split_once(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, de
         if !self.write(f, head + pieces[0]) {
             return Err("limen: cannot write {f}\n")
         }
-        return n.run_cc(exec, n.compiler() + self.opt() + use_pch + cflags + c_flags() + self.fuzz_flags() + ["-o", exe, f, rt_cached ?? ""] + libs + n.link_end(self.dev))
+        return n.run_cc(exec, n.compiler() + self.opt() + use_pch + cflags + c_flags() + self.fuzz_flags() + ["-o", exe, f, rt_cached ?? ""] + libs + self.link_end())
     }
     let mut jobs: List[List[Str]] = []
     let rt_obj = match rt_cached {
@@ -1692,7 +1702,7 @@ fn split_once(self: Builder, cflags: List[Str], libs: List[Str], prefix: Str, de
         n.prune_objects(fs, d)
         n.prune_headers(fs, d)
     }
-    n.run_cc(exec, n.compiler() + self.opt() + ["-o", exe, rt_obj] + objs + libs + n.link_end(self.dev))?
+    n.run_cc(exec, n.compiler() + self.opt() + ["-o", exe, rt_obj] + objs + libs + self.link_end())?
     // on macOS the debug information stays in the object files, which go
     // away: collect it next to the program (Linux keeps it in the program,
     // and has no dsymutil)
@@ -2870,14 +2880,16 @@ fn link_for_mac(self: Builder, objs: List[Str], exe: Str, more: List[Str]) -> Re
 }
 
 // The program `objs` make, on Linux, with the libraries `more`. The
-// C library, libm and libgcc_s are the machine's; a machine that has them elsewhere, or another C
+// C library, libm and libgcc_s are the machine's (a program names those it
+// uses); a machine that has them elsewhere, or another C
 // library, is an error, as is anything the linker does not know.
 fn link_for_linux(self: Builder, objs: List[Str], more: List[Str]) -> Result[Bytes, Str] {
     let n = self.setting
     let arm = self.made_for == "Linux aarch64"
     let mut libs: List[(Str, Bytes)] = []
-    // (arm64's dynamic linker has the value gcc's stack checks compare with)
-    for name in more + ["libm.so.6", "libgcc_s.so.1", "libc.so.6"] + if arm { ["ld-linux-aarch64.so.1"] } else { [] } {
+    // (the dynamic linker has the value gcc's stack checks compare with on
+    // arm64, and finds the unwind tables for gcc's unwinder)
+    for name in more + ["libm.so.6", "libgcc_s.so.1", "libc.so.6", if arm { "ld-linux-aarch64.so.1" } else { "ld-linux-x86-64.so.2" }] {
         match if name.starts_with("/") { Some(n.in_fs(name)) } else { self.machine_library(name) } {
             Some(p) => libs.push((name, self.bytes_of(p)?)),
             None => {
@@ -2944,7 +2956,7 @@ pub fn link_units(self: Builder, objs: List[Str], tls_libs: List[Str], libs: Lis
         },
         _ => {},
     }
-    let link = |more: List[Str]| n.run_cc(self.exec, n.compiler() + self.opt() + more + ["-o", exe] + objs + tls_libs + flags + n.link_end(self.dev))
+    let link = |more: List[Str]| n.run_cc(self.exec, n.compiler() + self.opt() + more + ["-o", exe] + objs + tls_libs + flags + self.link_end())
     // a linker the C compiler does not know, or that can't link this,
     // leaves it to the usual one
     match n.fast_linker(self.fs) {

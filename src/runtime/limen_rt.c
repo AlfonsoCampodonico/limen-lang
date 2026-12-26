@@ -1041,8 +1041,14 @@ __attribute__((noreturn)) W_RT void w_panic_index(int64_t i, int64_t len, const 
 uint64_t g_hash_k0, g_hash_k1, g_hash_int0, g_hash_int1;
 W_RT void w_seed_hash(void) {
   uint64_t k[4] = { 0, 0, 0, 0 };
-  int fd = open("/dev/urandom", O_RDONLY);
-  if (fd >= 0) { if (read(fd, k, sizeof k) != (ssize_t)sizeof k) { k[0] = 0; k[1] = 0; } close(fd); }
+#if defined(__linux__) && !defined(LIMEN_ONE)
+  /* in one system call; not while the system starts and has no randomness yet, which it would wait for */
+  if (getrandom(k, sizeof k, GRND_NONBLOCK) != (ssize_t)sizeof k)
+#endif
+  {
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) { if (read(fd, k, sizeof k) != (ssize_t)sizeof k) { k[0] = 0; k[1] = 0; } close(fd); }
+  }
   if (k[0] == 0 && k[1] == 0) {
     struct timeval tv; gettimeofday(&tv, NULL);
     k[0] = (uint64_t)tv.tv_usec * 0x9E3779B97F4A7C15ULL ^ (uint64_t)getpid();
@@ -5267,11 +5273,43 @@ static int w_tell_one(void) {
   }
   return 0;
 }
-/* Wake a sleeping worker, if `looking` still says how many look for work.
-   With none asleep, the next to go to sleep looks first (w_sleep): either
-   it sees w_missed, or this sees it asleep. */
+/* The workers beside the first, `w_pool_most` of them once the program has
+   started a task (w_pool_start): each thread starts when there is work and
+   no worker to wake for it, since starting one costs some 100 us, which is
+   much of what a short command takes. It starts as a worker that was told
+   to look for work, so it takes some, and starts the next if there is more.
+   w_pool_made of them have started, or are about to. */
+static long w_pool_most, w_pool_made;
+/* Start one, if there may be more and `looking` still says how many look for
+   work. 0 when this worker is to be woken in another way. */
+static int w_pool_grow(int64_t looking) {
+  long made = __atomic_load_n(&w_pool_made, __ATOMIC_RELAXED);
+  do if (made >= __atomic_load_n(&w_pool_most, __ATOMIC_ACQUIRE)) return 0;
+  while (!__atomic_compare_exchange_n(&w_pool_made, &made, made + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED));
+  if (looking >= 0 && !__atomic_compare_exchange_n(&w_nspinning, &looking, looking + 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+    __atomic_fetch_sub(&w_pool_made, 1, __ATOMIC_SEQ_CST);
+    return 1;   /* others look for work now: they see to it */
+  }
+  if (looking < 0) __atomic_fetch_add(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  __atomic_fetch_add(&w_waking, 1, __ATOMIC_RELAXED);
+  pthread_t th;
+  if (pthread_create(&th, NULL, w_worker_thread, NULL) == 0) { pthread_detach(th); return 1; }
+  /* the system has no more threads: those there are have to do */
+  __atomic_store_n(&w_pool_most, 0, __ATOMIC_RELEASE);
+  __atomic_fetch_sub(&w_pool_made, 1, __ATOMIC_SEQ_CST);
+  __atomic_fetch_sub(&w_waking, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
+  return 0;
+}
+/* Start all of them: for a server, whose connections are dealt out to the
+   workers there are (w_fd_deal). */
+static void w_pool_all(void) { while (w_pool_grow(-1)) {} }
+/* Wake a sleeping worker, if `looking` still says how many look for work,
+   or start one. With none asleep and all started, the next to go to sleep
+   looks first (w_sleep): either it sees w_missed, or this sees it asleep. */
 static void w_wake_idle(int64_t looking) {
   if (!__atomic_load_n(&w_nidle, __ATOMIC_SEQ_CST)) {
+    if (w_pool_grow(looking)) return;
     if (__atomic_load_n(&w_missed, __ATOMIC_SEQ_CST)) return;
     __atomic_store_n(&w_missed, 1, __ATOMIC_SEQ_CST);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -5474,7 +5512,7 @@ W_RT WFiber *w_spin(WWorker *w, int is_main, int counted, int *looked) {
 }
 
 W_RT void w_sched_loop(WWorker *w, int is_main) {
-  int counted = 0;   /* this worker is in w_nspinning: it was woken to look for work */
+  int counted = !is_main;   /* this worker is in w_nspinning: it was woken, or started (w_pool_grow), to look for work */
   for (;;) {
     if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) return;
     WFiber *f = w_find_work(w, counted);
@@ -5574,6 +5612,7 @@ W_RT void *w_worker_thread(void *arg) {
   w_mu_lock(&w_global_mu);
   WWorker *w = w_worker_new();
   pthread_mutex_unlock(&w_global_mu);
+  __atomic_fetch_sub(&w_waking, 1, __ATOMIC_RELAXED);
   w_sched_loop(w, 0);
   return NULL;
 }
@@ -5604,9 +5643,11 @@ static long w_cgroup_cpus(const char *dir, const char *file, const char *period_
   return period > 0 ? (long)((quota + period - 1) / period) : 0;
 }
 static long w_cpu_count(void) {
-  long n = sysconf(_SC_NPROCESSORS_ONLN);
+  /* the system leaves out of these those that are off, and with more than
+     the set holds it says no */
   cpu_set_t set;
-  if (sched_getaffinity(0, sizeof set, &set) == 0 && CPU_COUNT(&set) > 0 && CPU_COUNT(&set) < n) n = CPU_COUNT(&set);
+  long n = sched_getaffinity(0, sizeof set, &set) == 0 ? CPU_COUNT(&set) : 0;
+  if (n < 1) n = sysconf(_SC_NPROCESSORS_ONLN);
   /* "0::/path" is cgroup v2, "N:cpu,cpuacct:/path" v1. A container usually
      sees its own cgroup as the root of the mount, whatever the path says, so
      the root is looked at too, as is each group on the way: any may limit. */
@@ -5651,14 +5692,8 @@ static long w_pool_size(void) {
   if (w_virtual) n = 1;   /* virtual time: tasks take turns on one thread, in start order, the same every run */
   return n;
 }
-W_RT void w_pool_start(void) {
-  long n = w_pool_size();
-  for (long i = 1; i < n; i++) {
-    pthread_t th;
-    pthread_create(&th, NULL, w_worker_thread, NULL);
-    pthread_detach(th);
-  }
-}
+/* From the first task on, there may be more workers (w_pool_grow). */
+W_RT void w_pool_start(void) { __atomic_store_n(&w_pool_most, w_pool_size() - 1, __ATOMIC_RELEASE); }
 W_RT void w_park(void (*after)(void *), void *arg) {
   WWorker *w = w_self();
   WFiber *f = w->current;
@@ -8032,6 +8067,7 @@ static void w_fd_ring(void *p) {   /* with the lock of the timers it is in */
 static void w_fd_deal(int fd) {
   static uint32_t turn;
   if (fd >= W_MAX_FD) return;
+  w_pool_all();
   WFdState *st = w_fd_make(fd);
   w_fd_lock(st);   /* whoever closed the number's last socket wrote to it too */
   st->home = (int16_t)(1 + __atomic_fetch_add(&turn, 1, __ATOMIC_RELAXED) % (uint32_t)W_LD(&w_nworkers));
