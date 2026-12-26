@@ -1,0 +1,48 @@
+use json
+
+// In a long document a text that repeats is one Str its values share.
+struct Row {
+    id: Int,
+    kind: Str,
+    name: Str,
+    note: Option[Str],
+    labels: Map[Str, Str],
+    raw: json.Value,
+}
+
+fn row(i: Int) -> Row {
+    let kinds = ["", "a", "Always", "12345678", "123456789", "ClusterFirst", "tab\there", "quote\"", "año ñandú", xs(64), xs(65), xs(63) + "y"]
+    let mut labels: Map[Str, Str] = map()
+    labels["app"] = "web-{i % 5}"
+    labels["tier"] = kinds[i % 12]
+    Row { id: i, kind: kinds[i * 7 % 12], name: "row {i}", note: if i % 3 == 0 { Some(kinds[i % 12]) } else { None }, labels, raw: json.Arr([json.Str(kinds[i % 12]), json.Str("row {i}")]) }
+}
+
+fn xs(n: Int) -> Str {
+    (0..<n).map(|_| "x").join("")
+}
+
+fn main(root: Root) -> Result[(), Str] {
+    let out = root.stdout
+    for n in [1, 40, 700] {
+        let rows = (0..<n).map(row)
+        let text = json.encode(rows)
+        let back: List[Row] = json.decode(text)?
+        let long: List[Row] = json.from_value(json.parse(text)?)?
+        out.print("{n}: {back == rows} {long == rows} {json.stringify(json.parse(text)?) == text}")
+    }
+    // all new texts, and then the same ones again
+    let words = (0..<3000).map(|i| "word {i * 7919}")
+    let twice: List[Str] = json.decode(json.encode(words + words))?
+    out.print("{twice == words + words}")
+    // a change to one of them is to that one alone
+    let many = (0..<3000).map(|i| if i % 2 == 0 { "same text" } else { "other" })
+    let mut got: List[Str] = json.decode(json.encode(many))?
+    got[0] = got[0] + "!"
+    got[4] = got[4] + "?"
+    out.print("{got[0]} {got[2]} {got[4]} {got[6]} {got.skip(5) == many.skip(5)}")
+    // the end of the text right after a string
+    let cut = json.encode(many)
+    out.print("{json.parse(cut.slice(0, cut.len() - 1)).is_err()} {json.parse(cut.slice(0, cut.len() - 2)).is_err()} {json.parse(cut.slice(0, cut.len() - 5)).is_err()}")
+    Ok(())
+}

@@ -1,0 +1,87 @@
+// What the runtime answers with an Option of something large: a group with a
+// deadline, a channel, an array, a list, a map and a stream.
+struct Big {
+    name: Str,
+    a: Int,
+    b: Int,
+    c: Int,
+    d: Float,
+    tags: List[Str],
+    e: Int,
+    f: Int,
+    last: Int,
+}
+
+fn big(n: Int) -> Big {
+    Big { name: "big {n}", a: n, b: 2, c: 3, d: 0.5, tags: ["t{n}"], e: 5, f: 6, last: n * 10 }
+}
+
+fn say(b: Option[Big]) -> Str {
+    match b {
+        Some(x) => "{x.name} {x.tags} {x.last}",
+        None => "none",
+    }
+}
+
+fn bigs(n: Int) -> Iter[Big] {
+    for i in 0..<n {
+        yield big(i)
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    // one task is stopped at the deadline
+    let r = group g until clock.after(50ms) {
+        for i in 0..<4 {
+            g.go(|| {
+                if i == 2 {
+                    clock.sleep(1h)
+                }
+                big(i)
+            })
+        }
+    }
+    out.print("{r.map(say)}")
+    // received until it closes, with a buffer and without
+    for room in [0, 3] {
+        let ch: Chan[Big] = channel(room)
+        group g {
+            g.go(|| {
+                for i in 0..<5 {
+                    ch.send(big(i))
+                }
+                ch.close()
+            })
+            let mut got: List[Str] = []
+            while let Some(b) = ch.recv() {
+                got.push(b.name)
+            }
+            got.push(say(ch.recv()))
+            out.print("{got}")
+        }
+    }
+    // a receive stopped by a deadline
+    let never: Chan[Big] = channel(0)
+    let stopped = group g until clock.after(5ms) {
+        g.go(|| say(never.recv()))
+    }
+    out.print("{stopped}")
+    let mut xs = [big(1), big(2)]
+    out.print("{say(xs.first())} {say(xs.get(5))} {say(xs.pop())} {say(xs.find(|b| b.a == 1))} {xs.len()}")
+    let mut m: Map[Int, Big] = map()
+    m[1] = big(1)
+    out.print("{say(m.get(1))} {say(m.get(2))}")
+    let mut made: List[Int] = []
+    for b in bigs(4) {
+        made.push(b.last)
+    }
+    let mut more = bigs(1)
+    out.print("{made} {say(more.next())} {say(more.next())}")
+    let c = catch(|| if xs.len() == 1 { Some(big(9)) } else { None })
+    match c {
+        Ok(b) => out.print(say(b)),
+        Err(e) => out.print("{e}"),
+    }
+}

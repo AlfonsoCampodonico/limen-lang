@@ -318,7 +318,8 @@ kubeconfig.
 - A shared cache (done): a watch that is `cached` keeps its objects in memory,
   and in `sync` the typed reads are answered from there, with what `sync` has
   written itself. `k.live()` asks the API server. Kept as JSON text, 10,000
-  pods of 3 KB take 35 MB; as structs they took ten times that. With
+  pods of 3 KB take 35 MB; listed as structs, a program that holds them
+  all takes 118 MB (it was 380 MB), and one written in Go 112 MB. With
   `kube.index`, `k.all_by` finds objects by a field of one's own choice, and
   `kube.metadata(c)` reads, watches and keeps the metadata alone.
 - Admission webhooks (done): `kube.check` and `kube.change`, answered by every

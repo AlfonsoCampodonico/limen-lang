@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "tasks-option-large.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[\"big 0 [\\\"t0\\\"] 0\", \"big 1 [\\\"t1\\\"] 10\", \"none\", \"big 3 [\\\"t3\\\"] 30\"]\n[\"big 0\", \"big 1\", \"big 2\", \"big 3\", \"big 4\", \"none\"]\n[\"big 0\", \"big 1\", \"big 2\", \"big 3\", \"big 4\", \"none\"]\n[None]\nbig 1 [\"t1\"] 10 none big 2 [\"t2\"] 20 big 1 [\"t1\"] 10 1\nbig 1 [\"t1\"] 10 none\n[0, 10, 20, 30] big 0 [\"t0\"] 0 none\nbig 9 [\"t9\"] 90\n",
+  "stderr": "",
+  "exit": 0
+}

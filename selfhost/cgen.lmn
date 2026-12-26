@@ -4278,6 +4278,10 @@ fn type_defs(mut self: Cg) -> List[Str] {
                 let ct = self.ctype(pt)
                 params.push("{ct} a{i}")
             }
+            if boxed && params.is_empty() && k < layout.bare() {
+                out.push("static inline {n} {n}_mk_{k}(void) \{ return ({n})(void*)&w_bare[{k}]; }")
+                continue
+            }
             out.push("static inline {n} {n}_mk_{k}({if params.is_empty() { "void" } else { params.join(", ") }}) \{")
             out.push(if boxed { "  {n} r = ({n})w_alloc_k(sizeof(struct {n}_box), WK_PLAIN); r->rc = 1; w_set_kids(r, {n}_kids);" } else { "  {n} r;" })
             out.push("  r{acc}tag = {k};")

@@ -605,7 +605,7 @@ NOT_BOARD += """
     bytes-build-linear bytes-mutable cell-in-place chan-many-tasks clock-sleep deep-json
     deep-values deep-walks drop-long-chain every-native-closure-in-place
     fill-cancel group-nested group-shared-captures group-until-stress json-encode-direct
-    json-reader json-to-value-deep
+    json-reader json-texts-again json-to-value-deep
     kube-work-many map-places mut-native-in-place mut-native-in-place-path
     output-order-limit proto-recursive refined-value sort-cancel
     sort-cancel-keeps sort-leads sort-pairs split-long
