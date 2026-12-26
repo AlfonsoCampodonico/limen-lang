@@ -15,6 +15,7 @@ use grow
 use intset
 use ir
 use par
+use pieces
 
 // A statement with what is live after it, and its blocks so annotated.
 struct Ann {
@@ -501,7 +502,13 @@ fn collect_vars(vars: Map[Int, ir.Var], stmts: List[ir.Stmt]) -> Map[Int, ir.Var
 // A development build's function: every local owns its value, which is all
 // the debug backend knows.
 pub fn function(f: ir.Fn) -> ir.Fn {
-    placed(f, false)
+    placed(cut(f), false)
+}
+
+// (`limen eval` counts the steps of what it runs by the lists it makes, and
+// is asked for no pieces.)
+fn cut(f: ir.Fn) -> ir.Fn {
+    { f with body: pieces.body(f.body) }
 }
 
 // `lend`: whether to look for views.
@@ -1130,8 +1137,10 @@ pub fn lent(all: List[Lends]) -> Map[Str, List[Bool]] {
 
 // With `tasks` false (limen eval, which the WebAssembly build of the
 // playground runs, where there are no tasks) the functions go one at a time.
-pub fn program(p: ir.Program, tasks: Bool = true, known: Option[Map[Str, List[Bool]]] = None) -> ir.Program {
+// `pieces`: whether loops over `split` and `lines` may do without the list
+// (selfhost/pieces.lmn).
+pub fn program(p: ir.Program, tasks: Bool = true, known: Option[Map[Str, List[Bool]]] = None, pieces: Bool = true) -> ir.Program {
     let p = borrows(p, known, tasks)
     // function by function, on every core
-    { p with fns: par.map(p.fns, |f| placed(f, true), tasks) }
+    { p with fns: par.map(p.fns, |f| placed(if pieces { cut(f) } else { f }, true), tasks) }
 }

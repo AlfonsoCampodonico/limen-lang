@@ -188,11 +188,12 @@ static void w_sort_texts(WSortItem *a, WSortItem *b, int64_t n, int64_t d, int l
   #undef W_TEXT
 }
 W_RT void w_sort_items(WSortItem *a, WSortItem *b, int64_t n, const void *data, WSortCmp cmp, const void *strs, int64_t size) {
-  if (strs) { w_sort_texts(a, b, n, 0, 0, data, cmp, (const char *)strs, size); return; }
   w_sort_leads(a, b, n);
   if (!cmp) return;
   for (int64_t lo = 0, hi; lo < n; lo = hi) {
     for (hi = lo + 1; hi < n && a[hi].k == a[lo].k; hi++) {}
-    if (hi - lo > 1) w_sort_by(a + lo, b + lo, hi - lo, data, cmp);
+    if (hi - lo < 2) continue;
+    if (strs) w_sort_texts(a + lo, b + lo, hi - lo, 0, 0, data, cmp, (const char *)strs, size);
+    else w_sort_by(a + lo, b + lo, hi - lo, data, cmp);
   }
 }

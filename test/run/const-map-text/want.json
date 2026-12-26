@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "const-map-text.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "18300 8\n6 201 10001 200 9900 -1\n",
+  "stderr": "",
+  "exit": 0
+}

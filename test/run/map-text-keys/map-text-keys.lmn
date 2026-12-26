@@ -1,0 +1,128 @@
+// Maps from texts: short keys are kept in the map itself once it has some
+// tens of entries. Checked against a list of what each key should have.
+fn letters(n: Int, len: Int) -> Str {
+    let mut s = ""
+    let mut x = n
+    for _ in 0..<len {
+        s = s + ["a", "b", "\0", "z", "é", "0"][x % 6]
+        x = x / 6
+    }
+    s
+}
+
+struct Gen {
+    x: Int,
+}
+
+fn upto(mut self: Gen, n: Int) -> Int {
+    self.x = (self.x * 1103515245 + 12345) % 2147483648
+    self.x / 8 % n
+}
+
+fn main(root: Root) {
+    let o = root.stdout
+    // every length around 7, 8, 15 and 16 bytes, and keys that only differ
+    // in their length or their last byte
+    let mut keys: List[Str] = []
+    let mut seen: Map[Str, Bool] = map()
+    for len in 0..<20 {
+        for n in 0..<30 {
+            let k = letters(n * 7, len)
+            if !seen.contains(k) {
+                seen[k] = true
+                keys.push(k)
+            }
+        }
+    }
+    let mut g = Gen { x: 5 }
+    let mut m: Map[Str, Int] = map()
+    let mut want: List[Int] = keys.map(|_| -1)
+    let mut wrong = 0
+    for step in 0..<40000 {
+        let i = g.upto(keys.len())
+        // a key of its own memory, not the one in the map
+        let k = keys[i] + ""
+        match g.upto(5) {
+            0 => {
+                let _ = m.remove(k)
+                want[i] = -1
+            },
+            1 => {
+                m[k] = step
+                want[i] = step
+            },
+            2 => {
+                // found, then changed
+                m[k] = (m.get(k) ?? 0) + 1
+                want[i] = (if want[i] == -1 { 0 } else { want[i] }) + 1
+            },
+            3 => {
+                // one key found, another changed
+                let j = g.upto(keys.len())
+                let v = m.get(keys[j]) ?? -1
+                if v != want[j] {
+                    wrong = wrong + 1
+                }
+                m[k] = v + 1
+                want[i] = v + 1
+            },
+            _ => {
+                if (m.get(k) ?? -1) != want[i] {
+                    wrong = wrong + 1
+                }
+            },
+        }
+        if step % 10007 == 0 {
+            // a copy, changed on its own
+            let mut c = m
+            c["only here"] = step
+            c[keys[0]] = 7
+            let _ = c.remove(keys[1])
+            if m.contains("only here") || (m.get(keys[0]) ?? -1) != want[0] || c.get(keys[0]) != Some(7) || c.contains(keys[1]) {
+                wrong = wrong + 1
+            }
+        }
+    }
+    let mut left = 0
+    for (i, k) in keys.with_index() {
+        if (m.get(k) ?? -1) != want[i] {
+            wrong = wrong + 1
+        }
+        if m.contains(k) {
+            left = left + 1
+        }
+    }
+    o.print("{keys.len()} keys, {wrong} wrong, {left == m.len()}")
+
+    // bytes as keys
+    let mut b: Map[Bytes, Int] = map()
+    for r in 0..<3 {
+        for k in keys {
+            let x = k.to_bytes()
+            b[x] = (b.get(x) ?? 0) + r + 1
+        }
+    }
+    let mut six = 0
+    for k in keys {
+        if b.get(k.to_bytes()) == Some(6) {
+            six = six + 1
+        }
+    }
+    o.print("{b.len() == keys.len()} {six == keys.len()}")
+
+    // in a struct's field, in a map of maps, and emptied
+    let mut by: Map[Str, Map[Str, Int]] = map()
+    for k in keys {
+        let first = if k == "" { "none" } else { "{k.len() % 3}" }
+        let mut inner = by.get(first) ?? map()
+        inner[k] = (inner.get(k) ?? 0) + k.len()
+        by[first] = inner
+    }
+    o.print(by.entries().map(|e| "{e.0}: {e.1.len()}, {e.1.values().sum()}").sort().join("; "))
+    for k in keys {
+        let _ = m.remove(k)
+    }
+    m["again"] = 1
+    m["again"] = (m.get("again") ?? 0) + 1
+    o.print("{m}")
+}

@@ -1,0 +1,134 @@
+// `for w in t.split(" ")` and `for l in t.lines()` find the pieces one by
+// one, and make no list. What they give is what the list has.
+fn show(xs: List[Str]) -> Str { xs.map(|x| "<" + x + ">").join("") }
+
+fn by_word(t: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for w in t.split(" ") {
+        out.push(w)
+    }
+    out
+}
+
+fn by_long(t: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    let parts = t.split("ab")
+    for w in parts {
+        out.push(w)
+    }
+    out
+}
+
+fn by_nothing(t: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for w in t.split("") {
+        out.push(w)
+    }
+    out
+}
+
+fn by_line(t: Str) -> List[Str] {
+    let mut out: List[Str] = []
+    for l in t.lines() {
+        out.push(l)
+    }
+    out
+}
+
+fn changed(start: Str) -> Str {
+    let mut t = start
+    let mut n = 0
+    for w in t.split(",") {
+        t = t + "," + w + "!"
+        n = n + 1
+    }
+    "{n} {t}"
+}
+
+fn made_before(start: Str) -> Str {
+    let mut t = start
+    let ws = t.split(",")
+    t = "x,y,z,w"
+    let mut out = ""
+    for w in ws {
+        out = out + "[" + w + "]"
+    }
+    out + t
+}
+
+fn some(t: Str) -> Str {
+    let mut out = ""
+    for w in t.split(" ") {
+        if w == "skip" {
+            continue
+        }
+        if w == "stop" {
+            break
+        }
+        out = out + w + ";"
+    }
+    out
+}
+
+fn first_long(t: Str) -> Option[Str] {
+    for l in t.lines() {
+        for w in l.split(" ") {
+            if w.len() > 5 {
+                return Some(w)
+            }
+        }
+    }
+    None
+}
+
+fn twice(t: Str) -> Str {
+    let ws = t.split(" ")
+    let mut out = "{ws.len()}"
+    for w in ws {
+        out = out + "|" + w
+    }
+    for w in ws {
+        out = out + "/" + w
+    }
+    out
+}
+
+fn again(t: Str) -> Int {
+    let mut n = 0
+    for _ in 0..<3 {
+        let ws = t.split(" ")
+        for w in ws {
+            n = n * 7 % 1000003 + w.len()
+        }
+    }
+    n
+}
+
+fn main(root: Root) {
+    let o = root.stdout
+    let texts = ["", " ", "  ", "a", "a b", " a  b ", "one two\nthree  four\n", "ab", "abab", "xabyab", "aab", "a\r\nb\rc\n\nd\r\n", "\n", "\r\n", "\r", "x\n", "é ñ\nü", "a word of many letters, more than a short text holds\nand another"]
+    for t in texts {
+        o.print("{show(by_word(t))} {show(by_long(t))} {show(by_line(t))}".replace("\n", "N").replace("\r", "R"))
+        // the list is made here, as it is used in other ways too
+        let same = by_word(t) == t.split(" ") && by_long(t) == t.split("ab") && by_line(t) == t.lines() && by_nothing(t) == t.split("")
+        if !same {
+            o.print("not the same")
+        }
+    }
+    o.print(changed("a,b,c"))
+    o.print(made_before("a,b,c"))
+    o.print(some("a skip b skip stop c"))
+    o.print("{first_long("a bc\nlonger word") ?? "none"} {first_long("a b\n") ?? "none"}")
+    o.print(twice("a bb ccc"))
+    o.print("{again("the quick brown fox")}")
+    // pieces of every length around the ones that are copied in one go
+    let mut long = ""
+    for i in 0..<40 {
+        long = long + "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOP".slice(0, i) + " "
+    }
+    let mut kept: List[Str] = []
+    for w in long.split(" ") {
+        kept.push(w)
+    }
+    o.print("{kept.len()} {kept.map(|w| w.len()).sum()} {kept.join(" ") == long} {kept[7]} {kept[15]} {kept[16]} {kept[17]}")
+}

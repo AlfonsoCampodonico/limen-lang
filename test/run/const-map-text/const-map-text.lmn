@@ -1,0 +1,56 @@
+// A constant map from texts, and maps inside other values, read by many
+// tasks at once; then a copy of the constant, changed.
+@const
+fn names() -> Map[Str, Int] {
+    let mut m: Map[Str, Int] = map()
+    for i in 0..<100 {
+        m["n{i}"] = i
+        m["a name longer than fifteen bytes {i}"] = i
+    }
+    m
+}
+
+struct Book {
+    pages: Map[Str, Int],
+    more: List[Map[Str, Int]],
+}
+
+fn sum(b: Book) -> Int {
+    let mut n = 0
+    for i in 0..<100 {
+        n = n + (b.pages.get("p{i}") ?? 0) + (b.more[i % 2].get("p{i}") ?? 0) + (names().get("n{i}") ?? 0) + (names().get("a name longer than fifteen bytes {i}") ?? 0)
+    }
+    n
+}
+
+fn main(root: Root) {
+    let mut pages: Map[Str, Int] = map()
+    let mut few: Map[Str, Int] = map()
+    for i in 0..<100 {
+        pages["p{i}"] = i
+    }
+    few["p1"] = 1000
+    let mut b = Book { pages, more: [pages, few] }
+    let mine = sum(b)
+    let ch = channel(8)
+    group g {
+        for i in 0..<8 {
+            g.go(|| ch.send(sum(b) - i * 0))
+        }
+    }
+    let mut same = 0
+    for _ in 0..<8 {
+        if ch.recv() == Some(mine) {
+            same = same + 1
+        }
+    }
+    root.stdout.print("{mine} {same}")
+    // it was shared, and is this task's again
+    b.pages["p1"] = (b.pages.get("p1") ?? 0) + 5
+    let mut m = names()
+    for i in 0..<100 {
+        m["n{i}"] = (m.get("n{i}") ?? 0) + 1
+    }
+    m["one more"] = 1
+    root.stdout.print("{b.pages.get("p1") ?? 0} {m.len()} {m.values().sum()} {names().len()} {names().values().sum()} {names().get("one more") ?? -1}")
+}

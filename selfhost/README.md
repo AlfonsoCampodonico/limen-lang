@@ -54,7 +54,7 @@ would copy a large struct on every call.
 |---|---|
 | `ir.lmn` | the IR: A-normal form, every type concrete, every variable owning its value |
 | `lower.lmn`, `free.lmn`, `gen.lmn`, `consts.lmn`, `prune.lmn` | the program into the IR: generics instantiated, closures lifted, pipelines fused, generators, `@const`, other platforms' code left out |
-| `pure.lmn`, `own.lmn`, `grow.lmn`, `hoist.lmn`, `sums.lmn`, `counts.lmn` | passes on the IR: repeated pure calls, retains and releases, text built in place, loops, recursive sums made loops, counting without checks (`intset.lmn`, `irmap.lmn` and `par.lmn` help them) |
+| `pure.lmn`, `pieces.lmn`, `own.lmn`, `grow.lmn`, `hoist.lmn`, `sums.lmn`, `counts.lmn` | passes on the IR: repeated pure calls, loops over `split` and `lines` without the list, retains and releases, text built in place, loops, recursive sums made loops, counting without checks (`intset.lmn`, `irmap.lmn` and `par.lmn` help them) |
 | `cgen.lmn`, `floats.lmn` | the IR as C |
 | `native.lmn`, `facts.lmn`, `phases.lmn`, `target.lmn`, `fetched.lmn`, `board.lmn`, `bundle.lmn`, `builtin.lmn` | the C compiler, the build cache, units compiled apart, what a build is for, and the grants built into a program |
 | `layout.lmn`, `mc.lmn`, `asm.lmn` | `--dev`: machine code straight from the IR |
