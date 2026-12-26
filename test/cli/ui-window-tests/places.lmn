@@ -46,7 +46,7 @@ fn first() -> App { App { work: true, notes: ["May", "June"], at: 1, liked: fals
 
 fn main(root: Root) -> Result[(), IoError] {
     let end = ui.run(root.ui, "Places", first(), channel(0), view, step)?
-    root.stdout.print("{end.work} {end.at} {end.notes}")
+    root.stdout.print("{end.work} {end.at} {end.notes} {end.liked}")
     Ok(())
 }
 
