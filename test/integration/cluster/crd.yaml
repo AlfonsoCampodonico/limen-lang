@@ -1,0 +1,55 @@
+# A kind in two versions, for cluster.sh. In v1 a Probe has one host, in v2
+# several.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: { name: probes.limen.dev }
+spec:
+  group: limen.dev
+  scope: Namespaced
+  names: { kind: Probe, plural: probes, singular: probe }
+  conversion:
+    strategy: Webhook
+    webhook:
+      conversionReviewVersions: [v1]
+      clientConfig: { service: { name: cluster-probe, namespace: limen-probe, path: /convert/limen.dev/probes, port: 443 } }
+  versions:
+    - name: v1
+      served: true
+      storage: false
+      subresources: { status: {} }
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [size]
+              properties:
+                size: { type: integer }
+                host: { type: string }
+            status:
+              type: object
+              properties:
+                message: { type: string }
+    - name: v2
+      served: true
+      storage: true
+      subresources: { status: {} }
+      additionalPrinterColumns:
+        - { name: Message, type: string, jsonPath: .status.message }
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [size]
+              properties:
+                size: { type: integer }
+                hosts: { type: array, items: { type: string } }
+            status:
+              type: object
+              properties:
+                message: { type: string }

@@ -48,22 +48,6 @@
       ]
     },
     {
-      "name": "grant-folder-exec",
-      "run": [
-        "limen",
-        "run",
-        "main.lmn",
-        "--grant",
-        "folder=a=one",
-        "--grant",
-        "exec=ls"
-      ],
-      "exit": 2,
-      "stderr_has": [
-        "folder grant: not together with an exec grant"
-      ]
-    },
-    {
       "name": "grant-folder-nowhere",
       "run": [
         "limen",

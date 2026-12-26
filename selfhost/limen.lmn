@@ -1339,9 +1339,6 @@ fn built_in_error(cx: Ctx, grants: List[Str]) -> Option[Str] {
     if names.any(|n| names.count(|m| m == n) > 1) {
         return Some("folder grant: two have the same name")
     }
-    if !folders.is_empty() && grants.any(|g| g.starts_with("exec=")) {
-        return Some("folder grant: not together with an exec grant")
-    }
     check_grants(cx.fs, cx.place, grants.filter(|g| !g.starts_with("fs=") && !g.starts_with("folder="))).err()
 }
 
@@ -4781,9 +4778,6 @@ fn check_grants(fs: Fs, place: disk.Place, gs: List[Str]) -> Result[List[Str], S
             }
             if gs.count(|g| g.starts_with("folder={name}=")) > 1 {
                 return Err("folder grant: two have the same name, " + name)
-            }
-            if gs.any(|g| g.starts_with("exec=")) {
-                return Err("folder grant: not together with an exec grant")
             }
         } else if kind == "env" {
         } else if kind == "exec" {

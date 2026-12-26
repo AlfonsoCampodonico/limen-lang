@@ -184,6 +184,61 @@ test "what does not convert is an error with its name" (net: virtual Net, listen
     }, webhooks: hooks())
 }
 
+enum Mode {
+    Slow,
+    Fast,
+}
+
+type Port = Int where 1..=65535
+
+type Name = Str where len 2..=9
+
+struct Whole {
+    metadata: Meta,
+    spec: WholeSpec,
+}
+
+struct WholeSpec {
+    mode: Mode,
+    port: Port,
+    name: Name,
+    on: Bool,
+    tags: List[Str],
+    limits: Map[Str, Int],
+    parts: List[Part],
+}
+
+struct Part {
+    size: Int,
+    port: Port,
+}
+
+fn wholes(api: Str) -> kube.Collection[Whole] {
+    kube.collection(api, "Whole", "wholes", true, "d", |v| json.from_value(v), |x| json.to_value(x))
+}
+
+// The `spec` in v2 of an object made in v1, or what is wrong.
+fn stored(mut user: kube.Client, name: Str, more: Str) -> Result[Str, dyn Error] {
+    let v = json.parse(`{"apiVersion":"x.dev/v1","kind":"Whole","metadata":{"name":"NAME"MORE}`.replace("NAME", name).replace("MORE", more)) ?? panic("not JSON")
+    let (code, got) = user.create("/apis/x.dev/v1/namespaces/d/wholes", "me", v)?
+    if code >= 300 {
+        return Ok(got.get("message").flat_map(|m| m.as_str()) ?? "")
+    }
+    let (_, got) = user.get("/apis/x.dev/v2/namespaces/d/wholes/{name}")?
+    Ok(json.stringify(got.get("spec") ?? json.Null))
+}
+
+test "a part of an object gets the least that its type takes" (net: virtual Net, listen: virtual Listen) {
+    kube.fake(net, listen, |_, user| {
+        let mut user = user
+        assert_eq(stored(mut user, "none", "}")?, `{"mode":"Slow","port":1,"name":"xx","on":false,"tags":[],"limits":{},"parts":[]}`)
+        assert_eq(stored(mut user, "some", `},"spec":{"port":80,"parts":[{"port":7},{"size":3}]}`)?, `{"mode":"Slow","port":80,"name":"xx","on":false,"tags":[],"limits":{},"parts":[{"size":0,"port":7},{"size":3,"port":1}]}`)
+        // what is there and wrong stays an error
+        assert_eq(stored(mut user, "bad", `},"spec":{"port":0}`)?, "conversion webhook failed: Whole d/bad, from x.dev/v1 to x.dev/v2: `spec.port`: expected a whole number from 1 to 65535, found 0")
+        Ok(())
+    }, webhooks: [kube.convert(wholes("x.dev/v1"), wholes("x.dev/v2"), |w| Ok(w), |w| Ok(w))])
+}
+
 test "two collections that are not versions of one kind are a panic" {
     let maps: kube.Collection[json.Value] = kube.collection("v1", "ConfigMap", "configmaps", true, "", |v| Ok(v), |x| x)
     let r = catch(|| kube.convert(maps, sites(), |_| Err(""), |_| Err("")))
@@ -270,6 +325,12 @@ fn asked(net: Net) -> Result[(), dyn Error] {
     // one that fails is a failure of all
     let r = ask(review("x.dev/v1", ["1", "x"]))?
     assert_eq(r.body, `{"apiVersion":"apiextensions.k8s.io/v1","kind":"ConversionReview","response":{"uid":"7","convertedObjects":[],"result":{"status":"Failure","message":"Site s1, from x.dev/v1alpha1 to x.dev/v1beta1: spec.size: \"x\" is not a number"}}}`)
+    // a server-side apply asks about an object without what it is about to set
+    let part = `{"apiVersion":"apiextensions.k8s.io/v1","kind":"ConversionReview","request":{"uid":"8","desiredAPIVersion":"TO","objects":[{"apiVersion":"FROM","kind":"Site","metadata":{"name":"p"}}]}}`
+    let r = ask(part.replace("TO", "x.dev/v1").replace("FROM", "x.dev/v1beta1"))?
+    assert(r.body.contains(`"spec":{"replicas":0,"host":"p.example.com"},"apiVersion":"x.dev/v1","kind":"Site"}],"result":{"status":"Success"}`))
+    let r = ask(part.replace("TO", "x.dev/v1beta1").replace("FROM", "x.dev/v1alpha1"))?
+    assert(r.body.contains("spec.size: \\\"\\\" is not a number (asked about a part of it, without `spec`, `spec.size`)"))
     let r = ask(review("x.dev/v3", ["1"]))?
     assert(r.body.contains("nothing converts x.dev/v1alpha1 to x.dev/v3"))
     assert_eq((ask("no")?).status, 400)

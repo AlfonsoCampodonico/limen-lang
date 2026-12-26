@@ -79,13 +79,17 @@ kubectl delete service hello     # it comes back
 ```
 
 A kubeconfig that signs in by running a program, as EKS's and GKE's do, needs
-that program granted, and what it reads. For EKS (`.kube` comes last, since the
-operator reads the last directory):
+that program granted, and what it reads. For EKS, and then for GKE:
 
 ```
-limen run main.lmn --grant fs=$HOME/.aws:ro --grant fs=$HOME/.kube:ro --grant net=HOST:443 \
-  --grant 'exec=aws eks get-token' --grant env=HOME --grant env=AWS_PROFILE --grant env=KUBERNETES_SERVICE_HOST
+limen run main.lmn --grant fs=$HOME/.kube:ro --grant net=HOST:443 --grant env=KUBERNETES_SERVICE_HOST \
+  --grant exec=aws --grant folder=aws=$HOME/.aws --grant env=HOME --grant env=AWS_PROFILE
+limen run main.lmn --grant fs=$HOME/.kube:ro --grant net=HOST:443 --grant env=KUBERNETES_SERVICE_HOST \
+  --grant exec=gke-gcloud-auth-plugin --grant folder=gcloud=$HOME/.config/gcloud --grant env=HOME
 ```
+
+When the kubeconfig names an AWS profile, start it with `AWS_PROFILE` set to
+that one.
 
 Only signing in runs a program: `sync` gets a `kube.Client`, which can't.
 

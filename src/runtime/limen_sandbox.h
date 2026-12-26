@@ -104,7 +104,7 @@ typedef struct {
   WPorts udp_out;      /* with net: the ports UDP may be sent to */
   WPorts udp_in;       /* with net: the ports UDP may be bound to */
   int ui;              /* the program shows windows (the ui module) */
-  const WFolder *folders; /* more directories; never with exec */
+  const WFolder *folders; /* more directories */
   int nfolders;
   int picks;           /* the user may add folders while it runs (w_sandbox_widen); never with exec */
 } WSandboxSpec;
@@ -334,14 +334,32 @@ static int w_sb_tree(const char *p) {
   return w_sb_walk(fd, st.st_dev, &budget, 0);
 }
 
-/* Returns the sealed directory's real path (free it), or NULL. rw: the
-   real paths this process can write (either may be NULL). */
-static char *w_sb_sealed(const char *dir, char *const rw[2]) {
+/* The real paths of the directories this process can write (free with
+   w_sb_free_rw): the Fs directory and the folders that are not read-only, and
+   with Exec the temporary directory, which comes first. Any may be NULL. */
+static char **w_sb_rw(const WSandboxSpec *s, int *n) {
+  char **rw = (char **)calloc((size_t)s->nfolders + 2, sizeof(char *));
+  if (!rw) w_sb_oom();
+  *n = 0;
+  rw[(*n)++] = s->exec ? w_sb_tmpdir() : NULL;
+  rw[(*n)++] = s->fs_ro ? NULL : w_sb_real(s->fs_root);
+  for (int i = 0; i < s->nfolders; i++) if (!s->folders[i].ro) rw[(*n)++] = w_sb_real(s->folders[i].dir);
+  return rw;
+}
+static void w_sb_free_rw(char **rw, int n) { for (int i = 0; i < n; i++) free(rw[i]); free(rw); }
+
+/* Returns the sealed directory's real path (free it), or NULL. rw: from
+   w_sb_rw. */
+static char *w_sb_sealed(const char *dir, char *const *rw, int n) {
   if (w_sb_privileged() || !w_sb_chain(dir)) return NULL;
   char *real = w_sb_real(dir);
   struct stat st;
-  if (!real || !w_sb_chain(real) || lstat(real, &st) != 0 || !S_ISDIR(st.st_mode) || w_sb_within(rw[0], real) ||
-      w_sb_within(rw[1], real) || ((w_sb_within(real, rw[0]) || w_sb_within(real, rw[1])) && !w_sb_tree(real))) {
+  int bad = !real || !w_sb_chain(real) || lstat(real, &st) != 0 || !S_ISDIR(st.st_mode), inside = 0;
+  for (int i = 0; !bad && i < n; i++) {
+    bad = w_sb_within(rw[i], real);
+    inside |= w_sb_within(real, rw[i]);
+  }
+  if (bad || (inside && !w_sb_tree(real))) {
     free(real);
     return NULL;
   }
@@ -665,12 +683,13 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
          prefix, /usr/local), which may hold the Fs or temporary directory:
          nothing under a directory this process can write is started, the
          last matching rule winning, except a granted program by name */
-      char *rw[2] = { s->fs_ro ? NULL : (char *)s->fs_root, tmp };
+      int nrw, some = utmp != NULL;
+      char **rw = w_sb_rw(s, &nrw);
+      for (int i = 0; i < nrw; i++) some |= rw[i] != NULL;
       /* (a deny without a path would refuse everything) */
-      if (rw[0] || rw[1] || utmp) {
+      if (some) {
         w_sb_put(&b, "(deny process-exec* (require-any");
-        w_sb_subpath(&b, rw[0]);
-        w_sb_subpath(&b, rw[1]);
+        for (int i = 0; i < nrw; i++) w_sb_subpath(&b, rw[i]);
         w_sb_subpath(&b, utmp);
         w_sb_put(&b, "))\n");
         /* the system volume's program directories (SIP keeps them even
@@ -679,11 +698,12 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
         const char *sealed[] = { "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec",
                                  "/Library/Developer/CommandLineTools/usr/bin", "/Library/Developer/CommandLineTools/usr/libexec", NULL };
         for (int i = 0; sealed[i]; i++) {
-          char *real = w_sb_sealed(sealed[i], rw);
+          char *real = w_sb_sealed(sealed[i], rw, nrw);
           if (real) { w_sb_put(&b, "(allow process-exec* (subpath "); w_sb_str(&b, real); w_sb_put(&b, "))\n"); }
           free(real);
         }
       }
+      w_sb_free_rw(rw, nrw);
       for (char **p = progs; *p; p++) { w_sb_put(&b, "(allow process-exec* (literal "); w_sb_str(&b, *p); w_sb_put(&b, "))\n"); }
     }
     w_sb_free_progs(progs);
@@ -836,12 +856,13 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
      only adds rights down a path, so a system location that holds one of
      them (or lies inside one) loses execute as a whole: only the granted
      programs' files can then be started from it */
-  char *rw[2] = { sorts && !s->fs_ro ? w_sb_real(s->fs_root) : NULL, s->exec ? w_sb_tmpdir() : NULL };
+  int nrw;
+  char **rw = w_sb_rw(s, &nrw);
   const char *sys[] = { "/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin", "/etc", "/sys", "/opt", NULL };
   for (int i = 0; sys[i]; i++) {
     uint64_t acc = rd;
     char *real = sorts ? w_sb_real(sys[i]) : NULL;
-    for (int j = 0; real && j < 2; j++) if (w_sb_overlap(real, rw[j])) acc &= ~no_exec;
+    for (int j = 0; real && j < nrw; j++) if (w_sb_overlap(real, rw[j])) acc &= ~no_exec;
     free(real);
     bad |= w_ll_allow(rs, sys[i], acc, handled);
   }
@@ -851,7 +872,7 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
     const char *sealed[] = { "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec", "/usr/lib64", "/usr/lib32",
                              "/bin", "/sbin", "/lib", "/lib64", "/lib32", NULL };
     for (int i = 0; sealed[i]; i++) {
-      char *real = w_sb_sealed(sealed[i], rw);
+      char *real = w_sb_sealed(sealed[i], rw, nrw);
       bad |= w_ll_allow(rs, real, rd, handled);
       free(real);
     }
@@ -879,8 +900,8 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
     bad |= w_ll_allow(rs, cd, W_LL_READ_FILE | W_LL_READ_DIR, handled);
     free(cf); free(cd);
   }
-  bad |= w_ll_allow(rs, rw[1], handled & ~no_exec, handled);
-  free(rw[0]); free(rw[1]);
+  bad |= w_ll_allow(rs, rw[0], handled & ~no_exec, handled);
+  w_sb_free_rw(rw, nrw);
   if (bad) { close(rs); snprintf(err, en, "cannot add a Landlock rule: %s", strerror(errno)); return -1; }
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 || syscall(__NR_landlock_restrict_self, rs, 0) != 0) {
     close(rs);

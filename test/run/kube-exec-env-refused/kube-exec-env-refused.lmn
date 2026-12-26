@@ -263,6 +263,10 @@ fn main(root: Root) -> Result[(), IoError] {
         fs.write(name, kubeconfig(server(root), [ca], exec_user(root, "v1beta1") + env, ""))?
         plugin(fs, [cred("v1beta1", "t", "")])?
         out.print("{exec_ns(exec_client(root, name))} runs {runs(fs)}")
+        out.print("{exec_ns(kube.from_config_exec(root.fs, name, "", root.net, root.exec, root.clock, env: Some(root.env)))}")
     }
+    // set and granted as the kubeconfig asks for it
+    fs.write("same", kubeconfig(server(root), [ca], exec_user(root, "v1beta1") + ["  env:", "  - name: AWS_REGION", "    value: eu-west-1"], ""))?
+    out.print("{exec_ns(kube.from_config_exec(root.fs, "same", "", root.net, root.exec, root.clock, env: Some(root.env)))} runs {runs(fs)}")
     Ok(())
 }

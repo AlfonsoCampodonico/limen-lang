@@ -100,7 +100,7 @@ fn main(root: Root) -> Result[(), dyn Error] {
     // directory granted as `fs`, which may sign in by running a program
     match root.env.get("KUBERNETES_SERVICE_HOST") {
         Some(_) => run(kube.in_cluster(root.fs.read_only(), root.env, root.net)?)?,
-        None => (kube.from_config_exec(root.fs.read_only(), "config", "", root.net, root.exec, root.clock)?).lend(say, run)?,
+        None => (kube.from_config_exec(root.fs.read_only(), "config", "", root.net, root.exec, root.clock, env: Some(root.env))?).lend(say, run)?,
     }
     l.info("stopped")
     Ok(())

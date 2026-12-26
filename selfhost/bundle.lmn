@@ -106,9 +106,6 @@ pub fn grants(dir: Str, toml: List[(Str, Str)], flags: List[Str], on: target.Tar
         }
     }
     let exec = rest.any(|g| g.starts_with("exec="))
-    if exec && !folders.is_empty() {
-        return Err("folder grant: not together with an exec grant")
-    }
     if exec && on.is_ios() {
         return Err("an app on iOS cannot start other programs: leave out the exec grant")
     }
@@ -252,7 +249,7 @@ test "an app's grants" {
 test "an app's grants on macOS" {
     let mac = an_app("macos-app", "macos")
     assert_eq(grants("", [], ["ui=window", "exec=ls", "fs=."], mac), Ok(["ui=window", "exec=ls", "fs=."]))
-    assert(grants("", [], ["ui=window", "exec=ls", "folder=a=x"], mac).is_err())
+    assert(grants("", [], ["ui=window", "exec=ls", "folder=a=x"], mac).is_ok())
     assert(grants("", [], ["ui=window", "fs=/tmp"], mac).is_err())
     assert(grants("", [], ["ui=window", "fs=args"], mac).is_err())
     assert(grants("", [], ["fs=."], mac).is_err())
