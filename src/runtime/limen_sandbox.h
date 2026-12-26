@@ -849,6 +849,9 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
   int exec_any = 0;
   char **progs = s->exec ? w_sb_progs(s, &exec_any) : NULL;
   uint64_t no_exec = exec_any ? 0 : W_LL_EXECUTE;
+  /* what can be started is only to be worked out with Exec: without it rd
+     has no execute, and seccomp refuses execve besides */
+  int sorts = s->exec && no_exec;
   /* the directories this process can write: never executable. Landlock
      only adds rights down a path, so a system location that holds one of
      them (or lies inside one) loses execute as a whole: only the granted
@@ -858,14 +861,14 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
   const char *sys[] = { "/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin", "/etc", "/sys", "/opt", NULL };
   for (int i = 0; sys[i]; i++) {
     uint64_t acc = rd;
-    char *real = no_exec ? w_sb_real(sys[i]) : NULL;
+    char *real = sorts ? w_sb_real(sys[i]) : NULL;
     for (int j = 0; real && j < nrw; j++) if (w_sb_overlap(real, rw[j])) acc &= ~no_exec;
     free(real);
     bad |= w_ll_allow(rs, sys[i], acc, handled);
   }
   /* but the OS's own program directories stay executable when no grant
      can make them writable */
-  if (no_exec) {
+  if (sorts) {
     const char *sealed[] = { "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec", "/usr/lib64", "/usr/lib32",
                              "/bin", "/sbin", "/lib", "/lib64", "/lib32", NULL };
     for (int i = 0; sealed[i]; i++) {
@@ -889,8 +892,9 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
   for (int i = 0; i < s->nfolders; i++) bad |= w_ll_allow(rs, s->folders[i].dir, s->folders[i].ro ? (W_LL_READ_FILE | W_LL_READ_DIR) : (handled & ~no_exec), handled);
   if (progs) for (char **p = progs; *p; p++) bad |= w_ll_allow(rs, *p, W_LL_READ_FILE | W_LL_EXECUTE, handled);
   w_sb_free_progs(progs);
-  /* OpenSSL's trust store may be named by the environment */
-  {
+  /* OpenSSL's trust store may be named by the environment: for a program
+     that connects, or starts others */
+  if (s->net || s->exec) {
     char *cf = w_sb_real(getenv("SSL_CERT_FILE")), *cd = w_sb_real(getenv("SSL_CERT_DIR"));
     bad |= w_ll_allow(rs, cf, W_LL_READ_FILE, handled);
     bad |= w_ll_allow(rs, cd, W_LL_READ_FILE | W_LL_READ_DIR, handled);

@@ -59,21 +59,29 @@ case "$1" in
     # leaves it out, as an older limen's C does: that limen compiles it.
     work=$(mktemp -d)
     trap 'rm -rf "$work" ${tmp:+"$tmp"}' EXIT
-    flags="-fwrapv -ffp-contract=off -fstack-clash-protection -fexceptions -w"
+    # put what the object $1 uses of gcc's own libraries in it, on Linux,
+    # where they are installed
+    whole() {
+      [ "$(uname -s)" = Linux ] || return 0
+      for own in "-lgcc_eh -lgcc" -lgcc; do
+        if ${CC:-cc} -r -nostdlib -o "$work/whole.o" "$1" $own 2> /dev/null; then
+          mv "$work/whole.o" "$1"
+          return 0
+        fi
+      done
+    }
+    flags="-fwrapv -ffp-contract=off -fno-math-errno -fstack-clash-protection -fexceptions -w"
     ${CC:-cc} ${OPT:--O3} $flags -DLIMEN_TOOL -c -o "$work/limen.o" "$src"
     ${CC:-cc} -o "$3" "$work/limen.o" -lm
     exe=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
     if [ "${PREBUILT:-yes}" != no ] && key=$(cd "$work" && "$exe" runtime-source runtime.c 2> /dev/null); then
       ${CC:-cc} -O3 $flags -c -o "$work/runtime.o" "$work/runtime.c"
-      # on arm64 gcc's atomics are functions of libgcc.a, which a program
-      # limen links itself does not have: they go in the object
-      case "$(uname -sm)" in
-        "Linux aarch64")
-          if ${CC:-cc} -r -nostdlib -o "$work/whole.o" "$work/runtime.o" -lgcc; then
-            mv "$work/whole.o" "$work/runtime.o"
-          fi
-          ;;
-      esac
+      # What unwinds the stack goes in the object, so that a program does not
+      # load libgcc_s for it each time it starts (0.1 ms). A panic never
+      # unwinds past a program's own frames into those of a C++ library,
+      # which may use another copy. And on arm64 gcc's atomics are functions
+      # of libgcc.a, which a program limen links itself does not have.
+      whole "$work/runtime.o"
       {
         printf 'LIMEN-PREBUILT-RUNTIME-1 %s %s\n' "$key" "$(wc -c < "$work/runtime.o" | tr -d ' ')"
         cat "$work/runtime.o"
@@ -110,9 +118,7 @@ case "$1" in
           ${CC:-cc} -O3 $flags $ssl -c -o "$work/tls-runtime.o" "$work/runtime.c.tls.c"
           ${CC:-cc} -O2 $flags $ssl -c -o "$work/tls-helpers.o" "$work/helpers.c.tls.c"
           ${CC:-cc} -r -nostdlib -o "$work/tls.o" "$work/tls-runtime.o" "$work/tls-helpers.o"
-          if [ "$(uname -m)" = aarch64 ] && ${CC:-cc} -r -nostdlib -o "$work/whole.o" "$work/tls.o" -lgcc; then
-            mv "$work/whole.o" "$work/tls.o"
-          fi
+          whole "$work/tls.o"
           {
             printf 'LIMEN-PREBUILT-TLS-1 %s %s\n' "$key" "$(wc -c < "$work/tls.o" | tr -d ' ')"
             cat "$work/tls.o"
