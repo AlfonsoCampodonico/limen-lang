@@ -229,11 +229,18 @@ pub struct Item {
 
 // Everything directly in `dir` (`""` for `fs` itself), by name. For many
 // files of a directory this is much faster than `Fs.info` on each, which
-// has to find its way from the granted directory every time.
-pub fn items(fs: Fs, dir: Str) -> Result[List[Item], IoError] {
-    let read = limen_fs_items(fs, dir)
+// has to find its way from the granted directory every time. With `only`,
+// it looks at just these names, and leaves out one that is not there or is
+// no name (`"a/b"`, `".."`).
+pub fn items(fs: Fs, dir: Str, only: Option[List[Str]] = None) -> Result[List[Item], IoError] {
+    // a name has no NUL in it, and there is always one after the last
+    let names = match only {
+        Some(names) => names.filter(|n| !n.contains("\0")).join("\0") + "\0",
+        None => "",
+    }
+    let read = limen_fs_items(fs, dir, names)
     if read.is_empty() {
-        return items_slowly(fs, dir)
+        return items_slowly(fs, dir, only)
     }
     let mut out: List[Item] = []
     let mut i = 1
@@ -255,9 +262,10 @@ pub fn items(fs: Fs, dir: Str) -> Result[List[Item], IoError] {
 }
 
 // The same with what `Fs` has, as `enter_slowly`: there are no links here.
-fn items_slowly(fs: Fs, dir: Str) -> Result[List[Item], IoError] {
+fn items_slowly(fs: Fs, dir: Str, only: Option[List[Str]]) -> Result[List[Item], IoError] {
     let mut out: List[Item] = []
     for name in fs.list(dir)? {
+        if !(only?.contains(name) ?? true) { continue }
         let i = fs.info(join(dir, name))?
         out.push(Item { name, size: i.size, modified_ms: i.modified_ms, is_file: i.is_file, is_dir: i.is_dir, is_link: false, is_executable: false })
     }
@@ -267,5 +275,5 @@ fn items_slowly(fs: Fs, dir: Str) -> Result[List[Item], IoError] {
 // The runtime's: see `w_fs_dir` and `w_fs_items` in limen_rt.c.
 foreign "limen" {
     fn limen_fs_dir(fs: Fs, dir: Str) -> Str
-    fn limen_fs_items(fs: Fs, dir: Str) -> Bytes
+    fn limen_fs_items(fs: Fs, dir: Str, only: Str) -> Bytes
 }

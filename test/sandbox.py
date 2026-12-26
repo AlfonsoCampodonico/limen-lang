@@ -141,7 +141,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let out = root.stdout
     if root.args().is_empty() {
         for p in ["up", "far", "up/f", "far/f", "still/last", "still/../up/f", "../out/f"] {
-            out.print("{p} {size(fs, p)} {fs.exists(p)} {fs.is_dir(p)} {fs.list(p).is_ok()} {path.items(fs, p).is_ok()}")
+            out.print("{p} {size(fs, p)} {fs.exists(p)} {fs.is_dir(p)} {fs.list(p).is_ok()} {path.items(fs, p).is_ok()} {path.items(fs, p, only: Some(["f"])).is_ok()} {(path.items(fs, "", only: Some([p])) ?? []).any(|i| i.size == 7777)}")
         }
         out.print("{size(fs, "good")} {(path.items(fs, "")?).map(|i| "{i.name} {i.size == 7777} {i.is_link}")}")
         out.print("{(path.items(fs.under("still"), "")?).map(|i| i.name)} {size(fs.under("still"), "f")} {size(fs.under("up"), "f")}")
@@ -156,7 +156,7 @@ fn main(root: Root) -> Result[(), IoError] {
             for n in [size(fs, "dir/f"), size(fs, "file")] {
                 if n == 7777 { leaks = leaks + 1 } else if n >= 0 { good = good + 1 } else { refused = refused + 1 }
             }
-            for i in path.items(fs, "dir") ?? [] { if i.size == 7777 { leaks = leaks + 1 } }
+            for i in (path.items(fs, "dir") ?? []) + (path.items(fs, "dir", only: Some(["f"])) ?? []) { if i.size == 7777 { leaks = leaks + 1 } }
         }
     }
     out.print("{leaks} {good > 0} {refused > 0}")
@@ -167,7 +167,7 @@ lexe = os.path.join(tmp, "look/main")
 code, o, e = cli(["build", lmain, "--grant", "fs=" + os.path.join(look, "in") + ":ro", "-o", lexe])
 ok("look-build", code == 0, "%d %r %r" % (code, o, e))
 code, o, e = run([lexe])
-ok("look-links", code == 0 and o == "".join("%s -1 false false false false\n" % p for p in ["up", "far", "up/f", "far/f", "still/last", "still/../up/f", "../out/f"])
+ok("look-links", code == 0 and o == "".join("%s -1 false false false false false false\n" % p for p in ["up", "far", "up/f", "far/f", "still/last", "still/../up/f", "../out/f"])
    + '2 ["dir false false", "far false true", "file false false", "good false true", "still false false", "up false true"]\n["f", "last"] 2 -1\n', "%d %r %r" % (code, o, e))
 inside = lambda n: os.path.join(look, "in", n)
 swapping = [True]

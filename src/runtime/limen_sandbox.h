@@ -1495,6 +1495,14 @@ static DIR *w_fs_opendir(const char *top, const char *root, const char *rel, siz
   }
 }
 
+/* The same, open only to look at names in it; -1 when there is no such step. */
+static int w_fs_dir_plain(const char *top, const char *root, const char *rel, size_t len) {
+  WFsErr e;
+  char path[1024];
+  int tfd = w_fs_one_step(top, root, rel, len, path, sizeof path, &e);
+  return tfd < 0 ? -1 : w_fs_open_plain(tfd, path[0] ? path : ".", W_FS_DIRFLAGS);
+}
+
 /* What `path` names, in one step from dfd and through no link; or -1. */
 static int w_fs_stat_plain(int dfd, const char *path, struct stat *st) {
 #ifdef AT_SYMLINK_NOFOLLOW_ANY

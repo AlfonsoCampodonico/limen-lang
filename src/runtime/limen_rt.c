@@ -4240,19 +4240,38 @@ W_RT WStr *w_fs_dir(WCap *fs, WStr *rel) {
    file, 2 a directory, 4 a link, 8 may be run), how long its name is, and
    the name. The directory is opened once, and each entry then takes one
    system call, as its name alone cannot lead anywhere else. A link is not
-   followed. Empty where `w_fs_dir` is. */
+   followed. `only`, unless it is empty, has the names to look at, with a
+   NUL after each. Empty where `w_fs_dir` is. */
 typedef struct { const char *name; size_t len; int64_t size, time; unsigned char is; } WFsItem;
 static int w_cmp_item(const void *a, const void *b) { return strcmp(((const WFsItem *)a)->name, ((const WFsItem *)b)->name); }
-W_RT WStr *w_fs_items(WCap *fs, WStr *rel) {
+W_RT WStr *w_fs_items(WCap *fs, WStr *rel, WStr *only) {
+  if (w_revoked(fs) || !fs->root || w_vfs_on) return Str_new(0);
   WFsErr e; struct stat st;
-  DIR *d = w_revoked(fs) || !fs->root || w_vfs_on ? NULL : w_fs_opendir(w_fs_top(fs->root), fs->root, rel->data, (size_t)rel->len, &e);
-  if (!d) return Str_new(0);
+  const char *top = w_fs_top(fs->root), *next = only->data, *end = only->data + only->len;
+  int dfd = only->len ? w_fs_dir_plain(top, fs->root, rel->data, (size_t)rel->len) : -1;
+  DIR *d = NULL;
+  if (dfd < 0) {
+    d = w_fs_opendir(top, fs->root, rel->data, (size_t)rel->len, &e);
+    if (!d) return Str_new(0);
+    dfd = dirfd(d);
+  }
   WFsItem *items = NULL; size_t n = 0, cap = 0, total = 1;
-  struct dirent *de;
-  while ((de = readdir(d))) {
-    const char *name = de->d_name;
+  for (;;) {
+    const char *name;
+    if (only->len) {
+      if (next >= end) break;
+      name = next;
+      size_t len = strnlen(name, (size_t)(end - name));
+      next += len + 1;
+      /* one name, never a way to somewhere else */
+      if (len == 0 || len > NAME_MAX || next > end || memchr(name, '/', len)) continue;
+    } else {
+      struct dirent *de = readdir(d);
+      if (!de) break;
+      name = de->d_name;
+    }
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
-    if (fstatat(dirfd(d), name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;   /* gone since */
+    if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;   /* not there, or gone since */
     if (n == cap) { cap = cap ? cap * 2 : 64; items = (WFsItem *)w_realloc(items, sizeof(WFsItem) * cap); }
     WFsItem *i = &items[n++];
     i->len = strlen(name);
@@ -4264,7 +4283,7 @@ W_RT WStr *w_fs_items(WCap *fs, WStr *rel) {
     i->is = (unsigned char)((S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 4 : 0) | (S_ISREG(st.st_mode) && (st.st_mode & S_IXUSR) ? 8 : 0));
     total += 19 + i->len;
   }
-  closedir(d);
+  if (d) closedir(d); else close(dfd);
   if (n > 1) qsort(items, n, sizeof(WFsItem), w_cmp_item);
   WStr *out = Str_new((int64_t)total);
   unsigned char *to = (unsigned char *)out->data;
