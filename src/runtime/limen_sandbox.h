@@ -1506,6 +1506,7 @@ static int w_fs_dir_plain(const char *top, const char *root, const char *rel, si
 /* What `path` names, in one step from dfd and through no link; or -1. */
 static int w_fs_stat_plain(int dfd, const char *path, struct stat *st) {
 #ifdef AT_SYMLINK_NOFOLLOW_ANY
+  /* refuses a link on the way, but tells of one that is last: see below */
   if (fstatat(dfd, path, st, AT_SYMLINK_NOFOLLOW_ANY) != 0) return -1;
 #else
   if (strchr(path, '/')) {
