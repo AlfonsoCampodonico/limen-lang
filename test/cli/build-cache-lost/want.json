@@ -1,0 +1,76 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "a development build whose objects are pruned before it links makes them again",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=$PWD/bin:$PATH; chmod +x bin/cc; build() { rm -rf own-cache/programs own-cache/checked own-cache/*.run; find own-cache -maxdepth 1 -type f ! -name '*.*' -exec rm {} +; limen build --dev main.lmn -o development; }; mkdir -p own-cache; build && rm -f lost && touch lose && build && test -s lost && ./development"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_LINK": "cc"
+      },
+      "exit": 0,
+      "stdout": "100\n"
+    },
+    {
+      "name": "a quick build whose objects are pruned before it links makes them again",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=$PWD/bin:$PATH; chmod +x bin/cc; build() { rm -rf own-cache/programs own-cache/checked own-cache/*.run; find own-cache -maxdepth 1 -type f ! -name '*.*' -exec rm {} +; limen build --quick main.lmn -o quick; }; mkdir -p own-cache; build && rm -f lost && touch lose && build && test -s lost && ./quick"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_LINK": "cc"
+      },
+      "exit": 0,
+      "stdout": "100\n"
+    },
+    {
+      "name": "a release build whose objects are pruned before it links makes them again",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=$PWD/bin:$PATH; chmod +x bin/cc; build() { rm -rf own-cache/programs own-cache/checked own-cache/*.run; find own-cache -maxdepth 1 -type f ! -name '*.*' -exec rm {} +; limen build main.lmn -o release; }; mkdir -p own-cache; build && rm -f lost && touch lose && build && test -s lost && ./release"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_LINK": "cc",
+        "CC": "cc"
+      },
+      "exit": 0,
+      "stdout": "100\n"
+    },
+    {
+      "name": "a program built as one whose objects are pruned before it links makes them again",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=$PWD/bin:$PATH; chmod +x bin/cc; build() { rm -rf own-cache/programs own-cache/checked own-cache/*.run; find own-cache -maxdepth 1 -type f ! -name '*.*' -exec rm {} +; limen build --dev main.lmn -o one; }; mkdir -p own-cache; build && rm -f lost && touch lose && build && test -s lost && ./one"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_LINK": "cc",
+        "LIMEN_UNITS": "0"
+      },
+      "exit": 0,
+      "stdout": "100\n"
+    },
+    {
+      "name": "an object or a program left empty in the cache is made again",
+      "run": [
+        "sh",
+        "-c",
+        "each() { for how in --dev --quick ''; do limen build $how main.lmn -o e && ./e; done; }; each; for f in $(find empty-cache -maxdepth 1 -type f -name '*.o'; find empty-cache -maxdepth 1 -type f ! -name '*.*'); do : > $f; done; each"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/empty-cache"
+      },
+      "exit": 0,
+      "stdout": "100\n100\n100\n100\n100\n100\n"
+    }
+  ]
+}

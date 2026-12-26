@@ -1761,8 +1761,10 @@ fn built_wasm(cx: Ctx, builder: native.Builder, c: typecheck.Checked, c_text: St
 
 // A development build is made of units, one per module, each compiled on its
 // own and kept in the cache (native.unit_objects). None when that cannot be
-// done, and the program is built as one.
-fn built_units(cx: Ctx, exec: Exec, env: Env, rand: Rand, m: Mode, slot: stamp.Slot, f: Front, plan: Option[Plan], builder: native.Builder, c: typecheck.Checked, exe: Str, entry: Option[Str], listed: List[Listed], failed: fn(Str) -> Int) -> Option[Result[Built, Int]] {
+// done, and the program is built as one. A build beside this one may prune an
+// object from the cache after this one found it, so that the program does not
+// link: the `first` time, what is gone is made again.
+fn built_units(cx: Ctx, exec: Exec, env: Env, rand: Rand, m: Mode, slot: stamp.Slot, f: Front, plan: Option[Plan], builder: native.Builder, c: typecheck.Checked, exe: Str, entry: Option[Str], listed: List[Listed], failed: fn(Str) -> Int, first: Bool = true) -> Option[Result[Built, Int]] {
     let (n, fs) = (builder.setting, cx.fs)
     let t0 = phases.now(cx.tm)
     let nonce = "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}"
@@ -1810,6 +1812,9 @@ fn built_units(cx: Ctx, exec: Exec, env: Env, rand: Rand, m: Mode, slot: stamp.S
     if let Some(made) = objs {
         let (objs, tls_libs) = (made.objs, made.tls_libs)
         let made = if m.for_run { builder.run_units(objs, tls_libs, ffi.libs(c.items), exe, nonce) } else { builder.link_units(objs, tls_libs, ffi.libs(c.items), exe, !m.tests).map(|_| (exe, None)) }
+        if first && made.is_err() && n.lost(fs, objs) {
+            return built_units(cx, exec, env, rand, m, slot, f, plan, builder, c, exe, entry, listed, failed, first: false)
+        }
         let _ = phases.mark(cx.tm, "link", t0)
         return Some(match made {
             Ok((path, kept)) => {
@@ -1843,8 +1848,8 @@ enum Release {
 }
 
 // A release build made of units (native.release_objects), by the C compiler,
-// or with `machine` by Limen's own backend.
-fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, plan: Option[Plan], m: Mode, exe: Str, rand: Rand, machine: Str, slot: stamp.Slot) -> Release {
+// or with `machine` by Limen's own backend. `first`: as for `built_units`.
+fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, plan: Option[Plan], m: Mode, exe: Str, rand: Rand, machine: Str, slot: stamp.Slot, first: Bool = true) -> Release {
     let fs = cx.fs
     let n = builder.setting
     let t0 = phases.now(cx.tm)
@@ -1861,6 +1866,7 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
     let starts = diag.starts(f.files)
     // (a quick build has little C to compile)
     let chosen = if machine != "" { None } else { builder.prefers_clang(tmp) }
+    let given = builder
     let builder = { chosen ?? builder with made_for: machine }
     let how = if machine != "" {
         Machine { name: machine, tag: thunk_tag(machine), types: lower.type_digests(ds.ro), dir: "" }
@@ -1880,6 +1886,9 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
             }
             let libs = ffi.libs(c.items)
             let r = link_made(builder, made, libs, m, exe, nonce)
+            if first && r.is_err() && n.lost(fs, made.objs) {
+                return release(cx, given, c, f, plan, m, exe, rand, machine, slot, first: false)
+            }
             if r.is_err() && chosen.is_some() {
                 // `cc` may find a library clang does not, or says what is wrong
                 return AsOne
