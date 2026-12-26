@@ -14,9 +14,33 @@ compiled with SDK 10.0.116 against 11.0.1's reference assemblies and run on
 
 ## Web servers
 
-The run that the post uses: the median of 9 rounds of 4 s, with Limen 0.9.21, on
-a 4-core Intel Xeon VM at 2.1 GHz. p99 is in ms and memory in MB. It was run
-separately from everything else on this page.
+`python3 bench/languages/run.py web 9 3`, on 2026-12-26: the median of 9 rounds of
+3 s, with one core for the server, three for wrk and 64 connections. p99 is in ms
+and memory in MB. The last two columns are how many cores each side used on
+`GET /json`.
+
+| | GET /json, req/s | lowest to highest | p99 | GET /, req/s | p99 | memory | server cores | wrk cores |
+|---|---|---|---|---|---|---|---|---|
+| limen-raw | 120,585 | 118,446 to 132,031 | 0.73 | 124,786 | 0.72 | 2 | 1.00 | 0.99 |
+| limen | 113,884 | 105,987 to 118,859 | 0.83 | 115,792 | 0.79 | 2 | 1.00 | 0.87 |
+| blood | 111,551 | 102,512 to 120,083 | 0.93 | 113,741 | 0.93 | 2 | 1.00 | 0.93 |
+| rust | 87,130 | 77,077 to 94,782 | 1.07 | 90,359 | 1.07 | 3 | 1.00 | 0.76 |
+| go | 49,980 | 44,051 to 67,491 | 2.90 | 57,860 | 2.58 | 13 | 1.00 | 0.54 |
+| dotnet | 26,283 | 23,110 to 28,078 | 4.75 | 26,109 | 4.63 | 195 | 1.00 | 0.36 |
+| ruby | 24,193 | 21,330 to 27,172 | 5.22 | 25,530 | 4.90 | 55 | 1.00 | 0.31 |
+| python | 24,149 | 22,912 to 26,612 | 4.64 | 28,941 | 4.17 | 28 | 1.00 | 0.35 |
+| php | 14,835 | 14,049 to 18,235 | 5.42 | 14,763 | 5.31 | 23 | 1.00 | 0.25 |
+
+Every server filled its core, and wrk used a third of its three or less, so the
+servers were the limit. `limen-raw` had more requests per second than `blood` in
+all 9 rounds of `GET /json` and in 8 of 9 of `GET /`.
+
+The .NET server was compiled as `net10.0` and ran on 11.0.1.
+
+### Two cores for each side
+
+The run that the post uses, from 2026-12-25: the median of 9 rounds of 4 s, with
+two cores for the server and two for wrk.
 
 | | GET /json, req/s | lowest to highest | p99 | GET /, req/s | p99 | memory |
 |---|---|---|---|---|---|---|
@@ -30,32 +54,11 @@ separately from everything else on this page.
 | ruby | 47,738 | 42,300 to 48,731 | 3.49 | 48,513 | 4.56 | 83 |
 | php | 31,170 | 30,230 to 31,757 | 2.88 | 31,323 | 2.77 | 23 |
 
-`blood` and `limen-raw` are 2% apart, which is less than either moves from one
-round to the next.
-
-### Another run, with fewer rounds
-
-`python3 bench/languages/run.py web 5 4`: the median of 5 rounds of 4 s, on two
-cores, with 64 connections. p99 is in ms and memory in MB.
-
-| | GET /json, req/s | lowest to highest | p99 | GET /, req/s | p99 | memory |
-|---|---|---|---|---|---|---|
-| limen-raw | 358,931 | 321,104 to 366,529 | 0.21 | 357,999 | 0.20 | 2 |
-| limen | 307,704 | 304,176 to 314,604 | 0.29 | 324,745 | 0.29 | 2 |
-| rust | 155,853 | 150,089 to 163,903 | 0.69 | 166,429 | 0.64 | 3 |
-| go | 95,002 | 91,225 to 100,438 | 2.93 | 104,323 | 2.69 | 14 |
-| blood | 362,471 | 356,679 to 373,758 | 0.25 | 357,033 | 0.21 | 2 |
-| dotnet | 108,138 | 105,486 to 109,494 | 2.73 | 111,864 | 3.28 | 77 |
-| php | 28,884 | 28,698 to 31,434 | 2.74 | 29,250 | 2.75 | 23 |
-| ruby | 47,701 | 46,543 to 51,881 | 3.41 | 49,978 | 3.94 | 85 |
-| python | 57,053 | 51,186 to 60,318 | 1.96 | 73,238 | 1.58 | 68 |
-
-wrk had its two CPUs full with `limen-raw` and `blood`, so the difference between
-them says little. Another program ran for a few seconds during the last round;
-the medians are the same to within 1.5% without it.
-
-`python3 bench/languages/run.py web 9 4 limen-raw,blood`, with wrk 4.2.0, gives
-the same: 359,838 for `limen-raw` and 363,562 for `blood` on `GET /json`.
+wrk had its two cores full with the fast ones, so this table can't rank them. In
+the same setup a C server that parses nothing and always sends the same answer gets
+245,000 requests per second with 1.3 of its two cores busy, when `limen-raw` and
+`blood` both get 322,000. wrk seems to need less time for answers that
+arrive in groups, and a server with time to spare sends them one by one.
 
 ## Programs
 

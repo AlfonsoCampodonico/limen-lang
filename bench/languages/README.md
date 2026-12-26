@@ -41,17 +41,17 @@ These are the commands `run.py` uses:
 
 | | Build | Run |
 |---|---|---|
-| Limen | `CC=clang limen build X.lmn`, and again with `CC=gcc` for the programs | the web servers with `LIMEN_THREADS=2` |
-| Rust | `rustc --edition 2021 -C opt-level=3 X.rs`, or `cargo build --release --locked` | the web server with `TOKIO_WORKER_THREADS=2` |
-| Go | `go build` | the web server with `GOMAXPROCS=2` |
-| Blood | `blood build --release` | the web server is two processes on one port, each on its own CPU, because one process answers on one thread |
+| Limen | `CC=clang limen build X.lmn`, and again with `CC=gcc` for the programs | the web servers with `LIMEN_THREADS=1` |
+| Rust | `rustc --edition 2021 -C opt-level=3 X.rs`, or `cargo build --release --locked` | the web server with `TOKIO_WORKER_THREADS=1` |
+| Go | `go build` | the web server with `GOMAXPROCS=1` |
+| Blood | `blood build --release` | the web server is one process, which answers on one thread |
 | .NET | `dotnet publish -c Release -r linux-x64 --self-contained` | Kestrel with a minimal API |
-| PHP | | `php -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=128M X.php`; php-fpm with 8 processes behind nginx with 2 |
-| Ruby | | `ruby --yjit X.rb`; `puma -w 2 -t 5:5` with `RUBYOPT=--yjit` |
-| Python | | `python3 X.py` with `PYTHON_JIT=0` and `PYTHON_JIT=1`; `uvicorn --workers 2 --loop uvloop --http httptools` |
+| PHP | | `php -d opcache.enable_cli=1 -d opcache.jit=tracing -d opcache.jit_buffer_size=128M X.php`; php-fpm with 8 processes behind nginx with 1 |
+| Ruby | | `ruby --yjit X.rb`; `puma -w 1 -t 5:5` with `RUBYOPT=--yjit` |
+| Python | | `python3 X.py` with `PYTHON_JIT=0` and `PYTHON_JIT=1`; `uvicorn --workers 1 --loop uvloop --http httptools` |
 
-Every server runs under `taskset -c 0,1`, and the load comes from `taskset -c
-2,3 wrk -t2 -c64 -d4s --latency`. They take turns, a different one starts each
+Every server runs under `taskset -c 0`, and the load comes from `taskset -c 1-3
+wrk -t3 -c64 -d4s --latency`. They take turns, a different one starts each
 round, and each one answers for 8 seconds before anything counts, so that a
 JIT has settled. `run.py`
 stops if a server's answer isn't the same as the others'.
@@ -61,7 +61,10 @@ stops if a server's answer isn't the same as the others'.
 - wrk sends the next request as soon as it has an answer, so the servers are
   always full, and p99 is the latency of a full server. It isn't what you'd
   see at a fixed rate of requests.
-- It's two cores on one machine, over loopback. It says nothing about how a
+- wrk gets three cores and a server one, and `run.py` shows how busy each side
+  was. With two for each, wrk is full before the fastest servers are, and the
+  numbers say how cheap their answers are for wrk to read.
+- It's one core on one machine, over loopback. It says nothing about how a
   server does with 64 cores, or with a real network.
 - Every language builds with its usual release build and no flags for this
   machine. Blood's asks for a CPU with AVX2 (`x86-64-v3`), and the rest build for
