@@ -12,7 +12,7 @@ then harden it, then promise not to break it.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-12-25, after 0.9.21.
+Updated 2026-12-26, after 0.9.22.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
