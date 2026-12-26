@@ -13,5 +13,13 @@ fn main(root: Root) -> Result[(), IoError] {
         out.print("{e.path} {e.is_dir}")
     }
     out.print("{path.walk(root.fs, "a").map(|es| es.len())} {path.walk(root.fs, "nope").is_err()}")
+    for i in path.items(root.fs, "a")? {
+        // a directory's own size is up to the file system
+        out.print("{i.name} {if i.is_dir { 0 } else { i.size }} {i.is_file} {i.is_dir} {i.is_link} {i.is_executable}")
+    }
+    let some = |dir: Str, only: List[Str]| path.items(root.fs, dir, only: Some(only)).map(|is| is.map(|i| i.name))
+    out.print("{some("a", ["link.txt", "b", "no", "", ".", "..", "../top.txt", "b/f.txt", "b\0", "/etc"])} {some("a/b/up", ["b"])} {some("", [])} {some("nope", ["b"]).is_err()}")
+    let top = root.fs.info("top.txt")?
+    out.print("{(path.items(root.fs, "")?).map(|i| i.name == "top.txt" && i.size == top.size && i.modified_ms == top.modified_ms)} {(path.items(root.fs, "a/b/up")?).len()} {path.items(root.fs, "top.txt").is_err()} {path.items(root.fs, "nope").is_err()}")
     Ok(())
 }
