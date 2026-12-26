@@ -1,0 +1,24 @@
+namespace bench_http
+@derive(std.Json)
+struct Payload { message: str, id: u64, tags: Vec<str> }
+layer Hello: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/json", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            1 => http.Response.json(200, Payload { message: "hello, world", id: 42, tags: ["a", "b"] })
+            _ => http.Response.text(200, "hello, world\n")
+        }
+    }
+}
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Hello } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433u32), 8080), std.sys.ListenOptions { reuse_port: true, backlog: 1024 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        http.serve_on(listener, http.ServeOptions {}, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+
+    }
+}

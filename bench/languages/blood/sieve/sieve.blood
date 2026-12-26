@@ -1,0 +1,22 @@
+namespace bench_sieve
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 20_000_000
+    let p: Vec<bool> = []
+    for _ in 0..n + 1 { p.push(true) }
+    p[0] = false
+    p[1] = false
+    let i: u64 = 2
+    while i * i <= n {
+        if p[i] {
+            let m = i * i
+            while m <= n {
+                p[m] = false
+                m = m + i
+            }
+        }
+        i = i + 1
+    }
+    let count: u64 = 0
+    for b in p { if b { count = count + 1 } }
+    std.sys.Stdio.write_out("$count\n")?
+}
