@@ -156,6 +156,7 @@ fn by_hand(cs: ffi.CSig) -> Option[eval_value.Value] {
         "limen_hash_blocks" | "limen_huff_decode" | "limen_big_mul" | "limen_big_div" | "limen_json_text" if cs.trusted => Some(VBytes(bytes([]))),
         "limen_crc32" | "limen_float_digits" | "limen_float_exponent" | "limen_json_8" | "limen_json_str" | "limen_json_int" | "limen_json_num" | "limen_json_end" | "limen_json_close" | "limen_json_key" | "limen_json_hash" | "limen_json_number" | "limen_json_next" | "limen_json_field" | "limen_json_pass" if cs.trusted => Some(VInt(-1)),
         "limen_json_float" if cs.trusted => Some(VFloat(0.0)),
+        "limen_fs_items" if cs.trusted => Some(VBytes(bytes([]))),
         "limen_fs_dir" | "limen_json_string" if cs.trusted => Some(VText("")),
         _ => None,
     }

@@ -4235,6 +4235,74 @@ W_RT WStr *w_fs_dir(WCap *fs, WStr *rel) {
   *to = 0;
   return out;
 }
+/* What std `path.items` gives of a directory: a byte, then for each entry in
+   the order of the names its size, its time in milliseconds, what it is (1 a
+   file, 2 a directory, 4 a link, 8 may be run), how long its name is, and
+   the name. The directory is opened once, and each entry then takes one
+   system call, as its name alone cannot lead anywhere else. A link is not
+   followed. `only`, unless it is empty, has the names to look at, with a
+   NUL after each. Empty where `w_fs_dir` is. */
+typedef struct { const char *name; size_t len; int64_t size, time; unsigned char is; } WFsItem;
+static int w_cmp_item(const void *a, const void *b) { return strcmp(((const WFsItem *)a)->name, ((const WFsItem *)b)->name); }
+W_RT WStr *w_fs_items(WCap *fs, WStr *rel, WStr *only) {
+  if (w_revoked(fs) || !fs->root || w_vfs_on) return Str_new(0);
+  WFsErr e; struct stat st;
+  const char *top = w_fs_top(fs->root), *next = only->data, *end = only->data + only->len;
+  int dfd = only->len ? w_fs_dir_plain(top, fs->root, rel->data, (size_t)rel->len) : -1;
+  DIR *d = NULL;
+  if (dfd < 0) {
+    d = w_fs_opendir(top, fs->root, rel->data, (size_t)rel->len, &e);
+    if (!d) return Str_new(0);
+    dfd = dirfd(d);
+  }
+  WFsItem *items = NULL; size_t n = 0, cap = 0, total = 1;
+  for (;;) {
+    const char *name;
+    if (only->len) {
+      if (next >= end) break;
+      name = next;
+      size_t len = strnlen(name, (size_t)(end - name));
+      next += len + 1;
+      /* one name, never a way to somewhere else */
+      if (len == 0 || len > NAME_MAX || next > end || memchr(name, '/', len)) continue;
+    } else {
+      struct dirent *de = readdir(d);
+      if (!de) break;
+      name = de->d_name;
+    }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+    if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;   /* not there, or gone since */
+    if (n == cap) { cap = cap ? cap * 2 : 64; items = (WFsItem *)w_realloc(items, sizeof(WFsItem) * cap); }
+    WFsItem *i = &items[n++];
+    i->len = strlen(name);
+    char *kept = (char *)w_raw(i->len + 1);
+    memcpy(kept, name, i->len + 1);
+    i->name = kept;
+    i->size = (int64_t)st.st_size;
+    i->time = lc_mtime_ms(&st);
+    i->is = (unsigned char)((S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 4 : 0) | (S_ISREG(st.st_mode) && (st.st_mode & S_IXUSR) ? 8 : 0));
+    total += 19 + i->len;
+  }
+  if (d) closedir(d); else close(dfd);
+  if (n > 1) qsort(items, n, sizeof(WFsItem), w_cmp_item);
+  WStr *out = Str_new((int64_t)total);
+  unsigned char *to = (unsigned char *)out->data;
+  *to++ = 1;
+  for (size_t k = 0; k < n; k++) {
+    WFsItem *i = &items[k];
+    for (int b = 0; b < 8; b++) *to++ = (unsigned char)((uint64_t)i->size >> (8 * b));
+    for (int b = 0; b < 8; b++) *to++ = (unsigned char)((uint64_t)i->time >> (8 * b));
+    *to++ = i->is;
+    *to++ = (unsigned char)i->len;
+    *to++ = (unsigned char)(i->len >> 8);
+    memcpy(to, i->name, i->len); to += i->len;
+    free((char *)i->name);
+  }
+  free(items);
+  out->len = (int64_t)total;
+  out->data[total] = 0;
+  return out;
+}
 W_RT bool Cap_fs_is_dir(WCap *fs, WStr *rel) {
   if (w_revoked(fs)) return false;
   if (!fs->root) { WNamed *a = fs->named ? w_named(rel) : NULL; return a && a->err == EISDIR; }

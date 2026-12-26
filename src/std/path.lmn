@@ -1,7 +1,7 @@
 // Paths with `/` between their parts, as macOS and Linux write them, and
 // `Fs` takes them. Everything here works on the text alone, without
-// looking at any file, except `walk`, which lists a directory tree through
-// an `Fs`.
+// looking at any file, except `walk` and `items`, which list a directory
+// tree and one directory through an `Fs`.
 
 // `a` and `b` joined with one `/` and cleaned: `join("a/", "../b")` is
 // `"b"`. A `b` starting with `/` is still joined under `a`
@@ -214,7 +214,66 @@ fn enter_slowly(fs: Fs, d: Str, mut seen: Map[Str, Bool], mut out: List[Entry]) 
     Ok(())
 }
 
-// The runtime's: see `w_fs_dir` in limen_rt.c.
+// What is directly in a directory: its name there and what `Fs.info` tells,
+// but of a link itself, not of what it leads to.
+pub struct Item {
+    pub name: Str,
+    pub size: Int,
+    pub modified_ms: Int[ms],
+    pub is_file: Bool,
+    pub is_dir: Bool,
+    pub is_link: Bool,
+    // whether its owner may run it; never in a test's memory
+    pub is_executable: Bool,
+}
+
+// Everything directly in `dir` (`""` for `fs` itself), by name. For many
+// files of a directory this is much faster than `Fs.info` on each, which
+// has to find its way from the granted directory every time. With `only`,
+// it looks at just these names, and leaves out one that is not there or is
+// no name (`"a/b"`, `".."`).
+pub fn items(fs: Fs, dir: Str, only: Option[List[Str]] = None) -> Result[List[Item], IoError] {
+    // a name has no NUL in it, and there is always one after the last
+    let names = match only {
+        Some(names) => names.filter(|n| !n.contains("\0")).join("\0") + "\0",
+        None => "",
+    }
+    let read = limen_fs_items(fs, dir, names)
+    if read.is_empty() {
+        return items_slowly(fs, dir, only)
+    }
+    let mut out: List[Item] = []
+    let mut i = 1
+    while i < read.len() {
+        let kind = read[i + 16]
+        let end = i + 19 + read[i + 17] + read[i + 18] * 256
+        out.push(Item {
+            name: read.slice(i + 19, end).to_str(),
+            size: read.i64_le(i),
+            modified_ms: read.i64_le(i + 8).with_unit(ms),
+            is_file: kind & 1 != 0,
+            is_dir: kind & 2 != 0,
+            is_link: kind & 4 != 0,
+            is_executable: kind & 8 != 0,
+        })
+        i = end
+    }
+    Ok(out)
+}
+
+// The same with what `Fs` has, as `enter_slowly`: there are no links here.
+fn items_slowly(fs: Fs, dir: Str, only: Option[List[Str]]) -> Result[List[Item], IoError] {
+    let mut out: List[Item] = []
+    for name in fs.list(dir)? {
+        if !(only?.contains(name) ?? true) { continue }
+        let i = fs.info(join(dir, name))?
+        out.push(Item { name, size: i.size, modified_ms: i.modified_ms, is_file: i.is_file, is_dir: i.is_dir, is_link: false, is_executable: false })
+    }
+    Ok(out)
+}
+
+// The runtime's: see `w_fs_dir` and `w_fs_items` in limen_rt.c.
 foreign "limen" {
     fn limen_fs_dir(fs: Fs, dir: Str) -> Str
+    fn limen_fs_items(fs: Fs, dir: Str, only: Str) -> Bytes
 }

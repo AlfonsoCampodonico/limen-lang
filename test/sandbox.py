@@ -7,7 +7,7 @@ cache and the developer directory.
 
   python3 test/sandbox.py LIMEN_EXE
 """
-import os, platform, random, shutil, socket, subprocess, sys, tempfile
+import os, platform, random, shutil, socket, subprocess, sys, tempfile, threading
 
 limen = os.path.abspath(sys.argv[1]) if os.sep in sys.argv[1] else sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
@@ -113,6 +113,86 @@ fmain = put("sbox/folder.lmn", src[:src.index("fn main")] + """fn main(root: Roo
 code, o, e = cli(["run", fmain, "--grant", "foreign=c", "--grant", "fs=" + data, "--grant", "folder=more=" + os.path.dirname(more),
                   "--grant", "folder=rest=" + os.path.dirname(rest) + ":ro", "--", os.path.join(tmp, "sbox") + "/"])
 ok("sandbox-folder", code == 0 and o == "false false true false\nOk(\"\") Ok(\"rest\")\n", "%d %r %r" % (code, o, e))
+
+# Looking at files, without `foreign`: Limen's own checks. Links that lead out
+# are refused whether they are last in the path or on the way, and nothing
+# outside is seen while a path is swapped for such a link over and over. The
+# file outside is told by its size.
+put("look/out/f", "x" * 7777)
+put("look/in/still/f", "in")
+put("look/in/dir/f", "in")
+put("look/in/file", "in")
+look = os.path.join(tmp, "look")
+os.symlink("../out", os.path.join(look, "in/up"))
+os.symlink(os.path.join(look, "out"), os.path.join(look, "in/far"))
+os.symlink("../../out/f", os.path.join(look, "in/still/last"))
+os.symlink("still/f", os.path.join(look, "in/good"))
+lmain = put("look/main.lmn", """use path
+
+fn size(fs: Fs, p: Str) -> Int {
+    match fs.info(p) {
+        Ok(i) => i.size,
+        Err(_) => -1,
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let out = root.stdout
+    if root.args().is_empty() {
+        for p in ["up", "far", "up/f", "far/f", "still/last", "still/../up/f", "../out/f"] {
+            out.print("{p} {size(fs, p)} {fs.exists(p)} {fs.is_dir(p)} {fs.list(p).is_ok()} {path.items(fs, p).is_ok()} {path.items(fs, p, only: Some(["f"])).is_ok()} {(path.items(fs, "", only: Some([p])) ?? []).any(|i| i.size == 7777)}")
+        }
+        out.print("{size(fs, "good")} {(path.items(fs, "")?).map(|i| "{i.name} {i.size == 7777} {i.is_link}")}")
+        out.print("{(path.items(fs.under("still"), "")?).map(|i| i.name)} {size(fs.under("still"), "f")} {size(fs.under("up"), "f")}")
+        return Ok(())
+    }
+    let mut leaks = 0
+    let mut good = 0
+    let mut refused = 0
+    let until = root.clock.now_ms().value() + 2000
+    while root.clock.now_ms().value() < until {
+        for _ in 0..<200 {
+            for n in [size(fs, "dir/f"), size(fs, "file")] {
+                if n == 7777 { leaks = leaks + 1 } else if n >= 0 { good = good + 1 } else { refused = refused + 1 }
+            }
+            for i in (path.items(fs, "dir") ?? []) + (path.items(fs, "dir", only: Some(["f"])) ?? []) { if i.size == 7777 { leaks = leaks + 1 } }
+        }
+    }
+    out.print("{leaks} {good > 0} {refused > 0}")
+    Ok(())
+}
+""")
+lexe = os.path.join(tmp, "look/main")
+code, o, e = cli(["build", lmain, "--grant", "fs=" + os.path.join(look, "in") + ":ro", "-o", lexe])
+ok("look-build", code == 0, "%d %r %r" % (code, o, e))
+code, o, e = run([lexe])
+ok("look-links", code == 0 and o == "".join("%s -1 false false false false false false\n" % p for p in ["up", "far", "up/f", "far/f", "still/last", "still/../up/f", "../out/f"])
+   + '2 ["dir false false", "far false true", "file false false", "good false true", "still false false", "up false true"]\n["f", "last"] 2 -1\n', "%d %r %r" % (code, o, e))
+inside = lambda n: os.path.join(look, "in", n)
+swapping = [True]
+
+
+def swap():
+    """dir and file, each a link out and what it was, in turn"""
+    os.symlink("../out", inside("dir2"))
+    while swapping[0]:
+        os.rename(inside("dir"), inside("dir3"))
+        os.rename(inside("dir2"), inside("dir"))
+        os.symlink("../out/f", inside("file2"))
+        os.rename(inside("file2"), inside("file"))
+        os.rename(inside("dir"), inside("dir2"))
+        os.rename(inside("dir3"), inside("dir"))
+        put("look/in/file2", "in")
+        os.rename(inside("file2"), inside("file"))
+
+
+swapper = threading.Thread(target=swap)
+swapper.start()
+code, o, e = run([lexe, "swap"])
+swapping[0] = False
+swapper.join()
+ok("look-swap", code == 0 and o == "0 true true\n", "%d %r %r" % (code, o, e))
 
 # UDP from C, by the ports the grants name: sending to the ones of net,
 # binding the ones of listen, which then sends to any. Linux checks UDP

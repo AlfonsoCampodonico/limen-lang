@@ -1049,6 +1049,7 @@ static void w_fs_at_free(WFsAt *at) {
 
 #if defined(__linux__)
 #define W_FS_DIRFLAGS (O_PATH | O_DIRECTORY | O_CLOEXEC)   /* search permission is enough */
+#define W_FS_LOOKFLAGS (O_PATH | O_CLOEXEC)                /* and none for what is only looked at */
 #else
 #define W_FS_DIRFLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 #endif
@@ -1414,34 +1415,42 @@ static int w_fs_open(const char *top, const char *root, const char *rel, size_t 
   struct stat st;
   return w_fs_open_st(top, root, rel, len, mode, &st, e);
 }
-/* The same for reading, and what the file is in st. Most paths have no
-   symbolic link in them, so the kernel is asked to open the whole of it in
-   one step, below the granted directory and through no link. Where it does
-   not, for any reason but that the file is not there, the walk above says
-   what the path is. The path of a file opened in one step, from the granted
-   directory, goes to `plain` if it fits in its `cap` bytes. */
-static int w_fs_open_read(const char *top, const char *root, const char *rel, size_t len, struct stat *st, char *plain, size_t cap, WFsErr *e) {
+/* Most paths have no symbolic link in them, so the kernel is asked for the
+   whole of one in one step, below the granted directory and through no
+   link. The path from there goes to `path` ("" for that directory itself),
+   and what is returned is the directory's descriptor, not to be closed; -1
+   when there is no such step, -2 with e set when `rel` is refused. Where
+   the step fails, for any reason but that nothing is there, w_fs_at says
+   what the path is. */
+static int w_fs_one_step(const char *top, const char *root, const char *rel, size_t len, char *path, size_t cap, WFsErr *e) {
   size_t tn = strcmp(top, "/") == 0 ? 0 : strlen(top), rn = strlen(root);
+  if (!w_fs_inside(top, root) || rn - tn + len + 3 > cap) return -1;
+  char *norm = w_fs_norm(rel, len, e);
+  if (!norm) return -2;
+  const char *below = root + tn;
+  while (*below == '/') below++;
+  /* the root itself has to be a directory: `b` as `b/.` */
+  snprintf(path, cap, "%s%s%s", below, *below ? "/" : "", *norm || !*below ? norm : ".");
+  free(norm);
+  return w_fs_top_fd(top);
+}
+/* The same for reading, and what the file is in st. The path of a file
+   opened in one step, from the granted directory, goes to `plain` if it
+   fits in its `cap` bytes. */
+static int w_fs_open_read(const char *top, const char *root, const char *rel, size_t len, struct stat *st, char *plain, size_t cap, WFsErr *e) {
   char path[1024];
-  if (w_fs_inside(top, root) && rn - tn + len + 2 <= sizeof path) {
-    char *norm = w_fs_norm(rel, len, e);
-    if (!norm) return -1;
-    const char *below = root + tn;
-    while (*below == '/') below++;
-    snprintf(path, sizeof path, "%s%s%s", below, *below ? "/" : "", norm);
-    int tfd = norm[0] ? w_fs_top_fd(top) : -1;
-    free(norm);
-    if (tfd >= 0) {
-      int fd = w_fs_open_plain(tfd, path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
-      if (fd >= 0) {
-        if (fstat(fd, st) == 0 && !S_ISDIR(st->st_mode)) {
-          size_t n = strlen(path) + 1;
-          if (n <= cap) memcpy(plain, path, n);
-          return fd;
-        }
-        close(fd);
-      } else if (errno == ENOENT) { w_fs_missing(e, 0, rel, len); return -1; }
-    }
+  int tfd = w_fs_one_step(top, root, rel, len, path, sizeof path, e);
+  if (tfd == -2) return -1;
+  if (tfd >= 0 && path[0]) {
+    int fd = w_fs_open_plain(tfd, path, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+    if (fd >= 0) {
+      if (fstat(fd, st) == 0 && !S_ISDIR(st->st_mode)) {
+        size_t n = strlen(path) + 1;
+        if (n <= cap) memcpy(plain, path, n);
+        return fd;
+      }
+      close(fd);
+    } else if (errno == ENOENT) { w_fs_missing(e, 0, rel, len); return -1; }
   }
   return w_fs_open_st(top, root, rel, len, W_FS_READ, st, e);
 }
@@ -1458,6 +1467,17 @@ static int w_fs_write_all(int fd, const char *data, size_t n) {
 
 /* A directory, open for listing; NULL with e set. */
 static DIR *w_fs_opendir(const char *top, const char *root, const char *rel, size_t len, WFsErr *e) {
+  char path[1024];
+  int tfd = w_fs_one_step(top, root, rel, len, path, sizeof path, e);
+  if (tfd == -2) return NULL;
+  if (tfd >= 0) {
+    int fd = w_fs_open_plain(tfd, path[0] ? path : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+      DIR *d = fdopendir(fd);
+      if (d) return d;
+      close(fd);
+    }
+  }
   for (int tries = 0;; tries++) {
     WFsAt at;
     if (w_fs_at(top, root, rel, len, W_FS_FOLLOW | W_FS_EXIST, &at, e) != 0) return NULL;
@@ -1475,8 +1495,43 @@ static DIR *w_fs_opendir(const char *top, const char *root, const char *rel, siz
   }
 }
 
+/* The same, open only to look at names in it; -1 when there is no such step. */
+static int w_fs_dir_plain(const char *top, const char *root, const char *rel, size_t len) {
+  WFsErr e;
+  char path[1024];
+  int tfd = w_fs_one_step(top, root, rel, len, path, sizeof path, &e);
+  return tfd < 0 ? -1 : w_fs_open_plain(tfd, path[0] ? path : ".", W_FS_DIRFLAGS);
+}
+
+/* What `path` names, in one step from dfd and through no link; or -1. */
+static int w_fs_stat_plain(int dfd, const char *path, struct stat *st) {
+#ifdef AT_SYMLINK_NOFOLLOW_ANY
+  /* refuses a link on the way, but tells of one that is last: see below */
+  if (fstatat(dfd, path, st, AT_SYMLINK_NOFOLLOW_ANY) != 0) return -1;
+#else
+  if (strchr(path, '/')) {
+    int fd = w_fs_open_plain(dfd, path, W_FS_LOOKFLAGS);
+    if (fd < 0) return -1;
+    int rc = fstat(fd, st), err = errno;
+    close(fd);
+    errno = err;
+    return rc;
+  }
+  /* one name, with no directory on the way that could be a link */
+  if (fstatat(dfd, path, st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+#endif
+  if (S_ISLNK(st->st_mode)) { errno = ELOOP; return -1; }
+  return 0;
+}
 /* What a path names, following links; -1 with e set when it does not exist. */
 static int w_fs_stat(const char *top, const char *root, const char *rel, size_t len, struct stat *st, WFsErr *e) {
+  char path[1024];
+  int tfd = w_fs_one_step(top, root, rel, len, path, sizeof path, e);
+  if (tfd == -2) return -1;
+  if (tfd >= 0) {
+    if (w_fs_stat_plain(tfd, path[0] ? path : ".", st) == 0) return 0;
+    if (errno == ENOENT) { w_fs_missing(e, 0, rel, len); return -1; }
+  }
   for (int tries = 0;; tries++) {
     WFsAt at;
     if (w_fs_at(top, root, rel, len, W_FS_FOLLOW | W_FS_EXIST, &at, e) != 0) return -1;
