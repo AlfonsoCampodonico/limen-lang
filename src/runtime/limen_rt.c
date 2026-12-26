@@ -12400,6 +12400,7 @@ W_REFUSE(WIo, Cap_conn_write_within, (WCap *c, WCap *clock, int64_t ms, WStr *s)
 W_REFUSE(WIo, Cap_conn_read_until, (WCap *c, int64_t at, int64_t ms))
 W_REFUSE(WIo, Cap_conn_write_until, (WCap *c, WStr *s, int64_t at, int64_t ms))
 W_REFUSE(void, Cap_sock_close, (WCap *c))
+static void w_sock_close_now(WCap *c) { (void)c; w_one_refuse("w_sock_close_now"); }   /* Cap_revoke names it, and has none to close */
 W_REFUSE(void, w_sock_release_fd, (int fd))
 #endif
 W_RT WIo Cap_listen_on(WCap *l, WStr *addr) { return w_one_addr(l, addr, false, "listen"); }

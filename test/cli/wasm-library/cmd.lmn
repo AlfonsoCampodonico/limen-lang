@@ -1,4 +1,4 @@
-// a command: tasks, a file, and its arguments
+// a command: tasks, a file, its arguments, and a capability taken back
 fn main(root: Root) -> Result[(), dyn Error] {
     let words = group g {
         for a in root.args() {
@@ -6,6 +6,9 @@ fn main(root: Root) -> Result[(), dyn Error] {
         }
     }
     root.fs.write("note.txt", words.join(" "))?
-    root.stdout.print(root.fs.read("note.txt")?)
+    let (lent, switch) = root.fs.revocable()
+    root.stdout.print(lent.read("note.txt")?)
+    switch.revoke()
+    root.stdout.print("{lent.read("note.txt").is_ok()}")
     Ok(())
 }

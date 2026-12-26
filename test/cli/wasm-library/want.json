@@ -309,7 +309,7 @@
         "b"
       ],
       "exit": 0,
-      "stdout": "a! b!\n",
+      "stdout": "a! b!\nfalse\n",
       "stderr": ""
     }
   ]
