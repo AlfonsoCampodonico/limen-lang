@@ -4040,7 +4040,7 @@ fn put_static(mut self: Mc, mut d: Fixed, at: Int, t: types.Ty, v: eval_value.Va
                 table = table * 2
             }
             let idx = self.keep_fixed(fixed(8 * table))
-            let mut o = fixed(72)
+            let mut o = fixed(88)
             for (k, x) in [n, n, n, table].with_index() {
                 put_int(mut o.b, 8 + 8 * k, x, 8)
             }
@@ -4744,6 +4744,9 @@ pub fn plain_prim(name: Str) -> Str {
         "list_join" => "L_Str_join",
         "str_lines" => "Str_lines",
         "str_split" => "Str_split",
+        "str_split_end" => "Str_split_end",
+        "str_line_end" => "Str_line_end",
+        "str_line" => "Str_line",
         "str_trim" => "Str_trim",
         "str_starts_with" => "Str_starts",
         "str_ends_with" => "Str_ends",

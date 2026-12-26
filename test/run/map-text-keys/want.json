@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "map-text-keys.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "547 keys, 0 wrong, true\ntrue true\n0: 179, 1941; 1: 183, 2067; 2: 184, 1934; none: 1, 0\n{\"again\": 2}\n",
+  "stderr": "",
+  "exit": 0
+}

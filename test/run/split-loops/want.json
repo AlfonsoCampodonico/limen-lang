@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "split-loops.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "<> <> \n<><> < > < >\n<><><> <  > <  >\n<a> <a> <a>\n<a><b> <a b> <a b>\n<><a><><b><> < a  b > < a  b >\n<one><twoNthree><><fourN> <one twoNthree  fourN> <one two><three  four>\n<ab> <><> <ab>\n<abab> <><><> <abab>\n<xabyab> <x><y><> <xabyab>\n<aab> <a><> <aab>\n<aRNbRcNNdRN> <aRNbRcNNdRN> <a><bRc><><d>\n<N> <N> <>\n<RN> <RN> <>\n<R> <R> \n<xN> <xN> <x>\n<é><ñNü> <é ñNü> <é ñ><ü>\n<a><word><of><many><letters,><more><than><a><short><text><holdsNand><another> <a word of many letters, more than a short text holdsNand another> <a word of many letters, more than a short text holds><and another>\n3 a,b,c,a!,b!,c!\n[a][b][c]x,y,z,w\na;b;\nlonger none\n3|a|bb|ccc/a/bb/ccc\n547638\n41 780 true abcdefg abcdefghijklmno abcdefghijklmnop abcdefghijklmnopq\n",
+  "stderr": "",
+  "exit": 0
+}
