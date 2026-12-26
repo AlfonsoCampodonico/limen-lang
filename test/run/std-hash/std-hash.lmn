@@ -33,4 +33,16 @@ fn main(root: Root) {
     }
     let a = hash.sha256("x".to_bytes())
     out.print("{hash.equal(a, hash.sha256("x".to_bytes()))} {hash.equal(a, hash.sha256("y".to_bytes()))} {hash.equal(a, a.slice(0, 31))} {hash.equal(bytes([]), bytes([]))} {hash.sha256(bytes([])).len()} {hash.md5(bytes([])).len()}")
+    // every byte counts, also one before others that are the same
+    let mut wrong = 0
+    for at in 0..<32 {
+        for x in 1..<256 {
+            let mut b = a.to_list()
+            b[at] = b[at] ^ x
+            if hash.equal(a, bytes(b)) || hash.equal(bytes(b), a) {
+                wrong = wrong + 1
+            }
+        }
+    }
+    out.print("{hash.equal(bytes([0, 1]), bytes([1, 1]))} {wrong}")
 }
