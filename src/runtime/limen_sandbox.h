@@ -1049,7 +1049,6 @@ static void w_fs_at_free(WFsAt *at) {
 
 #if defined(__linux__)
 #define W_FS_DIRFLAGS (O_PATH | O_DIRECTORY | O_CLOEXEC)   /* search permission is enough */
-#define W_FS_LOOKFLAGS (O_PATH | O_CLOEXEC)                /* and none for what is only looked at */
 #else
 #define W_FS_DIRFLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 #endif
@@ -1510,12 +1509,17 @@ static int w_fs_stat_plain(int dfd, const char *path, struct stat *st) {
   if (fstatat(dfd, path, st, AT_SYMLINK_NOFOLLOW_ANY) != 0) return -1;
 #else
   if (strchr(path, '/')) {
-    int fd = w_fs_open_plain(dfd, path, W_FS_LOOKFLAGS);
+#ifdef O_PATH
+    int fd = w_fs_open_plain(dfd, path, O_PATH | O_CLOEXEC);   /* looks, and needs no permission to read */
     if (fd < 0) return -1;
     int rc = fstat(fd, st), err = errno;
     close(fd);
     errno = err;
     return rc;
+#else
+    errno = ENOSYS;   /* to open it could wait, or do something: the walk looks */
+    return -1;
+#endif
   }
   /* one name, with no directory on the way that could be a link */
   if (fstatat(dfd, path, st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
