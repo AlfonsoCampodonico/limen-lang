@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "fs-write-new.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "Ok(()) Err(Failed(\"fs: `new`: File exists\")) Ok(\"one\")\nErr(Failed(\"fs: `a.txt`: File exists\")) Err(Failed(\"fs: `sub`: File exists\")) Ok(\"alpha\")\nErr(Failed(\"fs: `dangling`: File exists\")) Err(Failed(\"fs: `up`: File exists\")) false\nOk(()) Ok(\"x\") Err(Failed(\"fs: directory of `no/in` does not exist\"))\nErr(Denied(\"fs: path escapes the granted directory\")) Err(Failed(\"fs: ``: File exists\")) Err(Denied(\"fs: this capability is read-only\"))\nOk(()) Ok(\"../a.txt\") Ok(\"alpha\")\nErr(Failed(\"fs: `sub/made`: File exists\")) Err(Failed(\"fs: `a.txt`: File exists\")) Err(Failed(\"fs: a symbolic link needs a path to lead to\"))\nOk(()) Ok(\"../../far\") Err(Denied(\"fs: path resolves outside the granted directory\")) Err(Denied(\"fs: path resolves outside the granted directory\"))\nErr(Denied(\"fs: path escapes the granted directory\")) Err(Denied(\"fs: this capability is read-only\"))\n1\n",
+  "stderr": "",
+  "exit": 0
+}

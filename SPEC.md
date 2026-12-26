@@ -5066,7 +5066,7 @@ fn main(root: Root) {
 
 ### path
 
-Paths with `/` between their parts, as macOS and Linux write them and `Fs` takes them. Everything works on the text alone, without looking at any file, except `walk` and `items`, which list a tree and one directory through an `Fs`.
+Paths with `/` between their parts, as macOS and Linux write them and `Fs` takes them. Everything works on the text alone, without looking at any file, except `walk` and `items`, which list a tree and one directory through an `Fs`, and `write_new` and `make_link`, which make something there.
 
 | Item | Meaning |
 | --- | --- |
@@ -5078,6 +5078,8 @@ Paths with `/` between their parts, as macOS and Linux write them and `Fs` takes
 | `relative(from, to) -> Result[Str, Str]` | the path from the directory `from` to `to`: `relative("a/b", "a/c/d")` is `Ok("../c/d")`. Both must be absolute or both relative, and `from` cannot climb past more `..`s than `to` |
 | `struct Entry { path, is_dir }`, `walk(fs, dir) -> Result[List[Entry], IoError]` | every file and directory under `dir` (`""` for the whole of `fs`), depth first, each directory before what it holds, names sorted. Links are followed, but each directory is entered once (by its real path, `fs.full_path`), so a link back up the tree is listed and not entered again |
 | `struct Item { name, size, modified_ms, is_file, is_dir, is_link, is_executable }`, `items(fs, dir, only: Option[List[Str]] = None) -> Result[List[Item], IoError]` | what is directly in `dir` (`""` for `fs` itself), by name; with `only`, just these names, without those that are not there or are no names (`"a/b"`, `".."`). As `Fs.info` tells it, but of a link itself: it is not followed, whatever it leads to. `is_executable`: its owner may run it (always `false` in a test's memory). The directory is opened once, so this is much faster than `Fs.info` on each of its files |
+| `write_new(fs, at, text) -> Result[(), IoError]` | makes the file `at`, only if nothing is there, not even a link: of several programs that try at once one makes it and the others get `Err(Failed(...))`, which is what a lock file needs. The text is on the disk when it returns (`fsync`), so a power cut does not lose it; the system may still have to write down the name |
+| `make_link(fs, at, to) -> Result[(), IoError]` | makes a symbolic link with the text `to`, where nothing may be yet. The text can be any path: one that leads out of `fs` is made, and `fs` refuses to follow it as always (a WebAssembly host may refuse an absolute one). Not in a test's memory or `limen eval` |
 
 ### uuid
 

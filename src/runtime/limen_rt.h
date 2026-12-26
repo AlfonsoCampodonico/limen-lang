@@ -1504,6 +1504,7 @@ W_RT int w_cmp_cstr(const void *a, const void *b);
 W_RT WIo Cap_fs_list(WCap *fs, WStr *rel);
 W_RT WStr *w_fs_dir(WCap *fs, WStr *rel);  /* for std path.walk */
 W_RT WStr *w_fs_items(WCap *fs, WStr *rel, WStr *only);  /* for std path.items */
+W_RT WStr *w_fs_make(WCap *fs, WStr *rel, WStr *data, int64_t link);  /* for std path.write_new and make_link */
 W_RT bool Cap_fs_is_dir(WCap *fs, WStr *rel);
 W_RT WIo Cap_fs_remove(WCap *fs, WStr *rel);
 W_RT WIo Cap_fs_make_dir(WCap *fs, WStr *rel);

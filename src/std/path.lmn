@@ -272,8 +272,34 @@ fn items_slowly(fs: Fs, dir: Str, only: Option[List[Str]]) -> Result[List[Item],
     Ok(out)
 }
 
-// The runtime's: see `w_fs_dir` and `w_fs_items` in limen_rt.c.
+// Makes the file `at` with this text, only if nothing is there: of several
+// programs that try at once, one makes it and the others get an error, which
+// is how a lock file is made. The text is on the disk itself, not in the
+// system's cache, when this returns.
+pub fn write_new(fs: Fs, at: Str, text: Str) -> Result[(), IoError] {
+    let why = limen_fs_make(fs, at, text, 0)
+    if why == "?" {
+        if fs.exists(at) { return Err(Failed("fs: `{at}`: File exists")) }
+        return fs.write(at, text)
+    }
+    made(why)
+}
+
+// Makes a symbolic link at `at`, where nothing may be yet, that leads to
+// `to`. That is only a text here: it may lead to nothing, or out of `fs`,
+// which then refuses to follow it.
+pub fn make_link(fs: Fs, at: Str, to: Str) -> Result[(), IoError] { made(limen_fs_make(fs, at, to, 1)) }
+
+fn made(why: Str) -> Result[(), IoError] {
+    if why == "" { return Ok(()) }
+    if why == "?" { return Err(Failed("fs: there are no symbolic links here")) }
+    let text = why.slice(1, why.len())
+    Err(if why.starts_with("1") { Denied(text) } else { Failed(text) })
+}
+
+// The runtime's: see `w_fs_dir`, `w_fs_items` and `w_fs_make` in limen_rt.c.
 foreign "limen" {
     fn limen_fs_dir(fs: Fs, dir: Str) -> Str
     fn limen_fs_items(fs: Fs, dir: Str, only: Str) -> Bytes
+    fn limen_fs_make(fs: Fs, at: Str, data: Str, link: Int) -> Str
 }
