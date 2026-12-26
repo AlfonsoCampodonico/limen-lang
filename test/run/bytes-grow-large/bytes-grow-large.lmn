@@ -1,0 +1,48 @@
+// Large bytes and texts that grow: on their own, while a copy is held, and
+// inside a boundary that a panic then leaves.
+fn sum(b: Bytes) -> Int {
+    let mut n = 0
+    for i in 0..<b.len() {
+        n = (n * 31 + b[i]) % 1000003
+    }
+    n
+}
+
+fn row(s: Str, n: Int) -> Str {
+    let mut parts: List[Str] = []
+    for _ in 0..<n {
+        parts.push(s)
+    }
+    parts.join("-")
+}
+
+fn main(root: Root) {
+    let o = root.stdout
+    let mut b = bytes([])
+    let mut held: List[Bytes] = []
+    for i in 0..<60000 {
+        b.push(i % 251)
+        if i % 20000 == 19999 {
+            held.push(b)
+        }
+    }
+    o.print("{b.len()} {sum(b)}")
+    for h in held {
+        o.print("{h.len()} {sum(h)}")
+    }
+    let s = row("0123456789", 900)
+    let big = row(s, 9)
+    o.print("{s.len()} {big.len()} {big.ends_with("789-0123456789")}")
+    let r = catch(|| {
+        let mut c = bytes([])
+        for i in 0..<30000 {
+            c.push(i % 7)
+        }
+        let t = row(s, 5)
+        c[t.len() * 9]
+    })
+    o.print(match r {
+        Ok(_) => "no panic",
+        Err(_) => "caught",
+    })
+}

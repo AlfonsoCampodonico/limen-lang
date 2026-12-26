@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "bytes-grow-large.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "60000 849285\n20000 336591\n40000 146460\n60000 849285\n9899 89099 true\ncaught\n",
+  "stderr": "",
+  "exit": 0
+}

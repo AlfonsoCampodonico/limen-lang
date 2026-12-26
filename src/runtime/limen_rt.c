@@ -1355,6 +1355,17 @@ W_RT void Bytes_make(WStr **p, int64_t need) {
     if (d < 16) d = 16;
     if (d > cap) cap = d;
   }
+  /* A large text nobody else has grows where it is, if malloc can: its pages
+     are moved, not copied. A block on a boundary's list stays where that
+     list points. */
+  WHdr *h = (WHdr *)s - 1;
+  if (w_rc_unique(&s->rc) && s->data == (char *)(s + 1) && h->size_class == 0 && !h->next) {
+    if ((uint64_t)cap > SIZE_MAX - sizeof(WStr) - 1) w_oom();
+    s = (WStr *)w_brealloc(s, sizeof(WStr) + (size_t)cap + 1);
+    s->cap = cap; s->data = (char *)(s + 1);
+    *p = s;
+    return;
+  }
   WStr *c = Str_new_cap(s->len, cap);
   memcpy(c->data, s->data, (size_t)s->len);
   *p = c;
