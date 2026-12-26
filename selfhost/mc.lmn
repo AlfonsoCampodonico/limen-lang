@@ -3094,7 +3094,7 @@ fn mutate(mut self: Mc, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> Bool
             let d = self.pair(kt, vt)
             self.run("w_map_put", [Path(v, steps), At(ks), At(xs), Data(d)])
         },
-        (MBytes("push" | "set" | "push_all" | "push_slice" | "truncate" | "clear" | "reserve", _, _), TBytes | TStr) => {
+        (MBytes("push" | "set" | "push_all" | "push_int" | "push_slice" | "truncate" | "clear" | "reserve", _, _), TBytes | TStr) => {
             let (name, xs, sp) = match m {
                 MBytes(n, xs, sp) => (n, xs, sp),
                 _ => panic("mc.mutate"),
@@ -4745,6 +4745,7 @@ pub fn plain_prim(name: Str) -> Str {
         "str_lines" => "Str_lines",
         "str_split" => "Str_split",
         "str_split_end" => "Str_split_end",
+        "str_but_last" => "Str_but_last",
         "str_line_end" => "Str_line_end",
         "str_line" => "Str_line",
         "str_trim" => "Str_trim",

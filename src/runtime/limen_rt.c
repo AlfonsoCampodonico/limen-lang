@@ -1101,10 +1101,26 @@ __attribute__((noreturn)) W_RT void w_panic_key(WBuf *key, const char *where) {
 }
 
 W_RT int64_t L_Int_sum(L_Int *l, const char *where) { int64_t s = 0; for (int64_t i = 0; i < l->len; i++) s = w_add(s, l->data[i], where); return s; }
+/* a few bytes in line, more by memcpy */
+static inline char *w_put_text(char *to, const WStr *s) {
+  size_t n = (size_t)s->len;
+  if (n >= 4 && n <= 16) {
+    size_t m = n >= 8 ? 8 : 4;
+    char lo[8], hi[8];
+    if (m == 8) { memcpy(lo, s->data, 8); memcpy(hi, s->data + n - 8, 8); memcpy(to, lo, 8); memcpy(to + n - 8, hi, 8); }
+    else { memcpy(lo, s->data, 4); memcpy(hi, s->data + n - 4, 4); memcpy(to, lo, 4); memcpy(to + n - 4, hi, 4); }
+  } else if (n < 4) for (size_t i = 0; i < n; i++) to[i] = s->data[i];
+  else memcpy(to, s->data, n);
+  return to + n;
+}
 W_RT WStr *L_Str_join(L_Str *l, WStr *sep) {
-  WBuf b; buf_init(&b);
-  for (int64_t i = 0; i < l->len; i++) { if (i) buf_putn(&b, sep->data, sep->len); buf_putn(&b, l->data[i]->data, l->data[i]->len); }
-  return buf_take(&b);
+  int64_t n = 0;
+  for (int64_t i = 0; i < l->len; i++)
+    if (__builtin_add_overflow(n, l->data[i]->len, &n) || (i && __builtin_add_overflow(n, sep->len, &n))) w_oom();
+  WStr *r = Str_new(n);
+  char *to = r->data;
+  for (int64_t i = 0; i < l->len; i++) { if (i) to = w_put_text(to, sep); to = w_put_text(to, l->data[i]); }
+  return r;
 }
 
 /* ---------- string methods ---------- */
@@ -1360,6 +1376,20 @@ W_RT void Bytes_push_all(WStr **p, WStr *b, const char *where) {
   s->data[s->len] = 0;
   if (self) Str_drop(b);
 }
+W_RT void Bytes_push_int(WStr **p, int64_t x, const char *where) {
+  (void)where;
+  char t[24], *e = t + sizeof t;
+  char *q = w_utoa(e, x < 0 ? 0 - (uint64_t)x : (uint64_t)x);
+  if (x < 0) *--q = '-';
+  int64_t n = e - q;
+  if (n > INT64_MAX - (*p)->len) w_oom();
+  Bytes_own(p, (*p)->len + n);
+  WStr *s = *p;
+  for (int64_t i = 0; i < n; i++) s->data[s->len + i] = q[i];
+  s->len += n;
+  s->data[s->len] = 0;
+}
+W_RT WStr *Str_but_last(WStr *s, int64_t n) { return Str_from(s->data, s->len > n ? s->len - n : 0); }
 /* `b.push_all(x.slice(lo, hi))`, without making the slice. */
 W_RT void Bytes_push_slice(WStr **p, WStr *b, int64_t lo, int64_t hi, const char *where) {
   (void)where;

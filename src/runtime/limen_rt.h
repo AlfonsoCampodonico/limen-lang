@@ -1228,6 +1228,10 @@ static inline void Bytes_push(WStr **p, int64_t v, const char *where) {
   s->data[s->len] = 0;
 }
 W_RT void Bytes_push_all(WStr **p, WStr *b, const char *where);
+/* x as it prints: what a list of texts that is only joined becomes
+   (selfhost/pieces.lmn), as is the next one, s without its last n bytes */
+W_RT void Bytes_push_int(WStr **p, int64_t x, const char *where);
+W_RT WStr *Str_but_last(WStr *s, int64_t n);
 W_RT void Bytes_push_slice(WStr **p, WStr *b, int64_t lo, int64_t hi, const char *where);
 static inline void Bytes_set(WStr **p, int64_t i, int64_t v, const char *where) {
   if ((uint64_t)i >= (uint64_t)(*p)->len) w_panic_bytes_index(i, (*p)->len, where);

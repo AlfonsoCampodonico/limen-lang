@@ -3082,7 +3082,7 @@ fn mutate(mut self: Quick, v: ir.Var, steps: List[ir.Step], m: ir.Mutation) -> B
             self.store_const(moved(to, 1), 0, 1)
             self.set_header(p, 8, more)
         },
-        (MBytes("push" | "set" | "push_all" | "push_slice" | "truncate" | "clear" | "reserve", _, _), TBytes | TStr) => {
+        (MBytes("push" | "set" | "push_all" | "push_int" | "push_slice" | "truncate" | "clear" | "reserve", _, _), TBytes | TStr) => {
             let (name, xs, sp) = match m {
                 MBytes(n, xs, sp) => (n, xs, sp),
                 _ => panic("quick.mutate"),

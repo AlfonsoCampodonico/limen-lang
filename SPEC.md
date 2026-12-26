@@ -2604,6 +2604,7 @@ Other uses of purity change nothing a program can observe. A pure call (to a pur
 - **In a loop**, a pure call whose arguments do not change in the loop is made the first time it is reached, and later iterations reuse its result. A loop that runs zero times never makes the call, a call under an `if` runs only once the condition holds, and a call that panics or never returns does so at the same point as before.
 - **In a block**, a second call with the same arguments, where nothing they name was reassigned or changed in between, reuses the first call's result.
 - **A loop over the pieces of a text**, `for w in t.split(" ")` or `for l in t.lines()`, with the separator written out, cuts one piece a round and never makes the list. So does one over a variable that holds the list, if the loop is all that uses it.
+- **A list that is only pushed to and joined**, `parts.push("w{i}")` in a loop and then `parts.join(" ")`, with the separator written out, is one text that grows: the list and its pieces are never made.
 
 A call with a `mut` argument (section 4) writes to the caller's place, so it is never reused or kept, in a loop or a block, whatever the function, and it counts as a change of that place for the calls around it.
 

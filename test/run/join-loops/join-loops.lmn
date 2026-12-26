@@ -1,0 +1,133 @@
+// A list of texts that is only pushed to and joined is not made: its pieces
+// go to the end of one text. What is printed is what the list gives.
+fn row(n: Int) -> Str {
+    let mut parts: List[Str] = []
+    for i in 0..<n {
+        parts.push("w{i}")
+    }
+    parts.join(" ")
+}
+
+// pieces that are empty, and an empty separator
+fn empties(xs: List[Str]) -> Str {
+    let mut a: List[Str] = []
+    let mut b: List[Str] = []
+    for x in xs {
+        a.push(x)
+        b.push(x)
+        b.push("")
+    }
+    "[{a.join(", ")}] [{b.join("")}] [{b.join("")}]"
+}
+
+// joined while it still grows
+fn twice(n: Int) -> List[Str] {
+    let mut out: List[Str] = []
+    let mut parts: List[Str] = []
+    for i in 0..<n {
+        parts.push("{i - 1}:{i * -1000000007}")
+        out.push(parts.join("--"))
+        if i == 1 {
+            parts.push("again")
+        }
+    }
+    out
+}
+
+// with two separators it is a list, as it is when something else reads it
+fn both(n: Int) -> Str {
+    let mut parts: List[Str] = []
+    for i in 0..<n {
+        parts.push("{i}")
+    }
+    parts.join("-") + parts.join("+")
+}
+
+fn counted(n: Int) -> Str {
+    let mut parts: List[Str] = []
+    for i in 0..<n {
+        parts.push("{i}")
+    }
+    "{parts.len()} {parts.join(".")}"
+}
+
+fn emptied(n: Int) -> Str {
+    let mut parts: List[Str] = []
+    let mut out = ""
+    for i in 0..<n {
+        parts.push("{i}")
+        if i % 3 == 2 {
+            out = out + parts.join(",") + ";"
+            parts = []
+        }
+    }
+    out + parts.join(",")
+}
+
+fn chosen(n: Int, how: Str) -> Str {
+    let mut parts: List[Str] = []
+    if n > 0 {
+        parts.push(how)
+    } else if n < 0 {
+        parts.push("less")
+        return parts.join("/")
+    }
+    let x = 1.5
+    let name = "é"
+    parts.push("{name}{n}{x}{[n]}")
+    parts.push("{n}")
+    parts.push(name)
+    let sep = if n > 3 { "|" } else { "/" }
+    let mut other: List[Str] = []
+    other.push(name)
+    other.push(how)
+    parts.join("/") + other.join(sep)
+}
+
+fn inner(n: Int) -> Str {
+    let mut rows: List[Str] = []
+    for i in 0..<n {
+        let mut cells: List[Str] = []
+        for j in 0..<i {
+            cells.push("{i * j}")
+        }
+        rows.push(cells.join(","))
+    }
+    rows.join("\n")
+}
+
+fn caught() -> Str {
+    let mut parts: List[Str] = []
+    parts.push("before")
+    let r = catch(|| {
+        let mut own: List[Str] = []
+        own.push("x")
+        own.push("{[1, 2][own.join("").len() + 1]}")
+        own.join("")
+    })
+    parts.push(match r {
+        Ok(_) => "no panic",
+        Err(_) => "caught",
+    })
+    parts.join(" ")
+}
+
+fn main(root: Root) {
+    let o = root.stdout
+    o.print("[{row(0)}] [{row(1)}] [{row(12)}]")
+    o.print(empties([]) + empties([""]) + empties(["", ""]) + empties(["a", "", "b"]))
+    o.print("{twice(4)}")
+    o.print(both(4) + " " + counted(0) + " " + counted(3))
+    o.print(emptied(8))
+    o.print("{chosen(0, "a")} {chosen(-1, "b")} {chosen(5, "c")} {chosen(2, "")}")
+    o.print(inner(5))
+    o.print(caught())
+    let long = row(100000)
+    o.print("{long.len()} {long.split(" ").len()} {long.ends_with(" w99999")}")
+    o.print("{row(-9)}{["{-9223372036854775807 - 1}", "0"].join(" ")}")
+    let mut edge: List[Str] = []
+    for x in [-9223372036854775807 - 1, 9223372036854775807, 0, -1, 10, 99, 100] {
+        edge.push("{x}")
+    }
+    o.print(edge.join(" "))
+}

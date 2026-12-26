@@ -12,6 +12,17 @@
 // serves the next. A program cannot tell: text never changes, and neither
 // `split` nor `lines` can fail.
 //
+// The other way round,
+//
+//   let mut parts: List[Str] = []
+//   for ... { parts.push(...) }
+//   parts.join(" ")
+//
+// is a text that grows: each piece goes to its end, with a separator after
+// it, and the join is that text without the last separator. So the pieces
+// are not kept either, where the list is only pushed to and joined, always
+// with the same separator.
+//
 // This runs before the ownership pass, for every backend but `limen eval`.
 use ast
 use ir
@@ -202,7 +213,226 @@ fn straight(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
     out.with_index().filter(|x| !gone.contains(x.0)).map(|x| x.1)
 }
 
+// ---------- lists that are only joined ----------
+
+// What stands for a list of pieces: the text they make, and what goes
+// after each of them.
+struct Joined {
+    text: ir.Var,
+    sep: Str,
+}
+
+// A list made empty, and how it is used: what counts as `count` counts.
+struct Made {
+    v: ir.Var,
+    // the variable it was made in, when that is another
+    made: Option[Int],
+    pushes: Int,
+    joins: Int,
+    sep: Option[Str],
+    ok: Bool,
+}
+
+fn no_uses(v: ir.Var, made: Option[Int]) -> Made {
+    Made { v, made, pushes: 0, joins: 0, sep: None, ok: true }
+}
+
+fn joined_rhs(s: ir.Stmt) -> Option[(Int, ir.Atom)] {
+    match s {
+        Let(_, Prim("list_join", _, [V(l), sep], _)) | Init(_, Prim("list_join", _, [V(l), sep], _)) | Set(_, Prim("list_join", _, [V(l), sep], _), _) => Some((l.id, sep)),
+        _ => None,
+    }
+}
+
+fn joins(ss: List[ir.Stmt]) -> Bool {
+    let mut left = [ss]
+    while true {
+        match left.pop() {
+            Some(b) => {
+                for s in b {
+                    if joined_rhs(s).is_some() {
+                        return true
+                    }
+                    for x in inside(s) {
+                        left.push(x)
+                    }
+                }
+            },
+            None => {
+                break
+            },
+        }
+    }
+    false
+}
+
+// The lists of `ss` that are only pushed to and joined, by variable.
+fn only_joined(ss: List[ir.Stmt], uses: Map[Int, Int]) -> Map[Int, Joined] {
+    let mut lists: Map[Int, Made] = map()
+    let mut left = [ss]
+    // a list is made before it is used, so blocks are walked from the
+    // outside in, and the makers looked for first
+    let mut blocks: List[List[ir.Stmt]] = []
+    while true {
+        match left.pop() {
+            Some(b) => {
+                blocks.push(b)
+                for s in b {
+                    match s {
+                        Let(v, MkList(TList(TStr), [])) => {
+                            lists[v.id] = no_uses(v, None)
+                        },
+                        Let(v, Use(V(w))) if uses.get(w.id) == Some(1) && lists.contains(w.id) => {
+                            lists[v.id] = no_uses(v, Some(w.id))
+                        },
+                        _ => {},
+                    }
+                    for x in inside(s) {
+                        left.push(x)
+                    }
+                }
+            },
+            None => {
+                break
+            },
+        }
+    }
+    for b in blocks {
+        for s in b {
+            if let Mutate(v, [], MPush(_)) = s {
+                if let Some(u) = lists.get(v.id) {
+                    lists[v.id] = { u with pushes: u.pushes + 1 }
+                }
+            }
+            if let Some((l, sep)) = joined_rhs(s) {
+                if let Some(u) = lists.get(l) {
+                    lists[l] = match sep {
+                        AStr(x) => { u with joins: u.joins + 1, sep: Some(x), ok: u.ok && (u.sep ?? x) == x },
+                        _ => { u with ok: false },
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Map[Int, Joined] = map()
+    for u in lists.values() {
+        if let Some(sep) = u.sep {
+            if u.ok && u.pushes > 0 && uses.get(u.v.id) == Some(9 * u.pushes + u.joins) {
+                out[u.v.id] = Joined { text: { u.v with ty: TStr }, sep }
+                if let Some(m) = u.made {
+                    out[m] = Joined { text: u.v, sep }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn unjoin(r: ir.Rhs, all: Map[Int, Joined]) -> ir.Rhs {
+    if let Prim("list_join", t, [V(l), _], sp) = r {
+        if let Some(j) = all.get(l.id) {
+            return Prim("str_but_last", TStr, [V(j.text), AInt(j.sep.len())], sp)
+        }
+    }
+    r
+}
+
+// Adding to text cannot fail, so where it stands is never printed.
+fn nowhere() -> ast.Span {
+    ast.Span { file: 0, lo: 0, hi: 0 }
+}
+
+fn add(mut out: List[ir.Stmt], text: ir.Var, how: Str, x: ir.Atom) {
+    if x != AStr("") {
+        out.push(Mutate(text, [], MBytes(how, [x], nowhere())))
+    }
+}
+
+// `a` goes to the end of the text. When it is a text just made from others
+// and whole numbers, these go there one by one, and it is not made.
+fn push(mut out: List[ir.Stmt], j: Joined, a: ir.Atom, uses: Map[Int, Int]) {
+    let mut parts: List[ir.IPart] = []
+    if let (Some(Let(t, Format(ps))), V(w)) = (out.last(), a) {
+        if t.id == w.id && uses.get(t.id) == Some(1) && ps.all(|p| match p {
+            IStr(_) | IVal(_, TStr) | IVal(_, TInt) => true,
+            _ => false,
+        }) {
+            parts = ps
+            let _ = out.pop()
+        }
+    }
+    for p in parts {
+        match p {
+            IStr(s) => add(mut out, j.text, "push_all", AStr(s)),
+            IVal(x, TStr) => add(mut out, j.text, "push_all", x),
+            IVal(x, _) | IValQ(x, _) => add(mut out, j.text, "push_int", x),
+        }
+    }
+    if parts.is_empty() {
+        add(mut out, j.text, "push_all", a)
+    }
+    add(mut out, j.text, "push_all", AStr(j.sep))
+}
+
+fn grown(ss: List[ir.Stmt], all: Map[Int, Joined], uses: Map[Int, Int]) -> List[ir.Stmt] {
+    let mut links: List[(List[ir.Stmt], ir.Atom, List[ir.Stmt])] = []
+    let mut ss = ss
+    while true {
+        match ss.last() {
+            Some(If(c, a, b)) if !b.is_empty() => {
+                links.push((grown_straight(ss.take(ss.len() - 1), all, uses), c, grown(a, all, uses)))
+                ss = b
+            },
+            _ => {
+                break
+            },
+        }
+    }
+    let mut out = grown_straight(ss, all, uses)
+    for l in links.reverse() {
+        out = l.0 + [If(l.1, l.2, out)]
+    }
+    out
+}
+
+fn grown_straight(ss: List[ir.Stmt], all: Map[Int, Joined], uses: Map[Int, Int]) -> List[ir.Stmt] {
+    let mut out: List[ir.Stmt] = []
+    for s in ss {
+        match s {
+            Let(v, r) => {
+                match (all.get(v.id), r) {
+                    (Some(_), Use(V(w))) => out.push(Let({ v with ty: TStr }, Use(V({ w with ty: TStr })))),
+                    (Some(_), _) => out.push(Let({ v with ty: TStr }, Use(AStr("")))),
+                    _ => out.push(Let(v, unjoin(r, all))),
+                }
+            },
+            Mutate(v, [], MPush(a)) => {
+                match all.get(v.id) {
+                    Some(j) => push(mut out, j, a, uses),
+                    None => out.push(s),
+                }
+            },
+            Init(v, r) => out.push(Init(v, unjoin(r, all))),
+            Set(v, r, release) => out.push(Set(v, unjoin(r, all), release)),
+            If(c, a, b) => out.push(If(c, grown(a, all, uses), grown(b, all, uses))),
+            Guard(n, a, b) => out.push(Guard(n, grown(a, all, uses), grown(b, all, uses))),
+            Loop(b) => out.push(Loop(grown(b, all, uses))),
+            Scope(g, b) => out.push(Scope(g, grown(b, all, uses))),
+            _ => out.push(s),
+        }
+    }
+    out
+}
+
 pub fn body(ss: List[ir.Stmt]) -> List[ir.Stmt] {
+    let mut ss = ss
+    if joins(ss) {
+        let uses = count(ss)
+        let all = only_joined(ss, uses)
+        if !all.is_empty() {
+            ss = grown(ss, all, uses)
+        }
+    }
     if !cuts(ss) {
         return ss
     }
