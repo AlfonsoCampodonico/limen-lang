@@ -80,7 +80,9 @@ pub fn equal(a: Bytes, b: Bytes) -> Bool {
     }
     let mut diff = 0
     for i in 0..<a.len() {
-        diff = diff | a[i] ^ b[i]
+        // `|` and `^` bind alike, so without the parentheses this says that
+        // about one pair in 256 is equal when it is not
+        diff = diff | (a[i] ^ b[i])
     }
     diff == 0
 }
