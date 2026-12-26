@@ -1773,11 +1773,14 @@ extern WFiber *w_main_fiber;
    helper is named W_UI_HELP and what it is for, and there `help` does the
    work and does not return. `picked` is for a folder the user picked while the
    program runs: it widens the sandbox by it, with what the helper gave for
-   that, and gives NULL or what went wrong. Under `ui=window`, `connect` runs before the
+   that, and gives NULL or what went wrong. Linux's sandbox does not widen:
+   there the helper does what is done to that folder's files, asked through
+   the descriptor `far`, which it has as its 5; `allow` has it do so for a
+   folder (limen_sandbox.h, the folders of others). Under `ui=window`, `connect` runs before the
    sandbox is entered, `loop` on the process's first thread, which macOS
    keeps for windows, while Limen's tasks run on others; `loop` returns after
    `done`. */
-typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #define W_UI_HELP "limen-ui-"
 W_RT bool Cap_ui_allows(WCap *c, WStr *what);

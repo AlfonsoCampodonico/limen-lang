@@ -2518,6 +2518,7 @@ static const char *w_folder_picked(const char *token, const char *dir) {
   while (p && strcmp(p->dir, dir) != 0) p = p->next;
   if (!p) {
     w_fs_top_more(dir);
+    if (!g_no_sandbox) w_fs_far_more(dir);
     p = (WPick *)w_raw(sizeof *p);
     p->dir = w_strdup(dir);
     p->next = g_picks;
@@ -2841,7 +2842,7 @@ W_RT void w_init(int argc, char **argv) {
   g_no_sandbox = true;   /* iOS shuts in every app itself, and has no profiles for one's own */
 #endif
 #ifndef LIMEN_ONE   /* WebAssembly has no sockets, no descriptor limit and no sandbox to enter */
-  if (w_ui_hooks && argc > 0 && strncmp(argv[0], W_UI_HELP, strlen(W_UI_HELP)) == 0) w_ui_hooks->help(argv[0]);
+  if (w_ui_hooks && argc > 0 && strncmp(argv[0], W_UI_HELP, strlen(W_UI_HELP)) == 0) w_ui_hooks->help(argv[0], w_fs_far_allow);
   signal(SIGPIPE, SIG_IGN);   /* a peer closing a socket is an error value, not a crash */
   {
     struct rlimit rl;
@@ -2879,7 +2880,11 @@ W_RT void w_init(int argc, char **argv) {
 #ifndef LIMEN_ONE
   if (g_fs_named) w_named_open(g_fs_ro, within);
   free(within);
-  if (g_ui_files && w_ui_hooks) w_ui_hooks->files(w_folder_picked);
+  if (g_ui_files && w_ui_hooks) {
+    int far = g_no_sandbox || g_nexec > 0 ? -1 : w_fs_far_open();
+    w_ui_hooks->files(w_folder_picked, far);
+    if (far >= 0) close(far);
+  }
   if (g_ui && w_ui_hooks) w_ui_hooks->connect(!g_no_sandbox);   /* the display, which the sandbox puts out of reach */
 #ifdef W_UR
   w_uring_init();   /* before the sandbox, which refuses new rings */

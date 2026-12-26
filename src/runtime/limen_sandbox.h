@@ -992,9 +992,10 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   if (b < 0) return -1;
   return (a == 0 && b == 0) ? 0 : 1;
 }
+static int w_fs_far_fd = -1;
 static const char *w_sandbox_widen(const char *token) {
-  (void)token;
-  return "Linux's sandbox takes no more folders once a program runs (--no-sandbox goes without it)";
+  (void)token;   /* nothing widens it: see the folders of others, below */
+  return w_fs_far_fd >= 0 ? NULL : "the program's helper that reaches it is not running";
 }
 
 #else
@@ -1141,6 +1142,96 @@ __attribute__((noinline)) static int w_fs_top_fd(const char *top) {
   w_fs_own[i].fd = own;
   return own;
 }
+#endif
+
+/* ---------- the folders of others ----------
+   A folder that the user picks in a dialog while the program runs is outside
+   its sandbox. macOS's takes it in (w_sandbox_widen). Linux's, Landlock, takes
+   in nothing more, and refuses what is opened below a directory from outside
+   too, however the program came by it. A file that is open already it lets
+   through. So on Linux the helper that showed the dialog, the same program
+   outside the sandbox (limen_ui_files.h), does what a program asks of such a
+   folder with the functions below, and hands over what they opened. It does so
+   for the folders its user picked and for no other, whatever it is asked, and
+   the paths are walked there as they are here.
+
+   What only looks (stat, readlink, a directory opened as a place to start
+   from) Landlock leaves alone, so that goes on here. A question is one packet:
+   WFsFar, then the folder, the root, the path and the other path or link's
+   text. The answer is one: WFsErr, with kind 0 for none, and the descriptor. */
+enum { W_FAR_OPEN = 1, W_FAR_LIST, W_FAR_REMOVE, W_FAR_MKDIR, W_FAR_NEW, W_FAR_LINK, W_FAR_RENAME, W_FAR_COPY, W_FAR_ENTRY };
+#if defined(__linux__) && !defined(LIMEN_ONE)
+#include <sys/socket.h>
+#include <sys/uio.h>
+typedef struct { int op, mode; size_t len[4]; } WFsFar;
+#define W_FAR_MOST (64 << 10)
+static WFsTop *w_fs_fars;   /* the picked ones, only ever added to */
+static pthread_mutex_t w_fs_far_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Before the sandbox: the helper's end, or -1. */
+static int w_fs_far_open(void) {
+  int s[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, s) != 0) return -1;
+  int room = W_FAR_MOST * 2;
+  setsockopt(s[0], SOL_SOCKET, SO_SNDBUF, &room, sizeof room);
+  w_fs_far_fd = s[0];
+  /* clear of the numbers the helper has them by */
+  int up = fcntl(s[1], F_DUPFD_CLOEXEC, 10);
+  close(s[1]);
+  return up;
+}
+static void w_fs_far_more(const char *dir) {
+  WFsTop *t = (WFsTop *)w_sb_alloc(sizeof *t);
+  t->path = w_sb_strndup(dir, strlen(dir));
+  t->fd = -1;
+  t->next = w_fs_fars;
+  __atomic_store_n(&w_fs_fars, t, __ATOMIC_RELEASE);
+}
+static ssize_t w_fs_far_put(int fd, struct iovec *v, int n, int file) {
+  union { struct cmsghdr h; char room[CMSG_SPACE(sizeof(int))]; } u;
+  memset(&u, 0, sizeof u);
+  struct msghdr m;
+  memset(&m, 0, sizeof m);
+  m.msg_iov = v; m.msg_iovlen = (size_t)n;
+  if (file >= 0) {
+    m.msg_control = u.room; m.msg_controllen = CMSG_SPACE(sizeof(int));
+    struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+    h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS; h->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(h), &file, sizeof file);
+  }
+  ssize_t r;
+  do r = sendmsg(fd, &m, MSG_NOSIGNAL); while (r < 0 && errno == EINTR);
+  return r;
+}
+/* Whether `root` is in such a folder: then *got is what the helper's w_fs_
+   function gave, a descriptor or 0, or -1 with e set. */
+static int w_fs_far(int op, const char *root, const char *rel, size_t len, const char *to, size_t tl, int mode, WFsErr *e, int *got) {
+  WFsTop *t = __atomic_load_n(&w_fs_fars, __ATOMIC_ACQUIRE);
+  while (t && !w_fs_inside(t->path, root)) t = t->next;
+  if (!t) return 0;
+  WFsFar q = { op, mode, { strlen(t->path), strlen(root), len, tl } };
+  *got = -1;
+  e->kind = 2;
+  if (sizeof q + q.len[0] + q.len[1] + len + tl > W_FAR_MOST) { snprintf(e->msg, sizeof e->msg, "fs: `%.*s`: %s", (int)(len < 200 ? len : 200), rel, strerror(ENAMETOOLONG)); return 1; }
+  struct iovec v[5] = { { &q, sizeof q }, { t->path, q.len[0] }, { (void *)root, q.len[1] }, { (void *)rel, len }, { (void *)to, tl } };
+  union { struct cmsghdr h; char room[CMSG_SPACE(sizeof(int))]; } u;
+  struct iovec a = { e, sizeof *e };
+  struct msghdr m;
+  memset(&m, 0, sizeof m);
+  m.msg_iov = &a; m.msg_iovlen = 1; m.msg_control = u.room; m.msg_controllen = sizeof u.room;
+  ssize_t r = -1;
+  pthread_mutex_lock(&w_fs_far_mu);
+  if (w_fs_far_put(w_fs_far_fd, v, 5, -1) > 0) do r = recvmsg(w_fs_far_fd, &m, MSG_CMSG_CLOEXEC); while (r < 0 && errno == EINTR);
+  pthread_mutex_unlock(&w_fs_far_mu);
+  if (r != (ssize_t)sizeof *e) { e->kind = 2; snprintf(e->msg, sizeof e->msg, "fs: the program's helper that reaches the folder is not running"); return 1; }
+  struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+  if (h && h->cmsg_level == SOL_SOCKET && h->cmsg_type == SCM_RIGHTS && h->cmsg_len == CMSG_LEN(sizeof(int))) memcpy(got, CMSG_DATA(h), sizeof *got);
+  else if (e->kind == 0) *got = 0;
+  return 1;
+}
+#else
+static int w_fs_far_open(void) { return -1; }
+static void w_fs_far_more(const char *dir) { (void)dir; }
+#define w_fs_far(op, root, rel, len, to, tl, mode, e, got) ((void)(got), 0)
 #endif
 
 /* One step for a path of several names with no symbolic link anywhere in
@@ -1389,6 +1480,11 @@ static void w_fs_sys(WFsErr *e, const char *rel, size_t len, int err) {
    the descriptor, or -1 with e set. A directory is not read. */
 enum { W_FS_READ, W_FS_WRITE, W_FS_APPEND };
 static int w_fs_open_st(const char *top, const char *root, const char *rel, size_t len, int mode, struct stat *st, WFsErr *e) {
+  int far;
+  if (w_fs_far(W_FAR_OPEN, root, rel, len, NULL, 0, mode, e, &far)) {
+    if (far >= 0 && mode == W_FS_READ && fstat(far, st) != 0) st->st_mode = 0;
+    return far;
+  }
   int how = mode == W_FS_READ ? W_FS_FOLLOW : (W_FS_FOLLOW | W_FS_CREATE);
   int flags = mode == W_FS_READ ? O_RDONLY : mode == W_FS_WRITE ? (O_WRONLY | O_CREAT | O_TRUNC) : (O_WRONLY | O_CREAT | O_APPEND);
   for (int tries = 0;; tries++) {
@@ -1437,6 +1533,9 @@ static int w_fs_one_step(const char *top, const char *root, const char *rel, siz
    opened in one step, from the granted directory, goes to `plain` if it
    fits in its `cap` bytes. */
 static int w_fs_open_read(const char *top, const char *root, const char *rel, size_t len, struct stat *st, char *plain, size_t cap, WFsErr *e) {
+#ifdef W_FAR_MOST
+  if (__atomic_load_n(&w_fs_fars, __ATOMIC_ACQUIRE)) return w_fs_open_st(top, root, rel, len, W_FS_READ, st, e);
+#endif
   char path[1024];
   int tfd = w_fs_one_step(top, root, rel, len, path, sizeof path, e);
   if (tfd == -2) return -1;
@@ -1466,6 +1565,12 @@ static int w_fs_write_all(int fd, const char *data, size_t n) {
 
 /* A directory, open for listing; NULL with e set. */
 static DIR *w_fs_opendir(const char *top, const char *root, const char *rel, size_t len, WFsErr *e) {
+  int far;
+  if (w_fs_far(W_FAR_LIST, root, rel, len, NULL, 0, 0, e, &far)) {
+    DIR *d = far >= 0 ? fdopendir(far) : NULL;
+    if (far >= 0 && !d) { close(far); w_fs_sys(e, rel, len, ENOMEM); }
+    return d;
+  }
   char path[1024];
   int tfd = w_fs_one_step(top, root, rel, len, path, sizeof path, e);
   if (tfd == -2) return NULL;
@@ -1561,6 +1666,8 @@ static int w_fs_entry(const char *top, const char *root, const char *rel, size_t
 /* A file or an empty directory; never the root. A link goes wherever it
    leads: it is an entry of a directory inside, and what it names stays. */
 static int w_fs_remove(const char *top, const char *root, const char *rel, size_t len, WFsErr *e) {
+  int far;
+  if (w_fs_far(W_FAR_REMOVE, root, rel, len, NULL, 0, 0, e, &far)) return far;
   WFsAt at;
   if (w_fs_entry(top, root, rel, len, W_FS_EXIST, &at, e) != 0) return -1;
   if (at.is_root) { w_fs_at_free(&at); e->kind = 1; snprintf(e->msg, sizeof e->msg, "fs: cannot remove the granted directory itself"); return -1; }
@@ -1574,6 +1681,8 @@ static int w_fs_remove(const char *top, const char *root, const char *rel, size_
 }
 
 static int w_fs_mkdir(const char *top, const char *root, const char *rel, size_t len, WFsErr *e) {
+  int far;
+  if (w_fs_far(W_FAR_MKDIR, root, rel, len, NULL, 0, 0, e, &far)) return far;
   WFsAt at;
   if (w_fs_entry(top, root, rel, len, W_FS_FOLLOW | W_FS_CREATE, &at, e) != 0) return -1;
   int rc = mkdirat(at.dfd, at.name, 0755);
@@ -1585,15 +1694,23 @@ static int w_fs_mkdir(const char *top, const char *root, const char *rel, size_t
 
 /* A file that was not there, with these bytes and on the disk (fsync) before
    this returns; one that is there, a link too, is left alone and an error. */
+static int w_fs_open_new(const char *top, const char *root, const char *rel, size_t len, WFsAt *at, WFsErr *e) {
+  if (w_fs_entry(top, root, rel, len, W_FS_CREATE, at, e) != 0) return -1;
+  int fd = openat(at->dfd, at->name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY, 0666);
+  if (fd < 0) { w_fs_sys(e, rel, len, errno); w_fs_at_free(at); }
+  return fd;
+}
 static int w_fs_write_new(const char *top, const char *root, const char *rel, size_t len, const char *data, size_t n, WFsErr *e) {
-  WFsAt at;
-  if (w_fs_entry(top, root, rel, len, W_FS_CREATE, &at, e) != 0) return -1;
-  int fd = openat(at.dfd, at.name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY, 0666);
-  int err = fd < 0 ? errno : w_fs_write_all(fd, data, n);
-  if (fd >= 0) {
-    if (!err && fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP) err = errno;   /* some file systems have none */
-    if (close(fd) != 0 && !err) err = errno;
-    if (err) unlinkat(at.dfd, at.name, 0);
+  WFsAt at = { -1, NULL, NULL, NULL, 0, 0 };
+  int fd, there = w_fs_far(W_FAR_NEW, root, rel, len, NULL, 0, 0, e, &fd);
+  if (!there) fd = w_fs_open_new(top, root, rel, len, &at, e);
+  if (fd < 0) return -1;
+  int err = w_fs_write_all(fd, data, n);
+  if (!err && fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP) err = errno;   /* some file systems have none */
+  if (close(fd) != 0 && !err) err = errno;
+  if (err) {
+    WFsErr less;
+    if (there) w_fs_remove(top, root, rel, len, &less); else unlinkat(at.dfd, at.name, 0);
   }
   w_fs_at_free(&at);
   if (err) { w_fs_sys(e, rel, len, err); return -1; }
@@ -1602,6 +1719,8 @@ static int w_fs_write_new(const char *top, const char *root, const char *rel, si
 
 /* A symbolic link with this text, where nothing was. */
 static int w_fs_make_link(const char *top, const char *root, const char *rel, size_t len, const char *to, WFsErr *e) {
+  int far;
+  if (w_fs_far(W_FAR_LINK, root, rel, len, to, strlen(to), 0, e, &far)) return far;
   WFsAt at;
   if (w_fs_entry(top, root, rel, len, W_FS_CREATE, &at, e) != 0) return -1;
   int err = symlinkat(to, at.dfd, at.name) != 0 ? errno : 0;
@@ -1612,6 +1731,8 @@ static int w_fs_make_link(const char *top, const char *root, const char *rel, si
 
 /* Move `from` to `to` in one step, replacing what is at `to`; never the root. */
 static int w_fs_rename(const char *top, const char *root, const char *from, size_t fl, const char *to, size_t tl, WFsErr *e) {
+  int far;
+  if (w_fs_far(W_FAR_RENAME, root, from, fl, to, tl, 0, e, &far)) return far;
   WFsAt a, b;
   if (w_fs_entry(top, root, from, fl, W_FS_FOLLOW | W_FS_EXIST, &a, e) != 0) return -1;
   if (w_fs_entry(top, root, to, tl, W_FS_FOLLOW | W_FS_CREATE, &b, e) != 0) { w_fs_at_free(&a); return -1; }
@@ -1633,6 +1754,8 @@ static int w_fs_rename(const char *top, const char *root, const char *from, size
    there that leads out of the root is refused, and one inside it is
    replaced, never written through. */
 static int w_fs_copy(const char *top, const char *root, const char *from, size_t fl, const char *to, size_t tl, WFsErr *e) {
+  int far;
+  if (w_fs_far(W_FAR_COPY, root, from, fl, to, tl, 0, e, &far)) return far;
   static unsigned long seq;
   int in = w_fs_open(top, root, from, fl, W_FS_READ, e);
   if (in < 0) return -1;
@@ -1676,6 +1799,8 @@ static int w_fs_copy(const char *top, const char *root, const char *from, size_t
    followed and one leading out is refused; with `create`, an empty file is
    made when nothing is there. -1 with e set. */
 static int w_fs_open_entry(const char *top, const char *root, const char *rel, size_t len, int create, WFsErr *e) {
+  int far;
+  if (w_fs_far(W_FAR_ENTRY, root, rel, len, NULL, 0, create, e, &far)) return far;
   for (int tries = 0;; tries++) {
     WFsAt at;
     if (w_fs_at(top, root, rel, len, W_FS_FOLLOW | (create ? W_FS_CREATE : W_FS_EXIST), &at, e) != 0) return -1;
@@ -1780,3 +1905,78 @@ static char *w_fs_under(const char *top, const char *root, const char *rel, size
   w_fs_at_free(&at);
   return p;
 }
+
+#ifdef W_FAR_MOST
+/* ---------- in the helper: the folders the user picked ---------- */
+static WFsTop *w_fs_allowed;   /* only ever added to, by the one thread that asks the user */
+static int w_fs_climbs(const char *p) {
+  for (const char *q = p; (q = strstr(q, "/..")); q += 3) if (q[3] == 0 || q[3] == '/') return 1;
+  return 0;
+}
+static void *w_fs_far_serve(void *arg) {
+  (void)arg;
+  char *b = (char *)w_sb_alloc(W_FAR_MOST + 1);
+  for (;;) {
+    ssize_t r = recv(5, b, W_FAR_MOST, 0);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return NULL;   /* the program has gone, and this goes too (limen_ui_files.h) */
+    WFsFar q;
+    WFsErr e;
+    memset(&e, 0, sizeof e);   /* all of it goes to the program */
+    int fd = -1, bad = 1;
+    char *s[4] = { NULL, NULL, NULL, NULL };
+    size_t left = (size_t)r, at = sizeof q;
+    e.kind = 2;
+    snprintf(e.msg, sizeof e.msg, "fs: the helper was asked for something else");
+    if (left >= sizeof q) {
+      memcpy(&q, b, sizeof q);
+      left -= sizeof q;
+      int i = 0;
+      for (; i < 4 && q.len[i] <= left; i++) { s[i] = w_sb_strndup(b + at, q.len[i]); at += q.len[i]; left -= q.len[i]; }
+      WFsTop *t = i == 4 ? __atomic_load_n(&w_fs_allowed, __ATOMIC_ACQUIRE) : NULL;
+      while (t && strcmp(t->path, s[0]) != 0) t = t->next;
+      /* the program's own roots never have a `..`, which would climb out */
+      if (t && !w_fs_climbs(s[1])) {
+        const char *top = t->path, *root = s[1], *rel = s[2];
+        size_t len = q.len[2];
+        WFsAt in;
+        DIR *d;
+        switch (q.op) {
+          case W_FAR_OPEN: if (q.mode >= W_FS_READ && q.mode <= W_FS_APPEND) bad = (fd = w_fs_open(top, root, rel, len, q.mode, &e)) < 0; break;
+          case W_FAR_LIST:
+            d = w_fs_opendir(top, root, rel, len, &e);
+            bad = !d;
+            if (d) { fd = fcntl(dirfd(d), F_DUPFD_CLOEXEC, 0); closedir(d); }
+            break;
+          case W_FAR_REMOVE: bad = w_fs_remove(top, root, rel, len, &e); break;
+          case W_FAR_MKDIR: bad = w_fs_mkdir(top, root, rel, len, &e); break;
+          case W_FAR_NEW: bad = (fd = w_fs_open_new(top, root, rel, len, &in, &e)) < 0; if (!bad) w_fs_at_free(&in); break;
+          case W_FAR_LINK: bad = w_fs_make_link(top, root, rel, len, s[3], &e); break;
+          case W_FAR_RENAME: bad = w_fs_rename(top, root, rel, len, s[3], q.len[3], &e); break;
+          case W_FAR_COPY: bad = w_fs_copy(top, root, rel, len, s[3], q.len[3], &e); break;
+          case W_FAR_ENTRY: bad = (fd = w_fs_open_entry(top, root, rel, len, q.mode != 0, &e)) < 0; break;
+        }
+      }
+    }
+    if (!bad) e.kind = 0;
+    struct iovec v = { &e, sizeof e };
+    w_fs_far_put(5, &v, 1, fd);
+    if (fd >= 0) close(fd);
+    for (int i = 0; i < 4; i++) free(s[i]);
+  }
+}
+static void w_fs_far_allow(const char *dir) {
+  WFsTop *had = w_fs_allowed;
+  for (WFsTop *t = had; t; t = t->next) if (strcmp(t->path, dir) == 0) return;
+  w_fs_top_more(dir);   /* that directory from now on, whatever has its name later */
+  WFsTop *t = (WFsTop *)w_sb_alloc(sizeof *t);
+  t->path = w_sb_strndup(dir, strlen(dir));
+  t->fd = -1;
+  t->next = had;
+  __atomic_store_n(&w_fs_allowed, t, __ATOMIC_RELEASE);
+  pthread_t th;
+  if (!had && pthread_create(&th, NULL, w_fs_far_serve, NULL) == 0) pthread_detach(th);
+}
+#else
+static void w_fs_far_allow(const char *dir) { (void)dir; }
+#endif

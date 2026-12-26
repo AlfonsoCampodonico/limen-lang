@@ -21,7 +21,9 @@
    through all that is in it, and the sandbox refuses that whatever it holds
    open. The answer is 'd' and three texts with a \x1f between: what widens the
    program's sandbox by that folder (the runtime's `picked`), the name of the
-   file in it that was pointed at, or nothing, and where the folder is.
+   file in it that was pointed at, or nothing, and where the folder is. On
+   Linux nothing widens a sandbox, so there the helper goes on to do what the
+   program asks of that folder's files (limen_sandbox.h).
 
    'g' has the paths of files that the user gave a window, dropped or pasted,
    one to a line in the name's place. The helper can't know that they did: a
@@ -97,6 +99,7 @@ static void ui_files_show(const UiAsk *a);
 static pthread_cond_t uf_cv = PTHREAD_COND_INITIALIZER;
 static int uf_started, uf_done;   /* under uf_mu */
 static char *uf_path, *uf_why;
+static void (*uf_allow)(const char *dir);
 
 /* The user picked path, or nothing (NULL), or it could not be asked. */
 static void ui_files_picked(const char *path, const char *why) {
@@ -164,6 +167,7 @@ static void ui_files_folder(int to, const char *path) {
 #ifdef __APPLE__
     token = sandbox_extension_issue_file("com.apple.app-sandbox.read-write", dir, 0);
 #else
+    if (uf_allow) uf_allow(dir);
     token = strdup("");
 #endif
     if (!token) snprintf(why, sizeof why, "%s: the system does not give it away", dir);
@@ -274,7 +278,8 @@ static void *ui_files_leave(void *arg) {
   while (read(4, &c, 1) < 0 && errno == EINTR) {}
   _exit(0);
 }
-static void ui_files_help(void) {
+static void ui_files_help(void (*allow)(const char *dir)) {
+  uf_allow = allow;
   pthread_t t;
   signal(SIGPIPE, SIG_IGN);
   if (pthread_create(&t, NULL, ui_files_leave, NULL) != 0 || pthread_create(&t, NULL, ui_files_serve, NULL) != 0) _exit(1);
@@ -293,7 +298,7 @@ static pthread_mutex_t uf_turn = PTHREAD_MUTEX_INITIALIZER;   /* one dialog at a
 
 static const char *(*uf_picked)(const char *token, const char *dir);
 /* Start the helper: before the sandbox, and before any thread. */
-static void ui_files_start(const char *(*picked)(const char *token, const char *dir)) {
+static void ui_files_start(const char *(*picked)(const char *token, const char *dir), int far) {
   uf_picked = picked;
   char self[4096];
 #ifdef __APPLE__
@@ -305,7 +310,7 @@ static void ui_files_start(const char *(*picked)(const char *token, const char *
   int s[2], p[2], up[4];
   if (socketpair(AF_UNIX, SOCK_STREAM, 0, s) != 0) return;
   if (pipe(p) != 0) { close(s[0]); close(s[1]); return; }
-  /* out of the way of the helper's 3 and 4 */
+  /* out of the way of the helper's 3 to 5 */
   int all[4] = { s[0], s[1], p[0], p[1] };
   for (int i = 0; i < 4; i++) up[i] = fcntl(all[i], F_DUPFD_CLOEXEC, 10);
   for (int i = 0; i < 4; i++) close(all[i]);
@@ -313,6 +318,7 @@ static void ui_files_start(const char *(*picked)(const char *token, const char *
   posix_spawn_file_actions_init(&f);
   posix_spawn_file_actions_adddup2(&f, up[1], 3);
   posix_spawn_file_actions_adddup2(&f, up[2], 4);
+  if (far >= 0) posix_spawn_file_actions_adddup2(&f, far, 5);
   char *argv[] = { UI_FILES_NAME, NULL };
   pid_t pid;
   if (posix_spawn(&pid, self, &f, NULL, argv, environ) == 0) uf_to = up[0]; else { close(up[0]); close(up[3]); }

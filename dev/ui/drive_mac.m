@@ -115,7 +115,24 @@ static void on_canvas(LimenCanvas *v, char step, const char *text) {
 @implementation LimenDropped
 - (NSPasteboard *)draggingPasteboard { return UI_BOARD; }
 @end
+// The menu that the other button brings up on a widget, or on a line of a list.
+static __weak NSMenu *aside;
+static NSInteger clicked;
+static void stead(Class k, SEL s, id block);
 static void act(const char *c) {
+  if (c[0] == 'F') {
+    LimenWin *w = ui_win_of(ui_window);
+    if (!w.seeker) { fprintf(stderr, "ui drive: no field in the toolbar\n"); return; }
+    w.seeker.stringValue = @(c + 1 + (c[1] == ' '));
+    [w seek:w.seeker];
+    return;
+  }
+  if (c[0] == 'i' && c[1] == ' ') {
+    NSMenuItem *it = aside ? line(aside, atoi(c + 2)) : nil;
+    if (it) [it.menu performActionForItemAtIndex:[it.menu indexOfItem:it]];
+    else fprintf(stderr, "ui drive: no line %s\n", c + 2);
+    return;
+  }
   if (c[0] == 'm') {
     NSMenuItem *it = said(c + 1);
     if (it) [it.menu performActionForItemAtIndex:[it.menu indexOfItem:it]];
@@ -218,6 +235,36 @@ static void act(const char *c) {
     if (c[1] == 'v') { on_canvas((LimenCanvas *)u.inner, c[0], text.UTF8String); return; }
   }
   switch (c[0]) {
+    case 'r': {
+      stead(NSTableView.class, @selector(clickedRow), ^NSInteger(NSTableView *t) { return clicked; });
+      clicked = text.length ? text.integerValue : -1;
+      NSView *v = u.inner;
+      while (v && !v.menu) v = v.superview;
+      aside = v.menu;
+      [aside.delegate menuNeedsUpdate:aside];
+      if (!aside.numberOfItems) fprintf(stderr, "ui drive: no menu there\n");
+      break;
+    }
+    case 'S': {
+      static void (^does)(NSTableViewRowAction *, NSInteger);
+      static NSMutableArray *all;
+      all = [NSMutableArray array];
+      Class meta = object_getClass(NSTableViewRowAction.class);
+      SEL made = @selector(rowActionWithStyle:title:handler:);
+      static id (*as)(id, SEL, NSInteger, NSString *, id);
+      if (!as) {
+        as = (id (*)(id, SEL, NSInteger, NSString *, id))method_getImplementation(class_getInstanceMethod(meta, made));
+        stead(meta, made, ^id(id k, NSInteger style, NSString *title, id then) { [all addObject:[then copy]]; return as(k, made, style, title, then); });
+      }
+      int row = 0, k = 0;
+      char edge = 0;
+      sscanf(text.UTF8String, "%d %d%c", &row, &k, &edge);
+      NSArray<NSTableViewRowAction *> *has = [u tableView:(NSTableView *)u.inner rowActionsForRow:row edge:edge == '-' ? NSTableRowActionEdgeLeading : NSTableRowActionEdgeTrailing];
+      if ((NSUInteger)k >= has.count || (NSUInteger)k >= all.count) { fprintf(stderr, "ui drive: no button %d beside row %d\n", k, row); break; }
+      does = all[(NSUInteger)k];
+      does(has[(NSUInteger)k], row);
+      break;
+    }
     case 'c':
       if (c[1] == 'd') {
         const char *y = strchr(c + 4, ' ');

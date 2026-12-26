@@ -39,6 +39,7 @@ foreign "limen_ui" {
     fn limen_ui_open(title: Str, event: Kept[fn(Int, Int, Int, Str)]) -> Int32
     fn limen_ui_soon(title: Str)
     fn limen_ui_apply(ops: Str, len: Int)
+    fn limen_ui_answer(nth: Int, fields: Str, len: Int)
     fn limen_ui_close()
     fn limen_ui_font(from: Bytes, n: Int) -> Int
     fn limen_ui_ink(which: Int, light: Int, dark: Int)
@@ -99,6 +100,17 @@ pub enum Node[M] {
     Grow(Node[M]),
     // shown, but not for use now
     Disabled(Node[M]),
+    // the menu that the other button brings up over a widget and what is in it,
+    // or on a phone a finger held still. What has a menu of its own keeps it, as
+    // a text to write does
+    ContextMenu(List[Entry[M]], Node[M]),
+    // around Rows or Listed, the menu of each line, by which it is, asked for as
+    // the menu opens; [] is none
+    RowMenu(fn(Int) -> List[Entry[M]], Node[M]),
+    // around those, the buttons that are there once a line is drawn aside, by
+    // which line it is, asked for as it is drawn. On Linux, where lines are not
+    // drawn aside, they are in the line's menu
+    Swipes(fn(Int) -> List[Swipe[M]], Node[M]),
     // the window's menus, and what it shows: around the whole view only
     Menus(List[Menu[M]], Node[M]),
     // a picture, a PNG or JPEG file's bytes, no larger than it is, and what
@@ -123,8 +135,9 @@ pub enum Node[M] {
     // its text, the hint while it is empty, the message for a change, and
     // the rest of the view
     Searched(Str, Str, fn(Str) -> M, Node[M]),
-    // around that, the keys going to its field each time this number is another,
-    // as for a line of the menus that finds something
+    // around that, or a toolbar with a `Search`, the keys going to its field
+    // each time this number is another, as for a line of the menus that finds
+    // something
     Searching(Int, Node[M]),
     // the window's title, a smaller text beside it or "", and what the window
     // shows: around the whole view only
@@ -461,6 +474,18 @@ pub fn held(shift: Bool, alt: Bool, command: Bool) -> Held {
     Held { shift: shift, alt: alt, command: command }
 }
 
+// A button beside a line that is drawn aside: its picture, what it does in
+// words, the colour it stands on, and its message. The first at a side is the
+// one at the edge, which drawing the line all the way across presses. What is in
+// it should be elsewhere too: nothing in the line says that it is there.
+pub enum Swipe[M] {
+    // at the line's end, seen when it is drawn to its start, and the other way
+    // round
+    Trailing(Icon, Str, Ink, M),
+    Leading(Icon, Str, Ink, M),
+    ..
+}
+
 // What is in a toolbar.
 pub enum Tool[M] {
     // a button: its picture, what it does in words, and its message
@@ -486,6 +511,9 @@ pub enum Tool[M] {
     // a button that opens a menu: its picture, what is in there in words, and
     // the menu's lines
     More(Icon, Str, List[Entry[M]]),
+    // a field to search with, one for a window: its text, the hint while it is
+    // empty, and the message for a change
+    Search(Str, Str, fn(Str) -> M),
     ..
 }
 
@@ -815,10 +843,13 @@ struct Face {
     // an editor's text as the program last had it, and its colours
     wrote: Str,
     inks: Str,
+    // what it is to ask for when it is needed: "m" for its menu, "r" for those
+    // of its lines and "s" for what is beside a line that is drawn aside
+    asks: Str,
 }
 
 fn plain(kind: Str) -> Face {
-    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, grips: [], wrote: "", inks: "" }
+    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, grips: [], wrote: "", inks: "", asks: "" }
 }
 
 fn kind[M](n: Node[M]) -> Str {
@@ -842,14 +873,14 @@ fn kind[M](n: Node[M]) -> Str {
         Drawing(_, _) | Clickable(_, _, _) => "d",
         Canvas(_, _, _, _) => "v",
         Editor(_, _, _) | Page(_, _, _, _) => "e",
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => kind(x),
+        Grow(x) | Disabled(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => kind(x),
     }
 }
 
 fn disabled[M](n: Node[M]) -> Bool {
     match n {
         Disabled(_) => true,
-        Grow(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => disabled(x),
+        Grow(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => disabled(x),
         _ => false,
     }
 }
@@ -868,6 +899,9 @@ fn face[M](n: Node[M]) -> Face {
         Listed(ps, i, _) => { own with items: ps.map(|p| joined(p)), value: i ?? -1 },
         Grow(x) => { face(x) with grow: true },
         Disabled(x) => { face(x) with off: true },
+        ContextMenu(es, x) => asking(face(x), "m", !es.is_empty()),
+        RowMenu(_, x) => asking(face(x), "r", own.kind == "w"),
+        Swipes(_, x) => asking(face(x), "s", own.kind == "w"),
         Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => face(x),
         Image(data, s) => { own with text: s, data: data },
         IconButton(i, s, _) => { own with text: s, hint: drawn(i) },
@@ -877,6 +911,10 @@ fn face[M](n: Node[M]) -> Face {
         Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grips: b.grips.flat_map(|g| ["{near(g.0)}", "{near(g.1)}", "{near(g.2)}", "{near(g.3)}"]), grow: true },
         Editor(d, s, _) | Page(d, s, _, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)), wrote: d.text, inks: tinted(d) },
     }
+}
+
+fn asking(f: Face, what: Str, is: Bool) -> Face {
+    if is && !f.asks.contains(what) { { f with asks: f.asks + what } } else { f }
 }
 
 // How an editor's text looks as the backends know it (limen_ui_page.h); ""
@@ -1013,7 +1051,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
     match n {
         Column(xs) | Row(xs) | Group(_, xs) => xs,
         Scroll(x) => [x],
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => children(x),
+        Grow(x) | Disabled(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => children(x),
         _ => [],
     }
 }
@@ -1021,7 +1059,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
 // The widget itself, out of what only places it.
 fn core[M](n: Node[M]) -> Node[M] {
     match n {
-        Grow(x) | Disabled(x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => core(x),
+        Grow(x) | Disabled(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => core(x),
         _ => n,
     }
 }
@@ -1141,6 +1179,9 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     if a.off != b.off {
         op(mut o, ["E", "{id}", if b.off { "0" } else { "1" }])
     }
+    if a.asks != b.asks {
+        op(mut o, ["m", "{id}", b.asks])
+    }
     if a.grow != b.grow {
         op(mut o, ["G", "{id}", if b.grow { "1" } else { "0" }])
     }
@@ -1246,6 +1287,8 @@ struct Pane[M] {
     side: List[Str],
     // the field over the sidebar: its text and hint, or nothing
     search: List[Str],
+    // the one in the toolbar: its text, or nothing
+    sought: List[Str],
     // the title the view gives it, and the place that is being named
     name: List[Str],
     naming: List[Str],
@@ -1529,6 +1572,11 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, sight: Str, n: N
     if search != (was.map(|p| p.search) ?? []) {
         op(mut o, ["Q", "{id}"] + search)
     }
+    // after the toolbar, which it is in
+    let sought = seeking(n).map(|x| [x.0, if search == [] { "{searching(n)}" } else { "0" }]) ?? []
+    if sought != (was.map(|p| p.sought) ?? []) {
+        op(mut o, ["q", "{id}"] + sought)
+    }
     let name = named(n)
     let before = was.map(|p| p.name) ?? []
     if name != before {
@@ -1547,7 +1595,7 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, sight: Str, n: N
     if at != (was.map(|p| p.naming) ?? []) {
         op(mut o, ["L", "{id}"] + at)
     }
-    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, name: name, naming: at, marks: by, offers: choices, kinds: kinds, parts: parts, tabs: tabs, sight: sight, shown: shown }
+    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, sought: sought, name: name, naming: at, marks: by, offers: choices, kinds: kinds, parts: parts, tabs: tabs, sight: sight, shown: shown }
 }
 
 // What the state's view has in window `id` now.
@@ -1653,7 +1701,10 @@ fn edits[M](n: Node[M]) -> Bool {
 
 // Widget `id` as it is in the view `n`, which may not be on screen yet: the
 // one of its kind in its place, or [].
-fn latest_of[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> List[Node[M]] {
+fn latest_of[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> List[Node[M]] { whole_of(panes, id, n).map(|x| core(x)) }
+
+// The same with what is around the widget.
+fn whole_of[M](panes: List[Pane[M]], id: Int, n: Node[M]) -> List[Node[M]] {
     panes.flat_map(|p| match content(panes, p.id, n) {
         Some(x) => same(p.shown, id, x),
         None => [],
@@ -1665,7 +1716,7 @@ fn same[M](s: Shown[M], id: Int, n: Node[M]) -> List[Node[M]] {
         return []
     }
     if s.id == id {
-        return [core(n)]
+        return [n]
     }
     let new = children(n)
     s.kids.with_index().flat_map(|x| match new.get(x.0) {
@@ -1778,6 +1829,83 @@ fn aside[M](n: Node[M]) -> List[Choosable[M]] {
     }
 }
 
+// What the window asks of a widget: "m" is its menu, "r" that of its line `i`,
+// "e" and "b" what is at the end and the beginning of that line once it is drawn
+// aside, and "a" the line's menu with both of those in it. A line is what it was
+// asked for only while it says `title`.
+fn wanted[M](whole: Node[M], what: Str, i: Int, title: Str) -> List[Choosable[M]] {
+    let n = widget(whole)
+    let mut out = []
+    if what == "m" {
+        for e in own_menu(n) { entry(e, true, mut out) }
+        return out
+    }
+    let there = match core(n) {
+        Rows(items, _, _) => items.get(i),
+        Listed(ps, _, _) => ps.get(i).map(|p| joined(p)),
+        _ => None,
+    }
+    if there != Some(title) { return [] }
+    if what == "r" || what == "a" {
+        for e in row_menu(n).map(|f| f(i)) ?? [] { entry(e, true, mut out) }
+        if what == "r" { return out }
+    }
+    let mut first = !out.is_empty()
+    for s in swipes(n).map(|f| f(i)) ?? [] {
+        let (side, icon, words, ink, m) = match s {
+            Trailing(icon, words, ink, m) => ("e", icon, words, ink, m),
+            Leading(icon, words, ink, m) => ("b", icon, words, ink, m),
+        }
+        if what == "a" {
+            // most often the menu has it already
+            if out.any(|c| c.fields.1 == words) { continue }
+            if first { out.push(Choosable { fields: ("-", "", "", ""), msg: None }) }
+            first = false
+            out.push(Choosable { fields: ("i", words, "", "u"), msg: Some(m) })
+        } else if what == side {
+            let (c, much) = coloured(ink)
+            out.push(Choosable { fields: (drawn(icon), words, "{c} {near(much)}", "u"), msg: Some(m) })
+        }
+    }
+    out
+}
+
+// A widget with what is its own around it, out of what is the window's.
+fn widget[M](n: Node[M]) -> Node[M] {
+    match n {
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => widget(x),
+        _ => n,
+    }
+}
+
+// What is around a widget, the innermost of each.
+fn own_menu[M](n: Node[M]) -> List[Entry[M]] {
+    match n {
+        ContextMenu(es, x) => {
+            let inner = own_menu(x)
+            if inner.is_empty() { es } else { inner }
+        },
+        Grow(x) | Disabled(x) | RowMenu(_, x) | Swipes(_, x) => own_menu(x),
+        _ => [],
+    }
+}
+
+fn row_menu[M](n: Node[M]) -> Option[fn(Int) -> List[Entry[M]]] {
+    match n {
+        RowMenu(f, x) => Some(row_menu(x) ?? f),
+        Grow(x) | Disabled(x) | ContextMenu(_, x) | Swipes(_, x) => row_menu(x),
+        _ => None,
+    }
+}
+
+fn swipes[M](n: Node[M]) -> Option[fn(Int) -> List[Swipe[M]]] {
+    match n {
+        Swipes(f, x) => Some(swipes(x) ?? f),
+        Grow(x) | Disabled(x) | ContextMenu(_, x) | RowMenu(_, x) => swipes(x),
+        _ => None,
+    }
+}
+
 // Tell the canvases what they wait for, once the view shows what came of it:
 // that there may be more, and the menu that was asked for.
 fn answer[M](panes: List[Pane[M]], mut o: Out) {
@@ -1814,7 +1942,7 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
 // ---------- toolbar and sidebar ----------
 
 // The toolbar as the backends know it: "a" is a button, "m" one of those of
-// which one is on, "-" is room, "p" is one of the places of a trail, and "o" is
+// which one is on, "f" is the field to search with, "-" is room, "p" is one of the places of a trail, and "o" is
 // a menu, whose lines come after it as the menus' do, until ">", with "p" when
 // it is that of the trail before it; the icon's names; the text; "u" when it
 // can be used and "t" when it is on.
@@ -1827,7 +1955,13 @@ fn tools[M](n: Node[M]) -> List[Choosable[M]] {
 }
 
 fn buttons[M](ts: List[Tool[M]]) -> List[Choosable[M]] {
-    ts.flat_map(|t| match t {
+    let first = (0..<ts.len()).find(|i| match ts[i] {
+        Search(_, _, _) => true,
+        _ => false,
+    })
+    ts.with_index().flat_map(|x| match x.1 {
+        // what is in it goes by itself, so that typing leaves the rest alone
+        Search(_, hint, _) => if first == Some(x.0) { [Choosable { fields: ("f", "", hint, "u"), msg: None }] } else { [] },
         Action(i, s, m) => [Choosable { fields: ("a", drawn(i), s, "u"), msg: Some(m) }],
         Mode(i, s, on, m) => [Choosable { fields: ("m", drawn(i), s, if on { "ut" } else { "u" }), msg: Some(m) }],
         Toggle(i, s, on, m) => [Choosable { fields: ("a", drawn(i), s, if on { "ut" } else { "u" }), msg: Some(m) }],
@@ -1890,6 +2024,14 @@ fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
         Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => searched(x),
         _ => None,
     }
+}
+
+// The field in the toolbar, the first there is.
+fn seeking[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
+    bar(n).flat_map(|t| match t {
+        Search(s, hint, f) => [(s, hint, f)],
+        _ => [],
+    }).get(0)
 }
 
 // How often the keys were to go to that field.
@@ -2186,8 +2328,12 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         content(panes, seq, view(state)).flat_map(|n| chosen(menus(n), value, text))
                     } else if id == -7 {
                         chosen(latest_of(panes, seq, view(state)).flat_map(|n| aside(n)), value, text)
+                    } else if id == -8 && value == 1 {
+                        // the toolbar's, with what it holds now, which the view may change
+                        panes = panes.map(|p| if p.id == seq { { p with sought: [text] + p.sought.skip(1) } } else { p })
+                        dirty = true
+                        content(panes, seq, view(state)).flat_map(|n| seeking(n)).map(|x| (x.2)(text))
                     } else if id == -8 {
-                        // what it holds now, which the view may change
                         panes = panes.map(|p| if p.id == seq { { p with search: [text] + p.search.skip(1) } } else { p })
                         dirty = true
                         content(panes, seq, view(state)).flat_map(|n| searched(n)).map(|x| (x.2)(text))
@@ -2240,6 +2386,20 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         panes = panes.map(|p| if p.id == seq { { p with tabs: [""] } } else { p })
                         dirty = true
                         content(panes, seq, view(state)).flat_map(|n| turned(n, if value < 0 { -1 - value } else { value }, text, value < 0))
+                    } else if id == -18 {
+                        // the window stands still until it has them: which it
+                        // asks for, the number of the asking and the line's text
+                        let at = text.split("\u{1f}")
+                        let had = sent(whole_of(panes, seq, view(state)).flat_map(|n| wanted(n, at[0], value, at.skip(2).join("\u{1f}"))))
+                        let all = "{had.len()}:" + had.map(|s| "{s.len()}:{s}").join("")
+                        limen_ui_answer((at.get(1) ?? "").parse_int() ?? 0, all, all.len())
+                        None
+                    } else if id == -19 {
+                        // which were asked for, of which line, what the chosen
+                        // one says, and the line's text
+                        let at = text.split("\u{1f}")
+                        let row = (at.get(1) ?? "").parse_int() ?? -1
+                        chosen(whole_of(panes, seq, view(state)).flat_map(|n| wanted(n, at[0], row, at.skip(3).join("\u{1f}"))), value, at.get(2) ?? "")
                     } else if id == -6 {
                         // the view has the last word on where it is
                         panes = panes.map(|p| if p.id == seq { { p with side: ["", "{value}"] } } else { p })
@@ -2603,11 +2763,14 @@ pub fn enter[S, M](mut self: Trial[S, M], hint: Str, text: Str) -> Bool {
     self.act(|n| match n {
         Field(_, h, f) if h == hint => Some(f(text)),
         _ => None,
-    }) || self.first(|n| searched(n).flat_map(|x| if x.1 == hint { Some((x.2)(text)) } else { None }))
+    }) || self.first(|n| [searched(n), seeking(n)].flat_map(|s| match s {
+        Some((_, h, f)) if h == hint => [f(text)],
+        _ => [],
+    }).get(0))
 }
 
-// Choose the menus' line that says `text`, or that of a canvas's own menu or
-// of one in the toolbar;
+// Choose the menus' line that says `text`, or that of a canvas's own menu, of
+// a widget's `ContextMenu` or of one in the toolbar;
 // false when there is none or it is not for use.
 pub fn menu[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     let v = self.view
@@ -2620,7 +2783,43 @@ pub fn menu[S, M](mut self: Trial[S, M], text: Str) -> Bool {
             return true
         }
     }
+    self.beside(|n| wanted(n, "m", 0, "").find(|c| c.fields.1 == text && c.msg.is_some()).flat_map(|c| c.msg))
+}
+
+// Press the button that says `text` beside the line of Rows or Listed that says
+// `row`, once it is drawn aside; false when it has none.
+pub fn swipe[S, M](mut self: Trial[S, M], row: Str, text: Str) -> Bool {
+    self.beside(|n| {
+        let (i, title) = row_of(n, row)?
+        (wanted(n, "e", i, title) + wanted(n, "b", i, title)).find(|c| c.fields.1 == text).flat_map(|c| c.msg)
+    })
+}
+
+// The first line of a list that says `text`, and it as the backends have it.
+fn row_of[M](n: Node[M], text: Str) -> Option[(Int, Str)] {
+    match core(n) {
+        Rows(items, _, _) => list.index_of(items, text).map(|i| (i, text)),
+        Listed(ps, _, _) => list.index_of(ps.map(|p| title_of(p)), text).map(|i| (i, joined(ps[i]))),
+        _ => None,
+    }
+}
+
+// Do what `pick` finds in the first widget it knows, among those in use, with
+// what is around it.
+fn beside[S, M](mut self: Trial[S, M], pick: fn(Node[M]) -> Option[M]) -> Bool {
+    let v = self.view
+    let (x, ws) = windows(v(self.state))
+    for n in ([x] + ws.map(|w| w.content)).flat_map(|n| in_use(n)) {
+        if let Some(m) = pick(n) {
+            self.tell(m)
+            return true
+        }
+    }
     false
+}
+
+fn in_use[M](n: Node[M]) -> List[Node[M]] {
+    if disabled(n) { [] } else { [n] + children(n).flat_map(|c| in_use(c)) }
 }
 
 // Press the close button of the window beside the first that is titled
@@ -2700,12 +2899,16 @@ pub fn give[S, M](mut self: Trial[S, M], files: List[(Str, Bytes)]) -> Bool {
     })
 }
 
-// Choose the line that says `text` in the menu of the sidebar's place `place`;
-// false when it has none or it is not for use.
+// Choose the line that says `text` in the menu of the sidebar's place `place`,
+// or of the line of Rows or Listed that says that; false when it has none or it
+// is not for use.
 pub fn menu_at[S, M](mut self: Trial[S, M], place: Str, text: Str) -> Bool {
     self.first(|n| {
         let i = list.index_of(titles(n), place)?
         lines_of(n, i, places(n)[i * 3 + 2]).find(|c| c.fields.1 == text && c.msg.is_some()).flat_map(|c| c.msg)
+    }) || self.beside(|n| {
+        let (i, title) = row_of(n, place)?
+        wanted(n, "r", i, title).find(|c| c.fields.1 == text && c.msg.is_some()).flat_map(|c| c.msg)
     })
 }
 
