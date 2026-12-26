@@ -17,6 +17,7 @@
 #undef Glyph
 #undef Font
 #include "drawn.h"
+#include "drawn_reader.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <fontconfig/fontconfig.h>
@@ -32,6 +33,7 @@
 #include <setjmp.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -162,66 +164,96 @@ static uint32_t next_char(const char *s, int64_t len, int64_t *i) {
   return c;
 }
 // joins what is before it, so it stays in its font
-static int joins(uint32_t c) { return c == 0x200d || c == 0x200c || (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0x300 && c < 0x370) || (c >= 0x1f3fb && c <= 0x1f3ff); }
+static int joins(uint32_t c) {
+  if (c < 0x300) return 0;
+  return c == 0x200d || c == 0x200c || (c >= 0x1f3fb && c <= 0x1f3ff) || hb_unicode_general_category(hb_unicode_funcs_get_default(), c) == HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK;
+}
+// The writing a character is of; 0 for what all share.
+static hb_script_t writing(uint32_t c) {
+  if (c < 0x80) return (c | 32) >= 'a' && (c | 32) <= 'z' ? HB_SCRIPT_LATIN : 0;
+  hb_script_t s = hb_unicode_script(hb_unicode_funcs_get_default(), c);
+  return s == HB_SCRIPT_COMMON || s == HB_SCRIPT_INHERITED || s == HB_SCRIPT_UNKNOWN ? 0 : s;
+}
 
+// A letter as it is set: its font and place in it, and its offset, in pixels.
+typedef struct { Font *f; uint32_t glyph, at; double wide, x, y; } Set;
+
+// Text that is all read one way: with `weight` below 0, from right to left.
 int64_t drawn_shape(const char *text, int64_t len, double size, int64_t weight, double scale, uint8_t *out, int64_t cap, double *width, double *up, double *down) {
   pthread_mutex_lock(&sheet_mu);
   static hb_buffer_t *line;
+  static Set *all; static size_t all_cap;
   if (!line) line = hb_buffer_create();
-  Fonts *all = fonts(weight);
+  int right = weight < 0;
+  Fonts *fs = fonts(right ? -weight : weight);
   double px = size * scale, pen = 0;
-  int64_t n = 0;
-  Font *main_ = font_for(all, ' ');
+  size_t n = 0;
+  Font *main_ = font_for(fs, ' ');
   font_size(main_, px);
   *up = (double)main_->ft->size->metrics.ascender / 64 / scale;
   *down = (double)-main_->ft->size->metrics.descender / 64 / scale;
+  *width = 0;
   for (int64_t i = 0; i < len;) {
-    // as far as one font goes
+    // as far as one font and one writing go
     int64_t from = i, to;
-    Font *f = font_for(all, next_char(text, len, &i));
+    uint32_t c = next_char(text, len, &i);
+    Font *f = font_for(fs, c);
+    hb_script_t is = writing(c);
     for (to = i; i < len; to = i) {
-      uint32_t c = next_char(text, len, &i);
-      if (!joins(c) && (f != main_ && c == ' ' ? main_ : font_for(all, c)) != f) { i = to; break; }
+      c = next_char(text, len, &i);
+      if (joins(c)) continue;
+      hb_script_t other = writing(c);
+      if ((is && other && is != other) || (f != main_ && c == ' ' ? main_ : font_for(fs, c)) != f) { i = to; break; }
+      if (other) is = other;
     }
     font_size(f, px);
     hb_buffer_clear_contents(line);
     hb_buffer_add_utf8(line, text, (int)len, (unsigned)from, (int)(to - from));
     hb_buffer_guess_segment_properties(line);
-    hb_buffer_set_direction(line, HB_DIRECTION_LTR);
+    hb_buffer_set_direction(line, right ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
     hb_shape(f->hb, line, NULL, 0);
     unsigned count;
     hb_glyph_info_t *g = hb_buffer_get_glyph_infos(line, &count);
     hb_glyph_position_t *p = hb_buffer_get_glyph_positions(line, &count);
-    for (unsigned k = 0; k < count; k++) {
-      double at = pen + (double)p[k].x_offset / 64 / scale;
-      uint32_t sub = sub_of(at, scale);
-      Slot *s = slot_of((uint64_t)f->id << 32 | (uint32_t)(px * 64 + 0.5), g[k].codepoint, sub);
-      if (!s->used) {
-        if (!FT_Load_Glyph(f->ft, g[k].codepoint, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) && f->ft->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
-          FT_Outline_Translate(&f->ft->glyph->outline, (FT_Pos)sub * 16, 0);
-          FT_Render_Glyph(f->ft->glyph, FT_RENDER_MODE_NORMAL);
-          FT_Bitmap *b = &f->ft->glyph->bitmap;
-          int x = 0, y = 0;
-          if (b->width && b->pixel_mode == FT_PIXEL_MODE_GRAY && sheet_take((int)b->width, (int)b->rows, &x, &y)) {
-            for (unsigned r = 0; r < b->rows; r++) memcpy(sheet + ((size_t)y + r) * SHEET + x, b->buffer + (int)r * b->pitch, b->width);
-            s->x = (uint16_t)x; s->y = (uint16_t)y; s->w = (uint16_t)b->width; s->h = (uint16_t)b->rows;
-            s->left = (float)f->ft->glyph->bitmap_left; s->top = (float)-f->ft->glyph->bitmap_top;
-          }
-        }
-        s->used = 1; slots_n++;
-      }
-      if (n < cap) {
-        Glyph o; glyph_put(&o, s, at, g[k].cluster, scale);
-        o.top -= (float)((double)p[k].y_offset / 64 / scale);
-        memcpy(out + n * 32, &o, 32);
-      }
-      n++;
-      pen += (double)p[k].x_advance / 64 / scale;
+    if (n + count > all_cap) { all_cap = (n + count) * 2; all = realloc(all, all_cap * sizeof *all); if (!all) abort(); }
+    for (unsigned j = 0; j < count; j++) {
+      // in the order they are read
+      unsigned k = right ? count - 1 - j : j;
+      all[n++] = (Set){ f, g[k].codepoint, g[k].cluster, (double)p[k].x_advance / 64 / scale, (double)p[k].x_offset / 64 / scale, (double)p[k].y_offset / 64 / scale };
+      *width += all[n - 1].wide;
     }
   }
-  *width = pen;
+  for (size_t k = 0; k < n; k++) {
+    Set *l = &all[k];
+    Font *f = l->f;
+    // where it starts on screen, and where its picture does
+    double left = right ? *width - pen - l->wide : pen, at = left + l->x;
+    uint32_t sub = sub_of(at, scale);
+    Slot *s = slot_of((uint64_t)f->id << 32 | (uint32_t)(px * 64 + 0.5), l->glyph, sub);
+    if (!s->used) {
+      font_size(f, px);
+      if (!FT_Load_Glyph(f->ft, l->glyph, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) && f->ft->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+        FT_Outline_Translate(&f->ft->glyph->outline, (FT_Pos)sub * 16, 0);
+        FT_Render_Glyph(f->ft->glyph, FT_RENDER_MODE_NORMAL);
+        FT_Bitmap *b = &f->ft->glyph->bitmap;
+        int x = 0, y = 0;
+        if (b->width && b->pixel_mode == FT_PIXEL_MODE_GRAY && sheet_take((int)b->width, (int)b->rows, &x, &y)) {
+          for (unsigned r = 0; r < b->rows; r++) memcpy(sheet + ((size_t)y + r) * SHEET + x, b->buffer + (int)r * b->pitch, b->width);
+          s->x = (uint16_t)x; s->y = (uint16_t)y; s->w = (uint16_t)b->width; s->h = (uint16_t)b->rows;
+          s->left = (float)f->ft->glyph->bitmap_left; s->top = (float)-f->ft->glyph->bitmap_top;
+        }
+      }
+      s->used = 1; slots_n++;
+    }
+    if ((int64_t)k < cap) {
+      Glyph o; glyph_put(&o, s, pen, left, at, l->at, scale);
+      o.top -= (float)l->y;
+      memcpy(out + k * 32, &o, 32);
+    }
+    pen += l->wide;
+  }
   pthread_mutex_unlock(&sheet_mu);
-  return n;
+  return (int64_t)n;
 }
 
 // ---- pictures ----
@@ -329,7 +361,7 @@ typedef void (*Event)(int64_t, double, double, double, const char *);
 static Event tell_;
 static void tell(int what, double x, double y, double z) { tell_(what, x, y, z, ""); }
 static void say(int what, double x, const char *s) { tell_(what, x, 0, 0, s); }
-enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART, E_BREAK = 27 };
+enum { E_TICK = 0, E_POINTER, E_DOWN, E_UP, E_WHEEL, E_SIZE, E_LEFT, E_NEXT, E_BEFORE, E_CLOSE, E_TYPED, E_COMPOSED, E_GO, E_ERASE, E_ALL, E_COPY, E_CUT, E_UNDO, E_REDO, E_ENTER, E_BLINK, E_ESCAPE, E_PART, E_READING, E_CLICK, E_SHOW, E_SAY, E_BREAK, E_ARROW };
 
 typedef struct { const uint8_t *shapes; int64_t n, w, h, ground; double scale; uint8_t *out; int done; } Shot;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -354,6 +386,7 @@ static Window win;
 static double scale_ = 1;
 static int wide, tall_;
 static Atom a_delete, a_protocols, a_ping, a_clip, a_utf8, a_targets, a_paste, a_incr, a_plain;
+static int moved = 1; // the window may be elsewhere, or active or not
 static XIM ims[2];    // the user's, and one that only puts accents on letters: for passwords
 static XIC ics[2];
 static int typing, secret, focused, composing;
@@ -687,7 +720,7 @@ static void key(XKeyEvent *e) {
     case XK_Tab: case XK_KP_Tab: if (!ctrl && !alt) tell(shift ? E_BEFORE : E_NEXT, 0, 0, 0); break;
     case XK_Return: case XK_KP_Enter: tell(shift ? E_BREAK : E_ENTER, 0, 0, 0); break;
     case XK_Escape: tell(E_ESCAPE, 0, 0, 0); break;
-    case XK_Left: case XK_Right: if (typing && !alt) tell(E_GO, ctrl, k == XK_Left, shift); break;
+    case XK_Left: case XK_Right: if (typing && !alt) tell(E_ARROW, ctrl, k == XK_Left, shift); break;
     // 2 is a line's start or end, 5 the text's, 3 a line up or down, and 4 a page
     case XK_Home: case XK_End: if (typing) tell(E_GO, ctrl ? 5 : 2, k == XK_Home, shift); break;
     case XK_Up: case XK_Down: if (typing) tell(E_GO, 3, k == XK_Up, shift); break;
@@ -754,6 +787,82 @@ static void paste_end(void) {
   free(pasting); pasting = NULL; pasting_n = 0; in_parts = 0;
 }
 
+// ---- screen readers ----
+
+// The process in drawn_reader.c, and what waits to be sent to it.
+static int reader = -1;
+static uint8_t *wait_; static size_t wait_n, wait_cap;
+
+static void to_reader(uint32_t what, const void *a, size_t an, const void *b, size_t bn) {
+  if (reader < 0) return;
+  uint32_t h[2] = { what, (uint32_t)(an + bn) };
+  pthread_mutex_lock(&mu);
+  size_t all = wait_n + sizeof h + an + bn;
+  if (all > wait_cap) { wait_cap = all * 2; wait_ = realloc(wait_, wait_cap); if (!wait_) abort(); }
+  memcpy(wait_ + wait_n, h, sizeof h); memcpy(wait_ + wait_n + sizeof h, a, an);
+  if (bn) memcpy(wait_ + wait_n + sizeof h + an, b, bn);
+  wait_n = all;
+  pthread_mutex_unlock(&mu);
+  ring();
+}
+
+// Sends what the line takes; whether some is left.
+static int reader_send(void) {
+  pthread_mutex_lock(&mu);
+  size_t at = 0;
+  while (reader >= 0 && at < wait_n) {
+    ssize_t n = send(reader, wait_ + at, wait_n - at, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0 && errno != EAGAIN) { close(reader); reader = -1; }
+    if (n <= 0) break;
+    at += (size_t)n;
+  }
+  if (reader < 0) at = wait_n;
+  memmove(wait_, wait_ + at, wait_n - at);
+  wait_n -= at;
+  int left = wait_n > 0;
+  pthread_mutex_unlock(&mu);
+  return left;
+}
+
+// What a screen reader does.
+static void reader_hear(void) {
+  static uint8_t *in; static size_t have, cap;
+  if (cap - have < 4096) { cap = cap * 2 + 8192; in = realloc(in, cap); if (!in) abort(); }
+  ssize_t n = recv(reader, in + have, cap - have - 1, MSG_DONTWAIT);
+  if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
+  if (n <= 0) { pthread_mutex_lock(&mu); close(reader); reader = -1; pthread_mutex_unlock(&mu); return; }
+  have += (size_t)n;
+  size_t at = 0;
+  while (have - at >= sizeof(ReaderDid)) {
+    ReaderDid d;
+    memcpy(&d, in + at, sizeof d);
+    if (have - at - sizeof d < d.len) break;
+    char *s = (char *)in + at + sizeof d, was = s[d.len];
+    s[d.len] = 0;
+    switch (d.what) {
+      case READER_HERE: tell(E_READING, 0, 0, 0); break;
+      case READER_CLICK: tell(E_CLICK, d.x, 0, 0); break;
+      case READER_SHOW: tell(E_SHOW, d.x, 0, 0); break;
+      case READER_SAY: say(E_SAY, d.x, s); break;
+      case READER_PART: tell(E_PART, d.x, d.y, 0); break;
+      case READER_TYPED: if (typing) say(E_TYPED, 0, s); break;
+      case READER_ERASE: if (typing) tell(E_ERASE, 0, 0, 0); break;
+    }
+    s[d.len] = was;
+    at += sizeof d + d.len;
+  }
+  memmove(in, in + at, have - at);
+  have -= at;
+}
+
+static void reader_window(void) {
+  Window child;
+  ReaderWindow w = { .scale = scale_, .w = wide, .h = tall_, .active = focused };
+  XTranslateCoordinates(dpy, win, DefaultRootWindow(dpy), 0, 0, &w.x, &w.y, &child);
+  to_reader(READER_WINDOW, &w, sizeof w, NULL, 0);
+}
+
 // ---- the loop ----
 
 static double every_ = 1.0 / 60;
@@ -783,14 +892,15 @@ static int hear(void) {
       case DestroyNotify: tell(E_CLOSE, 0, 0, 0); break;
       case ConfigureNotify:
         while (XCheckTypedWindowEvent(dpy, win, ConfigureNotify, &e)) {}
+        moved = 1;
         if (e.xconfigure.width == wide && e.xconfigure.height == tall_) break;
         wide = e.xconfigure.width; tall_ = e.xconfigure.height;
         tell(E_SIZE, wide / scale_, tall_ / scale_, scale_);
         break;
       case Expose: again = 1; break;
       case MappingNotify: XRefreshKeyboardMapping(&e.xmapping); break;
-      case FocusIn: focused = 1; focus_keys(); break;
-      case FocusOut: focused = 0; focus_keys(); break;
+      case FocusIn: focused = moved = 1; focus_keys(); break;
+      case FocusOut: focused = 0; moved = 1; focus_keys(); break;
       case MotionNotify:
         // the last of those that wait
         while (XEventsQueued(dpy, QueuedAlready)) { XEvent n; XPeekEvent(dpy, &n); if (n.type != MotionNotify) break; XNextEvent(dpy, &e); }
@@ -854,6 +964,7 @@ static int start(void) {
   XChangeProperty(dpy, win, XInternAtom(dpy, "_NET_WM_PID", False), XA_CARDINAL, 32, PropModeReplace, (uint8_t *)&pid, 1);
   for (int i = 0; i < 2; i++) ics[i] = context(ims[i]);
   XkbSetDetectableAutoRepeat(dpy, True, NULL);
+  to_reader(READER_NAMES, base, strlen(base) + 1, ask.title, strlen(ask.title));
   XMapWindow(dpy, win);
   XFlush(dpy);
   return 1;
@@ -865,6 +976,8 @@ static void h_files(const char *(*p)(const char *, const char *)) { (void)p; }
 // sockets the sandbox has not.
 static void h_connect(int sandboxed) {
   (void)sandboxed;
+  // (it takes nothing of the display's with it)
+  if (getenv("DISPLAY")) reader = drawn_reader();
   XInitThreads();
   dpy = XOpenDisplay(NULL);
   if (!dpy) return;
@@ -894,6 +1007,8 @@ static void h_loop(void) {
   Cursor bar = XCreateFontCursor(dpy, XC_xterm);
   for (;;) {
     int again = hear();
+    if (moved && reader >= 0) reader_window();
+    moved = 0;
     pthread_mutex_lock(&mu);
     if (ask.over) { pthread_mutex_unlock(&mu); break; }
     if (ask.frame) {
@@ -938,9 +1053,12 @@ static void h_loop(void) {
     if (blink) { if (now >= blink) { blink = now + 0.53; tell(E_BLINK, 0, 0, 0); } if (blink - now < rest) rest = blink - now; }
     XFlush(dpy);
     if (XEventsQueued(dpy, QueuedAlready)) continue;
-    struct pollfd p[2] = { { ConnectionNumber(dpy), POLLIN, 0 }, { bell, POLLIN, 0 } };
+    int more = reader_send();
+    struct pollfd p[3] = { { ConnectionNumber(dpy), POLLIN, 0 }, { bell, POLLIN, 0 }, { reader, (short)(more ? POLLIN | POLLOUT : POLLIN), 0 } };
     struct timespec wait = { (time_t)rest, (long)((rest - floor(rest)) * 1e9) };
-    if (ppoll(p, 2, rest < 1e8 ? &wait : NULL, NULL) > 0 && p[1].revents) { uint64_t n; if (read(bell, &n, 8) < 0) {} }
+    if (ppoll(p, 3, rest < 1e8 ? &wait : NULL, NULL) <= 0) continue;
+    if (p[1].revents) { uint64_t n; if (read(bell, &n, 8) < 0) {} }
+    if (p[2].revents & ~POLLOUT) reader_hear();
   }
   XDestroyWindow(dpy, win);
   XCloseDisplay(dpy);
@@ -987,9 +1105,10 @@ void drawn_present(const uint8_t *shapes, int64_t n, int64_t ground, int64_t mor
 }
 
 // Which field has the keyboard, if any, and where its caret is. `on` is 2 for
-// a password's.
-void drawn_editing(int64_t on, const char *text, int64_t from, int64_t to, double x, double y, double tall) {
-  (void)text; (void)from; (void)to;
+// a password's, and `part` its name in the outline.
+void drawn_editing(int64_t on, int64_t part, const char *text, int64_t from, int64_t to, int64_t caret, double x, double y, double tall) {
+  ReaderField f = { (uint32_t)part, on != 0 && part >= 0, (int32_t)from, (int32_t)to, (int32_t)caret, (float)x, (float)y, (float)tall };
+  to_reader(READER_FIELD, &f, sizeof f, text, f.on ? strlen(text) : 0);
   pthread_mutex_lock(&mu);
   ask.field = 1; ask.on = (int)on; ask.x = x; ask.y = y; ask.tall = tall;
   pthread_mutex_unlock(&mu);
@@ -1006,8 +1125,7 @@ void drawn_pointer(int64_t bar) {
   ring();
 }
 void drawn_close(void) {}
-// (screen readers: not on Linux yet)
-void drawn_outline(const uint8_t *parts, int64_t len) { (void)parts; (void)len; }
+void drawn_outline(const uint8_t *parts, int64_t len) { to_reader(READER_OUTLINE, parts, (size_t)len, NULL, 0); }
 
 // The same frame drawn by the card into memory, RGBA: while a window is open.
 int32_t drawn_gpu_snap(const uint8_t *shapes, int64_t n, int64_t w, int64_t h, double scale, int64_t ground, uint8_t *out) {

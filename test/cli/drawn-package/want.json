@@ -10,7 +10,7 @@
       ],
       "exit": 0,
       "stdout_has": [
-        "22 tests, 0 failed"
+        "28 tests, 0 failed"
       ]
     },
     {
@@ -24,6 +24,27 @@
       "stdout_has": [
         "5 tests, 0 failed"
       ]
+    },
+    {
+      "name": "drawn-package-bidi-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/drawn/bidi.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "3 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "drawn-package-bidi-check-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../packages/drawn/bidi_check.lmn"
+      ],
+      "exit": 0
     },
     {
       "name": "drawn-package-signin-checks",
