@@ -308,10 +308,11 @@ fn no_ui() -> Str {
 pub fn ui_flags(self: Builder) -> Result[List[Str], Str] {
     let (n, exec) = (self.setting, self.exec)
     let ios = n.target.map(|t| t.is_ios()) ?? false
-    if n.target.is_some() && !ios {
-        return Err("limen: a program that uses `ui` is built on the platform it is for: --target has no AppKit or GTK 4 to link\n")
+    let mac_app = n.target.map(|t| t.is_mac_app()) ?? false
+    if n.target.is_some() && !ios && !mac_app {
+        return Err("limen: a program that uses `ui` is built on the platform it is for: --target has no AppKit or GTK 4 to link (an app for a Mac is --target macos-app)\n")
     }
-    let mac = target.uname(exec)[0] == "Darwin"
+    let mac = mac_app || target.uname(exec)[0] == "Darwin"
     let ask = |what: Str| match exec.run("pkg-config", [what, "gtk4"]) {
         Ok(r) if r.code == 0 => Some(words(r.stdout)),
         _ => None,

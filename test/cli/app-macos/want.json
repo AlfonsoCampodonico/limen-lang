@@ -1,0 +1,302 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "away from a Mac: what it takes",
+      "run": [
+        "limen",
+        "build",
+        "--target",
+        "macos-app",
+        "bare.lmn",
+        "--grant",
+        "ui=window"
+      ],
+      "env": {
+        "PATH": "/nonexistent"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "an app for macOS is built on a Mac with Apple's command line tools"
+      ]
+    },
+    {
+      "name": "no SDK: how to get it",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target macos-app bare.lmn --grant ui=window"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache",
+        "NO_SDK": "1"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "needs Apple's SDK for it, which comes with its command line tools",
+        "cannot be located"
+      ]
+    },
+    {
+      "name": "an app, called what limen.toml says",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target macos-app app/counter.lmn"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "Count & add.app: `open \"Count & add.app\"` opens it"
+      ],
+      "stderr": ""
+    },
+    {
+      "name": "which holds the program, its icon and Info.plist",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; find Count*.app | sort; for f in Count*.app.*; do [ ! -e \"$f\" ] || echo \"$f\"; done"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout": "Count & add.app\nCount & add.app/Contents\nCount & add.app/Contents/Info.plist\nCount & add.app/Contents/MacOS\nCount & add.app/Contents/MacOS/Count & add\nCount & add.app/Contents/Resources\nCount & add.app/Contents/Resources/AppIcon.icns\n"
+    },
+    {
+      "name": "Info.plist, with the grants the app has",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; python3 -c \"\nimport plistlib\np = plistlib.load(open('Count & add.app/Contents/Info.plist', 'rb'))\nfor k in sorted(p): print(k, p[k])\n\""
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "CFBundleIdentifier com.example.counter\n",
+        "CFBundleExecutable Count & add\n",
+        "CFBundleShortVersionString 1.2\n",
+        "CFBundleIconFile AppIcon\n",
+        "LSMinimumSystemVersion 14.0\n",
+        "NSHighResolutionCapable True\n",
+        "LimenGrants ['ui=window', 'ui=clipboard', 'fs=saved']\n"
+      ],
+      "stdout_lacks": [
+        "UIDeviceFamily",
+        "MinimumOSVersion 17"
+      ]
+    },
+    {
+      "name": "made by Apple's compiler with AppKit, every size of the icon in one file, and signed by no one",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; grep -q -- \"--sdk macosx clang -target arm64-apple-macos14.0 .*-framework AppKit\" said && grep -A10 iconutil said && grep -c sips said && tail -1 said"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout": "iconutil -c icns Count & add.app.iconset -o Count & add.app/Contents/Resources/AppIcon.icns\nicon_128x128.png\nicon_128x128@2x.png\nicon_16x16.png\nicon_16x16@2x.png\nicon_256x256.png\nicon_256x256@2x.png\nicon_32x32.png\nicon_32x32@2x.png\nicon_512x512.png\nicon_512x512@2x.png\n10\ncodesign --sign - --force --timestamp=none Count & add.app\n"
+    },
+    {
+      "name": "again in its place, with other grants: nothing is compiled",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; rm said; limen build --target macos-app app/counter.lmn --grant net=example.com --grant fs=. && ! grep clang said && grep Grants Count*/Contents/Info.plist"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "<string>net=example.com</string><string>fs=.</string>"
+      ]
+    },
+    {
+      "name": "without a limen.toml, another program among its grants",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target macos-app bare.lmn --grant ui=window --grant exec=ls && grep -A1 -E \"Identifier|Grants\" bare.app/Contents/Info.plist; ls bare.app/Contents/Resources"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "org.limen-lang.app.bare",
+        "<string>ui=window</string><string>exec=ls</string>"
+      ]
+    },
+    {
+      "name": "a disk image, which leaves nothing else",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target macos-app app/counter.lmn -o out.dmg && cat out.dmg; ls -d out*"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout": "out.dmg: `open \"out.dmg\"` opens it. It has no one's signature, so another Mac asks before it does (limen spec, section 17, Apps for macOS)\n./Applications\n./out.app\n./out.app/Contents/MacOS/out\n/Applications\nout.dmg\n",
+      "stderr": ""
+    },
+    {
+      "name": "signed by someone, for Apple to notarize",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; rm said; limen build --target macos-app app/counter.lmn -o out.dmg --sign \"Developer ID Application: A\" && grep codesign said | sed 's/made-[0-9]*/made/'"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "out.dmg: signed by Developer ID Application: A;",
+        "codesign --sign Developer ID Application: A --force --options runtime --timestamp out.dmg.made/out.app\ncodesign --sign Developer ID Application: A --force --timestamp out.dmg\n"
+      ]
+    },
+    {
+      "name": "a library another Mac may not have",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target macos-app bare.lmn --grant ui=window"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache",
+        "OTOOL_MORE": "\t/opt/homebrew/lib/libz.dylib (compatibility version 1.0.0)\n"
+      },
+      "exit": 0,
+      "stderr_has": [
+        "warning: the app loads /opt/homebrew/lib/libz.dylib, which is not part of macOS"
+      ],
+      "stderr_lacks": [
+        "libSystem"
+      ]
+    },
+    {
+      "name": "--sign without an app",
+      "run": [
+        "sh",
+        "-c",
+        "limen build bare.lmn --sign me"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "--sign is for an app for a Mac"
+      ]
+    },
+    {
+      "name": "not in the place of what is no app",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; mkdir mine.app; echo x > mine.app/x; limen build --target macos-app bare.lmn -o mine --grant ui=window; e=$?; cat mine.app/x; exit $e"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stdout": "x\n",
+      "stderr_has": [
+        "mine.app is there and is not an app"
+      ]
+    },
+    {
+      "name": "no window granted",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target macos-app bare.lmn"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "`ui = \"window\"` in [grants]"
+      ]
+    },
+    {
+      "name": "files outside the app's own",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target macos-app bare.lmn --grant ui=window --grant fs=/tmp"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 2,
+      "stderr_has": [
+        "an app on macOS has the files of its own directory alone",
+        "`ui = \"files\"`"
+      ]
+    },
+    {
+      "name": "a program with no window",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target macos-app plain.lmn --grant ui=window"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "does not use `ui`"
+      ]
+    },
+    {
+      "name": "TLS: OpenSSL is the one of any Mac program",
+      "run": [
+        "sh",
+        "-c",
+        "PATH=@CASE@/tools:$PATH; limen build --target macos-app tls.lmn --grant ui=window"
+      ],
+      "env": {
+        "TOOLS_SAID": "@CASE@/said",
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_MIRROR": "file:///nonexistent",
+        "LIMEN_TARGET_LIBS": ""
+      },
+      "exit": 1,
+      "stderr_has": [
+        "limen: downloading OpenSSL",
+        "for macos-arm64 (file:///nonexistent/openssl-"
+      ],
+      "stderr_lacks": [
+        "bug in limen"
+      ]
+    }
+  ]
+}

@@ -70,7 +70,7 @@ pub struct Manifest {
     pub boards: List[board.Board],
 }
 
-// What [app] says of the program as an app of a phone (selfhost/bundle.lmn):
+// What [app] says of the program as an app of a phone or a Mac (selfhost/bundle.lmn):
 // the name under its icon, the identifier no other app has, the picture of
 // its icon relative to the manifest, and its version; "" for what it leaves
 // out.

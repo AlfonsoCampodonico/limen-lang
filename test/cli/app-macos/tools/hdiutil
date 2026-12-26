@@ -1,0 +1,8 @@
+#!/bin/sh
+# what the image holds, as names, and the image as a file that says so
+echo "hdiutil" >> "$TOOLS_SAID"
+while [ $# -gt 1 ]; do
+  [ "$1" != -srcfolder ] || from=$2
+  shift
+done
+(cd "$from" && ls -d ./* ./*/Contents/MacOS/* && readlink Applications) > "$1"

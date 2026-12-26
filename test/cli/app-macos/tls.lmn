@@ -1,0 +1,9 @@
+use http
+use ui
+
+fn main(root: Root) -> Result[(), IoError] {
+    let r = http.get(root.net, "https://example.com/")?
+    root.stdout.print("{r.status}")
+    ui.run(root.ui, "Count", 0, channel(0), |n: Int| ui.Button("{n}", 1), |mut n: Int, m: Int| { n = n + m })?
+    Ok(())
+}

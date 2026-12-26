@@ -1,13 +1,15 @@
-// An app for iOS: the directory NAME.app that a phone takes for one
-// program. Beside the program it holds Info.plist, which says what the app
-// is called, what it is and what it may do, and its icon.
+// An app for iOS or macOS: the directory NAME.app that a phone or a Mac takes
+// for one program. Beside the program it holds Info.plist, which says what
+// the app is called, what it is and what it may do, and its icon. On iOS they
+// are side by side; on macOS in Contents, each in its place. For a Mac there
+// is also the disk image NAME.dmg, to hand the app out in.
 //
 // Nobody starts an app with arguments, so its grants are in Info.plist too
 // (LimenGrants), which the app's signature covers. The runtime takes them
-// as it does `--grant` elsewhere (limen_app_args in limen_ui_ios.m).
+// as it does `--grant` elsewhere (src/runtime/limen_ui_app.h).
 //
-// The programs that make it are the Mac's own: `sips` the icon's sizes,
-// `codesign` the signature.
+// The programs that make it are the Mac's own: `sips` and `iconutil` the
+// icon's sizes, `codesign` the signature, `hdiutil` the disk image.
 use disk
 use gitdeps
 use package
@@ -26,10 +28,16 @@ fn default_id(program: Str) -> Str {
     "org.limen-lang.app.{word}"
 }
 
-// The icon's sizes: the file's name, as Info.plist's names find it, and its
+// The sizes of an app's icon on iOS: the file's name, as Info.plist's names find it, and its
 // width in pixels.
 fn icon_sizes() -> List[(Str, Int)] {
     [("AppIcon60x60@2x.png", 120), ("AppIcon60x60@3x.png", 180), ("AppIcon76x76@2x~ipad.png", 152), ("AppIcon83.5x83.5@2x~ipad.png", 167)]
+}
+
+// The same on macOS, by the names `iconutil` knows: 16 to 512 points, each
+// also for a screen with twice the pixels.
+fn mac_icon_sizes() -> List[(Str, Int)] {
+    [16, 32, 128, 256, 512].flat_map(|n| [("icon_{n}x{n}.png", n), ("icon_{n}x{n}@2x.png", 2 * n)])
 }
 
 // Info.plist of the program `program` as the app `app`, for `on`.
@@ -45,6 +53,14 @@ pub fn plist(app: package.App, program: Str, grants: List[Str], on: target.Targe
     out = out + str("CFBundleExecutable", program)
     out = out + str("CFBundlePackageType", "APPL") + str("CFBundleInfoDictionaryVersion", "6.0") + str("CFBundleDevelopmentRegion", "en")
     out = out + str("CFBundleShortVersionString", or(app.version, "1.0")) + str("CFBundleVersion", or(app.version, "1.0"))
+    if on.is_mac_app() {
+        out = out + str("LSMinimumSystemVersion", target.macos_oldest()) + list("CFBundleSupportedPlatforms", ["MacOSX"])
+        out = out + str("NSPrincipalClass", "NSApplication") + "  <key>NSHighResolutionCapable</key><true/>\n"
+        if app.icon != "" {
+            out = out + str("CFBundleIconFile", "AppIcon")
+        }
+        return out + list("LimenGrants", grants) + "</dict></plist>\n"
+    }
     out = out + str("MinimumOSVersion", target.ios_oldest()) + str("DTPlatformName", on.apple_sdk()) + list("CFBundleSupportedPlatforms", ["iPhoneSimulator"])
     if app.icon != "" {
         out = out + "  <key>CFBundleIcons</key>{icons(["AppIcon60x60"])}\n  <key>CFBundleIcons~ipad</key>{icons(["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5"])}\n"
@@ -67,7 +83,8 @@ pub fn id(app: package.App, program: Str) -> Str {
 // command line, as `--grant` takes them; the last `fs` counts. An app's
 // files are in a directory of its own, so an `fs` or a `folder` grant is a
 // directory there, which is made when the app starts.
-pub fn grants(dir: Str, toml: List[(Str, Str)], flags: List[Str]) -> Result[List[Str], Str] {
+pub fn grants(dir: Str, toml: List[(Str, Str)], flags: List[Str], on: target.Target) -> Result[List[Str], Str] {
+    let system = if on.is_ios() { "iOS" } else { "macOS" }
     let own = toml.map(|g| if g.0 == "fs" && dir != "" && g.1.starts_with(paths.concat(dir, "")) { "fs=" + g.1.slice(paths.concat(dir, "").len(), g.1.len()) } else { g.0 + "=" + g.1 })
     let all = own + flags
     let (fs, rest) = all.partition(|g| g.starts_with("fs="))
@@ -82,13 +99,17 @@ pub fn grants(dir: Str, toml: List[(Str, Str)], flags: List[Str]) -> Result[List
     for g in fs + folders {
         let at = g.split("=").skip(if g.starts_with("fs=") { 1 } else { 2 }).join("=")
         if g == "fs=args" || g == "fs=args:ro" {
-            return Err("an app on iOS has no command line, so it has no files that `{g}` would give it: grant it `fs = \".\"`")
+            return Err("an app on {system} has no command line, so it has no files that `{g}` would give it: grant it `fs = \".\"`")
         }
         if !paths.is_relative(at) || at.split("/").contains("..") {
-            return Err("an app on iOS has the files of its own directory alone: grant it `fs = \".\"` or a directory in it, not `{at}`")
+            return Err("an app on {system} has the files of its own directory alone: grant it `fs = \".\"` or a directory in it, not `{at}`{if on.is_ios() { "" } else { "; what the user picks in a file dialog it has with `ui = \"files\"`" }}")
         }
     }
-    if rest.any(|g| g.starts_with("exec=")) {
+    let exec = rest.any(|g| g.starts_with("exec="))
+    if exec && !folders.is_empty() {
+        return Err("folder grant: not together with an exec grant")
+    }
+    if exec && on.is_ios() {
         return Err("an app on iOS cannot start other programs: leave out the exec grant")
     }
     if !rest.contains("ui=window") {
@@ -98,39 +119,110 @@ pub fn grants(dir: Str, toml: List[(Str, Str)], flags: List[Str]) -> Result[List
 }
 
 // Make the app at `to` (NAME.app) of the program at `program`, which goes
-// into it as `name`. `dir` is where limen.toml is.
-pub fn make(fs: Fs, exec: Exec, place: disk.Place, app: package.App, dir: Str, program: Str, name: Str, grants: List[Str], on: target.Target, to: Str) -> Result[(), Str] {
+// into it as `name`. `dir` is where limen.toml is, and `sign` whose
+// signature the app has, as `codesign` knows them: None for no one's in
+// particular.
+pub fn make(fs: Fs, exec: Exec, place: disk.Place, app: package.App, dir: Str, program: Str, name: Str, grants: List[Str], on: target.Target, sign: Option[Str], to: Str) -> Result[(), Str] {
     let at = place.locate(to)
     let cannot = |what: Str, e: IoError| "limen: cannot write {what}: {e.message()}"
+    // where Info.plist is, and the program
+    let (inside, program_in) = if on.is_mac_app() { ("/Contents", "/Contents/MacOS/") } else { ("", "/") }
     if fs.exists(at) {
         // only what is an app is put another in the place of
-        if !fs.is_dir(at) || !fs.exists(paths.concat(at, "Info.plist")) && !(fs.list(at) ?? ["?"]).is_empty() {
+        if !fs.is_dir(at) || !fs.exists(paths.concat(at + inside, "Info.plist")) && !(fs.list(at) ?? ["?"]).is_empty() {
             return Err("limen: {to} is there and is not an app: move it away, or name another with -o")
         }
         gitdeps.remove_all(fs, at)
     }
     fs.make_dir(at).map_error(|e| cannot(to, e))?
-    fs.copy(place.locate(program), paths.concat(at, name)).map_error(|e| cannot(to + "/" + name, e))?
-    fs.write(paths.concat(at, "Info.plist"), plist(app, name, grants, on)).map_error(|e| cannot(to + "/Info.plist", e))?
-    let run = |what: Str, args: List[Str]| match exec.run(what, args) {
-        Ok(r) if r.code == 0 => Ok(()),
-        Ok(r) => Err("limen: `{what}` failed: {(r.stderr + r.stdout).trim()}"),
-        Err(e) => Err("limen: {e.message()}"),
+    if on.is_mac_app() {
+        for d in ["/Contents", "/Contents/MacOS", "/Contents/Resources"] {
+            fs.make_dir(at + d).map_error(|e| cannot(to + d, e))?
+        }
     }
+    fs.copy(place.locate(program), at + program_in + name).map_error(|e| cannot(to + program_in + name, e))?
+    fs.write(at + inside + "/Info.plist", plist(app, name, grants, on)).map_error(|e| cannot(to + inside + "/Info.plist", e))?
+    let run = |what: Str, args: List[Str]| ran(exec, what, args)
     if app.icon != "" {
         let icon = if paths.is_relative(app.icon) { paths.concat(dir, app.icon) } else { app.icon }
         if !fs.exists(place.locate(icon)) {
             return Err("limen: no icon at {icon}, which limen.toml's [app] names")
         }
-        for (file, width) in icon_sizes() {
-            run("sips", ["-z", "{width}", "{width}", icon, "--out", to + "/" + file])?
+        // `iconutil` makes one file of a directory with every size
+        let set = to + ".iconset"
+        if on.is_mac_app() {
+            gitdeps.remove_all(fs, place.locate(set))
+            fs.make_dir(place.locate(set)).map_error(|e| cannot(set, e))?
         }
+        let (sizes, into) = if on.is_mac_app() { (mac_icon_sizes(), set) } else { (icon_sizes(), to) }
+        let mut drawn = Ok(())
+        for (file, width) in sizes {
+            if drawn.is_ok() {
+                drawn = run("sips", ["-z", "{width}", "{width}", icon, "--out", into + "/" + file])
+            }
+        }
+        if on.is_mac_app() {
+            drawn = drawn.flat_map(|_| run("iconutil", ["-c", "icns", set, "-o", to + "/Contents/Resources/AppIcon.icns"]))
+            gitdeps.remove_all(fs, place.locate(set))
+        }
+        drawn?
     }
-    // by no one in particular, which is enough for a simulator
-    run("codesign", ["--sign", "-", "--force", "--timestamp=none", to])
+    run("codesign", signature(sign) + [to])
+}
+
+fn ran(exec: Exec, what: Str, args: List[Str]) -> Result[(), Str] {
+    match exec.run(what, args) {
+        Ok(r) if r.code == 0 => Ok(()),
+        Ok(r) => Err("limen: `{what}` failed: {(r.stderr + r.stdout).trim()}"),
+        Err(e) => Err("limen: {e.message()}"),
+    }
+}
+
+// How `codesign` signs. By no one in particular ("-") is enough for a
+// simulator and for the Mac that built the app. Someone's own signature is to
+// have what Apple asks of an app it is to notarize: the hardened runtime, and
+// the time, from Apple's server.
+fn signature(sign: Option[Str]) -> List[Str] {
+    match sign {
+        Some(who) => ["--sign", who, "--force", "--options", "runtime", "--timestamp"],
+        None => ["--sign", "-", "--force", "--timestamp=none"],
+    }
+}
+
+// Make the disk image `to` (NAME.dmg) of the app at `app` (.../NAME.app),
+// which is the last thing in its directory: a window with the app, and the
+// Applications directory to drag it to.
+pub fn image(exec: Exec, app: Str, name: Str, sign: Option[Str], to: Str) -> Result[(), Str] {
+    let dir = paths.dirname(app)
+    let link = paths.concat(dir, "Applications")
+    ran(exec, "ln", ["-s", "/Applications", link])?
+    let made = ran(exec, "hdiutil", ["create", "-quiet", "-volname", name, "-srcfolder", dir, "-fs", "HFS+", "-format", "UDZO", "-ov", to])
+    // whoever clears the directory finds no way to the Mac's Applications in it
+    ran(exec, "rm", ["-f", link])?
+    made?
+    match sign {
+        Some(who) => ran(exec, "codesign", ["--sign", who, "--force", "--timestamp", to]),
+        None => Ok(()),
+    }
+}
+
+// The libraries the program at `program` loads that are not macOS's own, which
+// another Mac may not have.
+pub fn foreign_libraries(exec: Exec, program: Str) -> List[Str] {
+    match exec.run("otool", ["-L", program]) {
+        // (the first line is the program's name)
+        Ok(r) if r.code == 0 => r.stdout.split("\n").skip(1).map(|l| l.trim().split(" (")[0]).filter(|l| l != "" && !l.starts_with("/usr/lib/") && !l.starts_with("/System/")),
+        _ => [],
+    }
+}
+
+fn an_app(name: Str, os: Str) -> target.Target {
+    target.Target { name, os, arch: "arm64", cc: [], libs: [], root: "", chosen: true, board: None }
 }
 
 test "an app's grants" {
+    let ios = an_app("ios-simulator", "ios")
+    let grants = |dir: Str, toml: List[(Str, Str)], flags: List[Str]| grants(dir, toml, flags, ios)
     assert(grants("x", [("ui", "window"), ("fs", "x/data:ro")], []) == Ok(["ui=window", "fs=data:ro"]))
     assert(grants("", [], ["ui=window", "fs=a", "fs=."]) == Ok(["ui=window", "fs=."]))
     assert(grants("x", [("ui", "window"), ("fs", "x/../up")], []).is_err())
@@ -142,4 +234,13 @@ test "an app's grants" {
     assert(grants("", [], ["ui=window", "folder=notes=../up"]).is_err())
     assert(grants("", [], ["ui=window", "folder=notes"]).is_err())
     assert(grants("", [], ["ui=window", "folder=a=x", "folder=a=y"]).is_err())
+}
+
+test "an app's grants on macOS" {
+    let mac = an_app("macos-app", "macos")
+    assert_eq(grants("", [], ["ui=window", "exec=ls", "fs=."], mac), Ok(["ui=window", "exec=ls", "fs=."]))
+    assert(grants("", [], ["ui=window", "exec=ls", "folder=a=x"], mac).is_err())
+    assert(grants("", [], ["ui=window", "fs=/tmp"], mac).is_err())
+    assert(grants("", [], ["ui=window", "fs=args"], mac).is_err())
+    assert(grants("", [], ["fs=."], mac).is_err())
 }

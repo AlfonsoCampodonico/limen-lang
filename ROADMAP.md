@@ -1040,7 +1040,11 @@ frames can hang or crash the program, and the debug backend does better.
   under Wayland) is in, experimental, with menus, toolbars, sidebars,
   images, drawings, canvases that hear the keys and the pointer, several windows, file dialogs that grant the file
   picked, the clipboard behind a grant, screen readers, the desktop's
-  own style, and one set of measures for every platform. Next for it: a release out of its experimental state.
+  own style, and one set of measures for every platform. `limen build --target macos-app`
+  makes a program an app, `NAME.app`, or a disk image to hand it out in.
+  Next for it: a release out of its experimental state. Left of the apps:
+  the Mac App Store, whose sandbox takes the place of ours, and documents
+  that the Finder opens with an app.
 - Whole iPhone and iPad apps in Limen: the std `ui` module on UIKit
   (`src/runtime/limen_ui_ios.m`). It runs on a Mac, as a Mac Catalyst
   program (`dev/ui/ios.sh`), and `limen build --target ios-simulator`

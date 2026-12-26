@@ -1777,7 +1777,7 @@ extern WFiber *w_main_fiber;
    sandbox is entered, `loop` on the process's first thread, which macOS
    keeps for windows, while Limen's tasks run on others; `loop` returns after
    `done`. */
-typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #define W_UI_HELP "limen-ui-"
 W_RT bool Cap_ui_allows(WCap *c, WStr *what);

@@ -12,8 +12,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #ifndef UI_BOARD   // dev/ui/drive_mac.m has one that is not the user's
 #define UI_BOARD NSPasteboard.generalPasteboard
@@ -26,6 +27,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_page.h"
 #include "limen_ui_photo.h"
 #include "limen_ui_ink.h"
+#include "limen_ui_app.h"
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
 static pthread_mutex_t ui_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -4303,6 +4305,10 @@ static void ui_main_menu(void) {
   NSMenu *bar = [[NSMenu alloc] init];
   NSString *name = NSProcessInfo.processInfo.processName;
   NSMenu *app = [[NSMenu alloc] initWithTitle:name];
+  if (ui_app_grants()) {   // its name, icon and version, from Info.plist
+    [app addItemWithTitle:[@"About " stringByAppendingString:name] action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [app addItem:NSMenuItem.separatorItem];
+  }
   [app addItemWithTitle:[@"Hide " stringByAppendingString:name] action:@selector(hide:) keyEquivalent:@"h"];
   [app addItem:NSMenuItem.separatorItem];
   [app addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
@@ -4333,8 +4339,10 @@ static void ui_run(void) {
   pthread_mutex_unlock(&ui_mu);
   if (over) return;
   @autoreleasepool {
-    // `limen run` builds a file called `program`: the menus say the title
-    if (ui_name.length) NSProcessInfo.processInfo.processName = ui_name;
+    // `limen run` builds a file called `program`: the menus say the title, or
+    // an app's name
+    if (ui_app_grants()) NSProcessInfo.processInfo.processName = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: ui_name;
+    else if (ui_name.length) NSProcessInfo.processInfo.processName = ui_name;
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     ui_all = [NSMutableDictionary dictionary];
@@ -4427,6 +4435,21 @@ static void ui_files_dialog(const UiAsk *a) {
 }
 static void ui_files_show(const UiAsk *a) { dispatch_async(dispatch_get_main_queue(), ^{ ui_files_dialog(a); }); }
 
+// What the runtime takes for the command line of an app that `limen build
+// --target macos-app` made (w_init); any other program has its own. The Finder
+// starts an app in /, so one with files has a directory in the user's
+// Application Support, of its identifier's name.
+static char **ui_args(int *argc, char **argv) {
+  @autoreleasepool {
+    NSArray *grants = ui_app_grants();
+    if (!grants) return argv;
+    NSString *home = @"/";
+    for (NSString *g in grants)
+      if ([g isKindOfClass:NSString.class] && ([g hasPrefix:@"fs="] || [g hasPrefix:@"folder="]))
+        home = [[NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:NSBundle.mainBundle.bundleIdentifier ?: @"org.limen-lang.app"] copy];
+    return ui_app_args(grants, home, argc, argv);
+  }
+}
 static void ui_help(const char *name) { (void)name; ui_files_help(); }
-static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done };
+static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done, ui_args };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }
