@@ -18,6 +18,10 @@
      uvN DX DY the wheel    tvN TEXT type in its field    ivN I choose line I
      of the menu the other button brought up    nvN KEY a key, as Pressed has
      it, with S- for shift, A- for alt or C- for Ctrl or Command before it
+     rKINDN the other button on a widget, rwN I on row I of a list    i I choose
+     line I of the menu that brought up    SwN I K press button K beside row I
+     drawn to the list's start, or K- for the other way: not on Linux
+     F TEXT in the field in the toolbar
      m I choose line I of the menus, or on macOS the one that says I
      b I press button I of the toolbar, or on macOS the one that says I, a line of
      a menu there too
@@ -126,6 +130,19 @@ static gboolean act(gpointer data) {
     if (key) on_search_key(NULL, key, 0, 0, w); else gtk_editable_set_text(GTK_EDITABLE(w->search), c + 2);
     return G_SOURCE_REMOVE;
   }
+  if (c[0] == 'F') {
+    Win *w = ui_win_of(ui_window);
+    if (w->seeker) gtk_editable_set_text(GTK_EDITABLE(w->seeker), c[1] ? c + 2 : ""); else fprintf(stderr, "ui drive: no field in the toolbar\n");
+    return G_SOURCE_REMOVE;
+  }
+  if (c[0] == 'i' && c[1] == ' ') {
+    char name[16];
+    snprintf(name, sizeof name, "own.i%d", atoi(c + 2));
+    GtkWidget *in = ui_win_of(ui_window)->middle, *menu = gtk_widget_get_last_child(in);
+    if (!GTK_IS_POPOVER(menu) || !gtk_widget_activate_action(in, name, NULL)) fprintf(stderr, "ui drive: no line %s\n", c + 2);
+    if (GTK_IS_POPOVER(menu)) gtk_popover_popdown(GTK_POPOVER(menu));
+    return G_SOURCE_REMOVE;
+  }
   if (c[0] == 'a') {
     Ui *u = nth('e', 0);
     if (!u || !on_offer_key(NULL, gdk_keyval_from_name(!strcmp(c + 2, "Enter") ? "Return" : c + 2), 0, 0, u)) fprintf(stderr, "ui drive: nothing is offered\n");
@@ -156,6 +173,22 @@ static gboolean act(gpointer data) {
     if (c[1] == 'v') { on_canvas((LimenCanvas *)u->inner, c[0], text); return G_SOURCE_REMOVE; }
   }
   switch (c[0]) {
+    case 'r': {   /* where the pointer would be: on the row, or in the widget's middle */
+      Win *w = ui_win_of(u->outer);
+      GtkWidget *at = u->inner;
+      if (c[1] == 'w' && *text) {
+        for (at = gtk_widget_get_first_child(at); at; at = gtk_widget_get_next_sibling(at)) {
+          GtkListItem *it = gtk_widget_get_first_child(at) ? g_object_get_data(G_OBJECT(gtk_widget_get_first_child(at)), "limen-item") : NULL;
+          if (it && gtk_list_item_get_position(it) == (guint)atoi(text)) break;
+        }
+      }
+      graphene_rect_t r;
+      if (!at || !gtk_widget_compute_bounds(at, w->middle, &r)) { fprintf(stderr, "ui drive: no row %s\n", text); break; }
+      double x = r.origin.x + r.size.width / 2, y = r.origin.y + r.size.height / 2;
+      GtkWidget *hit = gtk_widget_pick(w->middle, x, y, GTK_PICK_DEFAULT);
+      if (!hit || !ui_aside(w, hit, x, y)) fprintf(stderr, "ui drive: no menu there\n");
+      break;
+    }
     case 'c':
       if (c[1] == 'd') {
         const char *y = strchr(text, ' ');

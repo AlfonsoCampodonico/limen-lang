@@ -1,0 +1,72 @@
+// All that an `Fs` does, in a folder the user picked in a dialog while the
+// sandbox is on, and what stays out of reach (test/ui.sh).
+use ui
+
+enum Msg {
+    Pick,
+    Done(List[Str]),
+}
+
+fn told[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Ok(_) => "ok",
+        Err(Denied(_)) => "denied",
+        Err(_) => "failed",
+    }
+}
+
+fn work(on: Ui) -> List[Str] {
+    let Ok(Some(f)) = ui.open_folder(on, "Open", []) else { return ["no folder"] }
+    let dir = f.fs
+    let mut said: List[Str] = []
+    said.push("write {told(dir.write("a.txt", "one"))}")
+    said.push("append {told(dir.append("a.txt", " two"))}")
+    said.push("read {dir.read("a.txt") ?? "-"}")
+    said.push("again {told(dir.write("a.txt", "three"))} {dir.read("a.txt") ?? "-"}")
+    said.push("make_dir {told(dir.make_dir("sub"))} {told(dir.make_dir("sub"))}")
+    said.push("copy {told(dir.copy("a.txt", "sub/b.txt"))} {dir.read("sub/b.txt") ?? "-"}")
+    said.push("rename {told(dir.rename("sub/b.txt", "sub/c.txt"))}")
+    let sub = dir.under("sub")
+    said.push("under {told(sub.touch("d.txt"))} {(sub.list("") ?? []).join(",")}")
+    said.push("executable {told(sub.set_executable("c.txt", true))}")
+    said.push("remove {told(sub.remove("c.txt"))} {told(sub.remove("c.txt"))}")
+    said.push("list {(dir.list("") ?? []).join(",")}")
+    // a link that was there and leads out, and a way up
+    said.push("out {told(dir.read("out"))} {told(dir.write("out", "x"))} {told(dir.read("../secret.txt"))}")
+    said.push("read only {told(dir.read_only().write("a.txt", "x"))}")
+    let up = f.path.split("/")
+    said.push("beside {told(on.folder(up.take(up.len() - 1).join("/")).read("secret.txt"))}")
+    // many at once
+    let same = group g {
+        for i in 0..<40 {
+            g.go(|| {
+                let _ = dir.write("n{i}", "text {i}")
+                dir.read("n{i}") == Ok("text {i}") && dir.remove("n{i}").is_ok()
+            })
+        }
+    }
+    said.push("at once {same.len()} {same.all(|ok| ok)}")
+    said
+}
+
+fn view(a: List[Str]) -> ui.Node[Msg] { ui.Column([ui.Button("Pick", Pick), ui.Label("{a.len()} said")]) }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let inbox: Chan[Msg] = channel(0)
+    let asks: Chan[()] = channel(1)
+    let closed: Chan[()] = channel(0)
+    let _ = group g until closed.recv() {
+        g.go(|| {
+            while let Some(_) = asks.recv() { inbox.send(Done(work(root.ui))) }
+        })
+        let _ = ui.run(root.ui, "Folder", [], inbox, view, |mut a: List[Str], m: Msg| match m {
+            Pick => { asks.send(()) },
+            Done(all) => {
+                a = all
+                root.stdout.print(all.join("\n"))
+            },
+        })
+        closed.close()
+    }
+    Ok(())
+}

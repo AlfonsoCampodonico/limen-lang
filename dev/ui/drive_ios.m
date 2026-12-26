@@ -1,8 +1,10 @@
 // limen_ui_ios.m with a hand that works its widgets: drive_gtk.c's steps, and
 // for a canvas d, two taps, e, the keyboard's Return, and j, a button over it. "l" at the end turns a phone's screen into
-// an iPad's, or back, "y" goes back from a screen of a Stack, and "n1" puts the
+// an iPad's, or back, "i WORDS" chooses the line that says so of a menu that
+// "r" brought up, "y" goes back from a screen of a Stack, and "n1" puts the
 // program aside until "n0".
 #import <UIKit/UIKit.h>
+#include <objc/runtime.h>
 static void drive_choose(char kind, NSString *name, void (^then)(NSURL *));
 #define UI_CHOOSE drive_choose
 #define UI_BOARD [UIPasteboard pasteboardWithName:@"limen-ui-drive" create:YES]   // the user's clipboard stays as it is
@@ -105,8 +107,26 @@ static void line(int n) {
 static void press(UIControl *b) {
   if (b.enabled) [b sendActionsForControlEvents:UIControlEventPrimaryActionTriggered];
 }
+static UIMenu *(^aside)(NSArray<UIMenuElement *> *);
+static BOOL choose(UIMenu *m, NSString *says) {
+  for (UIMenuElement *k in m.children)
+    if ([k isKindOfClass:UIMenu.class]) { if (choose((UIMenu *)k, says)) return YES; }
+    else if ([k.title isEqual:says] && !(((UIAction *)k).attributes & UIMenuElementAttributesDisabled)) { [(UIAction *)k performWithSender:nil target:nil]; return YES; }
+  return NO;
+}
 static void act(const char *c) {
   LimenWin *first = ui_wins[@0];
+  if (c[0] == 'i' && c[1] == ' ') {
+    if (!aside || !choose(aside(@[]), @(c + 2))) fprintf(stderr, "ui drive: no line %s\n", c + 2);
+    aside = nil;
+    return;
+  }
+  if (c[0] == 'F') {
+    if (!first.search) { fprintf(stderr, "ui drive: no field in the toolbar\n"); return; }
+    first.search.searchBar.text = @(c + 1 + (c[1] == ' '));
+    [first updateSearchResultsForSearchController:first.search];
+    return;
+  }
   if (c[0] == 'l') { ipad = !ipad; shape(); return; }
   if (c[0] == 'm') { line(atoi(c + 1)); return; }
   if (c[0] == 'b') {
@@ -130,6 +150,23 @@ static void act(const char *c) {
     if (c[1] == 'v') { on_canvas((LimenCanvas *)u.inner, c[0], text.UTF8String); return; }
   }
   switch (c[0]) {
+    case 'r': {
+      Class meta = object_getClass(UIContextMenuConfiguration.class);
+      SEL made = @selector(configurationWithIdentifier:previewProvider:actionProvider:);
+      static id (*as)(id, SEL, id, id, id);
+      if (!as) as = (id (*)(id, SEL, id, id, id))method_setImplementation(class_getInstanceMethod(meta, made), imp_implementationWithBlock(^id(id k, id name, id before, id has) { aside = [has copy]; return as(k, made, name, before, has); }));
+      if (![u menuOf:text.length ? text.integerValue : -1]) fprintf(stderr, "ui drive: no menu there\n");
+      break;
+    }
+    case 'S': {
+      int row = 0, k = 0;
+      char edge = 0;
+      sscanf(text.UTF8String, "%d %d%c", &row, &k, &edge);
+      NSArray<UIContextualAction *> *has = [u beside:[NSIndexPath indexPathForRow:row inSection:0] what:edge == '-' ? "b" : "e"].actions;
+      if ((NSUInteger)k >= has.count) { fprintf(stderr, "ui drive: no button %d beside row %d\n", k, row); break; }
+      has[(NSUInteger)k].handler(has[(NSUInteger)k], u.inner, ^(BOOL did) {});
+      break;
+    }
     case 'c':
       if (c[1] == 'd') {
         const char *y = strchr(c + 4, ' ');

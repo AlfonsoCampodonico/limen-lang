@@ -1,0 +1,64 @@
+// The controls over and beside a list: a field in the toolbar, the menus of the
+// other button, and what is beside a row that is drawn aside, worked by a script
+// in a window (test/ui.sh, test/ui_ios.sh).
+use ui
+
+struct App {
+    found: Str,
+    picked: Option[Int],
+    lines: List[Str],
+    said: List[Str],
+    keys: Int,
+}
+
+enum Msg {
+    Find(Str),
+    Pick(Int),
+    Say(Str),
+    Drop(Int),
+    Keys,
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let seen = a.lines.filter(|s| s.contains(a.found))
+    ui.Toolbar([ui.Action(ui.Plus, "New", Say("new")), if a.found == "" { ui.NoAction(ui.Trash, "Clear") } else { ui.Action(ui.Trash, "Clear", Find("")) }, ui.Search(a.found, "Find a fruit", |s| Find(s))], ui.Searching(a.keys, ui.Column([
+        ui.ContextMenu([ui.Item("About this", "", Say("about")), ui.Item("Focus", "", Keys)], ui.Column([ui.Label("a label with a menu"), ui.Button("Press", Say("press"))])),
+        ui.Grow(ui.Swipes(|i| [ui.Trailing(ui.Trash, "Delete", ui.Red, Drop(i)), ui.Leading(ui.Star, "Keep", ui.Orange, Say("keep {seen[i]}"))], ui.RowMenu(|i| [ui.Item("Open {seen[i]}", "", Say("open {seen[i]}")), ui.Item("Delete", "", Drop(i))], ui.Rows(seen, a.picked, |i| Pick(i))))),
+        ui.Note(a.said.join(", ")),
+    ])))
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Find(s) => { a.found = s },
+        Pick(i) => { a.picked = Some(i) },
+        Say(s) => { a.said.push(s) },
+        Drop(i) => {
+            let gone = a.lines.filter(|s| s.contains(a.found))[i]
+            a.lines = a.lines.filter(|s| s != gone)
+            a.said.push("drop {gone}")
+        },
+        Keys => { a.keys = a.keys + 1 },
+    }
+}
+
+fn first() -> App { App { found: "", picked: None, lines: ["apple", "pear", "plum", "cherry"], said: [], keys: 0 } }
+
+test "it" {
+    let mut t = ui.start(first(), view, step)
+    assert(t.enter("Find a fruit", "p"))
+    assert(!t.shows("cherry"))
+    assert(t.menu_at("pear", "Open pear"))
+    assert(!t.menu_at("cherry", "Open cherry"))
+    assert(t.menu("About this"))
+    assert(t.swipe("plum", "Delete"))
+    assert(!t.shows("plum"))
+    assert(t.swipe("pear", "Keep"))
+    assert_eq(t.state.said, ["open pear", "about", "drop plum", "keep pear"])
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Fruit", first(), channel(8), view, step)?
+    root.stdout.print("{end.said} {end.found}")
+    Ok(())
+}

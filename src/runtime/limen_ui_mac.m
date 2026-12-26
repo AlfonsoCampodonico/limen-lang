@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { void (*help)(const char *name); void (*files)(const char *(*picked)(const char *token, const char *dir)); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
+typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #ifndef UI_BOARD   // dev/ui/drive_mac.m has one that is not the user's
 #define UI_BOARD NSPasteboard.generalPasteboard
@@ -35,6 +35,7 @@ static NSString *ui_name;                    // too: the first window's title
 static UiEvent ui_event;
 static BOOL ui_applying;
 #include "limen_ui_board.h"
+#include "limen_ui_ask.h"
 static NSWindow *ui_window;   // the first, number 0
 static uint64_t ui_acked, ui_nth;   // when, and which window this is
 
@@ -52,6 +53,7 @@ static uint64_t ui_acked, ui_nth;   // when, and which window this is
 @property NSMutableArray<NSString *> *rows;
 @property NSMutableArray<LimenUi *> *kids;
 @property (weak) LimenUi *box;
+@property NSString *asks;                // what of it the program is to be asked for (limen_ui_ask.h)
 @property NSMutableArray<NSLayoutConstraint *> *place;
 // in a Scroll that is laid out by hand, and what is known of it then: the width
 // it wants, the least it can do with, and how tall it is so wide
@@ -276,6 +278,11 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property NSArray<NSString *> *searched;   // the text and hint of the field over the sidebar, or nothing
 @property NSSearchField *search;
 @property int sought;                      // how often the keys were to go there
+@property NSSearchField *seeker;           // the one in the toolbar, the same while there is one,
+@property (weak) NSSearchToolbarItem *seeking;   // and its item
+@property NSArray<NSString *> *seeks;      // its text, and how often the keys were to go there, or nothing
+@property int sent;                        // of those
+@property NSString *told;                  // the text the program has heard of
 @property NSArray<NSString *> *naming;     // the place whose name is written, and that name, or nothing
 @property NSTextField *namer;              // where, while it is
 @property NSArray<NSLayoutConstraint *> *plain, *under;   // the sidebar's list without that field, and with it
@@ -479,6 +486,13 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
 }
 - (void)controlTextDidChange:(NSNotification *)n {
   if (!ui_applying && n.object == self.search) ui_event(-8, self.ident, 0, self.search.stringValue.UTF8String);
+  if (n.object == self.seeker) [self seek:self.seeker];
+}
+// As it is typed in, and once it is emptied with its button.
+- (void)seek:(NSSearchField *)s {
+  if (ui_applying || s != self.seeker || [s.stringValue isEqual:self.told]) return;
+  self.told = s.stringValue;
+  ui_event(-8, self.ident, 1, self.told.UTF8String);
 }
 - (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)t {
   NSMutableArray *ids = [NSMutableArray array];
@@ -511,6 +525,18 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
     it.bordered = NO;
     it.visibilityPriority = NSToolbarItemVisibilityPriorityHigh;
     [t holds:self.tools from:i];
+    return it;
+  }
+  if ([self.tools[i * 4] isEqual:@"f"]) {
+    NSSearchToolbarItem *it = [[NSSearchToolbarItem alloc] initWithItemIdentifier:name];
+    if (self.seeker) it.searchField = self.seeker;
+    self.seeker = it.searchField;
+    self.seeker.delegate = self;
+    self.seeker.target = self;
+    self.seeker.action = @selector(seek:);
+    self.seeker.placeholderString = self.tools[i * 4 + 2];
+    self.seeking = it;
+    it.label = @"Search";
     return it;
   }
   if ([self.tools[i * 4] isEqual:@"o"]) {
@@ -1049,6 +1075,31 @@ static void sketch_marks(const UiSketch *k) {
   return v;
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)n { [self did:((NSTableView *)self.inner).selectedRow text:""]; }
+// What is beside a line that is drawn aside.
+- (NSArray<NSTableViewRowAction *> *)tableView:(NSTableView *)t rowActionsForRow:(NSInteger)i edge:(NSTableRowActionEdge)edge {
+  NSMutableArray *all = [NSMutableArray array];
+  if (![self.asks containsString:@"s"] || self.off || i < 0 || (NSUInteger)i >= self.rows.count) return all;
+  const char *what = edge == NSTableRowActionEdgeTrailing ? "e" : "b";
+  NSString *title = self.rows[(NSUInteger)i];
+  int n;
+  char **f = ui_ask(self.ident, i, what, title.UTF8String, &n);
+  __weak LimenUi *me = self;
+  for (int k = 0; k + 3 < n; k += 4) {
+    NSString *icon = ui_string(f[k], strlen(f[k])), *says = ui_string(f[k + 1], strlen(f[k + 1]));
+    NSTableViewRowAction *a = [NSTableViewRowAction rowActionWithStyle:NSTableViewRowActionStyleRegular title:says handler:^(NSTableViewRowAction *a, NSInteger now) {
+      LimenUi *u = me;
+      if (!u) return;
+      ((NSTableView *)u.inner).rowActionsVisible = NO;
+      ui_took(u.ident, what, now, title.UTF8String, k / 4, says.UTF8String);
+    }];
+    a.image = ui_icon(icon, says);
+    UiMark m = { 0 };
+    if (sscanf(f[k + 2], "%d %lf", &m.color, &m.much) == 2) a.backgroundColor = sketch_color(&m);
+    [all addObject:a];
+  }
+  ui_asked_free(f);
+  return all;
+}
 // An editor's text or what is selected in it changed: said once for the two,
 // a moment later, and of what an input method is at once that is done.
 // What stands on a ground of its own is code, or as such: no language's words.
@@ -3609,6 +3660,62 @@ static void ui_pop(LimenUi *u, NSArray<NSString *> *f) {
   });
   CFRunLoopWakeUp(CFRunLoopGetMain());
 }
+// The menu of a widget, or of the list's line it is asked for on: the program
+// says what is in it as it opens. AppKit goes from what the pointer is over to
+// what that is in until one has a menu.
+@interface LimenAside : NSMenu <NSMenuDelegate>
+@property (weak) LimenUi *of;
+@property int ident;
+@property NSInteger row;
+@property NSString *says;   // that row's text
+@end
+@implementation LimenAside
+- (void)menuNeedsUpdate:(NSMenu *)m {
+  [self removeAllItems];
+  LimenUi *u = self.of;
+  NSInteger row = u.kind == 'w' ? ((NSTableView *)u.inner).clickedRow : -1;
+  if ([u.asks containsString:@"r"] && row >= 0 && (NSUInteger)row < u.rows.count && [self lines:u row:row title:u.rows[(NSUInteger)row]]) return;
+  // one that has none stands for what it is in
+  for (; u; u = u.box) if ([u.asks containsString:@"m"] && [self lines:u row:-1 title:@""]) return;
+}
+- (BOOL)lines:(LimenUi *)u row:(NSInteger)row title:(NSString *)title {
+  int n;
+  char **f = ui_ask(u.ident, row, row < 0 ? "m" : "r", title.UTF8String, &n);
+  if (!f) return NO;
+  NSMutableArray<NSString *> *all = [NSMutableArray arrayWithObject:@"m"];
+  for (int i = 0; i < n; i++) [all addObject:ui_string(f[i], strlen(f[i]))];
+  ui_asked_free(f);
+  self.ident = u.ident;
+  self.row = row;
+  self.says = title;
+  NSUInteger i = 0;
+  ui_menu(self, all, &i, YES, @selector(took:));
+  [self owns:self];
+  return YES;
+}
+- (void)owns:(NSMenu *)m {
+  // a menu in it is made when it opens, and what it has then is not this one's
+  // yet: there are few lines here, so they are all made at once
+  for (NSMenuItem *it in m.itemArray) {
+    if (it.submenu) {
+      [it.submenu.delegate menuNeedsUpdate:it.submenu];
+      [self owns:it.submenu];
+    } else if (it.action) it.target = self;
+  }
+}
+- (void)took:(NSMenuItem *)it { ui_took(self.ident, self.row < 0 ? "m" : "r", self.row, self.says.UTF8String, (int)it.tag, ((NSString *)it.representedObject).UTF8String); }
+@end
+static void ui_asks(LimenUi *u, NSString *what) {
+  u.asks = what;
+  NSView *v = u.kind == 'w' ? u.inner : u.outer;
+  if (![what containsString:@"m"] && ![what containsString:@"r"]) { v.menu = nil; return; }
+  if ([v.menu isKindOfClass:LimenAside.class] || strchr("fev", u.kind)) return;   // those have their own
+  LimenAside *m = [[LimenAside alloc] initWithTitle:@""];
+  m.autoenablesItems = NO;
+  m.of = u;
+  m.delegate = m;
+  v.menu = m;
+}
 // The menu of a place of the sidebar: which, its title, and the lines.
 static void ui_place_menu(LimenWin *w, NSArray<NSString *> *f) {
   NSMenu *m = [[NSMenu alloc] initWithTitle:@""];
@@ -3656,7 +3763,23 @@ static void ui_tools(LimenWin *w, NSArray<NSString *> *f) {
   t.displayMode = NSToolbarDisplayModeIconOnly;
   t.allowsUserCustomization = NO;
   t.delegate = w;
+  // the keys stay with the field, and what is selected in it
+  NSText *typed = w.seeker.currentEditor;
+  NSRange at = typed.selectedRange;
+  BOOL seeks = NO;
+  for (NSUInteger i = 0; i < w.heads.count; i++) if ([f[w.heads[i].unsignedIntegerValue * 4] isEqual:@"f"]) seeks = YES;
+  if (!seeks) w.seeker = nil;
   w.window.toolbar = t;
+  if (typed && seeks && [w.window makeFirstResponder:w.seeker]) w.seeker.currentEditor.selectedRange = at;
+}
+static void ui_seek(LimenWin *w) {
+  NSArray<NSString *> *f = w.seeks;
+  if (!w.shown) return;   // once it does, ui_show
+  if (!w.seeker || f.count < 2) { w.sent = 0; w.told = nil; return; }
+  if (![w.seeker.stringValue isEqual:f[0]]) w.seeker.stringValue = f[0];
+  w.told = f[0];
+  if (f[1].intValue != w.sent) [w.seeking beginSearchInteraction];
+  w.sent = f[1].intValue;
 }
 static void ui_search(LimenWin *w) {
   NSArray<NSString *> *f = w.searched;
@@ -4072,6 +4195,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
       if ((ui_all[i].kind == 'f' || ui_all[i].kind == 'e') && ui_all[i].outer.window == w.window) { w.window.initialFirstResponder = ui_all[i].inner; break; }
     [w.window makeKeyAndOrderFront:nil];
     if (!w.ident) [NSApp activateIgnoringOtherApps:YES];
+    ui_seek(w);
   }
 }
 
@@ -4079,7 +4203,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F' || op == 'g' || op == 'h' || op == 't') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F' || op == 'g' || op == 'h' || op == 't') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     if (op == 'W') {
       if (!w) { ui_win_new(f[1].intValue, f[2], 480, 360); return; }
@@ -4101,6 +4225,9 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'Q') {
       w.searched = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
       ui_search(w);
+    } else if (op == 'q') {
+      w.seeks = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
+      ui_seek(w);
     } else {
       w.menus = [@[@"M"] arrayByAddingObjectsFromArray:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]];
       LimenWin *front = ui_win_of(NSApp.keyWindow);
@@ -4134,6 +4261,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     case 'J': ui_tint(u, f[3].UTF8String, f[2].longLongValue < u.typed); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
     case 'U': ui_pop(u, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]); break;
+    case 'm': ui_asks(u, f[2]); break;
     case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
     case 'G': u.grow = f[2].boolValue; if (u.box) ui_arrange(u.box); break;
     case 'I': {
@@ -4427,6 +4555,6 @@ static void ui_files_dialog(const UiAsk *a) {
 }
 static void ui_files_show(const UiAsk *a) { dispatch_async(dispatch_get_main_queue(), ^{ ui_files_dialog(a); }); }
 
-static void ui_help(const char *name) { (void)name; ui_files_help(); }
+static void ui_help(const char *name, void (*allow)(const char *dir)) { (void)name; ui_files_help(allow); }
 static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

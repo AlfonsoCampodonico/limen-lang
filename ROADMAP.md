@@ -1038,8 +1038,9 @@ frames can hang or crash the program, and the debug backend does better.
   disk for databases larger than memory (SPEC 17).
 - Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
   under Wayland) is in, experimental, with menus, toolbars, sidebars,
-  images, drawings, canvases that hear the keys and the pointer, several windows, file dialogs that grant the file
-  picked, the clipboard behind a grant, screen readers, the desktop's
+  images, drawings, canvases that hear the keys and the pointer, several windows, a search field in the
+  toolbar, menus on any widget and line, buttons beside a line that is drawn
+  aside, dialogs that grant the file or folder picked, the clipboard behind a grant, screen readers, the desktop's
   own style, and one set of measures for every platform. Next for it: a release out of its experimental state.
 - Whole iPhone and iPad apps in Limen: the std `ui` module on UIKit
   (`src/runtime/limen_ui_ios.m`). It runs on a Mac, as a Mac Catalyst
