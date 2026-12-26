@@ -6,4 +6,4 @@
 seed=1
 url=https://github.com/AlfonsoCampodonico/limen-lang/releases/download/seed-1/limen-seed-1.c.gz
 sha256=475ebbd42361f2a32a33d6073be5d57bbae7d60d051a271fe2703a94943d827c
-from=6c0563820cf7fb9278ebd81b5633df0babbf83b3
+from=3056d17a638aff1f75f390bef885cb85cd0eaf76
