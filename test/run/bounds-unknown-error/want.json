@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "bounds-unknown-error.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "ok\nno\n1 is low\n3\nstop\n",
+  "stderr": ""
+}

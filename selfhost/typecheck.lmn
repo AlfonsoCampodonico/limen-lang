@@ -2709,6 +2709,15 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
     st.compared = []
     let ps = st.pending.reverse()
     st.pending = []
+    // an error type nothing says: `|n| Ok(n)` where a `Result[T, X]` with
+    // `[X: Error]` is wanted. No error is ever made there, so any type does
+    for p in ps {
+        if let (TVar(_), "Error") = (st.subst.repr(p.ty), p.bound.iface) {
+            if p.param != "#errors" {
+                let _ = st.unify(p.ty, TStr)
+            }
+        }
+    }
     for p in ps {
         let i = p.bound.iface
         let key = "{p.span.file} {enclosing_fn(ds, p.span)} {st.show(st.subst.repr(p.ty))} {st.show_bound(p.bound)} {p.param}"
@@ -2763,6 +2772,18 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
                 d = d.note("add the bound: `[{g}: {i}]`")
             }
             st.report(d)
+        }
+    }
+    // a type nothing says has no method to call: `names([])` where
+    // `fn names[T: Named](xs: List[T])`
+    for p in ps {
+        let i = p.bound.iface
+        if let TVar(_) = st.subst.repr(p.ty) && !builtins.bounds().contains(i) {
+            // another mistake in the function may be why
+            let at = enclosing_fn(ds, p.span)
+            if !st.diags.any(|d| !d.warning && d.span.file == p.span.file && enclosing_fn(ds, d.span) == at) {
+                st.report(diag.error("E0207", p.span, "the type `{p.param}` stands for is not known here, and `{st.show_bound(p.bound)}` is required of it; add a type annotation"))
+            }
         }
     }
 }

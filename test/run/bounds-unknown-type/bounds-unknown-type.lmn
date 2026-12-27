@@ -1,0 +1,21 @@
+interface Named {
+    fn name(self) -> Str
+}
+
+fn names[T: Named](xs: List[T]) -> Str {
+    xs.map(|x| x.name()).join(", ")
+}
+
+struct Dog {
+    n: Int,
+}
+
+fn name(self: Dog) -> Str {
+    "dog {self.n}"
+}
+
+fn main(root: Root) {
+    root.stdout.print(names([]))
+    let none: List[Dog] = []
+    root.stdout.print(names(none))
+}

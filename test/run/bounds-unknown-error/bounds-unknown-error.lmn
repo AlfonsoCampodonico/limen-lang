@@ -1,0 +1,37 @@
+use shape
+
+// A bounded error type that nothing in the call says: `body` never fails.
+fn tried[T, X: Error](body: fn(Int) -> Result[T, X]) -> Str {
+    match body(1) {
+        Ok(_) => "ok",
+        Err(e) => e.message(),
+    }
+}
+
+fn stepped[T, X: Error](_s: shape.Of[T], body: fn(Int) -> Result[T, X]) -> Result[T, Str] {
+    match body(2) {
+        Ok(x) => Ok(x),
+        Err(e) => Err(e.message()),
+    }
+}
+
+enum Bad {
+    Low(Int),
+}
+
+fn message(self: Bad) -> Str {
+    let Low(n) = self
+    "{n} is low"
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(tried(|n| Ok(n)))
+    out.print(tried(|_| if true { Err("no") } else { Ok(1) }))
+    out.print(tried(|n| if n < 5 { Err(Low(n)) } else { Ok(n) }))
+    out.print("{stepped(shape.int(), |n| Ok(n + 1)) ?? 0}")
+    match stepped(shape.int(), |_| Err("stop")) {
+        Ok(_) => out.print("went on"),
+        Err(e) => out.print(e),
+    }
+}

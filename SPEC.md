@@ -148,7 +148,7 @@ A key is an `Int`, `Str`, `Bytes` or `Bool`, or a tuple, struct or enum made of 
 
 There is no null and no implicit conversion between types: `Int` and `Float` never mix without `to_float()` or `to_int()`.
 
-Inference is local. Function parameters always carry types, and a missing parameter type is error E0008. Types inside a body are inferred, with annotations where needed: `let xs: List[Int] = []`. A value whose type cannot be determined where it is used is error E0207.
+Inference is local. Function parameters always carry types, and a missing parameter type is error E0008. Types inside a body are inferred, with annotations where needed: `let xs: List[Int] = []`. A value whose type cannot be determined where it is used is error E0207. So is a call that leaves a bounded type parameter without a type, as `names([])` of `fn names[T: Named](xs: List[T])` does. One bounded by `Error` alone is then a `Str`: in `tried(|n| Ok(n))` of `fn tried[T, X: Error](body: fn(Int) -> Result[T, X])` no error is ever made, so its type does not matter.
 
 ## 4. Declarations
 
