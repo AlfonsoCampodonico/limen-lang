@@ -1,0 +1,74 @@
+// What is written over the sidebar of the std `ui` module, with its buttons,
+// and the buttons of a place, without a window, and in one (test/ui.sh).
+use ui
+
+struct App {
+    text: Str,
+    times: Int,
+    files: List[Str],
+    log: List[Str],
+}
+
+enum Msg {
+    Typed(Str),
+    Did(Str),
+    Go(Int),
+    Focus,
+    Gone(Int),
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let places = [ui.Doing([(ui.Plus, "Take All")], ui.Section("Files"))] + a.files.map(|f| ui.Doing([(ui.Undo, "Put Back"), (ui.Plus, "Take")], ui.Counted(ui.Document, f, "M")))
+    let menu = |i: Int| if i == 0 { [ui.Item("Take All", "", Did("all"))] } else {
+        [ui.Item("Put Back", "", Gone(i - 1)), ui.Line, ui.Item("Take", "", Did("take {a.files[i - 1]}")), ui.Item("Copy", "", Did("copy"))]
+    }
+    let send = if a.text == "" { ui.NoAction(ui.Done, "Send") } else { ui.Action(ui.Done, "Send", Did("sent {a.text}")) }
+    let more = ui.More(ui.Icon.Down, "Other ways", [ui.Item("Send Twice", "", Did("twice")), ui.Line, ui.Off(ui.Item("Never", "", Focus))])
+    let side = ui.Sidebar(places, -1, |i| Go(i), ui.Label(a.log.join(", ")))
+    ui.PlaceMenu(menu, ui.Writing(a.text, "A message", a.times, |s| Typed(s), [send, more, ui.Action(ui.Pencil, "Write", Focus)], side))
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Typed(s) => { a.text = s },
+        Did(s) => {
+            a.log.push(s)
+            if s.starts_with("sent") { a.text = "" }
+        },
+        Go(i) => a.log.push("at {i}"),
+        Focus => { a.times = a.times + 1 },
+        Gone(i) => { a.files = a.files.take(i) + a.files.skip(i + 1) },
+    }
+}
+
+fn first() -> App { App { text: "", times: 0, files: ["one", "two"], log: [] } }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Writing", first(), channel(0), view, step)?
+    root.stdout.print("{end.text} {end.times} {end.files} {end.log}")
+    Ok(())
+}
+
+test "a message over the sidebar and its buttons" {
+    let mut t = ui.start(first(), view, step)
+    assert(!t.click("Send"))
+    assert(t.enter("A message", "hello\nthere"))
+    assert(t.click("Send"))
+    assert_eq(t.state.log, ["sent hello\nthere"])
+    assert_eq(t.state.text, "")
+    assert(t.menu("Send Twice"))
+    assert(!t.menu("Never"))
+    assert(t.click("Write"))
+    assert_eq(t.state.times, 1)
+}
+
+test "a place's buttons are the first lines of its menu" {
+    let mut t = ui.start(first(), view, step)
+    assert(t.do_at("Files", "Take All"))
+    assert(t.do_at("two", "Take"))
+    assert(!t.do_at("two", "Copy"))
+    assert(t.do_at("one", "Put Back"))
+    assert_eq(t.state.files, ["two"])
+    assert_eq(t.state.log, ["all", "take two"])
+    assert(t.menu_at("two", "Copy"))
+}

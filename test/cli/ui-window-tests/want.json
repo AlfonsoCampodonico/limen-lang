@@ -176,6 +176,18 @@
       ]
     },
     {
+      "name": "ui-writing-over-the-sidebar",
+      "run": [
+        "limen",
+        "test",
+        "writing.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed"
+      ]
+    },
+    {
       "name": "ui-example",
       "run": [
         "limen",
