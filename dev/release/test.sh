@@ -12,7 +12,7 @@
 #
 # The modes, one after another, as each uses every core:
 #   plain       test/run.py: the program tests and the commands' own
-#   sanitizers  the program tests under ASan, UBSan and TSan
+#   sanitizers  the same under ASan, UBSan and TSan (two thirds of the time)
 #   dev         the program tests as development builds
 #   quick       the program tests as --quick builds
 #   tools       lsp, mcp, run --watch, the sandbox, packages, the grammar
@@ -95,8 +95,7 @@ mkdir -p dist-release
 mode() {
   case "$1" in
     plain) python3 test/run.py --limen "$limen" ;;
-    # `limen eval` runs in plain: a sanitizer changes nothing in it
-    sanitizers) python3 test/run.py --limen "$limen" --asan --tsan --no-eval ;;
+    sanitizers) python3 test/run.py --limen "$limen" --asan --tsan ;;
     dev) python3 test/run.py --limen "$limen" --dir test/run --dev --no-eval ;;
     quick) python3 test/run.py --limen "$limen" --dir test/run --quick --no-eval ;;
     tools)
