@@ -86,7 +86,7 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
 // A place's title without what is before it: a tab for each step it is in, and
 // what else it is, a bit for each sign: 2 for a section, 3 and 4 for one that
 // is open and closed, 5 for one that has a menu, 6 for one that has a + too.
-enum { UI_SECTION = 1 << 2, UI_OPEN = 1 << 3, UI_CLOSED = 1 << 4, UI_MENUED = 1 << 5, UI_ADDS = 1 << 6, UI_FOLDS = UI_OPEN | UI_CLOSED };
+enum { UI_SECTION = 1 << 2, UI_OPEN = 1 << 3, UI_SHUT = 1 << 4, UI_MENUED = 1 << 5, UI_ADDS = 1 << 6, UI_FOLDS = UI_OPEN | UI_SHUT };
 static NSString *ui_steps(NSString *title, NSUInteger *steps, unsigned *is) {
   NSUInteger n = 0, in = 0;
   unichar c;
