@@ -129,8 +129,17 @@ gzip -9 -n -f "$out/limen-$v.c"
 # One compile of that C takes minutes on one core, so every platform's runs
 # at once. The macOS one is also the limen that builds the wasm and the book.
 step "linux (amd64, arm64) and macos (arm64)"
-start arm64 sh dev/release/linux.sh "$v" arm64
-start amd64 sh dev/release/linux.sh "$v" amd64
+# Each takes over 4 GB: a Docker with less than two of them need (its own
+# machine, on a Mac) builds one Linux after the other.
+if [ "$(docker info --format '{{.MemTotal}}')" -ge 11000000000 ]; then
+  start arm64 sh dev/release/linux.sh "$v" arm64
+  start amd64 sh dev/release/linux.sh "$v" amd64
+  linux="arm64 amd64"
+else
+  echo "note: Docker has under 11 GB of memory, so the two Linux builds take turns"
+  start linux sh dev/release/linux.sh "$v"
+  linux=linux
+fi
 start macos sh -c 'sh bootstrap/build.sh && sh dev/release/macos.sh "$1"' macos "$v"
 finish macos
 
@@ -162,8 +171,7 @@ finish wasm
 # An example of the book whose output this release changed stops it here,
 # before anything is published.
 start book sh dev/release/book.sh --prepare "$v"
-finish arm64
-finish amd64
+for j in $linux; do finish "$j"; done
 
 step "SHA256SUMS"
 for f in $assets; do [ -s "$out/$f" ] || die "missing $out/$f"; done
