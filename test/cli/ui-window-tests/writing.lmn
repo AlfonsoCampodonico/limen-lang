@@ -7,6 +7,7 @@ struct App {
     times: Int,
     files: List[Str],
     log: List[Str],
+    way: Int,
 }
 
 enum Msg {
@@ -15,6 +16,7 @@ enum Msg {
     Go(Int),
     Focus,
     Gone(Int),
+    Way(Int),
 }
 
 fn view(a: App) -> ui.Node[Msg] {
@@ -24,8 +26,8 @@ fn view(a: App) -> ui.Node[Msg] {
     }
     let send = if a.text == "" { ui.NoAction(ui.Done, "Send") } else { ui.Action(ui.Done, "Send", Did("sent {a.text}")) }
     let more = ui.More(ui.Icon.Down, "Other ways", [ui.Item("Send Twice", "", Did("twice")), ui.Line, ui.Off(ui.Item("Never", "", Focus))])
-    let side = ui.Sidebar(places, -1, |i| Go(i), ui.Label(a.log.join(", ")))
-    ui.PlaceMenu(menu, ui.Writing(a.text, "A message", a.times, |s| Typed(s), [send, more, ui.Action(ui.Pencil, "Write", Focus)], side))
+    let side = ui.Sidebar(places, -1, |i| Go(i), ui.Searched("", "Find", |s| Did("find {s}"), ui.Label(a.log.join(", "))))
+    ui.Switched([(ui.Folder, "Files"), (ui.Lens, "Search")], a.way, |i| Way(i), ui.PlaceMenu(menu, ui.Writing(a.text, "A message", a.times, |s| Typed(s), [send, more, ui.Action(ui.Pencil, "Write", Focus)], side)))
 }
 
 fn step(mut a: App, m: Msg) {
@@ -36,16 +38,17 @@ fn step(mut a: App, m: Msg) {
             if s.starts_with("sent") { a.text = "" }
         },
         Go(i) => a.log.push("at {i}"),
+        Way(i) => { a.way = i },
         Focus => { a.times = a.times + 1 },
         Gone(i) => { a.files = a.files.take(i) + a.files.skip(i + 1) },
     }
 }
 
-fn first() -> App { App { text: "", times: 0, files: ["one", "two"], log: [] } }
+fn first() -> App { App { text: "", times: 0, files: ["one", "two"], log: [], way: 0 } }
 
 fn main(root: Root) -> Result[(), IoError] {
     let end = ui.run(root.ui, "Writing", first(), channel(0), view, step)?
-    root.stdout.print("{end.text} {end.times} {end.files} {end.log}")
+    root.stdout.print("{end.text} {end.times} {end.files} {end.log} {end.way}")
     Ok(())
 }
 
@@ -64,6 +67,8 @@ test "a message over the sidebar and its buttons" {
 
 test "a place's buttons are the first lines of its menu" {
     let mut t = ui.start(first(), view, step)
+    assert(t.click("Search"))
+    assert_eq(t.state.way, 1)
     assert(t.do_at("Files", "Take All"))
     assert(t.do_at("two", "Take"))
     assert(!t.do_at("two", "Copy"))
@@ -71,4 +76,7 @@ test "a place's buttons are the first lines of its menu" {
     assert_eq(t.state.files, ["two"])
     assert_eq(t.state.log, ["all", "take two"])
     assert(t.menu_at("two", "Copy"))
+    // a field to search with is there too, whichever is around the other
+    assert(t.enter("Find", "x"))
+    assert_eq(t.state.log.last(), Some("find x"))
 }

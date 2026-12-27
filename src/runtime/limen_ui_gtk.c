@@ -68,6 +68,9 @@
                              after which come its buttons (std's `line`),
                              and a tab before its text is a step in
      Q win (text hint)       the field over the sidebar, or none
+     b win (at (icon text)...)
+                             the row at the sidebar's top to go from one list to
+                             another, or none: -21 has the one pressed
      c win (text hint times (kind icon text state)...)
                              some lines to write over the sidebar, with buttons
                              as the toolbar's under them, or none: -20 has the
@@ -126,7 +129,7 @@ static gboolean ui_failed, ui_applying;
 /* a window: the bar, when there are menus, is over the middle in the page;
    there the sidebar, when there is one, is beside the content in its hold;
    and the window holds the menus' lines */
-typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *words, *deeds, *seeker, *hold, *namer, *strip; GtkEventController *keys; GActionGroup *acts; char **marks, **offers; int marks_n, offers_n, offer, sought, wrote, seeks; } Win;
+typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *words, *deeds, *switcher, *seeker, *hold, *namer, *strip; GtkEventController *keys; GActionGroup *acts; char **marks, **offers; int marks_n, offers_n, offer, sought, wrote, seeks; } Win;
 static GtkWidget *ui_window;   /* the first, number 0 */
 static GHashTable *ui_all, *ui_wins;
 static GMainLoop *ui_loop;
@@ -2365,6 +2368,33 @@ static void ui_search(Win *w, char **f, int n) {
   if (times != w->sought) gtk_widget_grab_focus(w->search);
   w->sought = times;
 }
+/* The row at the sidebar's top, to go from one list to another. */
+static void on_switched(GtkToggleButton *b, gpointer text) {
+  Win *w = ui_win_of(GTK_WIDGET(b));
+  if (w && !ui_applying && gtk_toggle_button_get_active(b)) ui_event(-21, w->id, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "limen-line")), text);
+}
+static void ui_switch(Win *w, char **f, int n) {
+  if (!w->switcher) return;
+  gtk_widget_set_visible(w->switcher, n > 2);
+  if (n < 3) return;
+  char *is = g_strjoinv("\n", f + 1);
+  if (g_strcmp0(is, g_object_get_data(G_OBJECT(w->switcher), "limen-is"))) {
+    for (GtkWidget *k; (k = gtk_widget_get_first_child(w->switcher));) gtk_box_remove(GTK_BOX(w->switcher), k);
+    GtkWidget *first = NULL;
+    for (int i = 0; i * 2 + 2 < n; i++) {
+      GtkWidget *b = gtk_toggle_button_new();
+      if (first) gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(b), GTK_TOGGLE_BUTTON(first)); else first = b;
+      ui_pictured(GTK_BUTTON(b), f[i * 2 + 1]);
+      ui_worded(b, f[i * 2 + 2]);
+      g_object_set_data(G_OBJECT(b), "limen-line", GINT_TO_POINTER(i));
+      g_signal_connect_data(b, "toggled", G_CALLBACK(on_switched), g_strdup(f[i * 2 + 2]), (GClosureNotify)(void (*)(void))g_free, 0);
+      gtk_box_append(GTK_BOX(w->switcher), b);
+    }
+    g_object_set_data_full(G_OBJECT(w->switcher), "limen-is", is, g_free);
+  } else g_free(is);
+  int i = 0;
+  for (GtkWidget *k = gtk_widget_get_first_child(w->switcher); k; k = gtk_widget_get_next_sibling(k)) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(k), i++ == atoi(f[0]));
+}
 /* Some lines to write under that, and the buttons under them. */
 static char *words_text(Win *w) {
   GtkTextIter a, b;
@@ -2560,7 +2590,7 @@ static void ui_side(Win *w, int at, char **f, int n) {
   if (n < 0) {
     w->namer = NULL;
     if (w->side) while (gtk_widget_get_first_child(w->middle) != w->hold) gtk_box_remove(GTK_BOX(w->middle), gtk_widget_get_first_child(w->middle));
-    w->side = w->search = w->words = w->deeds = NULL;
+    w->side = w->search = w->words = w->deeds = w->switcher = NULL;
     return;
   }
   if (!w->side) {
@@ -2578,6 +2608,14 @@ static void ui_side(Win *w, int at, char **f, int n) {
     gtk_widget_set_size_request(s, 200, -1);
     gtk_box_prepend(GTK_BOX(w->middle), gtk_separator_new(GTK_ORIENTATION_VERTICAL));
     GtkWidget *b = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    w->switcher = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_box_set_homogeneous(GTK_BOX(w->switcher), TRUE);
+    gtk_widget_add_css_class(w->switcher, "linked");
+    gtk_widget_set_margin_start(w->switcher, UI_NEAR);
+    gtk_widget_set_margin_end(w->switcher, UI_NEAR);
+    gtk_widget_set_margin_top(w->switcher, UI_NEAR);
+    gtk_widget_set_visible(w->switcher, FALSE);
+    gtk_box_append(GTK_BOX(b), w->switcher);
     w->search = gtk_search_entry_new();
     gtk_widget_set_margin_start(w->search, UI_NEAR);
     gtk_widget_set_margin_end(w->search, UI_NEAR);
@@ -2736,7 +2774,7 @@ static void ui_defaults(void) {
 /* raw is the third field, as it came */
 static void ui_do(char **f, int n, const char *raw, size_t len) {
   if (f[0][0] == 'N') { ui_new(atoi(f[1]), f[2][0]); return; }
-  if (strchr("WXMCBSQqLZOFghtc", f[0][0])) {   /* a window's */
+  if (strchr("WXMCBSQqLZOFghtcb", f[0][0])) {   /* a window's */
     Win *w = ui_win(atoi(f[1]));
     if (f[0][0] == 'W') { if (w) gtk_window_set_title(GTK_WINDOW(w->window), f[2]); else ui_win_new(atoi(f[1]), f[2], 480, 360); }
     else if (!w) return;
@@ -2751,6 +2789,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
     else if (f[0][0] == 'L') ui_name(w, f + 2, n - 2);
     else if (f[0][0] == 'F') ui_place_menu(w, f[2], f[3], f + 4, (n - 4) / 4);
     else if (f[0][0] == 'Q') ui_search(w, f + 2, n - 2);
+    else if (f[0][0] == 'b') ui_switch(w, f + 2, n - 2);
     else if (f[0][0] == 'c') ui_words(w, f + 2, n - 2);
     else if (f[0][0] == 'q') ui_seek(w, f + 2, n - 2);
     else ui_show(w, ui_get(f[2]));

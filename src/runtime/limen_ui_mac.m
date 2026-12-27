@@ -334,6 +334,8 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property LimenWords *words;               // where,
 @property NSStackView *deeds;              // and its buttons
 @property int wrote;                       // that number
+@property NSArray<NSString *> *switches;   // the row at the sidebar's top: which is on, then two to each, or nothing
+@property NSSegmentedControl *switcher;    // where
 @property NSSearchField *seeker;           // the one in the toolbar, the same while there is one,
 @property (weak) NSSearchToolbarItem *seeking;   // and its item
 @property NSArray<NSString *> *seeks;      // its text, and how often the keys were to go there, or nothing
@@ -675,6 +677,10 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
 }
 // The buttons under what is written over the sidebar's list.
 - (NSArray<NSString *> *)beneath { return self.writing.count > 3 ? [self.writing subarrayWithRange:NSMakeRange(3, self.writing.count - 3)] : @[]; }
+- (void)switched:(NSSegmentedControl *)c {
+  NSUInteger i = (NSUInteger)c.selectedSegment * 2 + 2;
+  if (c.selectedSegment >= 0 && i < self.switches.count) ui_event(-21, self.ident, c.selectedSegment, self.switches[i].UTF8String);
+}
 - (void)deed:(NSButton *)b {
   NSUInteger i = (NSUInteger)b.tag * 4;
   NSArray<NSString *> *f = self.beneath;
@@ -3993,9 +3999,26 @@ static void ui_seek(LimenWin *w) {
 }
 // The list is under what is over it, or goes to the top.
 static void ui_side_top(LimenWin *w) {
-  BOOL on = !w.search.hidden || !w.words.hidden;
+  BOOL on = !w.search.hidden || !w.words.hidden || !w.switcher.hidden;
   [NSLayoutConstraint deactivateConstraints:on ? w.plain : w.under];
   [NSLayoutConstraint activateConstraints:on ? w.under : w.plain];
+}
+static void ui_switch(LimenWin *w) {
+  NSArray<NSString *> *f = w.switches;
+  NSSegmentedControl *c = w.switcher;
+  if (!c) return;
+  c.hidden = f.count < 3;
+  ui_over(w);
+  if (f.count < 3) return;
+  NSInteger n = (NSInteger)(f.count - 1) / 2;
+  if (c.segmentCount != n) c.segmentCount = n;
+  for (NSInteger i = 0; i < n; i++) {
+    NSString *icon = f[(NSUInteger)i * 2 + 1], *text = f[(NSUInteger)i * 2 + 2];
+    [c setImage:ui_icon(icon, text) forSegment:i];
+    [c setImageScaling:NSImageScaleProportionallyDown forSegment:i];
+    [c setToolTip:text forSegment:i];
+  }
+  c.selectedSegment = f[0].integerValue < n ? f[0].integerValue : -1;
 }
 static void ui_words(LimenWin *w) {
   NSArray<NSString *> *f = w.writing;
@@ -4148,6 +4171,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
     w.search = nil;
     w.words = nil;
     w.deeds = nil;
+    w.switcher = nil;
     [w.page removeFromSuperview];
     if (f) {
       LimenPlaces *t = [[LimenPlaces alloc] init];
@@ -4188,12 +4212,20 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       NSStackView *deeds = [[NSStackView alloc] init];
       deeds.spacing = 6;
       deeds.distribution = NSStackViewDistributionFill;
+      NSSegmentedControl *row = [[NSSegmentedControl alloc] init];
+      row.trackingMode = NSSegmentSwitchTrackingSelectOne;
+      row.segmentDistribution = NSSegmentDistributionFillEqually;
+      row.refusesFirstResponder = YES;
+      row.target = w;
+      row.action = @selector(switched:);
+      row.accessibilityLabel = @"Views";
+      [row setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
       // what is hidden in it takes no room
-      NSStackView *over = [NSStackView stackViewWithViews:@[q, words, deeds]];
+      NSStackView *over = [NSStackView stackViewWithViews:@[row, q, words, deeds]];
       over.orientation = NSUserInterfaceLayoutOrientationVertical;
       over.spacing = UI_NEAR;
-      for (NSView *k in @[q, words, deeds]) [k.widthAnchor constraintEqualToAnchor:over.widthAnchor].active = YES;
-      words.hidden = deeds.hidden = YES;
+      for (NSView *k in @[row, q, words, deeds]) [k.widthAnchor constraintEqualToAnchor:over.widthAnchor].active = YES;
+      row.hidden = words.hidden = deeds.hidden = YES;
       for (NSView *k in @[s, over]) {
         k.translatesAutoresizingMaskIntoConstraints = NO;
         [all addSubview:k];
@@ -4201,6 +4233,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       w.search = q;
       w.words = words;
       w.deeds = deeds;
+      w.switcher = row;
       w.plain = @[[s.topAnchor constraintEqualToAnchor:all.topAnchor]];
       w.under = @[[s.topAnchor constraintEqualToAnchor:over.bottomAnchor constant:UI_NEAR]];
       [NSLayoutConstraint activateConstraints:@[
@@ -4216,6 +4249,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       a.view = all;
       ui_search(w);
       ui_words(w);
+      ui_switch(w);
       b.view = w.page;
       NSSplitViewController *split = [[NSSplitViewController alloc] init];
       NSSplitViewItem *side = [NSSplitViewItem sidebarWithViewController:a];
@@ -4492,7 +4526,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'c' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F' || op == 'g' || op == 'h' || op == 't') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'b' || op == 'c' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F' || op == 'g' || op == 'h' || op == 't') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     if (op == 'W') {
       if (!w) { ui_win_new(f[1].intValue, f[2], 480, 360); return; }
@@ -4511,7 +4545,10 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 't') { w.tabs = [f subarrayWithRange:NSMakeRange(2, f.count - 2)]; ui_strip(w); }
     else if (op == 'F') ui_place_menu(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'L') ui_christen(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
-    else if (op == 'c') {
+    else if (op == 'b') {
+      w.switches = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
+      ui_switch(w);
+    } else if (op == 'c') {
       w.writing = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
       ui_words(w);
     } else if (op == 'Q') {

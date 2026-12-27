@@ -142,6 +142,10 @@ pub enum Node[M] {
     // view. The first button is the main one and has its words, and
     // Command-Enter presses it, Ctrl+Enter on Linux
     Writing(Str, Str, Int, fn(Str) -> M, List[Tool[M]], Node[M]),
+    // a row of pictures at the top of the window's sidebar, which must be
+    // there, to go from one list of places to another: each with its words, the
+    // one it is at, the message for another, and the rest of the view
+    Switched(List[(Icon, Str)], Int, fn(Int) -> M, Node[M]),
     // around that, or a toolbar with a `Search`, the keys going to its field
     // each time this number is another, as for a line of the menus that finds
     // something
@@ -942,14 +946,14 @@ fn kind[M](n: Node[M]) -> Str {
         Drawing(_, _) | Clickable(_, _, _) => "d",
         Canvas(_, _, _, _) => "v",
         Editor(_, _, _) | Page(_, _, _, _) => "e",
-        Grow(x) | Disabled(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => kind(x),
+        Grow(x) | Disabled(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => kind(x),
     }
 }
 
 fn disabled[M](n: Node[M]) -> Bool {
     match n {
         Disabled(_) => true,
-        Grow(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => disabled(x),
+        Grow(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => disabled(x),
         _ => false,
     }
 }
@@ -971,7 +975,7 @@ fn face[M](n: Node[M]) -> Face {
         ContextMenu(es, x) => asking(face(x), "m", !es.is_empty()),
         RowMenu(_, x) => asking(face(x), "r", own.kind == "w"),
         Swipes(_, x) => asking(face(x), "s", own.kind == "w"),
-        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => face(x),
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => face(x),
         Image(data, s) => { own with text: s, data: data },
         IconButton(i, s, _) => { own with text: s, hint: drawn(i) },
         Drawing(d, s) => { own with text: s, data: traced(d) },
@@ -1120,7 +1124,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
     match n {
         Column(xs) | Row(xs) | Group(_, xs) => xs,
         Scroll(x) => [x],
-        Grow(x) | Disabled(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => children(x),
+        Grow(x) | Disabled(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => children(x),
         _ => [],
     }
 }
@@ -1128,7 +1132,7 @@ fn children[M](n: Node[M]) -> List[Node[M]] {
 // The widget itself, out of what only places it.
 fn core[M](n: Node[M]) -> Node[M] {
     match n {
-        Grow(x) | Disabled(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => core(x),
+        Grow(x) | Disabled(x) | ContextMenu(_, x) | RowMenu(_, x) | Swipes(_, x) | Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => core(x),
         _ => n,
     }
 }
@@ -1374,6 +1378,8 @@ struct Pane[M] {
     search: List[Str],
     // what is written over it: its text, hint and number, and the buttons
     writing: List[Str],
+    // which list it has, then the picture and words of each
+    switch: List[Str],
     // the one in the toolbar: its text, or nothing
     sought: List[Str],
     // the title the view gives it, and the place that is being named
@@ -1427,6 +1433,10 @@ fn windows[M](n: Node[M]) -> (Node[M], List[Beyond[M]]) {
         Writing(s, hint, n, f, ts, x) => {
             let (x, ws) = windows(x)
             (Writing(s, hint, n, f, ts, x), ws)
+        },
+        Switched(all, at, f, x) => {
+            let (x, ws) = windows(x)
+            (Switched(all, at, f, x), ws)
         },
         Searching(n, x) => {
             let (x, ws) = windows(x)
@@ -1499,7 +1509,7 @@ fn screens[M](key: Str, n: Node[M]) -> List[Beyond[M]] {
 fn stacked[M](n: Node[M]) -> List[Screen[M]] {
     match n {
         Stack(_, ss) => ss,
-        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Away(_, x) => stacked(x),
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Away(_, x) => stacked(x),
         _ => [],
     }
 }
@@ -1507,7 +1517,7 @@ fn stacked[M](n: Node[M]) -> List[Screen[M]] {
 fn own_menus[M](n: Node[M]) -> List[Menu[M]] {
     match n {
         Menus(ms, _) => ms,
-        Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => own_menus(x),
+        Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => own_menus(x),
         _ => [],
     }
 }
@@ -1553,7 +1563,7 @@ fn one_screen[M](n: Node[M]) -> Node[M] {
 fn bar[M](n: Node[M]) -> List[Tool[M]] {
     match n {
         Toolbar(ts, _) => ts,
-        Menus(_, x) | Windows(x, _) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => bar(x),
+        Menus(_, x) | Windows(x, _) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => bar(x),
         _ => [],
     }
 }
@@ -1566,6 +1576,7 @@ fn around[M](n: Node[M], to: Node[M]) -> Node[M] {
         Sidebar(ps, at, f, x) => Sidebar(ps, at, f, around(x, to)),
         Searched(s, hint, f, x) => Searched(s, hint, f, around(x, to)),
         Writing(s, hint, n, f, ts, x) => Writing(s, hint, n, f, ts, around(x, to)),
+        Switched(all, at, f, x) => Switched(all, at, f, around(x, to)),
         Searching(i, x) => Searching(i, around(x, to)),
         Naming(i, s, f, x) => Naming(i, s, f, around(x, to)),
         PlaceMenu(f, x) => PlaceMenu(f, around(x, to)),
@@ -1579,7 +1590,7 @@ fn around[M](n: Node[M], to: Node[M]) -> Node[M] {
 fn away[M](n: Node[M]) -> Option[fn(Bool) -> M] {
     match n {
         Away(f, _) => Some(f),
-        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) => away(x),
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) => away(x),
         _ => None,
     }
 }
@@ -1664,6 +1675,10 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, sight: Str, n: N
     if search != (was.map(|p| p.search) ?? []) {
         op(mut o, ["Q", "{id}"] + search)
     }
+    let ways = switched(n).map(|w| ["{w.1}"] + w.0.flat_map(|p| [drawn(p.0), p.1])) ?? []
+    if ways != (was.map(|p| p.switch) ?? []) {
+        op(mut o, ["b", "{id}"] + ways)
+    }
     let words = writes(n).map(|w| [w.0, w.1, "{w.2}"] + sent(buttons(w.4))) ?? []
     if words != (was.map(|p| p.writing) ?? []) {
         op(mut o, ["c", "{id}"] + words)
@@ -1691,7 +1706,7 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, sight: Str, n: N
     if at != (was.map(|p| p.naming) ?? []) {
         op(mut o, ["L", "{id}"] + at)
     }
-    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, writing: words, sought: sought, name: name, naming: at, marks: by, offers: choices, kinds: kinds, parts: parts, tabs: tabs, sight: sight, shown: shown }
+    Pane { id: id, key: key, title: title, menus: fields, tools: bar, side: side, search: search, writing: words, switch: ways, sought: sought, name: name, naming: at, marks: by, offers: choices, kinds: kinds, parts: parts, tabs: tabs, sight: sight, shown: shown }
 }
 
 // What the state's view has in window `id` now.
@@ -1858,7 +1873,7 @@ fn as_sent[M](n: Node[M], had: List[Str]) -> Bool {
             }
             at == had.len()
         },
-        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => as_sent(x, had),
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => as_sent(x, had),
         _ => had.is_empty(),
     }
 }
@@ -1971,7 +1986,7 @@ fn wanted[M](whole: Node[M], what: Str, i: Int, title: Str) -> List[Choosable[M]
 // A widget with what is its own around it, out of what is the window's.
 fn widget[M](n: Node[M]) -> Node[M] {
     match n {
-        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => widget(x),
+        Menus(_, x) | Windows(x, _) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => widget(x),
         _ => n,
     }
 }
@@ -2032,7 +2047,7 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
             }
             out
         },
-        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => menus(x),
+        Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => menus(x),
         _ => [],
     }
 }
@@ -2047,7 +2062,7 @@ fn menus[M](n: Node[M]) -> List[Choosable[M]] {
 fn tools[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
         Toolbar(ts, _) => buttons(ts),
-        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => tools(x),
+        Menus(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => tools(x),
         _ => [],
     }
 }
@@ -2090,7 +2105,7 @@ fn opening[M](i: Icon, s: Str, state: Str, es: List[Entry[M]]) -> List[Choosable
 fn marks[M](n: Node[M]) -> List[Choosable[M]] {
     match n {
         Marks(ts, _) => buttons(ts),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => marks(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => marks(x),
         _ => [],
     }
 }
@@ -2110,7 +2125,7 @@ fn places[M](n: Node[M]) -> List[Str] {
             let (icon, title, count) = line(p)
             [icon, title, count]
         }),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => places(x),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => places(x),
         _ => [],
     }
 }
@@ -2119,16 +2134,31 @@ fn places[M](n: Node[M]) -> List[Str] {
 fn searched[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
     match n {
         Searched(s, hint, f, _) => Some((s, hint, f)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => searched(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => searched(x),
         _ => None,
     }
+}
+
+// The row at the sidebar's top: its pictures and words, which is on, and the message.
+fn switched[M](n: Node[M]) -> Option[(List[(Icon, Str)], Int, fn(Int) -> M)] {
+    match n {
+        Switched(all, at, f, _) => Some((all, at, f)),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => switched(x),
+        _ => None,
+    }
+}
+
+fn turn_to[M](n: Node[M], text: Str) -> Option[M] {
+    let (all, _, f) = switched(n)?
+    let i = list.index_of(all.map(|p| p.1), text)?
+    Some(f(i))
 }
 
 // What is written over the sidebar: its text, hint, number, message and buttons.
 fn writes[M](n: Node[M]) -> Option[(Str, Str, Int, fn(Str) -> M, List[Tool[M]])] {
     match n {
         Writing(s, hint, i, f, ts, _) => Some((s, hint, i, f, ts)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => writes(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => writes(x),
         _ => None,
     }
 }
@@ -2145,7 +2175,7 @@ fn seeking[M](n: Node[M]) -> Option[(Str, Str, fn(Str) -> M)] {
 fn searching[M](n: Node[M]) -> Int {
     match n {
         Searching(i, _) => i,
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => searching(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => searching(x),
         _ => 0,
     }
 }
@@ -2154,7 +2184,7 @@ fn searching[M](n: Node[M]) -> Int {
 fn named[M](n: Node[M]) -> List[Str] {
     match n {
         Titled(title, under, _) => [title, under],
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => named(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => named(x),
         _ => [],
     }
 }
@@ -2163,7 +2193,7 @@ fn named[M](n: Node[M]) -> List[Str] {
 fn naming[M](n: Node[M]) -> Option[(Int, Str, fn(Option[Str]) -> M)] {
     match n {
         Naming(i, s, f, _) => Some((i, s, f)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => naming(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => naming(x),
         _ => None,
     }
 }
@@ -2175,7 +2205,7 @@ fn offered[M](n: Node[M]) -> List[Str] {
             let (icon, title, note) = line(p)
             [icon, title, note]
         }),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => offered(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => offered(x),
         _ => [],
     }
 }
@@ -2185,7 +2215,7 @@ fn offered[M](n: Node[M]) -> List[Str] {
 fn taken[M](n: Node[M], i: Int, title: Str) -> Option[M] {
     match n {
         Offers(ps, f, m, _) => if ps.is_empty() { None } else if i < 0 { Some(m) } else if ps.get(i).map(|p| line(p).1) == Some(title) { Some(f(i)) } else { None },
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => taken(x, i, title),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => taken(x, i, title),
         _ => None,
     }
 }
@@ -2199,7 +2229,7 @@ fn to_take[M](n: Node[M]) -> List[Str] {
             Some(false) => "+",
             None => "",
         }]),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => to_take(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => to_take(x),
         _ => [],
     }
 }
@@ -2217,7 +2247,7 @@ fn by_hand[M](n: Node[M], from: Int, what: Str) -> Option[M] {
             let to = what.slice(5, what.len()).parse_int()?
             if to == -1 || ps.any(|p| p.from == to) { Some(f(from, to)) } else { None }
         },
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => by_hand(x, from, what),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => by_hand(x, from, what),
         _ => None,
     }
 }
@@ -2231,7 +2261,7 @@ fn tabbed[M](n: Node[M]) -> List[Str] {
                 [icon, title, note]
             })
         },
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Stack(x, _) | Away(_, x) => tabbed(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Stack(x, _) | Away(_, x) => tabbed(x),
         _ => [],
     }
 }
@@ -2242,7 +2272,7 @@ fn turned[M](n: Node[M], i: Int, title: Str, shut: Bool) -> Option[M] {
         Tabs(ps, _, f, g, _) => if ps.get(i).map(|p| line(p).1) == Some(title) {
             Some(if shut { g(i) } else { f(i) })
         } else { None },
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Stack(x, _) | Away(_, x) => turned(x, i, title, shut),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Stack(x, _) | Away(_, x) => turned(x, i, title, shut),
         _ => None,
     }
 }
@@ -2251,7 +2281,7 @@ fn turned[M](n: Node[M], i: Int, title: Str, shut: Bool) -> Option[M] {
 fn given[M](n: Node[M]) -> Option[(List[Str], fn(List[File]) -> M)] {
     match n {
         Given(kinds, f, _) => Some((kinds, f)),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => given(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => given(x),
         _ => None,
     }
 }
@@ -2263,7 +2293,7 @@ fn gone[M](n: Node[M], i: Int, title: Str) -> Option[M] {
             Some(p) if line(p).1 == title && !is_words(p) => Some(f(i)),
             _ => None,
         },
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => gone(x, i, title),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => gone(x, i, title),
         _ => None,
     }
 }
@@ -2274,7 +2304,7 @@ fn arrived[M](n: Node[M], i: Int) -> Option[M] {
             Some(p) if !is_words(p) => Some(f(i)),
             _ => None,
         },
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => arrived(x, i),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => arrived(x, i),
         _ => None,
     }
 }
@@ -2294,7 +2324,7 @@ fn lines_of[M](n: Node[M], i: Int, title: Str) -> List[Choosable[M]] {
 fn place_menu[M](n: Node[M]) -> Option[fn(Int) -> List[Entry[M]]] {
     match n {
         PlaceMenu(f, _) => Some(f),
-        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => place_menu(x),
+        Menus(_, x) | Toolbar(_, x) | Sidebar(_, _, _, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => place_menu(x),
         _ => None,
     }
 }
@@ -2451,6 +2481,11 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                             dirty = true
                         }
                         content(panes, seq, view(state)).flat_map(|n| writes(n)).flat_map(|w| if value < 0 { Some((w.3)(text)) } else { used(buttons(w.4), value, text) })
+                    } else if id == -21 {
+                        // the view has the last word on which it is
+                        panes = panes.map(|p| if p.id == seq { { p with switch: [""] } } else { p })
+                        dirty = true
+                        content(panes, seq, view(state)).flat_map(|n| turn_to(n, text))
                     } else if id == -9 {
                         // it is over in the window, whatever comes of it
                         panes = panes.map(|p| if p.id == seq { { p with naming: [] } } else { p })
@@ -2792,7 +2827,7 @@ fn act[S, M](mut self: Trial[S, M], pick: fn(Node[M]) -> Option[M]) -> Bool {
     false
 }
 
-// Press the button, the toolbar's and those beside a selection too, or tick
+// Press the button, the toolbar's, one at the sidebar's top and those beside a selection too, or tick
 // or untick the box, that says
 // `text`; false when there is none in use.
 pub fn click[S, M](mut self: Trial[S, M], text: Str) -> Bool {
@@ -2804,7 +2839,7 @@ pub fn click[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     }) || self.first(|n| (tools(n) + marks(n) + deeds(n)).filter(|c| c.fields.2 == text && ["a", "m"].contains(c.fields.0)).flat_map(|c| match c.msg {
         Some(m) => [m],
         None => [],
-    }).get(0))
+    }).get(0)) || self.first(|n| turn_to(n, text))
 }
 
 // The buttons under what is written over the sidebar.
@@ -3052,7 +3087,7 @@ pub fn do_at[S, M](mut self: Trial[S, M], place: Str, text: Str) -> Bool {
 fn titles[M](n: Node[M]) -> List[Str] {
     match n {
         Sidebar(ps, _, _, _) => ps.map(|p| title_of(p)),
-        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => titles(x),
+        Menus(_, x) | Toolbar(_, x) | Searched(_, _, _, x) | Writing(_, _, _, _, _, x) | Switched(_, _, _, x) | Searching(_, x) | Titled(_, _, x) | Naming(_, _, _, x) | PlaceMenu(_, x) | Marks(_, x) | Offers(_, _, _, x) | Given(_, _, x) | Parts(_, _, _, x) | Tabs(_, _, _, _, x) | Stack(x, _) | Away(_, x) => titles(x),
         _ => [],
     }
 }
