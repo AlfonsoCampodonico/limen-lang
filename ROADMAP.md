@@ -590,6 +590,11 @@ of it breaks code, so it can land in a 1.x.
   only those left. Left for later: a set the compiler infers for a private
   function, errors that are only a name, and a set with a type parameter in
   it (`E | Timeout`), which a generic retry or timeout would return.
+- Durable workflows, done: the package `workflow` (`packages/workflow`) runs
+  code of named steps that goes on where it stopped after a crash or a
+  deploy, with sleeps of days, events, cancelling and steps side by side,
+  kept in the program's own Postgres or SQLite. Left for later: a page to
+  look at runs, and MySQL.
 - `bits` types, done: an integer whose bits have names, for registers,
   packet headers and flags (SPEC.md section 4). Fields say where they are,
   so there is no layout to guess, and bits without a name survive a change.

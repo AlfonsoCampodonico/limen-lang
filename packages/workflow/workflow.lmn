@@ -1,0 +1,961 @@
+// Durable workflows: code of named steps that goes on where it stopped after
+// a crash or a deploy. What each step gave is kept in the program's own
+// database, and no other server is needed.
+//
+//     @derive(shape)
+//     struct Ship { order: Int, cents: Int }
+//
+//     fn run(self: Ship, w: workflow.Run[App, postgres.Db]) -> Result[Str, dyn Error] {
+//         let charge = w.step("charge", shape.str(), |app, t| app.charge(t.key, self.cents))?
+//         w.commit("take stock", shape.int(), |db| db.exec(postgres"UPDATE stock SET n = n - 1"))?
+//         w.sleep("three days", 72h.to(ms))?
+//         w.step("thank", shape.bool(), |app, _| app.thank(self.order))?
+//         Ok(charge)
+//     }
+//
+//     let ship = workflow.define("ship", shape.of(), shape.str())
+//     workflow.start(store, ship, "order-17", Ship { order: 17, cents: 500 })?
+//     workflow.work(store, clock, app, [ship.kind], stop, |e| log.info(e.line()))
+//
+// After a pause or a crash `run` starts again from its top, in any copy of
+// the program, and passes over the steps that are done. So what touches the
+// world belongs in a step, and the compiler sees to it: a method captures
+// nothing, its receiver has a shape and so holds no capability, and `App`,
+// where the program keeps its network and its clock, is lent only to the
+// closures of steps.
+//
+// `workflow/pg` keeps workflows in Postgres and `workflow/lite` in SQLite.
+use codec
+use metrics
+use shape
+
+// ---------- what a program writes ----------
+
+// A workflow is a value with a shape, its input, and this method. `E` is
+// what the program lends to steps, `D` the database's connection.
+pub interface Flow[E, D, R] {
+    fn run(self, w: Run[E, D]) -> Result[R, dyn Error]
+}
+
+// A kind of workflow, as a worker knows it.
+pub struct Kind[E, D] {
+    pub name: Str,
+    pub version: Int,
+    go: fn(Run[E, D], Str) -> Result[Str, Str],
+}
+
+// A kind of workflow, and what starts one from a `W`.
+pub struct Def[E, D, W] {
+    pub kind: Kind[E, D],
+    input: shape.Of[W],
+}
+
+// The workflow `name`, which the database knows it by. Raise `version` with
+// a change to the steps, so that copies of the older program leave alone the
+// runs that this one has touched.
+pub fn define[W: Flow[E, D, R], E, D, R](name: Str, input: shape.Of[W], output: shape.Of[R], version: Int = 1) -> Def[E, D, W] {
+    Def { input, kind: Kind { name, version, go: |w, text| {
+        let x = match codec.decode(input, text) {
+            Ok(x) => x,
+            Err(why) => w.halt("this version can't read its input: {why}"),
+        }
+        match x.run(w) {
+            Ok(r) => Ok(codec.encode(output, r)),
+            Err(e) => Err(e.message()),
+        }
+    } } }
+}
+
+// Leaves a run for the workers, to begin after `wait`. `id` is the program's
+// own name for it, an order's number say: when there is a run of that id
+// already, nothing happens and the result is false.
+pub fn start[E, D, W](store: Store[D], def: Def[E, D, W], id: Str, x: W, wait: Int[ms] = 0ms) -> Result[Bool, IoError] {
+    (store.start)(New { id, name: def.kind.name, version: def.kind.version, input: codec.encode(def.input, x), wait: wait.value() }, None)
+}
+
+// The store as part of a transaction on `db`: what `start`, `send` and
+// `cancel` do through it happens if the transaction is committed.
+//
+//     db.transaction(|| {
+//         db.exec(postgres"INSERT INTO orders ...")?
+//         workflow.start(store.inside(db), ship, "order-17", order)
+//     })?
+pub fn inside[D](self: Store[D], db: D) -> Store[D] {
+    let start = self.start
+    let poke = self.poke
+    { self with start: |new, _| start(new, Some(db)), poke: |id, event, _| poke(id, event, Some(db)) }
+}
+
+// Gives the run `id` what it waits for with `w.wait(event, ...)`, or will.
+// The first of each name counts. False when the run has ended, or is not
+// there.
+pub fn send[D, T](store: Store[D], id: Str, event: Str, s: shape.Of[T], x: T) -> Result[Bool, IoError] {
+    (store.poke)(id, Some((event, codec.encode(s, x))), None)
+}
+
+// Asks the run `id` to end: its next step, sleep or wait gives `Cancelled`,
+// and those after it work as ever, so its code can clean up. A step under
+// way is not cut short. False when the run has ended, or is not there.
+pub fn cancel[D](store: Store[D], id: Str) -> Result[Bool, IoError] {
+    (store.poke)(id, None, None)
+}
+
+// Lets a `Stopped` run go on, once what stopped it is mended.
+pub fn resume[D](store: Store[D], id: Str) -> Result[Bool, IoError] {
+    (store.resume)(id)
+}
+
+// ---------- how runs are doing ----------
+
+pub enum State {
+    // for a worker to take
+    Ready,
+    // a worker has it
+    Running,
+    // a step failed, and will be tried again
+    Retrying,
+    Sleeping,
+    Waiting,
+    // it can't go on by itself: see `resume`
+    Stopped,
+    // `run` gave an `Err`
+    Failed,
+    // it was cancelled, and `run` gave an `Err`
+    Cancelled,
+    Done,
+    ..
+}
+
+fn states() -> List[State] {
+    [Ready, Running, Retrying, Sleeping, Waiting, Stopped, Failed, State.Cancelled, Done]
+}
+
+// A state's name, in the tables and the metrics.
+pub fn word(self: State) -> Str {
+    "{self}".to_lower()
+}
+
+fn state_of(word: Str) -> State {
+    states().find(|s| s.word() == word) ?? Ready
+}
+
+pub struct Status {
+    pub id: Str,
+    pub name: Str,
+    pub state: State,
+    // the last step it came to
+    pub step: Str,
+    // why it stopped, failed or is retrying
+    pub why: Str,
+    // when it goes on, or its worker's time is up
+    pub due: Option[Int[ms]],
+    pub started: Int[ms],
+    pub ended: Option[Int[ms]],
+    result: Str,
+    ..
+}
+
+// What a `Done` run gave.
+pub fn result[T](self: Status, s: shape.Of[T]) -> Option[T] {
+    if self.state != Done {
+        return None
+    }
+    codec.decode(s, self.result).ok()
+}
+
+pub fn status[D](store: Store[D], id: Str) -> Result[Option[Status], IoError] {
+    let rows = (store.look)(Some(id), None, None, 1, 0)?
+    Ok(rows.first().map(shown))
+}
+
+// The runs, the newest first, of one kind and in one state or all.
+pub fn list[D](store: Store[D], name: Option[Str] = None, state: Option[State] = None, limit: Int = 100, skip: Int = 0) -> Result[List[Status], IoError] {
+    let rows = (store.look)(None, name, state.map(|s| s.word()), limit, skip)?
+    Ok(rows.map(shown))
+}
+
+fn shown(r: Row) -> Status {
+    Status {
+        id: r.id,
+        name: r.name,
+        state: state_of(r.state),
+        step: r.step,
+        why: r.why,
+        due: r.due.map(|t| t * 1ms),
+        started: r.started * 1ms,
+        ended: r.ended.map(|t| t * 1ms),
+        result: r.result,
+    }
+}
+
+// What a worker says of the runs it had: for a log.
+pub struct Event {
+    pub id: Str,
+    pub name: Str,
+    pub what: What,
+}
+
+pub enum What {
+    Finished,
+    // a step, what was wrong, and how many times it was tried
+    Tried(Str, Str, Int),
+    GaveErr(Str),
+    Halted(Str),
+    // another copy took the run, since this one was too slow to say it lives
+    Lost,
+    // the database: the worker goes on trying
+    NoStore(Str),
+    ..
+}
+
+pub fn line(self: Event) -> Str {
+    let run = "{self.name} {self.id}"
+    match self.what {
+        Finished => "{run} is done",
+        Tried(step, why, n) => "{run}: try {n} of `{step}` failed: {why}",
+        GaveErr(why) => "{run} failed: {why}",
+        Halted(why) => "{run} stopped: {why}",
+        Lost => "{run} was taken by another copy",
+        NoStore(why) => "workflows: {why}",
+    }
+}
+
+// Whether a person should look at it.
+pub fn is_failure(self: Event) -> Bool {
+    match self.what {
+        Finished | Lost | Tried(_, _, _) => false,
+        _ => true,
+    }
+}
+
+// ---------- what a store does (pg.lmn, lite.lmn) ----------
+
+pub struct New {
+    pub id: Str,
+    pub name: Str,
+    pub version: Int,
+    pub input: Str,
+    pub wait: Int,
+}
+
+pub struct Saved {
+    pub name: Str,
+    // ok, err, retry, sleep, wait, each, cancelled, told
+    pub outcome: Str,
+    pub data: Str,
+    pub tries: Int,
+}
+
+// When a run is due that only an event can wake.
+pub fn never() -> Int {
+    9000000000000000
+}
+
+pub struct Claim {
+    pub id: Str,
+    pub name: Str,
+    pub input: Str,
+    // grows each time a copy takes the run
+    pub epoch: Int,
+    pub now: Int,
+    // grows with each event and each request to cancel
+    pub pokes: Int,
+    pub cancel: Bool,
+    // how many times in a row a copy had the run and was not heard of again
+    pub crashes: Int,
+    // in the order they were first kept
+    pub steps: List[Saved],
+    pub events: Map[Str, Str],
+}
+
+pub struct Row {
+    pub id: Str,
+    pub name: Str,
+    pub state: Str,
+    pub step: Str,
+    pub why: Str,
+    pub result: Str,
+    pub due: Option[Int],
+    pub started: Int,
+    pub ended: Option[Int],
+}
+
+// Times are milliseconds. Every write of a run names the epoch it was
+// claimed at, and one of an older epoch changes nothing.
+pub struct Store[D] {
+    // makes the tables
+    pub setup: fn() -> Result[(), IoError],
+    pub start: fn(New, Option[D]) -> Result[Bool, IoError],
+    // takes the run that is due longest, of these kinds up to these versions,
+    // for so long
+    pub claim: fn(List[(Str, Int)], Int) -> Result[Option[Claim], IoError],
+    // keeps the run for so long from now; false when another copy has it
+    pub beat: fn(Str, Int, Int) -> Result[Bool, IoError],
+    // whether the run is to be cancelled; None when another copy has it
+    pub save: fn(Str, Int, Saved) -> Result[Option[Bool], IoError],
+    // the step's own error is inside; one outside leaves open whether the
+    // step was done
+    pub commit: fn(Str, Int, Str, Int, fn(D) -> Result[Str, IoError]) -> Result[Option[Result[Bool, Str]], IoError],
+    // the state, why, when to go on (None: only for an event) and the pokes
+    // that this copy has seen: when there are more, the run is due at once
+    pub park: fn(Str, Int, Str, Str, Option[Int], Int) -> Result[(), IoError],
+    // the state, why, and what it gave
+    pub finish: fn(Str, Int, Str, Str, Str) -> Result[(), IoError],
+    // an event, or None to cancel
+    pub poke: fn(Str, Option[(Str, Str)], Option[D]) -> Result[Bool, IoError],
+    pub resume: fn(Str) -> Result[Bool, IoError],
+    // the run of this id, or those of a name and in a state; how many, after
+    // how many
+    pub look: fn(Option[Str], Option[Str], Option[Str], Int, Int) -> Result[List[Row], IoError],
+    // name, state, how many; and for how long the first one due has waited
+    pub count: fn() -> Result[(List[(Str, Str, Int)], Int), IoError],
+    // forgets runs that ended this long ago, some at a time; how many
+    pub prune: fn(Int) -> Result[Int, IoError],
+}
+
+// ---------- one run under way ----------
+
+pub struct Run[E, D] {
+    pub id: Str,
+    // what the names of its steps begin with, inside `each`
+    prefix: Str,
+    pass: Pass[E, D],
+    // whether it was told to end, said once
+    told: fn() -> Bool,
+    // puts the run down until then
+    park: fn(Str, Str, Option[Int]),
+}
+
+// What all parts of a run share. The functions that end the pass never
+// return: the task is cancelled, so the program's code sees no error.
+struct Pass[E, D] {
+    lend: fn(fn(E)),
+    // false when `body` was not done in time, and was stopped
+    timed: fn(Int[ms], fn()) -> Bool,
+    now: fn() -> Int,
+    find: fn(Str) -> Option[Saved],
+    // whether the name is new to this pass
+    visit: fn(Str) -> Bool,
+    // a step with this prefix that was kept before and not come to yet
+    left: fn(Str) -> Option[Str],
+    event: fn(Str) -> Option[Str],
+    save: fn(Saved),
+    commit: fn(Str, Int, fn(D) -> Result[Str, IoError]) -> Result[(), Str],
+    cancelled: fn() -> Bool,
+    // whether the branch with this prefix was told so before
+    was_told: fn(Str) -> Bool,
+    tried: fn(Str, Str, Int),
+    stopping: fn() -> Bool,
+    halt: fn(Str),
+}
+
+// A step that can't give its value.
+pub enum Failure {
+    Cancelled,
+    // its name and what was wrong the last time
+    StepFailed(Str, Str),
+}
+
+pub fn message(self: Failure) -> Str {
+    match self {
+        Cancelled => "cancelled",
+        StepFailed(step, why) => "{step}: {why}",
+    }
+}
+
+// One try of a step.
+pub struct Try {
+    // the same at every try of this step of this run. A step runs again when
+    // the program died before its value was kept, so give this to whoever
+    // must not do the thing twice, as a payment's idempotency key.
+    pub key: Str,
+    // 1 the first time
+    pub number: Int,
+    last: fn(),
+}
+
+// The error this try gives is not to be tried again: a declined card.
+pub fn give_up(self: Try) {
+    (self.last)()
+}
+
+fn halt[E, D, T](self: Run[E, D], why: Str) -> T {
+    (self.pass.halt)(why)
+    panic("workflow: a run went on after it was stopped")
+}
+
+fn put_down[E, D, T](self: Run[E, D], state: Str, why: Str, until: Option[Int]) -> T {
+    (self.park)(state, why, until)
+    panic("workflow: a run went on after it was put down")
+}
+
+fn keep[E, D](self: Run[E, D], name: Str, outcome: Str, data: Str, tries: Int = 0) {
+    (self.pass.save)(Saved { name: self.prefix + name, outcome, data, tries })
+}
+
+fn is_branch[E, D](self: Run[E, D]) -> Bool {
+    self.prefix != ""
+}
+
+// Keeps that the run learnt here that it is to end. A branch leaves the
+// request for the others; the `each` around them all settles it.
+fn end_here[E, D, T](self: Run[E, D], name: Str) -> Result[T, Failure] {
+    self.keep(name, if self.is_branch() { "told" } else { "cancelled" }, "")
+    Err(Failure.Cancelled)
+}
+
+// What is kept of the step `name`, when the run comes to it: an `Err` when
+// that is how it ended.
+fn come_to[E, D](self: Run[E, D], name: Str) -> Result[Option[Saved], Failure] {
+    if name == "" || name.contains("/") {
+        self.halt("a step can't be called `{name}`: give it a name without a `/`")
+    }
+    let full = self.prefix + name
+    if !(self.pass.visit)(full) {
+        self.halt("two steps are called `{full}`; in a loop, put the item in the name")
+    }
+    let s = (self.pass.find)(full)
+    match s {
+        Some(Saved { outcome: "ok", .. }) => { return Ok(s) },
+        Some(Saved { outcome: "err", data: why, .. }) => { return Err(StepFailed(full, why)) },
+        Some(Saved { outcome: "cancelled" | "told", .. }) => { return Err(Failure.Cancelled) },
+        _ => (),
+    }
+    if s.is_none() {
+        if let Some(other) = (self.pass.left)(self.prefix) {
+            self.halt("the code came to the new step `{full}` before `{other}`, which this run did already: a step was renamed, moved or added (see `since`)")
+        }
+        if (self.pass.stopping)() {
+            self.put_down("ready", "", Some((self.pass.now)()))
+        }
+        if (self.told)() {
+            return self.end_here(name)
+        }
+    }
+    Ok(s)
+}
+
+// Stops the run when what is kept is not of the kind of step the code has
+// here.
+fn expect[E, D](self: Run[E, D], name: Str, s: Option[Saved], outcome: Str) {
+    if let Some(s) = s {
+        if s.outcome != "ok" && s.outcome != outcome {
+            self.halt("`{self.prefix}{name}` was another kind of step when this run came to it")
+        }
+    }
+}
+
+// Does something once and keeps what it gives: `body` gets what the program
+// lends, and this try. When it gives an `Err`, panics or takes longer than
+// `within`, it is tried again after `pause`, then twice that and so on, up
+// to 10 minutes; after `tries` times the step gives `StepFailed`.
+//
+// It is done at least once: when the program dies after `body` and before
+// its value was kept, it runs again, with the same `key`.
+pub fn step[E, D, T, X: Error](self: Run[E, D], name: Str, s: shape.Of[T], body: fn(E, Try) -> Result[T, X], tries: Int = 5, pause: Int[ms] = 1s, within: Int[ms] = 5min) -> Result[T, Failure] {
+    let before = self.come_to(name)?
+    self.expect(name, before, "retry")
+    if let Some(Saved { outcome: "ok", data: text, .. }) = before {
+        return self.read(name, s, text)
+    }
+    let n = self.next_try(name, before)?
+    let last = shared(n >= tries)
+    let t = Try { key: "{self.id}/{self.prefix}{name}", number: n, last: || last.set(true) }
+    let out: Shared[Result[Str, Str]] = shared(Err("it took longer than {within.value()} ms"))
+    let _ = (self.pass.timed)(within, || (self.pass.lend)(|env| {
+        let r = match catch(|| body(env, t)) {
+            Ok(Ok(x)) => Ok(codec.encode(s, x)),
+            Ok(Err(e)) => Err(e.message()),
+            Err(why) => Err("panic: {why}"),
+        }
+        out.set(r)
+    }))
+    match out.get() {
+        Ok(text) => {
+            self.keep(name, "ok", text, n)
+            self.read(name, s, text)
+        },
+        Err(why) => self.failed(name, why, n, last.get(), pause),
+    }
+}
+
+// A step that only changes this database, exactly once: what `body` does
+// and the mark that it is done are one transaction, on the connection it
+// gets. Nothing else belongs in it.
+pub fn commit[E, D, T](self: Run[E, D], name: Str, s: shape.Of[T], body: fn(D) -> Result[T, IoError], tries: Int = 5, pause: Int[ms] = 1s) -> Result[T, Failure] {
+    let before = self.come_to(name)?
+    self.expect(name, before, "retry")
+    if let Some(Saved { outcome: "ok", data: text, .. }) = before {
+        return self.read(name, s, text)
+    }
+    let n = self.next_try(name, before)?
+    let out = shared("")
+    match (self.pass.commit)(self.prefix + name, n, |db| {
+        let text = codec.encode(s, body(db)?)
+        out.set(text)
+        Ok(text)
+    }) {
+        Ok(()) => self.read(name, s, out.get()),
+        Err(why) => self.failed(name, why, n, n >= tries, pause),
+    }
+}
+
+// Which try of the step comes now, once its time has come: something else,
+// an event or another branch, may have woken the run before.
+fn next_try[E, D](self: Run[E, D], name: Str, before: Option[Saved]) -> Result[Int, Failure] {
+    let Some(s) = before else { return Ok(1) }
+    if (self.told)() {
+        return self.end_here(name)
+    }
+    let at = s.data.index_of(" ") ?? s.data.len()
+    let until = s.data.slice(0, at).parse_int() ?? 0
+    if (self.pass.now)() < until {
+        self.put_down("retrying", "{self.prefix}{name}: {s.data.slice(at, s.data.len()).trim()}", Some(until))
+    }
+    Ok(s.tries + 1)
+}
+
+fn failed[E, D, T](self: Run[E, D], name: Str, why: Str, n: Int, last: Bool, pause: Int[ms]) -> Result[T, Failure] {
+    let full = self.prefix + name
+    (self.pass.tried)(full, why, n)
+    if last {
+        self.keep(name, "err", why, n)
+        return Err(StepFailed(full, why))
+    }
+    let mut wait = pause.value()
+    for _ in 1..<n {
+        wait = if wait < 300000 { wait * 2 } else { 600000 }
+    }
+    let until = (self.pass.now)() + wait
+    self.keep(name, "retry", "{until} {why}", n)
+    self.put_down("retrying", "{full}: {why}", Some(until))
+}
+
+fn read[E, D, T](self: Run[E, D], name: Str, s: shape.Of[T], text: Str) -> Result[T, Failure] {
+    match codec.decode(s, text) {
+        Ok(x) => Ok(x),
+        Err(why) => self.halt("this version can't read what `{self.prefix}{name}` gave: {why}"),
+    }
+}
+
+// Goes on after `wait`, in days if need be: nothing runs or is held
+// meanwhile.
+pub fn sleep[E, D](self: Run[E, D], name: Str, wait: Int[ms]) -> Result[(), Failure] {
+    self.sleep_until(name, (self.pass.now)() * 1ms + wait)
+}
+
+// Goes on at `time`, by the database's clock. The time is kept the first
+// time the run comes here.
+pub fn sleep_until[E, D](self: Run[E, D], name: Str, time: Int[ms]) -> Result[(), Failure] {
+    let s = self.come_to(name)?
+    self.expect(name, s, "sleep")
+    let until = match s {
+        Some(Saved { outcome: "ok", .. }) => { return Ok(()) },
+        Some(x) => x.data.parse_int() ?? 0,
+        None => {
+            self.keep(name, "sleep", "{time.value()}")
+            time.value()
+        },
+    }
+    if (self.pass.now)() < until {
+        if (self.told)() {
+            return self.end_here(name)
+        }
+        self.put_down("sleeping", "", Some(until))
+    }
+    self.keep(name, "ok", "")
+    Ok(())
+}
+
+// What `send` gave the run under the name `event`, before or after it came
+// here, or None once `within` has passed.
+pub fn wait[E, D, T](self: Run[E, D], event: Str, s: shape.Of[T], within: Int[ms]) -> Result[Option[T], Failure] {
+    let before = self.come_to(event)?
+    self.expect(event, before, "wait")
+    let o = shape.option(s)
+    let until = match before {
+        Some(Saved { outcome: "ok", data: text, .. }) => { return self.read(event, o, text) },
+        Some(x) => x.data.parse_int() ?? 0,
+        None => {
+            let t = (self.pass.now)() + within.value()
+            self.keep(event, "wait", "{t}")
+            t
+        },
+    }
+    if let Some(text) = (self.pass.event)(event) {
+        self.keep(event, "ok", text)
+        return self.read(event, o, text)
+    }
+    if (self.told)() {
+        return self.end_here(event)
+    }
+    if (self.pass.now)() < until {
+        self.put_down("waiting", event, Some(until))
+    }
+    self.keep(event, "ok", "null")
+    Ok(None)
+}
+
+// How many items `each` does at a time.
+pub type AtOnce = Int where 1..
+
+// Does `body` for each item side by side, `at_once` at a time, and gives
+// what each gave, in the items' order. A body's steps have names of their
+// own, so two items may both have a step `send`. One that sleeps or waits
+// holds up none of the others. When some give an `Err`, the others are still
+// done, and the first is the `StepFailed` of the whole.
+pub fn each[E, D, A, T, X: Error](self: Run[E, D], name: Str, items: List[A], s: shape.Of[T], body: fn(Run[E, D], A) -> Result[T, X], at_once: AtOnce = 8) -> Result[List[T], Failure] {
+    let before = self.come_to(name)?
+    self.expect(name, before, "each")
+    let all = shape.list(s)
+    match before {
+        Some(Saved { outcome: "ok", data: text, .. }) => { return self.read(name, all, text) },
+        Some(x) if x.data != "{items.len()}" => self.halt("`{self.prefix}{name}` had {x.data} items before and has {items.len()} now: take them from the input or from a step"),
+        Some(_) => (),
+        None => self.keep(name, "each", "{items.len()}"),
+    }
+    let parked: Shared[Option[(Str, Str, Option[Int])]] = shared(None)
+    let room: Chan[()] = channel(at_once)
+    let never: Chan[()] = channel(0)
+    let ends = group g interleaved {
+        for (i, x) in items.with_index() {
+            g.go(|| {
+                room.send(())
+                defer room.recv()
+                let prefix = "{self.prefix}{name}/{i}/"
+                let down: Chan[()] = channel(0)
+                let told = shared((self.pass.was_told)(prefix))
+                let branch = Run {
+                    id: self.id,
+                    prefix,
+                    pass: self.pass,
+                    told: || {
+                        let new = (self.pass.cancelled)() && !told.get()
+                        told.set(told.get() || new)
+                        new
+                    },
+                    park: |state, why, until| {
+                        parked.update(|p| sooner(p, (state, why, until)))
+                        down.close()
+                        never.recv()
+                        ()
+                    },
+                }
+                let r = group b until down.recv() {
+                    b.go(|| match body(branch, x) {
+                        Ok(v) => Ok(codec.encode(s, v)),
+                        Err(e) => Err(e.message()),
+                    })
+                }
+                r[0]
+            })
+        }
+    }
+    if let Some((state, why, until)) = parked.get() {
+        self.put_down(state, why, until)
+    }
+    if (self.told)() {
+        return self.end_here(name)
+    }
+    let mut texts: List[Str] = []
+    for e in ends {
+        match e {
+            Some(Ok(text)) => texts.push(text),
+            Some(Err(why)) => {
+                self.keep(name, "err", why)
+                return Err(StepFailed(self.prefix + name, why))
+            },
+            None => panic("workflow: a branch that ended without a value"),
+        }
+    }
+    let text = "[" + texts.join(",") + "]"
+    self.keep(name, "ok", text)
+    self.read(name, all, text)
+}
+
+type Rest = (Str, Str, Option[Int])
+
+// Of two parts that rest, the one that goes on first says when the run does.
+fn sooner(a: Option[Rest], b: Rest) -> Option[Rest] {
+    match (a, b.2) {
+        (None, _) => Some(b),
+        (Some((_, _, None)), _) => Some(b),
+        (Some((_, _, Some(x))), Some(y)) if y < x => Some(b),
+        _ => a,
+    }
+}
+
+// For a change to the steps of runs under way: true for a run that had not
+// come past this point when the change was made, and new ones. The answer
+// is kept, so it stays the same for the run:
+//
+//     if w.since("fraud check") { w.step("check", ...)? }
+pub fn since[E, D](self: Run[E, D], change: Str) -> Bool {
+    let full = self.prefix + change
+    if !(self.pass.visit)(full) {
+        self.halt("two steps are called `{full}`")
+    }
+    if let Some(s) = (self.pass.find)(full) {
+        return s.data == "true"
+    }
+    let new = (self.pass.left)(self.prefix).is_none()
+    self.keep(change, "ok", "{new}")
+    new
+}
+
+// ---------- the worker ----------
+
+// Goes on with the claimed run as far as it goes now.
+fn go_on[E, D](store: Store[D], clock: Clock, env: E, kinds: List[Kind[E, D]], c: Claim, stopping: fn() -> Bool, report: fn(Event), lease: Int[ms]) -> Result[(), IoError] {
+    let say = |what: What| report(Event { id: c.id, name: c.name, what })
+    let end = |state: State, why: Str, result: Str| (store.finish)(c.id, c.epoch, state.word(), why, result)
+    if c.crashes >= 20 {
+        let why = "the program died or lost the database {c.crashes} times in a row while it had this run"
+        end(Stopped, why, "")?
+        say(Halted(why))
+        return Ok(())
+    }
+    let kind = kinds.find(|k| k.name == c.name) ?? panic("workflow: the store gave a run of the kind `{c.name}`, which was not asked for")
+    let from = clock.now_ms()
+    let steps: Shared[Map[Str, Saved]] = shared(map(c.steps.map(|s| (s.name, s))))
+    let seen: Shared[Map[Str, Int]] = shared(map())
+    let cancelled = shared(c.cancel)
+    let trouble: Shared[Option[IoError]] = shared(None)
+    let on = shared(true)
+    let down: Chan[()] = channel(0)
+    let never: Chan[()] = channel(0)
+    // Ends this pass. Only the first to come here closes `down`, which has
+    // every task of the run cancelled.
+    let first: Chan[()] = channel(1)
+    first.send(())
+    let close = || {
+        on.set(false)
+        select {
+            first.recv() => down.close(),
+            _ => (),
+        }
+    }
+    let leave = || {
+        close()
+        never.recv()
+        ()
+    }
+    let lost = || {
+        say(Lost)
+        close()
+    }
+    let or_leave = |r: Result[(), IoError]| {
+        if let Err(e) = r {
+            trouble.set(Some(e))
+        }
+        leave()
+    }
+    let kept = |r: Result[Option[Bool], IoError]| match r {
+        Ok(Some(cancel)) => if cancel {
+            cancelled.set(true)
+        },
+        Ok(None) => {
+            lost()
+            leave()
+        },
+        Err(e) => or_leave(Err(e)),
+    }
+    let told = || {
+        let t = cancelled.get()
+        cancelled.set(false)
+        t
+    }
+    let pass: Pass[E, D] = Pass {
+        lend: |f| f(env),
+        timed: |within, body| {
+            let r = group g until clock.after(within) {
+                g.go(|| {
+                    body()
+                    true
+                })
+            }
+            r == [Some(true)]
+        },
+        now: || c.now + (clock.now_ms() - from).value(),
+        find: |name| steps.get().get(name),
+        visit: |name| {
+            let times = seen.update(|m| m.merge(map([(name, (m.get(name) ?? 0) + 1)])))
+            times[name] == 1
+        },
+        left: |prefix| {
+            let here = seen.get()
+            c.steps.find(|s| s.name.starts_with(prefix) && !s.name.slice(prefix.len(), s.name.len()).contains("/") && !here.contains(s.name)).map(|s| s.name)
+        },
+        event: |name| c.events.get(name),
+        save: |s| {
+            kept((store.save)(c.id, c.epoch, s))
+            let _ = steps.update(|m| m.merge(map([(s.name, s)])))
+        },
+        commit: |name, tries, body| match (store.commit)(c.id, c.epoch, name, tries, body) {
+            Ok(Some(Ok(cancel))) => {
+                kept(Ok(Some(cancel)))
+                Ok(())
+            },
+            Ok(Some(Err(why))) => Err(why),
+            Ok(None) => {
+                kept(Ok(None))
+                Ok(())
+            },
+            Err(e) => {
+                kept(Err(e))
+                Ok(())
+            },
+        },
+        cancelled: || cancelled.get(),
+        was_told: |prefix| c.steps.any(|s| s.outcome == "told" && s.name.starts_with(prefix)),
+        tried: |step, why, n| say(Tried(step, why, n)),
+        stopping,
+        halt: |why| {
+            say(Halted(why))
+            or_leave(end(Stopped, why, ""))
+        },
+    }
+    let w: Run[E, D] = Run {
+        id: c.id,
+        prefix: "",
+        pass,
+        told,
+        park: |state, why, until| or_leave((store.park)(c.id, c.epoch, state, why, until, c.pokes)),
+    }
+    let go = kind.go
+    let done: Chan[()] = channel(0)
+    let r = group g interleaved until down.recv() {
+        g.go(|| {
+            defer done.close()
+            catch(|| go(w, c.input))
+        })
+        // says that the run is in hand, however long a step takes
+        g.go(|| {
+            let mut more = true
+            while more {
+                select {
+                    done.recv() => { more = false },
+                    clock.after(lease / 3) => {
+                        if (store.beat)(c.id, c.epoch, lease.value()) == Ok(false) {
+                            lost()
+                        }
+                    },
+                }
+            }
+        })
+    }
+    if let Some(e) = trouble.get() {
+        return Err(e)
+    }
+    if !on.get() {
+        return Ok(())
+    }
+    match r {
+        [Some(Ok(Ok(text)))] => {
+            end(Done, "", text)?
+            say(Finished)
+        },
+        [Some(Ok(Err(why)))] => {
+            let was = steps.get().values().any(|s| s.outcome == "cancelled")
+            end(if was { State.Cancelled } else { Failed }, why, "")?
+            say(GaveErr(why))
+        },
+        [Some(Err(why))] => {
+            end(Stopped, "panic: {why}", "")?
+            say(Halted("panic: {why}"))
+        },
+        _ => (),
+    }
+    Ok(())
+}
+
+// Goes on with every run that is due now, one after another, until none is;
+// how many times it took one. For tests, on virtual time, and for programs
+// that a timer starts.
+pub fn run_due[E, D](store: Store[D], clock: Clock, env: E, kinds: List[Kind[E, D]], report: Option[fn(Event)] = None) -> Result[Int, IoError] {
+    let mut n = 0
+    while let Some(c) = (store.claim)(kinds.map(|k| (k.name, k.version)), 15000)? {
+        go_on(store, clock, env, kinds, c, || false, report ?? (|_| ()), 15s)?
+        n = n + 1
+    }
+    Ok(n)
+}
+
+// Goes on with runs, `lanes` at a time, until `stop` closes: then steps under
+// way are finished, and the runs left for another copy or the next start.
+// Any number of copies of the program may do this at once.
+//
+// A copy has a run for `lease` at a time and renews it, so `lease` is how
+// long a run rests when its copy dies. It looks for work every `poll` when
+// there is none. Runs that ended are forgotten after `keep`. With a registry
+// it keeps the gauges `limen_workflows` (by name and state) and
+// `limen_workflow_overdue_seconds`, how long the first run that is due has
+// waited: a number to alert on.
+pub fn work[E, D](store: Store[D], clock: Clock, env: E, kinds: List[Kind[E, D]], stop: Chan[()], report: fn(Event), lanes: Int = 4, lease: Int[ms] = 15s, poll: Int[ms] = 250ms, keep: Int[ms] = 2592000s, registry: Option[metrics.Registry] = None) {
+    let stopping = || select {
+        stop.recv() => true,
+        _ => false,
+    }
+    let rest = |t: Int[ms]| select {
+        stop.recv() => (),
+        clock.after(t) => (),
+    }
+    let no_store = |e: IoError| report(Event { id: "", name: "", what: NoStore(e.message()) })
+    let names = kinds.map(|k| (k.name, k.version))
+    // one lane at a time looks for work, so that an idle copy asks once
+    // each `poll`, however many lanes it has
+    let turn: Chan[()] = channel(1)
+    turn.send(())
+    let gauges = registry.map(|r| (r.gauge_vec("limen_workflows", "Workflow runs, by name and state.", ["workflow", "state"]), r.gauge("limen_workflow_overdue_seconds", "How long the first run that is due has waited.")))
+    // what steps print comes out at once, not lane after lane
+    let _ = group g interleaved {
+        for _ in 0..<lanes {
+            g.go(|| {
+                while !stopping() {
+                    let _ = turn.recv()
+                    let got = if stopping() { Ok(None) } else { (store.claim)(names, lease.value()) }
+                    match got {
+                        Ok(None) => rest(poll),
+                        Err(e) => {
+                            no_store(e)
+                            rest(1s)
+                        },
+                        _ => (),
+                    }
+                    turn.send(())
+                    if let Ok(Some(c)) = got {
+                        if let Err(e) = go_on(store, clock, env, kinds, c, stopping, report, lease) {
+                            no_store(e)
+                        }
+                    }
+                }
+            })
+        }
+        g.go(|| {
+            while !stopping() {
+                let r = tidy(store, keep, |counts, overdue| {
+                    if let Some((runs, late)) = gauges {
+                        for (name, _) in names {
+                            for s in states() {
+                                let n = counts.find(|x| x.0 == name && x.1 == s.word()).map(|x| x.2) ?? 0
+                                runs.labels([name, s.word()]).set(n.to_float())
+                            }
+                        }
+                        late.set(overdue.to_float() / 1000.0)
+                    }
+                })
+                if let Err(e) = r {
+                    no_store(e)
+                }
+                rest(15s)
+            }
+        })
+    }
+}
+
+fn tidy[D](store: Store[D], keep: Int[ms], show: fn(List[(Str, Str, Int)], Int)) -> Result[(), IoError] {
+    while (store.prune)(keep.value())? == 500 {}
+    let (counts, overdue) = (store.count)()?
+    show(counts, overdue)
+    Ok(())
+}

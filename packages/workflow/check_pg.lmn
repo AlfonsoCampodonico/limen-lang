@@ -1,0 +1,208 @@
+// The tests that need a Postgres, whose address is in TEST_POSTGRES:
+//
+//     TEST_POSTGRES=postgres://me:secret@127.0.0.1/me limen test check_pg.lmn
+use lite
+use pg
+use postgres
+use shape
+use sql
+use workflow
+
+fn scratch(net: Net, env: Env, rand: Rand, body: fn(Chan[postgres.Db])) {
+    let server = env.get("TEST_POSTGRES") ?? panic("no TEST_POSTGRES")
+    postgres.scratch(net, rand, server, |address| {
+        let pool = postgres.pool(net, rand, address, 6) ?? panic("no pool")
+        postgres.using(pool, |db| db.exec(postgres"CREATE TABLE stock (n BIGINT NOT NULL CHECK (n >= 0)); INSERT INTO stock VALUES (10)")) ?? panic("no stock")
+        body(pool)
+    })
+}
+
+fn stock(pool: Chan[postgres.Db]) -> Int {
+    let row = postgres.using(pool, |db| db.query_one(postgres"SELECT n FROM stock")) ?? panic("no stock")
+    row.flat_map(|r| r.int("n")) ?? panic("no stock")
+}
+
+// ---------- a copy that lost its run ----------
+
+// Random kills almost never hit the moment this is about: a copy frozen
+// for longer than its lease wakes up and writes.
+fn late[D](store: workflow.Store[D], pass: fn(), body: fn(D) -> Result[Str, IoError]) {
+    (store.setup)() ?? panic("no tables")
+    assert_eq((store.start)(workflow.New { id: "r", name: "w", version: 1, input: "", wait: 0 }, None), Ok(true))
+    let claim = || (store.claim)([("w", 1)], 100) ?? panic("no store")
+    let a = claim() ?? panic("nothing due")
+    assert(claim().is_none())
+    // the first copy is frozen past its lease, and another takes the run
+    pass()
+    let b = claim() ?? panic("nothing due")
+    assert_eq((a.epoch, b.epoch, b.crashes), (1, 2, 1))
+    // then the first wakes up
+    let s = workflow.Saved { name: "s", outcome: "ok", data: "a", tries: 1 }
+    assert_eq((store.save)("r", a.epoch, s), Ok(None))
+    assert_eq((store.commit)("r", a.epoch, "t", 1, body), Ok(None))
+    assert_eq((store.beat)("r", a.epoch, 100), Ok(false))
+    (store.park)("r", a.epoch, "sleeping", "", None, 0) ?? panic("no store")
+    (store.finish)("r", a.epoch, "done", "", "1") ?? panic("no store")
+    let rows = (store.look)(Some("r"), None, None, 1, 0) ?? panic("no store")
+    assert_eq(rows.map(|r| (r.state, r.step, r.result)), [("running", "", "")])
+    assert_eq((store.commit)("r", b.epoch, "t", 1, body), Ok(Some(Ok(false))))
+    // an event that comes while the run is being put down is not lost
+    assert_eq((store.poke)("r", Some(("e", "1")), None), Ok(true))
+    (store.park)("r", b.epoch, "waiting", "", None, b.pokes) ?? panic("no store")
+    let c = claim() ?? panic("the event was lost")
+    assert_eq((c.events, c.steps.map(|s| s.name)), (map([("e", "1")]), ["t"]))
+    // one that ended takes no more
+    (store.finish)("r", c.epoch, "done", "", "1") ?? panic("no store")
+    assert_eq((store.poke)("r", None, None), Ok(false))
+    assert_eq((store.beat)("r", c.epoch, 100), Ok(false))
+}
+
+test "a copy that lost a run writes nothing (SQLite)" (clock: virtual Clock) {
+    let db = sql.memory() ?? panic("no database")
+    db.exec(sql"CREATE TABLE done (n INTEGER)") ?? panic("no table")
+    late(lite.store(db, clock), || clock.sleep(110ms), |db| {
+        db.exec(sql"INSERT INTO done VALUES (1)")?
+        Ok("")
+    })
+    assert_eq(db.query(sql"SELECT n FROM done").map(|r| r.len()), Ok(1))
+}
+
+test "a copy that lost a run writes nothing (Postgres)" (net: Net, env: Env, rand: Rand, clock: Clock) {
+    scratch(net, env, rand, |pool| {
+        late(pg.store(pool), || clock.sleep(150ms), |db| {
+            db.exec(postgres"UPDATE stock SET n = n - 1")?
+            Ok("")
+        })
+        assert_eq(stock(pool), 9)
+    })
+}
+
+// ---------- a workflow from end to end ----------
+
+struct App {
+    did: fn(Str),
+}
+
+type Run = workflow.Run[App, postgres.Db]
+
+@derive(shape)
+struct Order {
+    n: Int,
+    items: List[Str],
+}
+
+fn run(self: Order, w: Run) -> Result[Str, dyn Error] {
+    let charge = w.step("charge", shape.str(), |app, t| {
+        (app.did)(t.key)
+        if t.number == 1 { Err("card service down") } else { Ok("ch{self.n}") }
+    }, pause: 20ms)?
+    w.commit("take stock", shape.int(), |db| db.exec(postgres"UPDATE stock SET n = n - {self.items.len()}"))?
+    let sizes = w.each("pack", self.items, shape.int(), |w, item| {
+        w.sleep("glue", 20ms)?
+        w.step("box", shape.int(), |_, _| Ok(item.len()))
+    })?
+    let place = w.wait("delivered", shape.str(), 1min.to(ms))?
+    Ok("{charge} {sizes} {place ?? "lost"}")
+}
+
+fn order() -> workflow.Def[App, postgres.Db, Order] {
+    workflow.define("order", shape.of(), shape.str())
+}
+
+test "an order, with two workers" (net: Net, env: Env, rand: Rand, clock: Clock) {
+    scratch(net, env, rand, |pool| {
+        let store = pg.store(pool)
+        // copies that start together all make the tables
+        let made = group g {
+            for _ in 0..<5 {
+                g.go(|| (store.setup)())
+            }
+        }
+        assert(made.all(|r| r == Ok(())))
+        let did: Shared[List[Str]] = shared([])
+        let app = App {
+            did: |s| {
+                let _ = did.update(|xs| xs + [s])
+            },
+        }
+        let stop: Chan[()] = channel(0)
+        for i in 0..<3 {
+            assert_eq(workflow.start(store, order(), "o{i}", Order { n: i, items: ["it's", "ñu"] }), Ok(true))
+        }
+        assert_eq(workflow.start(store, order(), "o1", Order { n: 7, items: [] }), Ok(false))
+        let _ = group g {
+            for _ in 0..<2 {
+                g.go(|| workflow.work(store, clock, app, [order().kind], stop, |_| (), poll: 20ms))
+            }
+            g.go(|| {
+                for i in 0..<3 {
+                    assert_eq(workflow.send(store, "o{i}", "delivered", shape.str(), "porch"), Ok(true))
+                }
+                for _ in 0..<500 {
+                    let n = (store.count)() ?? panic("no store")
+                    if n.0 == [("order", "done", 3)] {
+                        break
+                    }
+                    clock.sleep(20ms)
+                }
+                stop.close()
+            })
+        }
+        let all = workflow.list(store, name: Some("order"), state: Some(workflow.Done)) ?? panic("no store")
+        assert_eq(all.map(|s| (s.id, s.result(shape.str()))).sort_by(|x| x.0), (0..<3).map(|i| ("o{i}", Some("ch{i} [4, 3] porch"))))
+        // each charge failed once, and kept its key
+        assert_eq(did.get().sort(), ["o0/charge", "o0/charge", "o1/charge", "o1/charge", "o2/charge", "o2/charge"])
+        assert_eq(stock(pool), 4)
+        assert_eq((store.count)(), Ok(([("order", "done", 3)], 0)))
+        assert_eq((store.prune)(3600000), Ok(0))
+        clock.sleep(5ms)
+        assert_eq((store.prune)(0), Ok(3))
+        let left = postgres.using(pool, |db| db.query(postgres"SELECT run FROM limen_workflow_steps UNION ALL SELECT run FROM limen_workflow_events"))
+        assert_eq(left.map(|r| r.len()), Ok(0))
+    })
+}
+
+test "a run is part of the program's own transaction" (net: Net, env: Env, rand: Rand, clock: Clock) {
+    scratch(net, env, rand, |pool| {
+        let store = pg.store(pool)
+        (store.setup)() ?? panic("no tables")
+        let add = |id: Str, by: Int| postgres.using(pool, |db| db.transaction(|| {
+            workflow.start(store.inside(db), order(), id, Order { n: 1, items: [] })?
+            // refused below nothing
+            db.exec(postgres"UPDATE stock SET n = n - {by}")?
+            Ok(())
+        }))
+        assert(add("no", 11).is_err())
+        assert_eq(add("yes", 1), Ok(()))
+        assert_eq((workflow.list(store) ?? panic("no store")).map(|s| (s.id, s.state)), [("yes", workflow.Ready)])
+        // so are an event and a cancel
+        let undone = postgres.using(pool, |db| db.transaction(|| {
+            assert_eq(workflow.send(store.inside(db), "yes", "delivered", shape.str(), "x"), Ok(true))
+            assert_eq(workflow.cancel(store.inside(db), "yes"), Ok(true))
+            let r: Result[(), IoError] = Err(Failed("no"))
+            r
+        }))
+        assert(undone.is_err())
+        let c = ((store.claim)([("order", 1)], 1000) ?? panic("no store")) ?? panic("nothing due")
+        assert_eq((c.cancel, c.events.len()), (false, 0))
+    })
+}
+
+test "a commit that fails leaves nothing" (net: Net, env: Env, rand: Rand, clock: Clock) {
+    scratch(net, env, rand, |pool| {
+        let store = pg.store(pool)
+        (store.setup)() ?? panic("no tables")
+        let _ = workflow.start(store, order(), "a", Order { n: 1, items: [] })
+        let c = ((store.claim)([("order", 1)], 10000) ?? panic("no store")) ?? panic("nothing due")
+        let take = |by: Int, end: fn()| (store.commit)("a", c.epoch, "take", 1, |db| {
+            db.exec(postgres"UPDATE stock SET n = n - {by}")?
+            end()
+            Ok("")
+        })
+        assert((take(11, || ()) ?? panic("no store")).map(|r| r.is_err()) == Some(true))
+        assert_eq(take(1, || panic("oh")), Ok(Some(Err("panic: oh"))))
+        assert_eq(stock(pool), 10)
+        assert_eq(take(1, || ()), Ok(Some(Ok(false))))
+        assert_eq(stock(pool), 9)
+    })
+}

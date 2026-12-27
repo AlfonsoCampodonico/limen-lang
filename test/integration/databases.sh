@@ -104,6 +104,16 @@ for name in scratch migrate; do
     failed=1
   fi
 done
+# the package `workflow`: its tests on Postgres, and copies of a program
+# killed while they work
+if TEST_POSTGRES="postgres://app:secret@127.0.0.1:$pg/app?sslmode=disable" "$limen" test packages/workflow/check_pg.lmn --grant "net=127.0.0.1:$pg" --grant env=TEST_POSTGRES > "$out/workflow.got" 2>&1 &&
+  LIMEN=$limen TEST_POSTGRES="postgres://app:secret@127.0.0.1:$pg/app?sslmode=disable" test/integration/workflow/kill.sh >> "$out/workflow.got" 2>&1; then
+  echo "ok    workflow"
+else
+  cat "$out/workflow.got"
+  echo "FAIL  workflow"
+  failed=1
+fi
 # 0.7's test: a gzipped log, read line by line, written to Postgres (over
 # TLS); 300,000 lines in two gzip members, the same every time
 python3 -I -c "

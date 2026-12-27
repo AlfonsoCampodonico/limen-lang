@@ -1,0 +1,240 @@
+// Workflows kept in Postgres, in the tables `limen_workflows`,
+// `limen_workflow_steps` and `limen_workflow_events`.
+//
+//     let store = pg.store(pool)      // postgres.pool(...)
+//     (store.setup)()?
+//
+// Time is the database's, so copies of a program whose clocks differ agree
+// on what is due. A run belongs to the copy that claimed it last: `epoch`
+// grows with each claim, and each write asks for it.
+use postgres
+use workflow
+
+pub fn store(pool: Chan[postgres.Db]) -> workflow.Store[postgres.Db] {
+    let now = postgres.raw("(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
+    workflow.Store {
+        setup: || postgres.using(pool, |db| db.transaction(|| {
+            // copies that start together take turns; the number is this
+            // module's own
+            db.query(postgres"SELECT pg_advisory_xact_lock(5120387744912606213)")?
+            db.exec(postgres"""
+                CREATE TABLE IF NOT EXISTS limen_workflows (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    version BIGINT NOT NULL,
+                    input TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    due BIGINT,
+                    epoch BIGINT NOT NULL DEFAULT 0,
+                    pokes BIGINT NOT NULL DEFAULT 0,
+                    cancel BOOLEAN NOT NULL DEFAULT false,
+                    crashes BIGINT NOT NULL DEFAULT 0,
+                    why TEXT NOT NULL DEFAULT '',
+                    result TEXT NOT NULL DEFAULT '',
+                    started BIGINT NOT NULL,
+                    ended BIGINT);
+                CREATE INDEX IF NOT EXISTS limen_workflows_due ON limen_workflows (due) WHERE due IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS limen_workflows_ended ON limen_workflows (ended) WHERE ended IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS limen_workflows_started ON limen_workflows (started);
+                CREATE TABLE IF NOT EXISTS limen_workflow_steps (
+                    run TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    seq BIGINT GENERATED ALWAYS AS IDENTITY,
+                    outcome TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    tries BIGINT NOT NULL,
+                    PRIMARY KEY (run, name));
+                CREATE TABLE IF NOT EXISTS limen_workflow_events (
+                    run TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    PRIMARY KEY (run, name));
+                """)?
+            Ok(())
+        })),
+        start: |new, on| with(pool, on, |db| {
+            Ok(db.exec(postgres"""
+                INSERT INTO limen_workflows (id, name, version, input, state, due, started)
+                VALUES ({new.id}, {new.name}, {new.version}, {new.input}, 'ready', {now} + {new.wait}, {now})
+                ON CONFLICT (id) DO NOTHING
+                """)? > 0)
+        }),
+        claim: |kinds, lease| postgres.using(pool, |db| {
+            let mut mine = postgres"false"
+            let mut newest = postgres"version"
+            for (name, version) in kinds {
+                mine = postgres"{mine} OR (name = {name} AND version <= {version})"
+                newest = postgres"CASE WHEN name = {name} THEN {version}::bigint ELSE {newest} END"
+            }
+            let row = db.query_one(postgres"""
+                UPDATE limen_workflows SET state = 'running', epoch = epoch + 1, due = {now} + {lease}, version = {newest}, why = '',
+                    crashes = CASE WHEN state = 'running' THEN crashes + 1 ELSE 0 END
+                WHERE id = (SELECT id FROM limen_workflows WHERE due <= {now} AND ({mine}) ORDER BY due LIMIT 1 FOR UPDATE SKIP LOCKED)
+                RETURNING id, name, input, epoch, due - {lease} AS now, pokes, cancel, crashes
+                """)?
+            let Some(r) = row else { return Ok(None) }
+            let id = text(r, "id")
+            let steps = db.query(postgres"SELECT name, outcome, data, tries FROM limen_workflow_steps WHERE run = {id} ORDER BY seq")?
+            let events = db.query(postgres"SELECT name, data FROM limen_workflow_events WHERE run = {id}")?
+            Ok(Some(workflow.Claim {
+                id,
+                name: text(r, "name"),
+                input: text(r, "input"),
+                epoch: int(r, "epoch"),
+                now: int(r, "now"),
+                pokes: int(r, "pokes"),
+                cancel: int(r, "cancel") == 1,
+                crashes: int(r, "crashes"),
+                steps: steps.map(|s| workflow.Saved { name: text(s, "name"), outcome: text(s, "outcome"), data: text(s, "data"), tries: int(s, "tries") }),
+                events: map(events.map(|e| (text(e, "name"), text(e, "data")))),
+            }))
+        }),
+        beat: |id, epoch, lease| postgres.using(pool, |db| {
+            Ok(db.exec(postgres"UPDATE limen_workflows SET due = {now} + {lease} WHERE id = {id} AND epoch = {epoch} AND state = 'running'")? > 0)
+        }),
+        save: |id, epoch, s| postgres.using(pool, |db| {
+            // the run's row is locked first, so no other copy can claim it
+            // between the look at its epoch and the write
+            let row = db.query_one(postgres"""
+                WITH mine AS (
+                    UPDATE limen_workflows SET crashes = 0, cancel = cancel AND {s.outcome} <> 'cancelled'
+                    WHERE id = {id} AND epoch = {epoch} AND state = 'running' RETURNING id, cancel),
+                put AS (
+                    INSERT INTO limen_workflow_steps AS kept (run, name, outcome, data, tries)
+                    SELECT id, {s.name}, {s.outcome}, {s.data}, {s.tries} FROM mine
+                    ON CONFLICT (run, name) DO UPDATE SET outcome = excluded.outcome, data = excluded.data, tries = excluded.tries
+                    WHERE kept.outcome NOT IN ('ok', 'err', 'cancelled', 'told'))
+                SELECT cancel FROM mine
+                """)?
+            Ok(row.map(|r| int(r, "cancel") == 1))
+        }),
+        commit: |id, epoch, name, tries, body| {
+            // an error of `body` undoes the transaction for certain; any
+            // other, such as a connection lost at COMMIT, may come after it
+            // was done
+            let own: Shared[Option[Str]] = shared(None)
+            let r = postgres.using(pool, |db| db.transaction(|| {
+                let row = db.query_one(postgres"UPDATE limen_workflows SET crashes = 0 WHERE id = {id} AND epoch = {epoch} AND state = 'running' RETURNING cancel")?
+                let Some(r) = row else { return Ok(None) }
+                let data = match catch(|| body(db)) {
+                    Ok(Ok(data)) => data,
+                    Ok(Err(e)) => {
+                        own.set(Some(e.message()))
+                        return Err(e)
+                    },
+                    Err(why) => {
+                        own.set(Some("panic: {why}"))
+                        return Err(Failed(why))
+                    },
+                }
+                db.exec(postgres"""
+                    INSERT INTO limen_workflow_steps (run, name, outcome, data, tries) VALUES ({id}, {name}, 'ok', {data}, {tries})
+                    ON CONFLICT (run, name) DO UPDATE SET outcome = excluded.outcome, data = excluded.data, tries = excluded.tries
+                    """)?
+                Ok(Some(int(r, "cancel") == 1))
+            }))
+            match (r, own.get()) {
+                (_, Some(why)) => Ok(Some(Err(why))),
+                (Ok(Some(cancel)), None) => Ok(Some(Ok(cancel))),
+                (Ok(None), None) => Ok(None),
+                (Err(e), None) => Err(e),
+            }
+        },
+        park: |id, epoch, state, why, due, pokes| postgres.using(pool, |db| {
+            // `pokes` is on the run's own row, so an event that comes at this
+            // very moment either is seen here or finds the run waiting
+            db.exec(postgres"""
+                UPDATE limen_workflows SET state = {state}, why = {why}, crashes = 0,
+                    due = CASE WHEN pokes > {pokes} THEN {now} ELSE {due ?? workflow.never()} END
+                WHERE id = {id} AND epoch = {epoch} AND state = 'running'
+                """)?
+            Ok(())
+        }),
+        finish: |id, epoch, state, why, result| postgres.using(pool, |db| {
+            // a stopped run is kept until someone looks at it
+            db.exec(postgres"""
+                UPDATE limen_workflows SET state = {state}, why = {why}, result = {result}, due = NULL,
+                    ended = CASE WHEN {state} = 'stopped' THEN NULL ELSE {now} END
+                WHERE id = {id} AND epoch = {epoch} AND state = 'running'
+                """)?
+            Ok(())
+        }),
+        poke: |id, event, on| match on {
+            Some(db) => poke(db, id, event),
+            None => postgres.using(pool, |db| db.transaction(|| poke(db, id, event))),
+        },
+        resume: |id| postgres.using(pool, |db| {
+            Ok(db.exec(postgres"UPDATE limen_workflows SET state = 'ready', why = '', crashes = 0, due = {now} WHERE id = {id} AND state = 'stopped'")? > 0)
+        }),
+        look: |id, name, state, limit, skip| postgres.using(pool, |db| {
+            let mut only = postgres"true"
+            if let Some(x) = id { only = postgres"{only} AND id = {x}" }
+            if let Some(x) = name { only = postgres"{only} AND name = {x}" }
+            if let Some(x) = state { only = postgres"{only} AND state = {x}" }
+            let rows = db.query(postgres"""
+                SELECT id, name, state, why, result, due, started, ended,
+                    COALESCE((SELECT s.name FROM limen_workflow_steps s WHERE s.run = w.id ORDER BY s.seq DESC LIMIT 1), '') AS step
+                FROM limen_workflows w WHERE {only} ORDER BY started DESC, id LIMIT {limit} OFFSET {skip}
+                """)?
+            Ok(rows.map(|r| workflow.Row {
+                id: text(r, "id"),
+                name: text(r, "name"),
+                state: text(r, "state"),
+                step: text(r, "step"),
+                why: text(r, "why"),
+                result: text(r, "result"),
+                due: r.int("due").flat_map(|t| if t == workflow.never() { None } else { Some(t) }),
+                started: int(r, "started"),
+                ended: r.int("ended"),
+            }))
+        }),
+        count: || postgres.using(pool, |db| {
+            let rows = db.query(postgres"SELECT name, state, count(*) AS n FROM limen_workflows GROUP BY name, state ORDER BY name, state")?
+            let late = db.query_one(postgres"SELECT GREATEST({now} - min(due), 0) AS late FROM limen_workflows WHERE due IS NOT NULL")?
+            Ok((rows.map(|r| (text(r, "name"), text(r, "state"), int(r, "n"))), late.flat_map(|r| r.int("late")) ?? 0))
+        }),
+        prune: |keep| postgres.using(pool, |db| db.transaction(|| {
+            // Two copies may do this at once: each takes other rows.
+            let old = db.query(postgres"SELECT id FROM limen_workflows WHERE ended < {now} - {keep} ORDER BY ended LIMIT 500 FOR UPDATE SKIP LOCKED")?
+            for r in old {
+                let id = text(r, "id")
+                db.exec(postgres"DELETE FROM limen_workflow_steps WHERE run = {id}")?
+                db.exec(postgres"DELETE FROM limen_workflow_events WHERE run = {id}")?
+                db.exec(postgres"DELETE FROM limen_workflows WHERE id = {id}")?
+            }
+            Ok(old.len())
+        })),
+    }
+}
+
+fn with[T](pool: Chan[postgres.Db], on: Option[postgres.Db], body: fn(postgres.Db) -> Result[T, IoError]) -> Result[T, IoError] {
+    match on {
+        Some(db) => body(db),
+        None => postgres.using(pool, body),
+    }
+}
+
+// In a transaction: the run's row is changed, and so locked, before the
+// event is there.
+fn poke(db: postgres.Db, id: Str, event: Option[(Str, Str)]) -> Result[Bool, IoError] {
+    let n = db.exec(postgres"""
+        UPDATE limen_workflows SET pokes = pokes + 1, cancel = cancel OR {event.is_none()},
+            due = CASE WHEN state IN ('waiting', 'sleeping', 'retrying') THEN (extract(epoch FROM clock_timestamp()) * 1000)::bigint ELSE due END
+        WHERE id = {id} AND ended IS NULL
+        """)?
+    if n == 0 {
+        return Ok(false)
+    }
+    if let Some((name, data)) = event {
+        let _ = db.exec(postgres"INSERT INTO limen_workflow_events (run, name, data) VALUES ({id}, {name}, {data}) ON CONFLICT (run, name) DO NOTHING")?
+    }
+    Ok(true)
+}
+
+fn text(r: postgres.Row, name: Str) -> Str {
+    r.text(name) ?? panic("workflow: no text in the column `{name}`")
+}
+
+fn int(r: postgres.Row, name: Str) -> Int {
+    r.int(name) ?? panic("workflow: no number in the column `{name}`")
+}

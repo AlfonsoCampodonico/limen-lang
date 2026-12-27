@@ -1,0 +1,136 @@
+// The program that kill.sh kills: setup N | work | deliver N | left | bench N.
+// The database's address is in TEST_POSTGRES.
+use postgres
+use shape
+use workflow
+use workflow/pg
+
+struct App {
+    // writes at once, outside the workflow's transactions, as a call to
+    // another service does
+    call: fn(Str, Str) -> Result[(), IoError],
+    pause: fn(Int[ms]),
+}
+
+type Run = workflow.Run[App, postgres.Db]
+
+@derive(shape)
+struct Ship {
+    order: Int,
+}
+
+fn run(self: Ship, w: Run) -> Result[Int, dyn Error] {
+    let charge = w.step("charge", shape.str(), |app, t| {
+        (app.pause)(20ms)
+        (app.call)("charge", t.key)?
+        (app.pause)(20ms)
+        Ok("ch_{self.order}")
+    })?
+    w.commit("take stock", shape.int(), |db| db.exec(postgres"UPDATE stock SET n = n - 1"))?
+    w.sleep("a moment", 300ms)?
+    let boxes = w.each("pack", [1, 2, 3], shape.int(), |w, n| {
+        w.commit("box", shape.int(), |db| db.exec(postgres"UPDATE boxes SET n = n - 1"))?
+        w.step("label", shape.int(), |app, t| {
+            (app.call)("label", t.key)?
+            Ok(n)
+        })
+    })?
+    let place = w.wait("delivered", shape.str(), 1h.to(ms))?
+    w.step("thank", shape.bool(), |app, t| {
+        (app.pause)(20ms)
+        (app.call)("thank", t.key)?
+        Ok(true)
+    })?
+    if place.is_some() { Ok(charge.len() + boxes.len()) } else { Err("never delivered") }
+}
+
+@derive(shape)
+struct Quick {
+    n: Int,
+}
+
+fn run(self: Quick, w: Run) -> Result[Int, dyn Error] {
+    let a = w.step("a", shape.int(), |_, _| Ok(self.n))?
+    let b = w.step("b", shape.int(), |_, _| Ok(a + 1))?
+    let c = w.step("c", shape.int(), |_, _| Ok(b + 1))?
+    Ok(c)
+}
+
+fn one(pool: Chan[postgres.Db], q: postgres.Query) -> Result[Int, IoError] {
+    let row = postgres.using(pool, |db| db.query_one(q))?
+    Ok(row.flat_map(|r| r.int("n")) ?? 0)
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let args = root.args()
+    let out = root.stdout
+    let clock = root.clock
+    let Some(address) = root.env.get("TEST_POSTGRES") else { return Err("no TEST_POSTGRES") }
+    let pool = postgres.pool(root.net, root.rand, address, 9)?
+    let store = pg.store(pool)
+    let ship: workflow.Def[App, postgres.Db, Ship] = workflow.define("ship", shape.of(), shape.int())
+    let n = args.get(1).flat_map(|s| s.parse_int()) ?? 0
+    match args.get(0) ?? "" {
+        "setup" => {
+            postgres.using(pool, |db| db.exec(postgres"DROP TABLE IF EXISTS limen_workflows, limen_workflow_steps, limen_workflow_events, calls, stock, boxes"))?
+            (store.setup)()?
+            postgres.using(pool, |db| db.exec(postgres"""
+                CREATE TABLE calls (kind TEXT, key TEXT);
+                CREATE TABLE stock (n BIGINT);
+                CREATE TABLE boxes (n BIGINT);
+                INSERT INTO stock VALUES (0);
+                INSERT INTO boxes VALUES (0)
+                """))?
+            for i in 0..<n {
+                workflow.start(store, ship, "order-{i}", Ship { order: i })?
+            }
+        },
+        "deliver" => {
+            for i in 0..<n {
+                workflow.send(store, "order-{i}", "delivered", shape.str(), "porch")?
+            }
+        },
+        "work" => {
+            let app = App {
+                call: |kind, key| postgres.using(pool, |db| {
+                    db.exec(postgres"INSERT INTO calls (kind, key) VALUES ({kind}, {key})")?
+                    Ok(())
+                }),
+                pause: |t| clock.sleep(t),
+            }
+            workflow.work(store, clock, app, [ship.kind], root.signals.stop_requested(), |e| out.print(e.line()), lanes: 8, lease: 1s, poll: 50ms)
+            out.print("stopped cleanly")
+        },
+        // how many runs have not ended
+        "left" => out.print("{(workflow.list(store, limit: 1000000)?).count(|s| s.ended.is_none())}"),
+        "result" => {
+            let all = workflow.list(store, name: Some("ship"), limit: 1000000)?
+            for s in all.filter(|s| s.state != workflow.Done || s.result(shape.int()) != Some("ch_{s.id.split("-")[1]}".len() + 3)).take(5) {
+                out.print("wrong: {s.id} {s.state.word()} {s.why}")
+            }
+            out.print("runs done: {all.count(|s| s.state == workflow.Done)}")
+            out.print("stock taken: {-one(pool, postgres"SELECT n FROM stock")?}")
+            out.print("boxes taken: {-one(pool, postgres"SELECT n FROM boxes")?}")
+            out.print("keys charged: {one(pool, postgres"SELECT count(DISTINCT key) AS n FROM calls WHERE kind = 'charge'")?}")
+            out.print("keys labelled: {one(pool, postgres"SELECT count(DISTINCT key) AS n FROM calls WHERE kind = 'label'")?}")
+            out.print("keys thanked: {one(pool, postgres"SELECT count(DISTINCT key) AS n FROM calls WHERE kind = 'thank'")?}")
+            root.stderr.print("calls made: {one(pool, postgres"SELECT count(*) AS n FROM calls")?} for {n * 5} steps")
+        },
+        "bench" => {
+            let quick: workflow.Def[App, postgres.Db, Quick] = workflow.define("quick", shape.of(), shape.int())
+            for i in 0..<n {
+                workflow.start(store, quick, "quick-{i}", Quick { n: i })?
+            }
+            let app = App { call: |_, _| Ok(()), pause: |_| () }
+            let from = clock.now_ms()
+            let done = group g {
+                for _ in 0..<8 {
+                    g.go(|| workflow.run_due(store, clock, app, [quick.kind]) ?? 0)
+                }
+            }
+            out.print("{done.sum()} workflows of 3 steps in {(clock.now_ms() - from).value()} ms")
+        },
+        _ => { return Err("setup N, work, deliver N, left, result N or bench N") },
+    }
+    Ok(())
+}

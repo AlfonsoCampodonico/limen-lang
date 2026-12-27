@@ -1,0 +1,56 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "workflow-package-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/workflow/check.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "13 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "workflow-package-codec-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/workflow/codec.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "workflow-package-postgres-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../packages/workflow/check_pg.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "workflow-package-example-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../packages/workflow/example.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "workflow-package-kill-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/integration/workflow/main.lmn"
+      ],
+      "exit": 0
+    }
+  ]
+}

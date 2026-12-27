@@ -1,0 +1,252 @@
+// Workflows kept in SQLite, in the tables `limen_workflows`,
+// `limen_workflow_steps` and `limen_workflow_events`: for tests, and for a
+// program that runs on one machine.
+//
+//     let store = lite.store(sql.open(fs, "work.db")?, clock)
+//     (store.setup)()?
+//
+// Give it a connection of its own, or, when the program's other tasks use
+// the same one, the channel they take turns with: a token to receive before
+// a statement and send back after. In a test, `sql.memory()` and a
+// `virtual Clock` make days pass at once.
+//
+// SQLite lets one write at a time, and no other claims a run between two
+// statements of a transaction, so this is pg.lmn without its locks.
+use sql
+use workflow
+
+pub fn store(db: sql.Db, clock: Clock, turns: Option[Chan[()]] = None) -> workflow.Store[sql.Db] {
+    let turn = turns ?? new_turn()
+    let now = || clock.now_ms().value()
+    workflow.Store {
+        setup: || in_turn(turn, || db.transaction(|| {
+            db.exec(sql"""
+                CREATE TABLE IF NOT EXISTS limen_workflows (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    version BIGINT NOT NULL,
+                    input TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    due BIGINT,
+                    epoch BIGINT NOT NULL DEFAULT 0,
+                    pokes BIGINT NOT NULL DEFAULT 0,
+                    cancel INTEGER NOT NULL DEFAULT 0,
+                    crashes BIGINT NOT NULL DEFAULT 0,
+                    why TEXT NOT NULL DEFAULT '',
+                    result TEXT NOT NULL DEFAULT '',
+                    started BIGINT NOT NULL,
+                    ended BIGINT);
+                CREATE INDEX IF NOT EXISTS limen_workflows_due ON limen_workflows (due) WHERE due IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS limen_workflows_ended ON limen_workflows (ended) WHERE ended IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS limen_workflows_started ON limen_workflows (started);
+                CREATE TABLE IF NOT EXISTS limen_workflow_steps (
+                    run TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    tries BIGINT NOT NULL,
+                    PRIMARY KEY (run, name));
+                CREATE TABLE IF NOT EXISTS limen_workflow_events (
+                    run TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    data TEXT NOT NULL,
+                    PRIMARY KEY (run, name));
+                """)?
+            Ok(())
+        })),
+        start: |new, on| with(turn, db, on, |db| {
+            Ok(db.exec(sql"""
+                INSERT INTO limen_workflows (id, name, version, input, state, due, started)
+                VALUES ({new.id}, {new.name}, {new.version}, {new.input}, 'ready', {now()} + {new.wait}, {now()})
+                ON CONFLICT (id) DO NOTHING
+                """)? > 0)
+        }),
+        claim: |kinds, lease| in_turn(turn, || {
+            let mut mine = sql"false"
+            let mut newest = sql"version"
+            for (name, version) in kinds {
+                mine = sql"{mine} OR (name = {name} AND version <= {version})"
+                newest = sql"CASE WHEN name = {name} THEN {version} ELSE {newest} END"
+            }
+            let row = db.query_one(sql"""
+                UPDATE limen_workflows SET state = 'running', epoch = epoch + 1, due = {now()} + {lease}, version = {newest}, why = '',
+                    crashes = CASE WHEN state = 'running' THEN crashes + 1 ELSE 0 END
+                WHERE id = (SELECT id FROM limen_workflows WHERE due <= {now()} AND ({mine}) ORDER BY due LIMIT 1)
+                RETURNING id, name, input, epoch, due - {lease} AS now, pokes, cancel, crashes
+                """)?
+            let Some(r) = row else { return Ok(None) }
+            let id = text(r, "id")
+            let steps = db.query(sql"SELECT name, outcome, data, tries FROM limen_workflow_steps WHERE run = {id} ORDER BY rowid")?
+            let events = db.query(sql"SELECT name, data FROM limen_workflow_events WHERE run = {id}")?
+            Ok(Some(workflow.Claim {
+                id,
+                name: text(r, "name"),
+                input: text(r, "input"),
+                epoch: int(r, "epoch"),
+                now: int(r, "now"),
+                pokes: int(r, "pokes"),
+                cancel: int(r, "cancel") == 1,
+                crashes: int(r, "crashes"),
+                steps: steps.map(|s| workflow.Saved { name: text(s, "name"), outcome: text(s, "outcome"), data: text(s, "data"), tries: int(s, "tries") }),
+                events: map(events.map(|e| (text(e, "name"), text(e, "data")))),
+            }))
+        }),
+        beat: |id, epoch, lease| in_turn(turn, || {
+            Ok(db.exec(sql"UPDATE limen_workflows SET due = {now()} + {lease} WHERE id = {id} AND epoch = {epoch} AND state = 'running'")? > 0)
+        }),
+        save: |id, epoch, s| in_turn(turn, || db.transaction(|| {
+            let row = db.query_one(sql"""
+                UPDATE limen_workflows SET crashes = 0, cancel = cancel AND {s.outcome} <> 'cancelled'
+                WHERE id = {id} AND epoch = {epoch} AND state = 'running' RETURNING cancel
+                """)?
+            let Some(r) = row else { return Ok(None) }
+            db.exec(sql"""
+                INSERT INTO limen_workflow_steps (run, name, outcome, data, tries) VALUES ({id}, {s.name}, {s.outcome}, {s.data}, {s.tries})
+                ON CONFLICT (run, name) DO UPDATE SET outcome = excluded.outcome, data = excluded.data, tries = excluded.tries
+                WHERE limen_workflow_steps.outcome NOT IN ('ok', 'err', 'cancelled', 'told')
+                """)?
+            Ok(Some(int(r, "cancel") == 1))
+        })),
+        commit: |id, epoch, name, tries, body| {
+            // an error of `body` undoes the transaction for certain; any
+            // other, such as a connection lost at COMMIT, may come after it
+            // was done
+            let own: Shared[Option[Str]] = shared(None)
+            let r = in_turn(turn, || db.transaction(|| {
+                let row = db.query_one(sql"UPDATE limen_workflows SET crashes = 0 WHERE id = {id} AND epoch = {epoch} AND state = 'running' RETURNING cancel")?
+                let Some(r) = row else { return Ok(None) }
+                let data = match catch(|| body(db)) {
+                    Ok(Ok(data)) => data,
+                    Ok(Err(e)) => {
+                        own.set(Some(e.message()))
+                        return Err(e)
+                    },
+                    Err(why) => {
+                        own.set(Some("panic: {why}"))
+                        return Err(Failed(why))
+                    },
+                }
+                db.exec(sql"""
+                    INSERT INTO limen_workflow_steps (run, name, outcome, data, tries) VALUES ({id}, {name}, 'ok', {data}, {tries})
+                    ON CONFLICT (run, name) DO UPDATE SET outcome = excluded.outcome, data = excluded.data, tries = excluded.tries
+                    """)?
+                Ok(Some(int(r, "cancel") == 1))
+            }))
+            match (r, own.get()) {
+                (_, Some(why)) => Ok(Some(Err(why))),
+                (Ok(Some(cancel)), None) => Ok(Some(Ok(cancel))),
+                (Ok(None), None) => Ok(None),
+                (Err(e), None) => Err(e),
+            }
+        },
+        park: |id, epoch, state, why, due, pokes| in_turn(turn, || {
+            // `pokes` is on the run's own row, so an event that comes at this
+            // very moment either is seen here or finds the run waiting
+            db.exec(sql"""
+                UPDATE limen_workflows SET state = {state}, why = {why}, crashes = 0,
+                    due = CASE WHEN pokes > {pokes} THEN {now()} ELSE {due ?? workflow.never()} END
+                WHERE id = {id} AND epoch = {epoch} AND state = 'running'
+                """)?
+            Ok(())
+        }),
+        finish: |id, epoch, state, why, result| in_turn(turn, || {
+            // a stopped run is kept until someone looks at it
+            db.exec(sql"""
+                UPDATE limen_workflows SET state = {state}, why = {why}, result = {result}, due = NULL,
+                    ended = CASE WHEN {state} = 'stopped' THEN NULL ELSE {now()} END
+                WHERE id = {id} AND epoch = {epoch} AND state = 'running'
+                """)?
+            Ok(())
+        }),
+        poke: |id, event, on| match on {
+            Some(own) => poke(own, now(), id, event),
+            None => in_turn(turn, || db.transaction(|| poke(db, now(), id, event))),
+        },
+        resume: |id| in_turn(turn, || {
+            Ok(db.exec(sql"UPDATE limen_workflows SET state = 'ready', why = '', crashes = 0, due = {now()} WHERE id = {id} AND state = 'stopped'")? > 0)
+        }),
+        look: |id, name, state, limit, skip| in_turn(turn, || {
+            let mut only = sql"true"
+            if let Some(x) = id { only = sql"{only} AND id = {x}" }
+            if let Some(x) = name { only = sql"{only} AND name = {x}" }
+            if let Some(x) = state { only = sql"{only} AND state = {x}" }
+            let rows = db.query(sql"""
+                SELECT id, name, state, why, result, due, started, ended,
+                    COALESCE((SELECT s.name FROM limen_workflow_steps s WHERE s.run = w.id ORDER BY s.rowid DESC LIMIT 1), '') AS step
+                FROM limen_workflows w WHERE {only} ORDER BY started DESC, id LIMIT {limit} OFFSET {skip}
+                """)?
+            Ok(rows.map(|r| workflow.Row {
+                id: text(r, "id"),
+                name: text(r, "name"),
+                state: text(r, "state"),
+                step: text(r, "step"),
+                why: text(r, "why"),
+                result: text(r, "result"),
+                due: r.int("due").flat_map(|t| if t == workflow.never() { None } else { Some(t) }),
+                started: int(r, "started"),
+                ended: r.int("ended"),
+            }))
+        }),
+        count: || in_turn(turn, || {
+            let rows = db.query(sql"SELECT name, state, count(*) AS n FROM limen_workflows GROUP BY name, state ORDER BY name, state")?
+            let late = db.query_one(sql"SELECT MAX({now()} - min(due), 0) AS late FROM limen_workflows WHERE due IS NOT NULL")?
+            Ok((rows.map(|r| (text(r, "name"), text(r, "state"), int(r, "n"))), late.flat_map(|r| r.int("late")) ?? 0))
+        }),
+        prune: |keep| in_turn(turn, || db.transaction(|| {
+            // Two copies may do this at once: each takes other rows.
+            let old = db.query(sql"SELECT id FROM limen_workflows WHERE ended < {now()} - {keep} ORDER BY ended LIMIT 500")?
+            for r in old {
+                let id = text(r, "id")
+                db.exec(sql"DELETE FROM limen_workflow_steps WHERE run = {id}")?
+                db.exec(sql"DELETE FROM limen_workflow_events WHERE run = {id}")?
+                db.exec(sql"DELETE FROM limen_workflows WHERE id = {id}")?
+            }
+            Ok(old.len())
+        })),
+    }
+}
+
+fn new_turn() -> Chan[()] {
+    let turn: Chan[()] = channel(1)
+    turn.send(())
+    turn
+}
+
+fn in_turn[T](turn: Chan[()], body: fn() -> Result[T, IoError]) -> Result[T, IoError] {
+    let _ = turn.recv()
+    defer turn.send(())
+    body()
+}
+
+// A transaction of the program's own has its turn already.
+fn with[T](turn: Chan[()], db: sql.Db, on: Option[sql.Db], body: fn(sql.Db) -> Result[T, IoError]) -> Result[T, IoError] {
+    match on {
+        Some(own) => body(own),
+        None => in_turn(turn, || body(db)),
+    }
+}
+
+// In a transaction: the run's row is changed, and so locked, before the
+// event is there.
+fn poke(db: sql.Db, now: Int, id: Str, event: Option[(Str, Str)]) -> Result[Bool, IoError] {
+    let n = db.exec(sql"""
+        UPDATE limen_workflows SET pokes = pokes + 1, cancel = cancel OR {event.is_none()},
+            due = CASE WHEN state IN ('waiting', 'sleeping', 'retrying') THEN {now} ELSE due END
+        WHERE id = {id} AND ended IS NULL
+        """)?
+    if n == 0 {
+        return Ok(false)
+    }
+    if let Some((name, data)) = event {
+        let _ = db.exec(sql"INSERT INTO limen_workflow_events (run, name, data) VALUES ({id}, {name}, {data}) ON CONFLICT (run, name) DO NOTHING")?
+    }
+    Ok(true)
+}
+
+fn text(r: sql.Row, name: Str) -> Str {
+    r.text(name) ?? panic("workflow: no text in the column `{name}`")
+}
+
+fn int(r: sql.Row, name: Str) -> Int {
+    r.int(name) ?? panic("workflow: no number in the column `{name}`")
+}

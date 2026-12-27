@@ -1,0 +1,5 @@
+[package]
+name = "workflow_kill"
+
+[dependencies]
+workflow = { path = "../../../packages/workflow", caps = ["clock", "net"] }

@@ -1,0 +1,77 @@
+// An order that is charged, packed and thanked for, kept in work.db. Press
+// Ctrl-C or kill it at any moment, run it again, and it goes on where it was:
+//
+//     limen run example.lmn --grant fs=. -- order-1
+use lite
+use shape
+use sql
+use workflow
+
+// What steps get to work with: the clock here, a network in a real program.
+struct App {
+    clock: Clock,
+    say: fn(Str),
+}
+
+@derive(shape)
+struct Order {
+    items: List[Str],
+}
+
+fn run(self: Order, w: workflow.Run[App, sql.Db]) -> Result[Str, dyn Error] {
+    let charge = w.step("charge", shape.str(), |app, t| {
+        (app.say)("charging, with the key {t.key}")
+        app.clock.sleep(2s)
+        Ok("ch_1")
+    })?
+    w.commit("take stock", shape.int(), |db| db.exec(sql"UPDATE stock SET n = n - {self.items.len()}"))?
+    w.each("pack", self.items, shape.bool(), |w, item| {
+        w.sleep("let the glue dry", 3s)?
+        w.step("box", shape.bool(), |app, _| {
+            (app.say)("{item} is in its box")
+            Ok(true)
+        })
+    })?
+    w.sleep("wait a little", 5s)?
+    w.step("thank", shape.bool(), |app, _| {
+        (app.say)("thank you")
+        Ok(true)
+    })?
+    Ok(charge)
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let db = sql.open(root.fs, "work.db")?
+    db.exec(sql"CREATE TABLE IF NOT EXISTS stock (n INTEGER NOT NULL)")?
+    db.exec(sql"INSERT INTO stock SELECT 100 WHERE NOT EXISTS (SELECT 1 FROM stock)")?
+    let store = lite.store(db, root.clock)
+    (store.setup)()?
+    let order: workflow.Def[App, sql.Db, Order] = workflow.define("order", shape.of(), shape.str())
+    let id = root.args().get(0) ?? "order-1"
+    let out = root.stdout
+    if workflow.start(store, order, id, Order { items: ["a lamp", "a chair"] })? {
+        out.print("{id} is new")
+    } else {
+        out.print("{id} was here already")
+    }
+    let app = App { clock: root.clock, say: |s| out.print("  {s}") }
+    let stop: Chan[()] = channel(0)
+    let asked = root.signals.stop_requested()
+    let _ = group g interleaved {
+        g.go(|| workflow.work(store, root.clock, app, [order.kind], stop, |e| out.print(e.line()), lease: 3s))
+        // until it is done, or Ctrl-C
+        g.go(|| {
+            defer stop.close()
+            while true {
+                if let Ok(Some(s)) = workflow.status(store, id) && s.ended.is_some() {
+                    break
+                }
+                select {
+                    asked.recv() => { break },
+                    root.clock.after(200ms) => (),
+                }
+            }
+        })
+    }
+    Ok(())
+}

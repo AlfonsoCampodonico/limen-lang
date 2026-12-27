@@ -1,0 +1,600 @@
+// The package's tests, on SQLite in memory and virtual time. check_pg.lmn has
+// those that need a Postgres.
+use lite
+use shape
+use sql
+use workflow
+
+// What the program lends to steps here: a list of what was done, and a way
+// to fail.
+struct App {
+    did: fn(Str),
+    broken: fn() -> Bool,
+    clock: Clock,
+}
+
+type Run = workflow.Run[App, sql.Db]
+
+struct Bench {
+    db: sql.Db,
+    store: workflow.Store[sql.Db],
+    app: App,
+    did: fn() -> List[Str],
+    broken: fn(Bool),
+    said: fn() -> List[Str],
+    say: fn(Str),
+    clock: Clock,
+}
+
+fn bench(clock: Clock) -> Bench {
+    let db = sql.memory() ?? panic("no database")
+    let store = lite.store(db, clock)
+    (store.setup)() ?? panic("no tables")
+    (store.setup)() ?? panic("tables made twice")
+    db.exec(sql"CREATE TABLE stock (n INTEGER NOT NULL CHECK (n >= 0))") ?? panic("no stock")
+    db.exec(sql"INSERT INTO stock VALUES (10)") ?? panic("no stock")
+    let did: Shared[List[Str]] = shared([])
+    let said: Shared[List[Str]] = shared([])
+    let broken = shared(false)
+    Bench {
+        db,
+        store,
+        clock,
+        did: || did.get(),
+        broken: |b| broken.set(b),
+        said: || said.get(),
+        say: |s| said.set(said.get() + [s]),
+        app: App {
+            clock,
+            broken: || broken.get(),
+            did: |s| {
+                let _ = did.update(|xs| xs + [s])
+            },
+        },
+    }
+}
+
+fn pass(b: Bench, kinds: List[workflow.Kind[App, sql.Db]]) {
+    let _ = workflow.run_due(b.store, b.clock, b.app, kinds, report: Some(|e: workflow.Event| (b.say)(e.line()))) ?? panic("no store")
+}
+
+fn look(b: Bench, id: Str) -> workflow.Status {
+    (workflow.status(b.store, id) ?? panic("no store")) ?? panic("no run `{id}`")
+}
+
+fn stock(b: Bench) -> Int {
+    (b.db.query_one(sql"SELECT n FROM stock") ?? panic("no stock")).flat_map(|r| r.int("n")) ?? panic("no stock")
+}
+
+// ---------- the life of an order ----------
+
+@derive(shape)
+struct Ship {
+    order: Int,
+}
+
+fn run(self: Ship, w: Run) -> Result[Str, dyn Error] {
+    let charge = w.step("charge", shape.str(), |app, t| {
+        (app.did)("charge {t.key}")
+        if (app.broken)() { Err("card service down") } else { Ok("ch{self.order}") }
+    })?
+    match self.send(w) {
+        Ok(place) => Ok(place),
+        Err(e) => {
+            w.step("refund", shape.bool(), |app, _| {
+                (app.did)("refund {charge}")
+                Ok(true)
+            })?
+            Err(e)
+        },
+    }
+}
+
+fn send(self: Ship, w: Run) -> Result[Str, dyn Error] {
+    w.commit("take stock", shape.int(), |db| db.exec(sql"UPDATE stock SET n = n - 1"))?
+    let Some(place) = w.wait("delivered", shape.str(), 168h.to(ms))? else { return Err("never delivered") }
+    w.sleep("three days", 72h.to(ms))?
+    w.step("thank", shape.bool(), |app, _| {
+        (app.did)("thank {self.order}")
+        Ok(true)
+    })?
+    Ok(place)
+}
+
+fn ship() -> workflow.Def[App, sql.Db, Ship] {
+    workflow.define("ship", shape.of(), shape.str())
+}
+
+test "ten days pass at once" (clock: virtual Clock) {
+    let b = bench(clock)
+    let kinds = [ship().kind]
+    (b.broken)(true)
+    assert_eq(workflow.start(b.store, ship(), "a", Ship { order: 1 }), Ok(true))
+    assert_eq(workflow.start(b.store, ship(), "a", Ship { order: 9 }), Ok(false))
+    pass(b, kinds)
+    let s = look(b, "a")
+    assert_eq((s.state, s.why, s.step), (workflow.Retrying, "charge: card service down", "charge"))
+    (b.broken)(false)
+    // not yet: the pause is one second
+    pass(b, kinds)
+    assert_eq((b.did)().len(), 1)
+    clock.sleep(1s)
+    pass(b, kinds)
+    // both tries had one key
+    assert_eq((b.did)(), ["charge a/charge", "charge a/charge"])
+    assert_eq(look(b, "a").state, workflow.Waiting)
+    assert_eq(stock(b), 9)
+    assert_eq(workflow.send(b.store, "a", "delivered", shape.str(), "porch"), Ok(true))
+    assert_eq(workflow.send(b.store, "a", "delivered", shape.str(), "roof"), Ok(true))
+    pass(b, kinds)
+    assert_eq(look(b, "a").state, workflow.Sleeping)
+    clock.sleep(71h.to(ms))
+    pass(b, kinds)
+    assert_eq((b.did)().len(), 2)
+    clock.sleep(1h.to(ms))
+    pass(b, kinds)
+    assert_eq((b.did)().last(), Some("thank 1"))
+    let end = look(b, "a")
+    assert_eq((end.state, end.result(shape.str()), end.due), (workflow.Done, Some("porch"), None))
+    assert_eq(workflow.send(b.store, "a", "delivered", shape.str(), "late"), Ok(false))
+    assert_eq(workflow.cancel(b.store, "a"), Ok(false))
+    assert_eq((b.said)(), ["ship a: try 1 of `charge` failed: card service down", "ship a is done"])
+}
+
+test "an event before its time, one that never comes, and tries that run out" (clock: virtual Clock) {
+    let b = bench(clock)
+    let kinds = [ship().kind]
+    let _ = workflow.start(b.store, ship(), "early", Ship { order: 1 }, wait: 1min)
+    pass(b, kinds)
+    assert_eq((b.did)(), [])
+    assert_eq(workflow.send(b.store, "early", "delivered", shape.str(), "door"), Ok(true))
+    clock.sleep(1min.to(ms))
+    pass(b, kinds)
+    assert_eq(look(b, "early").state, workflow.Sleeping)
+    let _ = workflow.start(b.store, ship(), "never", Ship { order: 2 })
+    pass(b, kinds)
+    clock.sleep(168h.to(ms))
+    pass(b, kinds)
+    let s = look(b, "never")
+    assert_eq((s.state, s.why), (workflow.Failed, "never delivered"))
+    assert_eq((b.did)().filter(|x| x.starts_with("refund")), ["refund ch2"])
+    (b.broken)(true)
+    let _ = workflow.start(b.store, ship(), "down", Ship { order: 3 })
+    let from = clock.now_ms()
+    for _ in 0..<5 {
+        pass(b, kinds)
+        if let Some(due) = look(b, "down").due { clock.sleep(due - clock.now_ms()) }
+    }
+    // 1 + 2 + 4 + 8 seconds between five tries
+    assert_eq(clock.now_ms() - from, 15s.to(ms))
+    let end = look(b, "down")
+    assert_eq((end.state, end.why), (workflow.Failed, "charge: card service down"))
+}
+
+test "a cancelled run cleans up after itself" (clock: virtual Clock) {
+    let b = bench(clock)
+    let kinds = [ship().kind]
+    for id in ["waiting", "asleep", "retrying", "new"] {
+        let _ = workflow.start(b.store, ship(), id, Ship { order: 1 })
+        (b.broken)(id == "retrying")
+        if id != "new" { pass(b, kinds) }
+        if id == "asleep" {
+            let _ = workflow.send(b.store, id, "delivered", shape.str(), "x")
+            pass(b, kinds)
+        }
+        assert_eq(workflow.cancel(b.store, id), Ok(true))
+        pass(b, kinds)
+        let s = look(b, id)
+        assert_eq((s.state, s.why), (workflow.State.Cancelled, "cancelled"))
+    }
+    // the two that were charged got their money back
+    assert_eq((b.did)().filter(|x| x.starts_with("refund")).len(), 2)
+}
+
+test "a run is part of the program's own transaction" (clock: virtual Clock) {
+    let b = bench(clock)
+    let make = |id: Str, r: Result[(), IoError]| b.db.transaction(|| {
+        let _ = workflow.start(b.store.inside(b.db), ship(), id, Ship { order: 1 })?
+        r
+    })
+    assert(make("no", Err(Failed("changed my mind"))).is_err())
+    assert_eq(workflow.status(b.store, "no").map(|s| s.is_none()), Ok(true))
+    assert(make("yes", Ok(())).is_ok())
+    assert_eq(look(b, "yes").state, workflow.Ready)
+}
+
+// ---------- side by side ----------
+
+@derive(shape)
+struct Mails {
+    to: List[Str],
+}
+
+fn run(self: Mails, w: Run) -> Result[List[Int], dyn Error] {
+    let n = w.each("mails", self.to, shape.int(), |w, who| {
+        w.step("write", shape.bool(), |app, _| {
+            (app.did)("write {who}")
+            if (app.broken)() && who == "bad" { Err("no address") } else { Ok(true) }
+        }, tries: 2, pause: 1h.to(ms))?
+        if who != "fast" {
+            w.sleep("a while", if who == "slow" { 48h.to(ms) } else { 24h.to(ms) })?
+        }
+        w.step("send", shape.int(), |app, _| {
+            (app.did)("send {who}")
+            Ok(who.len())
+        })?
+        Ok(who.len())
+    }, at_once: 2)?
+    w.step("report", shape.bool(), |app, _| {
+        (app.did)("report {n}")
+        Ok(true)
+    })?
+    Ok(n)
+}
+
+fn mails() -> workflow.Def[App, sql.Db, Mails] {
+    workflow.define("mails", shape.of(), shape.list(shape.int()))
+}
+
+test "items go side by side, each at its own pace" (clock: virtual Clock) {
+    let b = bench(clock)
+    let kinds = [mails().kind]
+    let _ = workflow.start(b.store, mails(), "m", Mails { to: ["slow", "fast", "other"] })
+    pass(b, kinds)
+    assert_eq((b.did)().sort(), ["send fast", "write fast", "write other", "write slow"])
+    clock.sleep(24h.to(ms))
+    pass(b, kinds)
+    assert_eq((b.did)().last(), Some("send other"))
+    clock.sleep(24h.to(ms))
+    pass(b, kinds)
+    assert_eq((b.did)().skip(5), ["send slow", "report [4, 4, 5]"])
+    assert_eq((b.did)().len(), 7)
+    assert_eq(look(b, "m").result(shape.list(shape.int())), Some([4, 4, 5]))
+    let _ = workflow.start(b.store, mails(), "none", Mails { to: [] })
+    pass(b, kinds)
+    assert_eq(look(b, "none").result(shape.list(shape.int())), Some([]))
+}
+
+test "one item fails, and the others are still done" (clock: virtual Clock) {
+    let b = bench(clock)
+    let kinds = [mails().kind]
+    (b.broken)(true)
+    let _ = workflow.start(b.store, mails(), "m", Mails { to: ["bad", "fast", "good"] })
+    pass(b, kinds)
+    clock.sleep(1h.to(ms))
+    pass(b, kinds)
+    assert_eq((b.did)().filter(|x| x == "write bad").len(), 2)
+    assert_eq(look(b, "m").state, workflow.Sleeping)
+    clock.sleep(24h.to(ms))
+    pass(b, kinds)
+    assert_eq((b.did)().last(), Some("send good"))
+    let s = look(b, "m")
+    assert_eq((s.state, s.why), (workflow.Failed, "mails: mails/0/write: no address"))
+}
+
+test "cancelling reaches every item" (clock: virtual Clock) {
+    let b = bench(clock)
+    let kinds = [mails().kind]
+    let _ = workflow.start(b.store, mails(), "m", Mails { to: ["slow", "fast", "other"] })
+    pass(b, kinds)
+    let _ = workflow.cancel(b.store, "m")
+    pass(b, kinds)
+    assert_eq(look(b, "m").state, workflow.State.Cancelled)
+    assert_eq((b.did)().len(), 4)
+}
+
+// ---------- steps that go wrong ----------
+
+@derive(shape)
+struct Odd {
+    how: Str,
+}
+
+fn run(self: Odd, w: Run) -> Result[Int, dyn Error] {
+    match self.how {
+        "panics" => panic("outside a step"),
+        "twice" => {
+            w.step("a", shape.int(), |_, _| Ok(1))?
+            w.step("a", shape.int(), |_, _| Ok(2))?
+            Ok(0)
+        },
+        "slash" => Ok(w.step("a/b", shape.int(), |_, _| Ok(1))?),
+        "gives up" => Ok(w.step("card", shape.int(), |app, t| {
+            (app.did)("card")
+            t.give_up()
+            Err("declined")
+        })?),
+        "slow" => Ok(w.step("hang", shape.int(), |app, _| {
+            (app.did)("hang")
+            app.clock.sleep(1h.to(ms))
+            Ok(1)
+        }, tries: 2, within: 10s)?),
+        "step panics" => Ok(w.step("p", shape.int(), |_, _| panic("inside"), tries: 1)?),
+        "commit" => {
+            // the check on the table refuses it, and nothing of it stays
+            let r = w.commit("too much", shape.int(), |db| {
+                db.exec(sql"UPDATE stock SET n = n - 1")?
+                db.exec(sql"UPDATE stock SET n = n - 100")
+            }, tries: 2)
+            match r {
+                Err(workflow.StepFailed(_, why)) if why.contains("CHECK") => Ok(1),
+                _ => Ok(2),
+            }
+        },
+        _ => Ok(0),
+    }
+}
+
+test "what goes wrong is said, and stops where it must" (clock: virtual Clock) {
+    let b = bench(clock)
+    let odd: workflow.Def[App, sql.Db, Odd] = workflow.define("odd", shape.of(), shape.int())
+    let end = |how: Str| {
+        let _ = workflow.start(b.store, odd, how, Odd { how })
+        pass(b, [odd.kind])
+        clock.sleep(2s)
+        pass(b, [odd.kind])
+        let s = look(b, how)
+        (s.state, s.why)
+    }
+    assert_eq(end("panics"), (workflow.Stopped, "panic: outside a step"))
+    assert_eq(end("twice"), (workflow.Stopped, "two steps are called `a`; in a loop, put the item in the name"))
+    assert_eq(end("slash").0, workflow.Stopped)
+    assert_eq(end("gives up"), (workflow.Failed, "card: declined"))
+    assert_eq(end("slow"), (workflow.Failed, "hang: it took longer than 10000 ms"))
+    assert_eq((b.did)(), ["card", "hang", "hang"])
+    assert_eq(end("step panics"), (workflow.Failed, "p: panic: inside"))
+    assert_eq(end("commit"), (workflow.Done, ""))
+    assert_eq(look(b, "commit").result(shape.int()), Some(1))
+    assert_eq(stock(b), 10)
+    let stopped = workflow.list(b.store, state: Some(workflow.Stopped)) ?? panic("no store")
+    assert_eq(stopped.map(|s| s.id).sort(), ["panics", "slash", "twice"])
+}
+
+// ---------- a deploy that changes the steps ----------
+
+@derive(shape)
+struct Old {
+    n: Int,
+}
+
+fn run(self: Old, w: Run) -> Result[Int, dyn Error] {
+    w.step("pay", shape.int(), |app, _| {
+        (app.did)("pay")
+        Ok(1)
+    })?
+    w.sleep("a day", 24h.to(ms))?
+    w.step("send", shape.int(), |app, _| {
+        (app.did)("send")
+        Ok(2)
+    })?
+    Ok(3)
+}
+
+@derive(shape)
+struct Renamed {
+    n: Int,
+}
+
+fn run(self: Renamed, w: Run) -> Result[Int, dyn Error] {
+    w.step("charge", shape.int(), |app, _| {
+        (app.did)("charge")
+        Ok(1)
+    })?
+    Ok(3)
+}
+
+@derive(shape)
+struct Since {
+    n: Int,
+}
+
+fn run(self: Since, w: Run) -> Result[Int, dyn Error] {
+    if w.since("fraud check") {
+        let _ = w.step("check", shape.int(), |app, _| {
+            (app.did)("check")
+            Ok(1)
+        })?
+    }
+    let old = Old { n: self.n }
+    old.run(w)
+}
+
+@derive(shape)
+struct Wider {
+    n: Int,
+    more: Str,
+}
+
+fn run(self: Wider, w: Run) -> Result[Int, dyn Error] {
+    let old = Old { n: self.n }
+    old.run(w)
+}
+
+test "a renamed step stops the run, and since lets the old ones pass" (clock: virtual Clock) {
+    let b = bench(clock)
+    let old: workflow.Def[App, sql.Db, Old] = workflow.define("w", shape.of(), shape.int())
+    let renamed: workflow.Def[App, sql.Db, Renamed] = workflow.define("w", shape.of(), shape.int(), version: 2)
+    let since: workflow.Def[App, sql.Db, Since] = workflow.define("w", shape.of(), shape.int(), version: 3)
+    let wider: workflow.Def[App, sql.Db, Wider] = workflow.define("w", shape.of(), shape.int(), version: 4)
+    let _ = workflow.start(b.store, old, "x", Old { n: 1 })
+    pass(b, [old.kind])
+    clock.sleep(24h.to(ms))
+    pass(b, [renamed.kind])
+    // nobody paid twice
+    assert_eq((b.did)(), ["pay"])
+    let s = look(b, "x")
+    assert_eq(s.state, workflow.Stopped)
+    assert(s.why.starts_with("the code came to the new step `charge` before `pay`"))
+    // the older program leaves it alone from now on
+    assert_eq(workflow.resume(b.store, "x"), Ok(true))
+    assert_eq(workflow.resume(b.store, "x"), Ok(false))
+    pass(b, [old.kind])
+    assert_eq(look(b, "x").state, workflow.Ready)
+    pass(b, [since.kind])
+    assert_eq((b.did)(), ["pay", "send"])
+    assert_eq(look(b, "x").state, workflow.Done)
+    let _ = workflow.start(b.store, since, "y", Since { n: 1 })
+    pass(b, [since.kind])
+    assert_eq((b.did)().skip(2), ["check", "pay"])
+    clock.sleep(24h.to(ms))
+    pass(b, [wider.kind])
+    assert_eq(look(b, "y").why, "this version can't read its input: `more` must be a Str")
+}
+
+// ---------- the program dies ----------
+
+@derive(shape)
+struct All {
+    n: Int,
+}
+
+fn run(self: All, w: Run) -> Result[Int, dyn Error] {
+    let a = w.step("a", shape.int(), |app, t| {
+        (app.did)("a {t.key}")
+        Ok(self.n + 1)
+    })?
+    w.commit("take", shape.int(), |db| db.exec(sql"UPDATE stock SET n = n - 1"))?
+    let xs = w.each("each", [1, 2, 3], shape.int(), |w, x| {
+        w.commit("take", shape.int(), |db| db.exec(sql"UPDATE stock SET n = n - 1"))?
+        w.sleep("nap", x * 1s.to(ms))?
+        Ok(x * a)
+    })?
+    let e = w.wait("event", shape.int(), 1h.to(ms))?
+    Ok(xs.fold(0, |a, b| a + b) + (e ?? 1000))
+}
+
+// Lets `n` calls through; then one fails, before it did its work or after,
+// and so do the rest until `heal`, as when the program or its connection
+// dies there.
+fn dying(s: workflow.Store[sql.Db], n: Shared[Int], late: Bool) -> workflow.Store[sql.Db] {
+    let dead = || Failed("the connection is gone")
+    let down = || n.update(|n| n - 1) < 0
+    let here = || n.get() == -1 && late
+    { s with
+        save: |id, epoch, x| if down() {
+            if here() {
+                let _ = (s.save)(id, epoch, x)
+            }
+            Err(dead())
+        } else {
+            (s.save)(id, epoch, x)
+        },
+        commit: |id, epoch, name, tries, body| if down() {
+            if here() {
+                let _ = (s.commit)(id, epoch, name, tries, body)
+            }
+            Err(dead())
+        } else {
+            (s.commit)(id, epoch, name, tries, body)
+        },
+        park: |id, epoch, state, why, due, pokes| if down() {
+            if here() {
+                let _ = (s.park)(id, epoch, state, why, due, pokes)
+            }
+            Err(dead())
+        } else {
+            (s.park)(id, epoch, state, why, due, pokes)
+        },
+        finish: |id, epoch, state, why, result| if down() {
+            if here() {
+                let _ = (s.finish)(id, epoch, state, why, result)
+            }
+            Err(dead())
+        } else {
+            (s.finish)(id, epoch, state, why, result)
+        },
+    }
+}
+
+test "the program may die at any moment" (clock: virtual Clock) {
+    let all: workflow.Def[App, sql.Db, All] = workflow.define("all", shape.of(), shape.int())
+    let mut died = 0
+    for late in [false, true] {
+        for at in 0..<40 {
+            let b = bench(clock)
+            let n = shared(at)
+            let bad = dying(b.store, n, late)
+            let _ = workflow.start(b.store, all, "r", All { n: 1 })
+            let _ = workflow.send(b.store, "r", "event", shape.int(), 5)
+            let mut times = 0
+            while look(b, "r").state != workflow.Done {
+                if let Err(_) = workflow.run_due(bad, clock, b.app, [all.kind]) {
+                    died = died + 1
+                    n.set(1000000)
+                }
+                clock.sleep(1s)
+                times = times + 1
+                assert(times < 100)
+            }
+            assert_eq(look(b, "r").result(shape.int()), Some(17))
+            // four commits, each once
+            assert_eq(stock(b), 6)
+            let a = (b.did)()
+            assert(a.len() == 1 || a.len() == 2 && at == 0)
+            assert(a.all(|x| x == "a r/a"))
+        }
+    }
+    // the cases reach past the last write of a run
+    assert(died > 30 && died < 80)
+}
+
+test "a run that kills the program is put aside" (clock: virtual Clock) {
+    let b = bench(clock)
+    let _ = workflow.start(b.store, ship(), "bad", Ship { order: 1 })
+    for _ in 0..<20 {
+        // claimed, and never heard of again
+        let c = (b.store.claim)([("ship", 1)], 1000) ?? panic("no store")
+        assert(c.is_some())
+        clock.sleep(1s)
+    }
+    assert_eq((b.store.claim)([("other", 1)], 1000).map(|c| c.is_none()), Ok(true))
+    pass(b, [ship().kind])
+    assert_eq((b.did)(), [])
+    assert_eq(look(b, "bad").state, workflow.Stopped)
+    // resumed, it gets its tries again
+    assert_eq(workflow.resume(b.store, "bad"), Ok(true))
+    pass(b, [ship().kind])
+    assert_eq((b.did)(), ["charge bad/charge"])
+}
+
+// ---------- the worker ----------
+
+test "workers share the runs, and stop when told" (clock: virtual Clock) {
+    let b = bench(clock)
+    let stop: Chan[()] = channel(0)
+    b.db.exec(sql"UPDATE stock SET n = 20") ?? panic("no stock")
+    for i in 0..<20 {
+        let _ = workflow.start(b.store, ship(), "s{i}", Ship { order: i })
+    }
+    let ended = group g until clock.after(1h.to(ms)) {
+        for _ in 0..<3 {
+            g.go(|| {
+                workflow.work(b.store, clock, b.app, [ship().kind], stop, |_| ())
+                true
+            })
+        }
+        g.go(|| {
+            clock.sleep(1min.to(ms))
+            stop.close()
+            true
+        })
+    }
+    assert_eq(ended, [Some(true), Some(true), Some(true), Some(true)])
+    assert_eq((b.did)().sort(), (0..<20).map(|i| "charge s{i}/charge").sort())
+    assert_eq((workflow.list(b.store, name: Some("ship"), state: Some(workflow.Waiting), limit: 5, skip: 17) ?? panic("no store")).len(), 3)
+    assert_eq((b.store.count)(), Ok(([("ship", "waiting", 20)], 0)))
+}
+
+test "ended runs are forgotten in time" (clock: virtual Clock) {
+    let b = bench(clock)
+    let odd: workflow.Def[App, sql.Db, Odd] = workflow.define("odd", shape.of(), shape.int())
+    let _ = workflow.start(b.store, odd, "a", Odd { how: "gives up" })
+    let _ = workflow.start(b.store, odd, "b", Odd { how: "panics" })
+    pass(b, [odd.kind])
+    assert_eq((b.store.prune)(1000), Ok(0))
+    clock.sleep(2s)
+    assert_eq((b.store.prune)(1000), Ok(1))
+    // one that stopped waits for someone
+    assert_eq((workflow.list(b.store) ?? panic("no store")).map(|s| s.id), ["b"])
+    assert_eq(b.db.query(sql"SELECT * FROM limen_workflow_steps").map(|r| r.len()), Ok(0))
+}
