@@ -65,8 +65,9 @@ trap 'exit 130' INT TERM
 start() {
   name=$1
   shift
+  rm -f "${d:?}/${name:?}.status"
   ( t=$(date +%s); r=0; "$@" > "$out/log-$name" 2>&1 < /dev/null || r=$?
-    echo "$(( $(date +%s) - t ))" > "$d/$name.time"; exit "$r" ) &
+    echo "$(( $(date +%s) - t ))" > "$d/$name.time"; echo "$r" > "$d/$name.status" ) &
   eval "pid_$name=$!"
   jobs="$jobs $!"
 }
@@ -74,7 +75,8 @@ start() {
 finish() {
   eval "p=\$pid_$1"
   # shellcheck disable=SC2154
-  if wait "$p"; then echo "ok: $1, $(cat "$d/$1.time") s"
+  wait "$p" 2>/dev/null || true
+  if [ "$(cat "$d/$1.status" 2>/dev/null)" = 0 ]; then echo "ok: $1, $(cat "$d/$1.time") s"
   else tail -n 40 "$out/log-$1" >&2; die "$1 failed; all it printed is in $out/log-$1"; fi
 }
 
@@ -243,10 +245,13 @@ if [ -n "$bump" ]; then
   git -C "$d/tap" push -q origin HEAD
 fi
 
-step "apt repository"
-sh dev/release/apt.sh "$v"
-
-step "book"
-sh dev/release/book.sh "$v"
+step "apt repository, book"
+start apt sh dev/release/apt.sh "$v"
+start book sh dev/release/book.sh "$v"
+# both are waited for, so one that fails does not stop the other halfway
+# shellcheck disable=SC2154
+wait "$pid_apt" "$pid_book" || true
+finish apt
+finish book
 
 step "done: $tag released"
