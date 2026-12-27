@@ -276,16 +276,23 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
   return p.count == 3 ? p : @[@"", s, @""];
 }
 
-// Some lines to write in the sidebar, as tall as they are, up to eight.
+// Some lines to write in the sidebar, as tall as they are, up to eight. A
+// point over and under them makes one line as tall as the buttons beneath.
+@interface LimenWordsCell : NSTextFieldCell
+@end
+@implementation LimenWordsCell
+- (NSRect)drawingRectForBounds:(NSRect)r { return [super drawingRectForBounds:NSInsetRect(r, 0, 1)]; }
+@end
 @interface LimenWords : NSTextField
 @property CGFloat wide;
 @end
 @implementation LimenWords
++ (Class)cellClass { return LimenWordsCell.class; }
 - (NSSize)intrinsicContentSize {
   if (NSWidth(self.bounds) < 20) return NSMakeSize(NSViewNoIntrinsicMetric, 24);
   CGFloat line = ceil(self.font.ascender - self.font.descender + self.font.leading);
   CGFloat tall = [self.cell cellSizeForBounds:NSMakeRect(0, 0, NSWidth(self.bounds), 10000)].height;
-  return NSMakeSize(NSViewNoIntrinsicMetric, ceil(MIN(MAX(tall, 24), line * 8 + 8)));
+  return NSMakeSize(NSViewNoIntrinsicMetric, ceil(MIN(MAX(tall + 2, 24), line * 8 + 8)));
 }
 - (void)setFrameSize:(NSSize)to {
   [super setFrameSize:to];
@@ -3985,7 +3992,7 @@ static void ui_seek(LimenWin *w) {
   w.sent = f[1].intValue;
 }
 // The list is under what is over it, or goes to the top.
-static void ui_over(LimenWin *w) {
+static void ui_side_top(LimenWin *w) {
   BOOL on = !w.search.hidden || !w.words.hidden;
   [NSLayoutConstraint deactivateConstraints:on ? w.plain : w.under];
   [NSLayoutConstraint activateConstraints:on ? w.under : w.plain];
@@ -3994,14 +4001,18 @@ static void ui_words(LimenWin *w) {
   NSArray<NSString *> *f = w.writing;
   if (!w.words) return;
   w.words.hidden = w.deeds.hidden = f.count < 3;
-  ui_over(w);
+  ui_side_top(w);
   if (f.count < 3) return;
   if (![w.words.stringValue isEqual:f[0]]) {
     w.words.stringValue = f[0];
     [w.words invalidateIntrinsicContentSize];
   }
-  w.words.placeholderString = f[1];
-  w.words.accessibilityLabel = f[1];
+  if (![w.words.accessibilityLabel isEqual:f[1]]) {   // the hint stays on one line, and its end is cut
+    NSMutableParagraphStyle *one = [[NSMutableParagraphStyle alloc] init];
+    one.lineBreakMode = NSLineBreakByTruncatingTail;
+    w.words.placeholderAttributedString = [[NSAttributedString alloc] initWithString:f[1] attributes:@{ NSFontAttributeName: w.words.font, NSForegroundColorAttributeName: NSColor.placeholderTextColor, NSParagraphStyleAttributeName: one }];
+    w.words.accessibilityLabel = f[1];
+  }
   if (f[2].intValue != w.wrote) [w.window makeFirstResponder:w.words];
   w.wrote = f[2].intValue;
   // the buttons stay while they are the same, for the one that is pressed
@@ -4024,8 +4035,9 @@ static void ui_words(LimenWin *w) {
       [b setContentHuggingPriority:k ? NSLayoutPriorityRequired : 1 forOrientation:NSLayoutConstraintOrientationHorizontal];
       [b setContentCompressionResistancePriority:k ? NSLayoutPriorityRequired : 1 forOrientation:NSLayoutConstraintOrientationHorizontal];
       b.lineBreakMode = NSLineBreakByTruncatingTail;
-      if (!k) {
-        b.bezelColor = ui_ink(UI_ACCENT, NSColor.controlAccentColor);
+      b.imageHugsTitle = YES;   // both in the middle, side by side
+      if (k) [b.widthAnchor constraintEqualToConstant:30].active = YES;
+      else {
         b.keyEquivalent = @"\r";
         b.keyEquivalentModifierMask = NSEventModifierFlagCommand;
       }
@@ -4043,6 +4055,7 @@ static void ui_words(LimenWin *w) {
     b.toolTip = k ? f[i + 2] : nil;
     b.accessibilityLabel = f[i + 2];
     b.enabled = [f[i + 3] containsString:@"u"];
+    if (!k) b.bezelColor = b.enabled ? ui_ink(UI_ACCENT, NSColor.controlAccentColor) : nil;   // grey while it is off, as macOS has them
   }
 }
 static void ui_search(LimenWin *w) {
@@ -4050,7 +4063,7 @@ static void ui_search(LimenWin *w) {
   if (!w.search) return;
   BOOL on = f.count > 1;
   w.search.hidden = !on;
-  ui_over(w);
+  ui_side_top(w);
   if (!on) return;
   if (![w.search.stringValue isEqual:f[0]]) w.search.stringValue = f[0];
   w.search.placeholderString = f[1];
@@ -4197,7 +4210,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
         [s.leadingAnchor constraintEqualToAnchor:all.leadingAnchor],
         [s.trailingAnchor constraintEqualToAnchor:all.trailingAnchor],
         [s.bottomAnchor constraintEqualToAnchor:all.bottomAnchor]]];
-      BOOL wide = f.count && !f[0].length;   // for lines of two, and for steps under sections
+      BOOL wide = (f.count && !f[0].length) || w.searched.count > 1 || w.writing.count > 2;   // for lines of two, for steps under sections, and for a field
       for (NSUInteger i = 1; i < f.count; i += 3) wide = wide || ui_is_section(f[i]);
       all.frame = NSMakeRect(0, 0, wide ? 240 : 200, NSHeight(w.page.frame));
       a.view = all;
