@@ -15,7 +15,8 @@
 #   sanitizers  the same under ASan, UBSan and TSan (two thirds of the time)
 #   dev         the program tests as development builds
 #   quick       the program tests as --quick builds
-#   tools       lsp, mcp, run --watch, the sandbox, packages, the grammar
+#   tools       lsp, mcp, run --watch, the sandbox, packages
+#   grammar     the grammar against every test program
 #
 # What passed is in dist-release/tested, for this platform and these files:
 # the commit's, but for the version in selfhost/release.lmn and the documents
@@ -26,7 +27,7 @@ set -e
 cd "$(dirname "$0")/../.."
 
 die() { echo "test.sh: $*" >&2; exit 1; }
-modes="plain sanitizers dev quick tools"
+modes="plain sanitizers dev quick tools grammar"
 limen=_build/limen
 release=
 again=
@@ -105,9 +106,9 @@ mode() {
       python3 test/watch.py "$limen" &&
       (cd test && python3 mcp_stdio.py "$limen" && python3 mcp_timeout.py "$limen") &&
       python3 test/sandbox.py "$limen" &&
-      python3 test/packages.py "$limen" &&
-      PATH="$(dirname "$limen"):$PATH" sh grammar/check-suite.sh
+      python3 test/packages.py "$limen"
       ;;
+    grammar) PATH="$(dirname "$limen"):$PATH" sh grammar/check-suite.sh ;;
   esac
 }
 
