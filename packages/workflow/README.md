@@ -32,8 +32,7 @@ fn run(self: Ship, w: workflow.Run[App, postgres.Db]) -> Result[Str, dyn Error] 
 
 `example.lmn` is a whole program, on SQLite. Kill it at any moment and run it again.
 
-It needs a Limen newer than 0.9.25, which stopped with a panic of the compiler on a step that never gives an
-`Err`. The program that uses the package says what it may have:
+It needs Limen 0.9.26. Copy this folder into your project; the program that uses the package says what it may have:
 
 ```toml
 [dependencies]
