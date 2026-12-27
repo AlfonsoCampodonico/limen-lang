@@ -5656,14 +5656,29 @@ A `ui.Picture` is shapes made ready once. A program that shows the same ones aga
 | `Wheel(dx, dy)` | the wheel or the trackpad turns: how many points further right and down to look, in the direction the user has set |
 | `Pressed(key, held)` | a key is pressed: its name, one of `"Left"`, `"Right"`, `"Up"`, `"Down"`, `"Enter"`, `"Tab"`, `"Escape"`, `"Backspace"`, `"Delete"`, `"Home"`, `"End"`, `"PageUp"`, `"PageDown"` and `"F1"` to `"F12"`, or the text it types. Shift and Tab are `"Tab"` with `shift` |
 | `Edited(text, from, to)` | the user changed the field's text, or what is selected in it |
+| `Clicked(id)`, `Closed(id)` | one of the board's `controls` was pressed, or a tab of them is to close |
 
-`held` is a `ui.Held`, whose `shift`, `alt` and `command` say which of these keys are down; `command` is Command on macOS and Ctrl on Linux, and `ui.held(shift, alt, command)` makes one for a test. `Board`, `Edit`, `Input` and `Held` may gain fields and variants. A program that falls behind is not buried: the `Moved` that come meanwhile are one, the last, the `Wheel` are one, their sum, and so for `Sized`. A letter with Command or Ctrl that no menu has is not heard. The text an input method or a dead key makes comes as one `Pressed` when it is done.
+`held` is a `ui.Held`, whose `shift`, `alt` and `command` say which of these keys are down; `command` is Command on macOS and Ctrl on Linux, and `ui.held(shift, alt, command)` makes one for a test. `Board`, `Edit`, `Control`, `Style`, `Input` and `Held` may gain fields and variants. A program that falls behind is not buried: the `Moved` that come meanwhile are one, the last, the `Wheel` are one, their sum, and so for `Sized`. A letter with Command or Ctrl that no menu has is not heard. The text an input method or a dead key makes comes as one `Pressed` when it is done.
 
 A board's `edit` is an `Option[ui.Edit]`: a text field of the platform's over the drawing, without a border, on `Paper`, its text 13 points tall and beginning 2 points from its left. `ui.edit(x, y, width, height, text, from, to)` makes one, with `from` and `to` what is selected, in bytes of the text, the caret at `to`; `bold`, `italic`, `coded` (in the fixed-width font, as `Coded` has it) and `takes` are for `with`. `takes` are the keys that go to the program, as `Pressed`, and not to the field, but not while an input method is at work in it:
 
 ```
 { ui.board(shapes) with edit: Some({ ui.edit(40.0, 22.0, 96.0, 21.0, a.text, a.from, a.to) with takes: ["Enter", "Tab", "Escape"] }) }
 ```
+
+With `bezel: true` the field is one as elsewhere in the platform's windows, with its edge, and its ring while it has the keyboard; `hint` is what stands there while there is no text.
+
+A board's `controls` are buttons and tabs of the platform's over the drawing, where a drawn one would not look or feel like them. `ui.control(id, style, x, y, width, height, text)` makes one; `icon`, `both` (the text beside the icon; else it is what the button does, in words), `on` and `off` are for `with`:
+
+```
+{ ui.board(shapes) with controls: [
+    ui.control(1, ui.Main, 40.0, 60.0, 120.0, 28.0, "Open Folder…"),
+    { ui.control(2, ui.Quiet, 170.0, 62.0, 24.0, 24.0, "New Terminal") with icon: Some(ui.Plus) },
+    { ui.control(3, ui.Tab, 40.0, 8.0, 160.0, 27.0, "notes.md") with on: true },
+] }
+```
+
+`ui.Push` is a button and `ui.Main` the one that stands out; `ui.Quiet` has no edge until the pointer is over it, as in a bar; `ui.Tab` looks as those of `Tabs` do, with what closes it; `ui.Unfocused` is a field without the keyboard, with a `hint` too, for a program that answers a press on it with an `edit` in its place. The `id` is the program's, one for each on the board: a control stays the same one from view to view while its id does. A press is `Clicked(id)` and leaves the keyboard where it is; the second press of a double one is not for a control that has only come there since the first. The canvas hears no `Down` for a press on a control, and the controls are over all that is drawn, so a view that draws something in front leaves out those it covers.
 
 The canvas has the keyboard when its window opens, when it is pressed, and when its field goes, unless the user has gone to another widget meanwhile; while the field is there the keyboard is the field's, also after a press beside it. The view has the last word on what the field holds, as for a `Field`, so `step` keeps all three of what `Edited` brings: one that keeps the text alone puts the caret back each time. A key typed after the one that brought the field, before it is on screen, still comes as `Pressed`: add it to the text.
 

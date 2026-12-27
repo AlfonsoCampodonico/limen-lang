@@ -398,12 +398,57 @@ pub struct Board {
     // finger drawn along anywhere else looks further, as Wheel, and is no
     // pointer; one that starts in here is, from Down to Up
     pub grips: List[(Float, Float, Float, Float)],
+    // the platform's own buttons and tabs over the drawing, each with an `id`
+    // of its own on the board
+    pub controls: List[Control],
     ..
 }
 
 // One without a field: `{ ui.board(shapes) with edit: Some(e) }` has one.
 pub fn board(shapes: List[Shape]) -> Board {
-    Board { shapes: shapes, edit: None, grips: [] }
+    Board { shapes: shapes, edit: None, grips: [], controls: [] }
+}
+
+// A button or a tab of the platform's over a Board's drawing. A press is the
+// canvas's `Clicked(id)`; the keyboard stays where it is.
+pub struct Control {
+    pub id: Int,
+    pub style: Style,
+    pub x: Float,
+    pub y: Float,
+    pub width: Float,
+    pub height: Float,
+    // what is on it, or what it does in words where it has a picture alone
+    pub text: Str,
+    // what a field shows while there is no text
+    pub hint: Str,
+    pub icon: Option[Icon],
+    // the text is shown beside the picture too
+    pub both: Bool,
+    // it is the one chosen, as the tab that is seen
+    pub on: Bool,
+    // it is there, but cannot be pressed
+    pub off: Bool,
+    ..
+}
+
+pub enum Style {
+    // a button, and the one that stands out
+    Push,
+    Main,
+    // one without an edge until the pointer is over it, as in a bar
+    Quiet,
+    // a tab, with what closes it, which is `Closed(id)`
+    Tab,
+    // a field that has not got the keyboard: what `edit` with a `bezel` looks
+    // like then. The program can answer a press by putting the edit there
+    Unfocused,
+    ..
+}
+
+// One with a text: `{ ui.control(...) with icon: Some(ui.Plus) }` has a picture.
+pub fn control(id: Int, style: Style, x: Float, y: Float, width: Float, height: Float, text: Str) -> Control {
+    Control { id: id, style: style, x: x, y: y, width: width, height: height, text: text, hint: "", icon: None, both: false, on: false, off: false }
 }
 
 // A text field of a Board: where it is, and what it holds.
@@ -425,12 +470,17 @@ pub struct Edit {
     // buttons over the phone's keyboard, on iOS: those that `takes` has are
     // such keys, and any other is a text to type
     pub strip: List[Str],
+    // with the edge the platform's own fields have, and its ring while it has
+    // the keyboard; else it is bare, on Paper
+    pub bezel: Bool,
+    // what stands there while there is no text
+    pub hint: Str,
     ..
 }
 
 // A plain one that takes no keys: `{ ui.edit(...) with takes: ["Enter"] }`.
 pub fn edit(x: Float, y: Float, width: Float, height: Float, text: Str, from: Int, to: Int) -> Edit {
-    Edit { x: x, y: y, width: width, height: height, text: text, from: from, to: to, bold: false, italic: false, coded: false, takes: [], strip: [] }
+    Edit { x: x, y: y, width: width, height: height, text: text, from: from, to: to, bold: false, italic: false, coded: false, takes: [], strip: [], bezel: false, hint: "" }
 }
 
 // What a Canvas hears. Places are in points from its top left corner.
@@ -458,6 +508,9 @@ pub enum Input {
     // the field's text and what is selected in it, once the user has changed
     // either
     Edited(Str, Int, Int),
+    // one of the board's controls was pressed, or a tab is to close
+    Clicked(Int),
+    Closed(Int),
     ..
 }
 
@@ -840,6 +893,7 @@ struct Face {
     off: Bool,
     edit: Option[Edit],
     grips: List[Str],
+    controls: List[Str],
     // an editor's text as the program last had it, and its colours
     wrote: Str,
     inks: Str,
@@ -849,7 +903,7 @@ struct Face {
 }
 
 fn plain(kind: Str) -> Face {
-    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, grips: [], wrote: "", inks: "", asks: "" }
+    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, grips: [], controls: [], wrote: "", inks: "", asks: "" }
 }
 
 fn kind[M](n: Node[M]) -> Str {
@@ -908,7 +962,7 @@ fn face[M](n: Node[M]) -> Face {
         Drawing(d, s) => { own with text: s, data: traced(d) },
         Clickable(d, s, _) => { own with text: s, data: traced(d), value: 1 },
         // it has no size of its own: it takes the room there is
-        Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grips: b.grips.flat_map(|g| ["{near(g.0)}", "{near(g.1)}", "{near(g.2)}", "{near(g.3)}"]), grow: true },
+        Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grips: b.grips.flat_map(|g| ["{near(g.0)}", "{near(g.1)}", "{near(g.2)}", "{near(g.3)}"]), controls: b.controls.flat_map(|c| controlled(c)), grow: true },
         Editor(d, s, _) | Page(d, s, _, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)), wrote: d.text, inks: tinted(d) },
     }
 }
@@ -1164,6 +1218,9 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     if a.grips != b.grips {
         op(mut o, ["g", "{id}"] + b.grips)
     }
+    if a.controls != b.controls {
+        op(mut o, ["x", "{id}"] + b.controls)
+    }
     // before the field, which comes with it
     let strip = b.edit.map(|e| e.strip) ?? []
     if strip != (a.edit.map(|e| e.strip) ?? []) {
@@ -1195,7 +1252,20 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
 
 // A canvas's field as the backends know it.
 fn placed(e: Edit) -> List[Str] {
-    ["{near(e.x)}", "{near(e.y)}", "{near(e.width)}", "{near(e.height)}", "{e.from}", "{e.to}", "{face_of(e.bold, e.italic) + (if e.coded { 4 } else { 0 })}", e.text] + e.takes
+    ["{near(e.x)}", "{near(e.y)}", "{near(e.width)}", "{near(e.height)}", "{e.from}", "{e.to}", "{face_of(e.bold, e.italic) + (if e.coded { 4 } else { 0 }) + (if e.bezel { 8 } else { 0 })}", e.text, e.hint] + e.takes
+}
+
+// One of its buttons or tabs as they know it.
+fn controlled(c: Control) -> List[Str] {
+    let style = match c.style {
+        Push => "p",
+        Main => "m",
+        Quiet => "q",
+        Tab => "t",
+        Unfocused => "f",
+    }
+    let flags = (if c.on { 1 } else { 0 }) + (if c.off { 2 } else { 0 }) + (if c.both { 4 } else { 0 })
+    ["{c.id}", "{near(c.x)}", "{near(c.y)}", "{near(c.width)}", "{near(c.height)}", style, c.text, c.icon.map(|i| drawn(i)) ?? "", "{flags}", c.hint]
 }
 
 fn make[M](n: Node[M], mut o: Out) -> Shown[M] {
@@ -1688,6 +1758,8 @@ fn input(what: Int, text: Str) -> Option[Input] {
         6 => Some(Wheel(at(0), at(1))),
         7 => Some(Pressed(parts.skip(1).join(" "), keys(0))),
         8 => Some(Edited(parts.skip(2).join(" "), whole(0), whole(1))),
+        9 => Some(Clicked(whole(0))),
+        10 => Some(Closed(whole(0))),
         _ => None,
     }
 }
@@ -2685,6 +2757,7 @@ pub fn click[S, M](mut self: Trial[S, M], text: Str) -> Bool {
     self.act(|n| match n {
         Button(s, m) | DefaultButton(s, m) | IconButton(_, s, m) if s == text => Some(m),
         Check(s, on, f) if s == text => Some(f(!on)),
+        Canvas(b, _, _, f) => b.controls.find(|c| c.text == text && !c.off).map(|c| f(Clicked(c.id))),
         _ => None,
     }) || self.first(|n| (tools(n) + marks(n)).filter(|c| c.fields.2 == text && ["a", "m"].contains(c.fields.0)).flat_map(|c| match c.msg {
         Some(m) => [m],
@@ -2934,6 +3007,14 @@ pub fn shows[S, M](self: Trial[S, M], text: Str) -> Bool {
     let v = self.view
     everything(v(self.state)).any(|x| {
         let f = face(x.0)
-        f.edit.map(|e| e.text) == Some(text) || f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.any(|s| s == text || s.contains("\u{1f}") && s.split("\u{1f}").skip(1).any(|part| bare(part) == text))
+        f.edit.map(|e| e.text) == Some(text) || f.text == text && f.kind != "c" && f.kind != "r" && f.kind != "s" || f.items.any(|s| s == text || s.contains("\u{1f}") && s.split("\u{1f}").skip(1).any(|part| bare(part) == text)) || shown_on(core(x.0), text)
     })
+}
+
+// Whether one of a canvas's buttons or tabs has the text.
+fn shown_on[M](n: Node[M], text: Str) -> Bool {
+    match n {
+        Canvas(b, _, _, _) => b.controls.any(|c| c.text == text),
+        _ => false,
+    }
 }

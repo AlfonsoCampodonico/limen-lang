@@ -16,6 +16,7 @@
 // A finger is not a pointer. On a canvas a tap is a click, one held still is
 // the other button, and one drawn along is the wheel, but where the program has
 // something to take hold of (the operation g).
+#import <objc/runtime.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <pthread.h>
@@ -309,6 +310,7 @@ static NSString *ui_key(UIKey *k) {
 @end
 // The ground it stands on, which a finger does not go through.
 @interface LimenPaper : UIView
+@property BOOL bezel;                     // the field has an edge
 @end
 @implementation LimenPaper
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {}
@@ -343,6 +345,7 @@ static NSString *ui_key(UIKey *k) {
 @property LimenEdit *edit;
 @property UIView *none;                   // in place of the phone's keyboard
 @property NSArray<NSString *> *takes, *keys;
+@property NSMutableDictionary<NSNumber *, UIView *> *controls;   // its buttons and tabs
 @property NSInteger from, to;             // what the program has selected, in bytes
 @property NSString *was;                  // the field's text as last said or given
 @property NSRange at;                     // and what is selected in it
@@ -355,6 +358,7 @@ static NSString *ui_key(UIKey *k) {
 - (void)pressed:(NSString *)key held:(int)held;
 - (void)place:(NSArray<NSString *> *)f late:(BOOL)late;
 - (void)strip:(NSArray<NSString *> *)keys;
+- (void)controls:(NSArray<NSString *> *)f;
 - (void)heard:(int64_t)nth;
 - (BOOL)waits:(NSString *)s;
 - (void)pop:(NSArray<NSString *> *)f;
@@ -619,7 +623,7 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
 // the user has changed it since the program last heard. While it stays from
 // one view to the next, so does the phone's keyboard.
 - (void)place:(NSArray<NSString *> *)f late:(BOOL)late {
-  if (f.count < 8) {
+  if (f.count < 9) {
     if (!self.edit) return;
     BOOL mine = self.edit.isFirstResponder;
     LimenPaper *paper = self.paper;
@@ -630,15 +634,17 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
     self.asking = 0;
     self.ahead = nil;
     self.changed = NO;
-    self.isAccessibilityElement = YES;
+    self.isAccessibilityElement = !self.controls.count;
     if (mine) [self focus];
     [paper removeFromSuperview];
     return;
   }
+  BOOL bezel = (f[6].intValue & 8) != 0;
+  if (self.edit && self.paper.bezel != bezel) [self place:@[] late:NO];
   BOOL new = !self.edit;
   if (new) {
     LimenEdit *e = [[LimenEdit alloc] init];
-    e.borderStyle = UITextBorderStyleNone;
+    e.borderStyle = bezel ? UITextBorderStyleRoundedRect : UITextBorderStyleNone;
     e.autocapitalizationType = UITextAutocapitalizationTypeNone;
     e.autocorrectionType = UITextAutocorrectionTypeNo;
     e.spellCheckingType = UITextSpellCheckingTypeNo;
@@ -650,19 +656,21 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
     e.canvas = self;
     self.edit = e;
     self.paper = [[LimenPaper alloc] init];
-    self.paper.backgroundColor = ui_ink(UI_PAPER, UIColor.systemBackgroundColor);
+    self.paper.bezel = bezel;
+    self.paper.backgroundColor = bezel ? UIColor.clearColor : ui_ink(UI_PAPER, UIColor.systemBackgroundColor);
     [self.paper addSubview:e];
     [self addSubview:self.paper];
     self.isAccessibilityElement = NO;   // or nobody finds the field
     e.inputAccessoryView = [self buttons];
   }
   LimenEdit *e = self.edit;
-  UIFont *font = sketch_font(13, f[6].intValue);
+  UIFont *font = sketch_font(13, f[6].intValue & 7);
   if (![e.font isEqual:font]) e.font = font;
   CGRect r = CGRectStandardize(CGRectMake(f[0].doubleValue, f[1].doubleValue, f[2].doubleValue, f[3].doubleValue));
   self.paper.frame = r;
-  e.frame = CGRectMake(2, 0, MAX(CGRectGetWidth(r) - 4, 0), CGRectGetHeight(r));
-  self.takes = [f subarrayWithRange:NSMakeRange(8, f.count - 8)];
+  e.frame = bezel ? self.paper.bounds : CGRectMake(2, 0, MAX(CGRectGetWidth(r) - 4, 0), CGRectGetHeight(r));
+  e.placeholder = f[8];
+  self.takes = [f subarrayWithRange:NSMakeRange(9, f.count - 9)];
   if (new || !late) {
     self.from = f[4].integerValue;
     self.to = f[5].integerValue;
@@ -676,6 +684,70 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
   }
   // it takes the keyboard as it comes, and not from another widget after
   if (new) [self focus];
+}
+
+// ---------- its buttons and tabs
+
+- (UIButton *)made:(int)which closes:(BOOL)closes {
+  __weak LimenCanvas *me = self;
+  NSTimeInterval made = NSProcessInfo.processInfo.systemUptime;
+  return [UIButton buttonWithType:UIButtonTypeSystem primaryAction:[UIAction actionWithHandler:^(UIAction *a) {
+    LimenCanvas *c = me;
+    // nor the second tap of a double one, whose first was for another
+    if (!c || NSProcessInfo.processInfo.systemUptime - made < 0.25) return;
+    [c tell];
+    ui_board_control(&c->board, closes ? UI_CLOSED : UI_CLICKED, which);
+  }]];
+}
+// They stay what they are from one view to the next, by their ids. A tab is
+// two buttons: itself, and what closes it.
+static char ui_style;
+- (void)controls:(NSArray<NSString *> *)f {
+  NSMutableDictionary<NSNumber *, UIView *> *old = self.controls, *now = [NSMutableDictionary dictionary];
+  for (NSUInteger i = 0; i + UI_CONTROL <= f.count; i += UI_CONTROL) {
+    int which = f[i].intValue, flags = f[i + 8].intValue;
+    NSString *style = f[i + 5], *text = f[i + 6], *icon = f[i + 7];
+    BOOL tab = [style isEqual:@"t"], on = flags & 1, words = !icon.length || flags & 4;
+    UIView *v = old[@(which)];
+    if (!v || ![objc_getAssociatedObject(v, &ui_style) isEqual:style]) {
+      [v removeFromSuperview];
+      v = [[UIView alloc] init];
+      objc_setAssociatedObject(v, &ui_style, style, OBJC_ASSOCIATION_COPY);
+      [v addSubview:[self made:which closes:NO]];
+      if (tab) {
+        UIButton *shut = [self made:which closes:YES];
+        [shut setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:9]] forState:UIControlStateNormal];
+        shut.accessibilityLabel = @"Close Tab";
+        [v addSubview:shut];
+      }
+      [self addSubview:v];
+    }
+    [old removeObjectForKey:@(which)];
+    now[@(which)] = v;
+    v.frame = CGRectMake(f[i + 1].doubleValue, f[i + 2].doubleValue, MAX(f[i + 3].doubleValue, 0), MAX(f[i + 4].doubleValue, 0));
+    UIButton *b = v.subviews[0];
+    UIButtonConfiguration *c = [style isEqual:@"m"] ? UIButtonConfiguration.filledButtonConfiguration : [style isEqual:@"p"] || [style isEqual:@"f"] || on ? UIButtonConfiguration.grayButtonConfiguration : UIButtonConfiguration.plainButtonConfiguration;
+    c.contentInsets = NSDirectionalEdgeInsetsMake(0, 6, 0, 6);
+    c.imagePadding = 4;
+    c.titleLineBreakMode = NSLineBreakByTruncatingTail;
+    BOOL field = [style isEqual:@"f"], empty = field && !text.length;
+    NSMutableDictionary *as = [@{ NSFontAttributeName: [UIFont systemFontOfSize:13] } mutableCopy];
+    if (field) as[NSForegroundColorAttributeName] = empty ? UIColor.placeholderTextColor : UIColor.labelColor;
+    if (words) c.attributedTitle = [[NSAttributedString alloc] initWithString:empty ? f[i + 9] : text attributes:as];
+    b.contentHorizontalAlignment = field ? UIControlContentHorizontalAlignmentLeading : UIControlContentHorizontalAlignmentCenter;
+    if (icon.length) c.image = ui_icon(icon);
+    c.preferredSymbolConfigurationForImage = [UIImageSymbolConfiguration configurationWithPointSize:13];
+    b.configuration = c;
+    b.accessibilityLabel = text;
+    b.accessibilityTraits = on ? b.accessibilityTraits | UIAccessibilityTraitSelected : b.accessibilityTraits & ~UIAccessibilityTraitSelected;
+    b.enabled = !(flags & 2);
+    CGRect in = v.bounds;
+    b.frame = in;
+    if (tab) v.subviews[1].frame = CGRectMake(CGRectGetWidth(in) - 24, 0, 24, CGRectGetHeight(in));
+  }
+  for (UIView *v in old.allValues) [v removeFromSuperview];
+  self.controls = now;
+  self.isAccessibilityElement = !self.edit && !now.count;   // or nobody finds them
 }
 - (NSRange)selected {
   UITextField *e = self.edit;
@@ -2099,6 +2171,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     case 'U': [(LimenCanvas *)u.inner pop:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
     case 'g': ((LimenCanvas *)u.inner).grips = [f subarrayWithRange:NSMakeRange(2, f.count - 2)]; break;
     case 'j': [(LimenCanvas *)u.inner strip:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
+    case 'x': [(LimenCanvas *)u.inner controls:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
     case 'Y': [(LimenCanvas *)u.inner heard:f[2].longLongValue]; break;
     case 'm': ui_asks(u, f[2]); break;
     case 'E': u.off = !f[2].boolValue; ui_usable(u); break;
