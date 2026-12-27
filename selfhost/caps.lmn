@@ -8,6 +8,7 @@
 // Limen has no ambient authority, so the capabilities in a function's
 // signature are all it can ever use: the checker's FnInfo has them.
 use ast
+use cluster
 use diag
 use disk
 use loader
@@ -37,7 +38,7 @@ pub fn check(fs: Fs, place: disk.Place, files: List[diag.Source], std_file: Int,
     let warnings = c.diags.filter(|d| d.warning)
     let mut errors = c.diags.filter(|d| !d.warning)
     if errors.is_empty() {
-        let std = std_manifest ?? package.Manifest { name: "", path: "", modules: [], deps: [], grants: [], tests: [], trust: [], embed_roots: [], pkg_caps: [], app: package.no_app(), boards: [] }
+        let std = std_manifest ?? package.Manifest { name: "", path: "", modules: [], deps: [], grants: [], tests: [], trust: [], embed_roots: [], pkg_caps: [], app: package.no_app(), boards: [], deploy: cluster.none() }
         let numbered = { std with deps: std.deps.map(|d| { d with span: { d.span with file: std_file } }) }
         errors = enforce(files, true, numbered, std_modules, c.infos)
     }

@@ -1,0 +1,487 @@
+// A program as a container image, in the format of the Open Container
+// Initiative, which every registry and every cluster takes: made here, with
+// no Docker and no base image. It has one layer, a tar of the program (and
+// of the certificates it trusts, if it needs any), a JSON file that says how
+// to start it, one that lists the two, and over the ones for each processor
+// an index. Nothing in it is the time or the machine, so the same program
+// makes the same image.
+//
+// Each file is called what its SHA-256 is. They are first a directory (an
+// "image layout"), from which `archive` makes a tar that `docker load`,
+// `podman load`, `kind load image-archive` and `ctr images import` read, and
+// `push` sends them to a registry.
+//
+// A registry is reached with `curl`, as other downloads are (fetched.lmn),
+// with the sign-in that `docker login` leaves in Docker's config.json, or
+// that the credential helper named there gives.
+use diag
+use gitdeps
+use hash
+use json
+use paths
+
+// The program for one processor: "amd64" or "arm64", as images call them,
+// and where it is.
+pub struct Program {
+    pub arch: Str,
+    pub path: Str,
+}
+
+pub struct Image {
+    // the index's digest, which names the whole image, and its size
+    pub digest: Str,
+    pub size: Int,
+    pub parts: List[Part],
+}
+
+// The image for one processor.
+pub struct Part {
+    pub arch: Str,
+    pub digest: Str,
+    pub size: Int,
+    pub config: Blob,
+    pub layer: Blob,
+}
+
+pub struct Blob {
+    pub digest: Str,
+    pub size: Int,
+}
+
+fn index_type() -> Str {
+    "application/vnd.oci.image.index.v1+json"
+}
+
+fn manifest_type() -> Str {
+    "application/vnd.oci.image.manifest.v1+json"
+}
+
+fn blob_type() -> Str {
+    "application/octet-stream"
+}
+
+// ---------- tar ----------
+
+// `s` and as many NULs as fill `width` bytes
+fn filled(s: Str, width: Int) -> Str {
+    s + (0..<width - s.len()).map(|_| "\0").join("")
+}
+
+fn octal(n: Int, digits: Int) -> Str {
+    let mut out = ""
+    let mut left = n
+    for _ in 0..<digits {
+        out = "{left % 8}" + out
+        left = left / 8
+    }
+    out
+}
+
+// The entry of the file `name` in a tar, or with no `data` of a directory,
+// owned by root and as old as 1970. `mode` is
+// 493 (0755) or 420 (0644).
+fn entry(mut out: Bytes, name: Str, data: Option[Bytes], mode: Int) {
+    let size = data.map(|d| d.len()) ?? 0
+    let kind = if data.is_some() { "0" } else { "5" }
+    let head = |sum: Str| filled(name, 100) + octal(mode, 7) + "\0" + octal(0, 7) + "\0" + octal(0, 7) + "\0" + octal(size, 11) + "\0" + octal(0, 11) + "\0" + sum + kind + filled("", 100) + filled("ustar", 6) + "00" + filled("", 247)
+    let sum = head("        ").bytes().fold(0, |a, b| a + b)
+    out.push_all(head(octal(sum, 6) + "\0 ").to_bytes())
+    if let Some(d) = data {
+        out.push_all(d)
+        out.push_all(filled("", (512 - size % 512) % 512).to_bytes())
+    }
+}
+
+fn close(mut out: Bytes) {
+    out.push_all(filled("", 1024).to_bytes())
+}
+
+// ---------- the image ----------
+
+// A place to make an image in: an empty directory, as commands name it and,
+// with `at`, as the Fs does.
+pub struct Work {
+    pub fs: Fs,
+    pub exec: Exec,
+    pub dir: Str,
+    pub at: fn(Str) -> Str,
+}
+
+fn blob_path(self: Work, digest: Str) -> Str {
+    paths.concat(self.dir, "blobs/sha256/" + digest.replace("sha256:", ""))
+}
+
+fn write(self: Work, path: Str, text: Str) -> Result[(), Str] {
+    self.fs.write((self.at)(path), text).map_error(|e| "cannot write {path}: {e.message()}")
+}
+
+fn read(self: Work, path: Str) -> Result[Bytes, Str] {
+    let at = (self.at)(path)
+    self.fs.info(at).flat_map(|i| self.fs.read_at(at, 0, i.size)).map_error(|e| "cannot read {path}: {e.message()}")
+}
+
+// Keep `text` as a blob.
+fn keep(self: Work, text: Str) -> Result[Blob, Str] {
+    let digest = "sha256:" + hash.sha256_hex(text.to_bytes())
+    self.write(self.blob_path(digest), text)?
+    Ok(Blob { digest, size: text.len() })
+}
+
+fn described(kind: Str, b: Blob) -> Str {
+    "\"mediaType\":{diag.jstr(kind)},\"digest\":{diag.jstr(b.digest)},\"size\":{b.size}"
+}
+
+// Make the image of `programs`, which it has as /NAME and starts with no
+// arguments, as a user that is not root. `certificates` is PEM text for the
+// place Limen's TLS looks for the ones a system trusts.
+pub fn make(self: Work, name: Str, programs: List[Program], certificates: Option[Bytes]) -> Result[Image, Str] {
+    gitdeps.make_dirs(self.fs, (self.at)(paths.concat(self.dir, "blobs/sha256")))
+    let mut parts: List[Part] = []
+    for p in programs {
+        parts.push(self.part(name, p, certificates)?)
+    }
+    let manifests = parts.map(|p| "\{{described(manifest_type(), Blob { digest: p.digest, size: p.size })},\"platform\":\{\"architecture\":{diag.jstr(p.arch)},\"os\":\"linux\"\}\}")
+    let index = self.keep("\{\"schemaVersion\":2,\"mediaType\":{diag.jstr(index_type())},\"manifests\":[{manifests.join(",")}]\}")?
+    Ok(Image { digest: index.digest, size: index.size, parts })
+}
+
+fn part(self: Work, name: Str, p: Program, certificates: Option[Bytes]) -> Result[Part, Str] {
+    let program = self.read(p.path)?
+    let mut tar = bytes([])
+    entry(mut tar, name, Some(program), 493)
+    if let Some(pem) = certificates {
+        for d in ["etc/", "etc/ssl/", "etc/ssl/certs/"] {
+            entry(mut tar, d, None, 493)
+        }
+        entry(mut tar, "etc/ssl/certs/ca-certificates.crt", Some(pem), 420)
+    }
+    close(mut tar)
+    let files = "sha256:" + hash.sha256_hex(tar)
+    let raw = paths.concat(self.dir, "layer")
+    self.write(raw, tar.to_str())?
+    // (-n: without the file's name and time)
+    ran(self.exec, "gzip", ["-n", "-6", raw])?
+    let packed = self.read(raw + ".gz")?
+    let layer = Blob { digest: "sha256:" + hash.sha256_hex(packed), size: packed.len() }
+    self.fs.rename((self.at)(raw + ".gz"), (self.at)(self.blob_path(layer.digest))).map_error(|e| "cannot write the image: {e.message()}")?
+    let config = self.keep("\{\"architecture\":{diag.jstr(p.arch)},\"os\":\"linux\",\"config\":\{\"User\":\"65532:65532\",\"Entrypoint\":[{diag.jstr("/" + name)}]\},\"rootfs\":\{\"type\":\"layers\",\"diff_ids\":[{diag.jstr(files)}]\}\}")?
+    let about = self.keep("\{\"schemaVersion\":2,\"mediaType\":{diag.jstr(manifest_type())},\"config\":\{{described("application/vnd.oci.image.config.v1+json", config)}\},\"layers\":[\{{described("application/vnd.oci.image.layer.v1.tar+gzip", layer)}\}]\}")?
+    Ok(Part { arch: p.arch, digest: about.digest, size: about.size, config, layer })
+}
+
+// The blobs of the image, each once.
+fn blobs(i: Image) -> List[Str] {
+    (i.parts.flat_map(|p| [p.layer.digest, p.config.digest, p.digest]) + [i.digest]).distinct()
+}
+
+// Write the image at `to` as one tar, in which it is called `called`
+// (HOST/NAME:TAG). manifest.json is for `docker load` in a Docker that keeps
+// images its older way: that takes one platform, this machine's.
+pub fn archive(self: Work, i: Image, called: Str, to: Str) -> Result[(), Str] {
+    let tag = called.slice((called.last_index_of(":") ?? called.len() - 1) + 1, called.len())
+    let mut tar = bytes([])
+    entry(mut tar, "oci-layout", Some("\{\"imageLayoutVersion\":\"1.0.0\"\}".to_bytes()), 420)
+    entry(mut tar, "index.json", Some("\{\"schemaVersion\":2,\"manifests\":[\{{described(index_type(), Blob { digest: i.digest, size: i.size })},\"annotations\":\{\"io.containerd.image.name\":{diag.jstr(called)},\"org.opencontainers.image.ref.name\":{diag.jstr(tag)}\}\}]\}".to_bytes()), 420)
+    let machine = (ran(self.exec, "uname", ["-m"]) ?? "").trim()
+    let here = if machine == "arm64" || machine == "aarch64" { "arm64" } else { "amd64" }
+    for p in (i.parts.filter(|p| p.arch == here) + i.parts).take(1) {
+        let place = |b: Blob| diag.jstr("blobs/sha256/" + b.digest.replace("sha256:", ""))
+        entry(mut tar, "manifest.json", Some("[\{\"Config\":{place(p.config)},\"RepoTags\":[{diag.jstr(called)}],\"Layers\":[{place(p.layer)}]\}]".to_bytes()), 420)
+    }
+    for d in ["blobs/", "blobs/sha256/"] {
+        entry(mut tar, d, None, 493)
+    }
+    for d in blobs(i) {
+        entry(mut tar, "blobs/sha256/" + d.replace("sha256:", ""), Some(self.read(self.blob_path(d))?), 420)
+    }
+    close(mut tar)
+    self.write(to, tar.to_str())
+}
+
+fn ran(exec: Exec, what: Str, args: List[Str]) -> Result[Str, Str] {
+    match exec.run(what, args) {
+        Ok(r) if r.code == 0 => Ok(r.stdout),
+        Ok(r) => Err("`{what}` failed: {r.stderr.trim()}"),
+        Err(e) => Err(e.message()),
+    }
+}
+
+// ---------- where an image goes ----------
+
+// "ghcr.io/you/orders:1.2" in its parts, as Docker reads it: without a host
+// it is Docker Hub's.
+pub struct Ref {
+    pub host: Str,
+    pub repo: Str,
+    // "" when it has none
+    pub tag: Str,
+}
+
+pub fn reference(s: Str) -> Ref {
+    let (first, rest) = match s.index_of("/") {
+        Some(k) => (s.slice(0, k), s.slice(k + 1, s.len())),
+        None => ("", s),
+    }
+    let named = first.contains(".") || first.contains(":") || first == "localhost"
+    let (host, path) = if named { (first, rest) } else { ("docker.io", s) }
+    let (repo, tag) = match path.last_index_of(":") {
+        Some(k) => (path.slice(0, k), path.slice(k + 1, path.len())),
+        None => (path, ""),
+    }
+    Ref { host, repo: if host == "docker.io" && !repo.contains("/") { "library/" + repo } else { repo }, tag }
+}
+
+pub fn text(self: Ref) -> Str {
+    self.host + "/" + self.repo
+}
+
+// Whether the registry is on this machine: then it has no TLS, as Docker
+// also takes it.
+fn here(self: Ref) -> Bool {
+    let name = self.host.split(":")[0]
+    name == "localhost" || name == "127.0.0.1"
+}
+
+fn url(self: Ref) -> Str {
+    let host = if self.host == "docker.io" { "registry-1.docker.io" } else { self.host }
+    (if self.here() { "http://" } else { "https://" }) + host
+}
+
+// ---------- the sign-in ----------
+
+// What a registry is told: `basic`, a name and a password in base64 as
+// Docker's config.json keeps them, or `user`, NAME:PASSWORD as a helper gives
+// them, or `identity`, a token to get others with. None of them for no one.
+struct Login {
+    basic: Str,
+    user: Str,
+    identity: Str,
+}
+
+// The sign-in for `host` in Docker's config.json, whose text is `config`.
+fn login(exec: Exec, config: Str, host: Str) -> Result[Login, Str] {
+    let nobody = Login { basic: "", user: "", identity: "" }
+    let c = json.parse(config) ?? json.Null
+    // Docker Hub's name there is from its first version
+    let names = if host == "docker.io" { ["https://index.docker.io/v1/", "docker.io", "index.docker.io"] } else { [host, "https://" + host] }
+    let text = |v: json.Value, key: Str| v.get(key).flat_map(|t| t.as_str()) ?? ""
+    let helpers = c.get("credHelpers") ?? json.Null
+    let own = names.map(|n| text(helpers, n)).find(|h| h != "")
+    let helper = own ?? text(c, "credsStore")
+    if helper != "" {
+        for n in names {
+            // the helper reads the registry's name from its input
+            match exec.run("sh", ["-c", "printf %s \"$1\" | \"docker-credential-$2\" get", "sh", n, helper]) {
+                Ok(r) if r.code == 0 => {
+                    let got = json.parse(r.stdout) ?? json.Null
+                    let (name, secret) = (text(got, "Username"), text(got, "Secret"))
+                    return Ok(if name == "<token>" { { nobody with identity: secret } } else { { nobody with user: name + ":" + secret } })
+                },
+                Ok(r) if r.code == 127 => {
+                    return Err("Docker's config.json has the sign-in to {host} in `docker-credential-{helper}`, which is not on the PATH")
+                },
+                Ok(r) if own.is_some() && !(r.stdout + r.stderr).contains("not found") => {
+                    return Err("`docker-credential-{helper} get` failed for {host}: {(r.stderr + r.stdout).trim()}")
+                },
+                _ => {},
+            }
+        }
+    }
+    let auths = c.get("auths") ?? json.Null
+    for n in names {
+        if let Some(a) = auths.get(n) {
+            let (basic, identity) = (text(a, "auth"), text(a, "identitytoken"))
+            if basic != "" || identity != "" {
+                return Ok({ nobody with basic, identity })
+            }
+        }
+    }
+    Ok(nobody)
+}
+
+// ---------- the registry ----------
+
+struct Registry {
+    work: Work,
+    to: Ref,
+    login: Login,
+    // a line of curl's configuration that signs requests in, or ""
+    auth: Str,
+}
+
+struct Reply {
+    status: Int,
+    // names in lowercase
+    headers: List[(Str, Str)],
+    body: Str,
+}
+
+fn header(self: Reply, name: Str) -> Str {
+    self.headers.find(|h| h.0 == name).map(|h| h.1) ?? ""
+}
+
+// A value in curl's configuration.
+fn quoted(s: Str) -> Str {
+    "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r") + "\""
+}
+
+// Ask `address`; `lines` are more of curl's configuration. What signs the
+// request in goes in a file, since any user sees a command's arguments; the
+// directory it is in is for this one only.
+fn ask(self: Registry, method: Str, address: Str, lines: List[Str]) -> Result[Reply, Str] {
+    let (w, to) = (self.work, self.to)
+    let file = |name: Str| paths.concat(w.dir, name)
+    let how = if method == "HEAD" { "head" } else { "request = {quoted(method)}" }
+    let near = if to.here() { ["noproxy = \"localhost,127.0.0.1\""] } else { [] }
+    let config = ["silent", "show-error", "connect-timeout = 20", "retry = 2", how, "url = {quoted(address)}", "dump-header = {quoted(file("headers"))}", "output = {quoted(file("body"))}", "write-out = \"%\{http_code\}\""] + near + lines
+    w.write(file("body"), "")?
+    w.write(file("curl"), config.join("\n") + "\n")?
+    let said = ran(w.exec, "curl", ["-q", "-K", file("curl")]).map_error(|e| "cannot reach {to.host}: {e}")?
+    let mut headers: List[(Str, Str)] = []
+    for l in (w.read(file("headers"))?).to_str().split("\n") {
+        if l.starts_with("HTTP/") {
+            // of an answer before the last: a 100, or a proxy's
+            headers = []
+        }
+        if let Some(k) = l.index_of(":") {
+            headers.push((l.slice(0, k).to_lower(), l.slice(k + 1, l.len()).trim()))
+        }
+    }
+    Ok(Reply { status: said.trim().parse_int() ?? 0, headers, body: (w.read(file("body"))?).to_str() })
+}
+
+// Why the registry said no.
+fn refused(self: Registry, what: Str, r: Reply) -> Str {
+    let first = (json.parse(r.body) ?? json.Null).get("errors").flat_map(|e| e.at(0))
+    let why = first.flat_map(|e| e.get("message")).flat_map(|m| m.as_str()) ?? "status {r.status}"
+    let sign = if r.status == 401 || r.status == 403 {
+        let none = self.login.basic + self.login.user + self.login.identity == ""
+        ". {if none { "Nobody is signed in to it" } else { "Docker's config.json has a sign-in to it, which will not do" }}: `docker login {self.to.host}` with an account that can push to {self.to.repo}"
+    } else { "" }
+    "{self.to.host} refused {what}: {why}{sign}"
+}
+
+// The parameters of a `WWW-Authenticate: Bearer realm="...",service="..."`.
+fn parameter(challenge: Str, name: Str) -> Str {
+    let start = name + "=\""
+    match challenge.index_of(start) {
+        Some(k) => {
+            let rest = challenge.slice(k + start.len(), challenge.len())
+            rest.slice(0, rest.index_of("\"") ?? rest.len())
+        },
+        None => "",
+    }
+}
+
+// `r` once signed in, as the registry asks for it: with the name and the
+// password themselves, or with a token that another address gives for them.
+fn signed_in(self: Registry) -> Result[Registry, Str] {
+    let first = self.ask("GET", self.to.url() + "/v2/", [])?
+    let l = self.login
+    let basic = if l.user != "" { ["user = {quoted(l.user)}"] } else if l.basic != "" { ["header = {quoted("Authorization: Basic " + l.basic)}"] } else { [] }
+    if first.status == 200 {
+        return Ok(self)
+    }
+    if first.status != 401 {
+        return Err("{self.to.host} does not answer as a registry does: status {first.status}")
+    }
+    let challenge = first.header("www-authenticate")
+    if !challenge.to_lower().starts_with("bearer ") {
+        return Ok({ self with auth: basic.get(0) ?? "" })
+    }
+    let realm = parameter(challenge, "realm")
+    if !realm.starts_with("https://") && !self.to.here() {
+        // the password would go there in the clear
+        return Err("{self.to.host} asks to sign in at {quoted(realm)}, which is not https")
+    }
+    let fields = ["service=" + parameter(challenge, "service"), "scope=repository:{self.to.repo}:pull,push"]
+    let r = if l.identity != "" {
+        self.ask("POST", realm, (fields + ["grant_type=refresh_token", "client_id=limen", "refresh_token=" + l.identity]).map(|f| "data-urlencode = {quoted(f)}"))?
+    } else {
+        self.ask("GET", realm, ["get"] + fields.map(|f| "data-urlencode = {quoted(f)}") + basic)?
+    }
+    let got = json.parse(r.body) ?? json.Null
+    let word = |key: Str| got.get(key).flat_map(|t| t.as_str()) ?? ""
+    let token = if word("token") != "" { word("token") } else { word("access_token") }
+    if token == "" {
+        return Err(self.refused("the sign-in", { r with status: if r.status == 200 { 401 } else { r.status } }))
+    }
+    Ok({ self with auth: "header = {quoted("Authorization: Bearer " + token)}" })
+}
+
+fn signed(self: Registry) -> List[Str] {
+    if self.auth == "" { [] } else { [self.auth] }
+}
+
+fn send(self: Registry, b: Blob) -> Result[(), Str] {
+    let base = "{self.to.url()}/v2/{self.to.repo}/blobs/"
+    let had = self.ask("HEAD", base + b.digest, self.signed())?
+    if had.status >= 200 && had.status < 400 {
+        return Ok(())
+    }
+    let r = self.ask("POST", base + "uploads/", self.signed() + ["data = \"\""])?
+    if r.status != 202 {
+        return Err(self.refused("an upload", r))
+    }
+    let at = r.header("location")
+    let at = if at.starts_with("/") { self.to.url() + at } else { at }
+    // an address elsewhere has in it what lets this in
+    let signed = if at.starts_with(self.to.url() + "/") { self.signed() } else { [] }
+    let r = self.ask("PUT", at + (if at.contains("?") { "&" } else { "?" }) + "digest=" + b.digest, signed + ["header = {quoted("Content-Type: " + blob_type())}", "upload-file = {quoted(self.work.blob_path(b.digest))}"])?
+    if r.status != 201 { Err(self.refused("the program", r)) } else { Ok(()) }
+}
+
+fn manifest(self: Registry, name: Str, kind: Str, digest: Str) -> Result[(), Str] {
+    let r = self.ask("PUT", "{self.to.url()}/v2/{self.to.repo}/manifests/{name}", self.signed() + ["header = {quoted("Content-Type: " + kind)}", "upload-file = {quoted(self.work.blob_path(digest))}"])?
+    if r.status != 201 { Err(self.refused("the image", r)) } else { Ok(()) }
+}
+
+// Send the image to `to`, under its tag. `config` is the text of Docker's
+// config.json. What the registry has is not sent again; Ok(false) when that
+// is all of it, tag and all.
+pub fn push(self: Work, i: Image, to: Ref, config: Str) -> Result[Bool, Str] {
+    let r = Registry { work: self, to, login: login(self.exec, config, to.host)?, auth: "" }
+    let r = r.signed_in()?
+    let had = r.ask("HEAD", "{to.url()}/v2/{to.repo}/manifests/{to.tag}", r.signed() + ["header = {quoted("Accept: " + index_type())}"])?
+    if had.status == 200 && had.header("docker-content-digest") == i.digest {
+        return Ok(false)
+    }
+    for p in i.parts {
+        r.send(p.layer)?
+        r.send(p.config)?
+        r.manifest(p.digest, manifest_type(), p.digest)?
+    }
+    r.manifest(to.tag, index_type(), i.digest)?
+    Ok(true)
+}
+
+test "where an image goes" {
+    let read = |s: Str| {
+        let r = reference(s)
+        (r.host, r.repo, r.tag)
+    }
+    assert_eq(read("ghcr.io/you/orders"), ("ghcr.io", "you/orders", ""))
+    assert_eq(read("localhost:5000/orders:1.2"), ("localhost:5000", "orders", "1.2"))
+    assert_eq(read("you/orders:1"), ("docker.io", "you/orders", "1"))
+    assert_eq(read("orders"), ("docker.io", "library/orders", ""))
+    assert_eq(reference("localhost:5000/a").url(), "http://localhost:5000")
+    assert_eq(reference("you/a").url(), "https://registry-1.docker.io")
+}
+
+test "a registry's question" {
+    let c = "Bearer realm=\"https://auth.docker.io/token\",service=\"registry.docker.io\""
+    assert_eq(parameter(c, "realm"), "https://auth.docker.io/token")
+    assert_eq(parameter(c, "service"), "registry.docker.io")
+    assert_eq(parameter(c, "scope"), "")
+}
+
+test "a tar" {
+    let mut t = bytes([])
+    entry(mut t, "a", Some("hi".to_bytes()), 420)
+    close(mut t)
+    assert_eq(t.len(), 512 + 512 + 1024)
+    // as GNU tar writes the sum of this header
+    assert_eq(t.to_str().slice(100, 108), "0000644\0")
+    assert_eq(t.to_str().slice(257, 265), "ustar\u{0}00")
+    assert_eq(t.to_str().slice(512, 515), "hi\0")
+}

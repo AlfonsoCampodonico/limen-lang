@@ -1,0 +1,42 @@
+// Calls the API server: its typed calls say what its role needs.
+use json
+use kube
+
+fn maps(ns: Str = "") -> kube.Collection[json.Value] {
+    kube.collection("v1", "ConfigMap", "configmaps", true, ns, |v| Ok(v), |x| x)
+}
+
+fn sites(ns: Str = "") -> kube.Collection[json.Value] {
+    kube.collection("example.com/v1", "Site", "sites", true, ns, |v| Ok(v), |x| x)
+}
+
+fn hooks() -> List[kube.Hook] {
+    [kube.check(sites(), |ask| Ok(()))]
+}
+
+fn sync(client: kube.Client, namespace: Str, name: Str) -> Result[kube.Outcome, dyn Error] {
+    let mut k = client
+    let Some(site) = k.read(sites(namespace), name)? else { return Ok(kube.Synced) }
+    k.put(maps(), "sites", site, owner: Some(kube.owner(sites(), site)))?
+    k.put_status(sites(), "sites", site)?
+    Ok(kube.Synced)
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let k = kube.in_cluster(root.fs.read_only(), root.env, root.net)?
+    let say = |line: Str| root.stdout.print(line)
+    let lease = root.env.get("POD_NAME").map(|pod| kube.lease(k.namespace(), "sites", pod))
+    let watches = [kube.watch(sites()), kube.owned(maps(), "Site")]
+    k.operate(watches, root.clock, root.rand, root.signals.stop_requested(), say, |k, namespace, name| sync(k, namespace, name), lease: lease, webhooks: Some(kube.webhooks(root.listen, "0.0.0.0:9443", "sites", hooks())))?
+    Ok(())
+}
+
+// what only a test asks for is not in the role
+test "a secret" (net: virtual Net, listen: virtual Listen) {
+    kube.fake(net, listen, |k, user| {
+        let mut user = user
+        let secrets = kube.collection("v1", "Secret", "secrets", true, "d", |v: json.Value| Ok(v), |x| x)
+        assert((user.read(secrets, "x")?).is_none())
+        Ok(())
+    })
+}

@@ -4,3 +4,11 @@ name = "__NAME__"
 # Kubernetes' own types: k8s.Deployment, k8s.Service and the rest
 [dependencies]
 k8s = { git = "https://github.com/AlfonsoCampodonico/limen-k8s.git", tag = "v0.5.0" }
+
+# `limen deploy` makes the image and the Kubernetes YAML from the program and
+# what follows (README.md).
+[deploy]
+# image = "ghcr.io/you/__NAME__"     # where `limen deploy --push` sends it
+namespace = "__NAME__"
+memory = "64Mi"
+include = ["crd.yaml"]

@@ -131,9 +131,9 @@ test "waiting, then running" for (ready, shown, message) in [
     assert_eq((s.ready, s.message), (Some(shown), Some(message)))
 }
 
-// `kube.fake` is an API server in memory. `k` may do what deploy.yaml lets the
-// operator do, so a rule that is missing there fails the test; `user` may do
-// everything.
+// `kube.fake` is an API server in memory. `k` may do what the role that
+// `limen deploy` wrote lets the operator do, so one that is out of date fails
+// the test; `user` may do everything.
 test "an App runs, and says so" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
     kube.fake(net, listen, |k, user| {
         let mut user = user
@@ -146,5 +146,5 @@ test "an App runs, and says so" (net: virtual Net, listen: virtual Listen, clock
         let a = user.read(app.apps("shop"), "web")? ?? panic("no App")
         assert_eq(a.status?.message, Some("running"))
         Ok(())
-    }, role: embed("deploy.yaml"))
+    }, role: embed("deploy/base/rbac.yaml"))
 }

@@ -40,19 +40,24 @@ and drops on the Postgres that `DATABASE_URL` names.
 
 ## In a cluster
 
-The image has the program and nothing else, for amd64 and arm64. Building for
-both needs [Zig](https://ziglang.org) (`brew install zig`).
+`limen deploy` builds the program for amd64 and arm64, puts it in an image with
+nothing else, and writes the YAML that runs it in `deploy/`, from what
+limen.toml says. Building for both needs [Zig](https://ziglang.org)
+(`brew install zig`).
 
 ```
-limen build --target linux-amd64 main.lmn -o __NAME__-amd64
-limen build --target linux-arm64 main.lmn -o __NAME__-arm64
-docker build -t __NAME__:dev .
-kind load docker-image __NAME__:dev     # or push it, and name it in k8s.yaml
+limen deploy
+kind load image-archive deploy/__NAME__.oci.tar     # or name a registry in limen.toml, and `limen deploy --push`
 kubectl create secret generic __NAME__ --from-literal=DATABASE_URL='postgres://USER:PASSWORD@postgres:5432/DATABASE'
-kubectl apply -f k8s.yaml
+limen deploy --apply
 ```
 
-k8s.yaml lets the API reach `postgres:5432` and nothing else. Change it there
+The last one shows what would change in the cluster your kubeconfig names, and
+asks before it does it. `deploy/kustomization.yaml` is yours to change, as with a
+patch for the annotations your Prometheus looks for; the files in `deploy/base/`
+are written again each time.
+
+limen.toml lets the API reach `postgres:5432` and nothing else. Change it there
 if your database is elsewhere.
 
 ## Before it goes on the internet

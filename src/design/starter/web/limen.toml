@@ -8,3 +8,17 @@ name = "__NAME__"
 listen = "127.0.0.1:8080"
 env = "ADDRESS"
 fs = "data"
+
+# `limen deploy` makes an image and Kubernetes YAML from the program and what
+# follows (README.md).
+[deploy]
+# image = "ghcr.io/you/__NAME__"     # where `limen deploy --push` sends it
+storage = "1Gi"
+
+[deploy.grants]
+listen = "0.0.0.0:8080"
+env = "ADDRESS"
+fs = "data"
+
+[deploy.env]
+ADDRESS = "0.0.0.0:8080"

@@ -1,0 +1,11 @@
+# Written by `limen deploy` from the program and limen.toml. Do not edit it: your
+# changes go in ../kustomization.yaml, which it leaves alone.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - workload.yaml
+  - network.yaml
+images:
+  - name: shop-orders
+    newName: ghcr.io/you/orders
+    newTag: "1.2"

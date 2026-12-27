@@ -4300,7 +4300,7 @@ fn time_in(tag: Int, b: Bytes) -> Option[Int[ms]] {
 //           sync(k, "shop", "web")?
 //           assert((k.read(k8s.deployments("shop"), "web")?).is_some())
 //           Ok(())
-//       }, role: embed("deploy.yaml"))
+//       }, role: embed("deploy/base/rbac.yaml"))
 //   }
 //
 // `webhooks` are asked about each object before it is kept, those of

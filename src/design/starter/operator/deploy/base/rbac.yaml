@@ -1,0 +1,59 @@
+# Written by `limen deploy` from the program and limen.toml. Do not edit it: your
+# changes go in ../kustomization.yaml, which it leaves alone.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: __NAME__
+---
+# What the program's calls need, its tests left out.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: __NAME__
+rules:
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [get, create, patch]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, watch, create, patch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch, create, patch]
+  - apiGroups: [example.com]
+    resources: [apps]
+    verbs: [get, list, watch]
+  - apiGroups: [example.com]
+    resources: [apps/finalizers]
+    verbs: [update]
+  - apiGroups: [example.com]
+    resources: [apps/status]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: __NAME__
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: __NAME__ }
+subjects: [{ kind: ServiceAccount, name: __NAME__, namespace: __NAME__ }]
+---
+# In its own namespace: the lease that says which pod works.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: __NAME__
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [__NAME__]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: __NAME__
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: __NAME__ }
+subjects: [{ kind: ServiceAccount, name: __NAME__, namespace: __NAME__ }]

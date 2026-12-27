@@ -122,8 +122,8 @@ jobs:
           python3 test/lsp_rename.py $L
 
       # limen build --target with Zig, which PyPI has as a wheel: the target
-      # case, and a sixth of the program tests built static (musl) for this
-      # machine and run
+      # and deploy cases, and a sixth of the program tests built static (musl)
+      # for this machine and run
       - name: Cross builds
         if: runner.os == 'Linux'
         timeout-minutes: 15
@@ -132,7 +132,7 @@ jobs:
           "$RUNNER_TEMP/zig/bin/pip" install -q ziglang==0.17.1
           PATH=$(dirname "$(find "$RUNNER_TEMP/zig" -path '*/ziglang/zig' -type f)"):$PATH
           export PATH
-          python3 test/run.py --limen _build/limen target
+          python3 test/run.py --limen _build/limen target deploy
           python3 test/run.py --limen _build/limen --dir test/run --target linux-${{ runner.arch == 'ARM64' && 'arm64' || 'x86_64' }} --no-eval --shard 1/6
 
       # limen build --target for a microcontroller: files for the Pico and the

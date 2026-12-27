@@ -1,0 +1,12 @@
+[package]
+name = "sites"
+
+[deploy]
+namespace = "sites"
+include = ["site.yaml"]
+
+[deploy.grants]
+listen = "0.0.0.0:9443"
+
+[deploy.rbac]
+rules = [{ groups = [""], resources = ["secrets"], names = ["one"], verbs = ["get"] }]

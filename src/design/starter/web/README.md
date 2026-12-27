@@ -31,22 +31,36 @@ limen build main.lmn    # build one binary that serves the whole site
 - A path with no route answers 404: browsers get an error page in the same
   design, other clients plain text.
 
-## As an image
+## In a container
 
-The image has the program and nothing else, for amd64 and arm64: SQLite is in
-the program. Building for both needs [Zig](https://ziglang.org)
-(`brew install zig`).
+`limen deploy` builds the program for amd64 and arm64, puts it in an image with
+nothing else, and writes the YAML that runs it in Kubernetes in `deploy/`, from
+what limen.toml says. SQLite is in the program. Building for both needs
+[Zig](https://ziglang.org) (`brew install zig`).
 
 ```
-limen build --target linux-amd64 main.lmn -o __NAME__-amd64
-limen build --target linux-arm64 main.lmn -o __NAME__-arm64
-docker build -t __NAME__ .
-docker run --rm -p 8080:8080 -v __NAME__-data:/data __NAME__
+limen deploy
+docker load -i deploy/__NAME__.oci.tar
+docker run --rm -p 8080:8080 -v __NAME__-data:/data --user 0:0 --cap-drop ALL -e ADDRESS=0.0.0.0:8080 \
+  __NAME__:dev --grant listen=0.0.0.0:8080 --grant env=ADDRESS --grant fs=/data
 ```
 
-The accounts are in the volume, `__NAME__-data`. SQLite is for one copy of the
-site at a time: to run several, keep them in Postgres or MySQL instead
-(`session` can use either).
+The accounts are in the volume, `__NAME__-data`, which is root's when Docker makes it: so
+`--user 0:0`, without any of root's rights.
+
+In a cluster they are on a disk of 1 GiB (`storage` in limen.toml):
+
+```
+kind load image-archive deploy/__NAME__.oci.tar     # or name a registry in limen.toml, and `limen deploy --push`
+limen deploy --apply
+```
+
+That shows what would change in the cluster your kubeconfig names, and asks
+before it does it. `deploy/kustomization.yaml` is yours to change; the files in
+`deploy/base/` are written again each time.
+
+SQLite is for one copy of the site at a time: to run several, keep the accounts
+in Postgres or MySQL instead (`session` can use either).
 
 ## Before it goes on the internet
 
@@ -57,5 +71,4 @@ site at a time: to run several, keep them in Postgres or MySQL instead
 - A name can be tried five times a minute (`may_try` in accounts.lmn). Nothing
   limits how many names one visitor tries, or how many accounts they make: a
   proxy in front of the site can.
-- To serve on another address, set `ADDRESS` and change `listen` in limen.toml,
-  or in Dockerfile for the image.
+- To serve on another address, set `ADDRESS` and change `listen` in limen.toml.

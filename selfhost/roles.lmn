@@ -1,0 +1,436 @@
+// What a program asks of the Kubernetes API server, read off its lowered
+// code (ir.lmn): the rules its role needs, for `limen deploy`. What counts is
+// each call of module kube in a function that `main` reaches, so tests and
+// what nothing calls ask for nothing, and a generic function counts for each
+// type it is used with.
+//
+// A typed call says which kind it is about with its `kube.Collection`, whose
+// making has the API and the plural as text; the value is followed back to
+// there through variables and functions, and where it is lost (it came as an
+// argument, or out of a list) its type tells, as long as the program has one
+// kind of that type. A call with a path has them in the text of the path. A
+// path only known when the program runs leaves the call in `unknown`, for the
+// user to write the rule.
+use ast
+use cluster
+use ir
+use lower
+use types
+
+pub struct Asked {
+    // whether it takes the service account it runs as
+    pub in_cluster: Bool,
+    pub rules: List[cluster.Rule],
+    // rules for its own namespace, but for leases
+    pub own: List[cluster.Rule],
+    pub leases: List[Str],
+    pub webhooks: Bool,
+    // the variables it reads by a name in its text, and where
+    pub reads: List[(Str, ast.Span)],
+    // the calls it cannot tell the kind of: what is called, and where
+    pub unknown: List[(Str, Option[ast.Span])],
+}
+
+// Where the objects of a kind are in the API.
+struct Kind {
+    api: Str,
+    plural: Str,
+}
+
+struct Reader {
+    fns: Map[Str, ir.Fn],
+    // the kinds of each type a collection has
+    of: Map[Str, List[Kind]],
+}
+
+// A piece of text that is not known here.
+fn hole() -> Str {
+    "\0"
+}
+
+fn prefix() -> Str {
+    "wm4_kube_"
+}
+
+// The name of the function of module kube that `cname` is, without the
+// digest of its types: "Client__put", "collection". None for another's.
+fn kube_name(cname: Str) -> Option[Str] {
+    if !cname.starts_with(prefix()) {
+        return None
+    }
+    let name = cname.slice(prefix().len(), cname.len())
+    let hex = |s: Str| s.len() == 8 && s.bytes().all(|c| c >= 48 && c <= 57 || c >= 97 && c <= 102)
+    let parts = name.split("_")
+    // (two instances whose digests are the same have a number after it)
+    let cut = if parts.len() > 1 && hex(parts[parts.len() - 1]) { 1 } else if parts.len() > 2 && hex(parts[parts.len() - 2]) { 2 } else { 0 }
+    Some(parts.take(parts.len() - cut).join("_"))
+}
+
+// `lines`: the program was lowered with where its statements are.
+pub fn asked(p: ir.Program) -> Asked {
+    let mut r = Reader { fns: map(), of: map() }
+    for f in p.fns {
+        r.fns[f.fname] = f
+    }
+    for f in p.fns {
+        for (rhs, _) in calls(f.body, None) {
+            if let Some(("collection", args)) = kube_call(rhs) && let Some(k) = made(args) && let Some(g) = r.fns.get(called(rhs) ?? "") {
+                let t = lower.encode_ty(g.ret)
+                let had = r.of.get(t) ?? []
+                if !had.contains(k) {
+                    r.of[t] = had + [k]
+                }
+            }
+        }
+    }
+    let mut a = Asked { in_cluster: false, rules: [], own: [], leases: [], webhooks: false, reads: [], unknown: [] }
+    for f in p.fns {
+        let inner = kube_name(f.fname).is_some() || f.fname.contains("_" + prefix())
+        for (rhs, at) in calls(f.body, None) {
+            if let Prim("cap_get", TCap("Env"), [_, AStr(name)], span) = rhs && !inner {
+                a.reads.push((name, span))
+            }
+            if let Some((name, args)) = kube_call(rhs) && !inner {
+                r.call(f, name, args, at, mut a)
+            }
+        }
+    }
+    a.rules = merged(a.rules)
+    a.own = merged(a.own)
+    { a with leases: a.leases.distinct() }
+}
+
+// Every right side in `ss`, with where its statement is, when the program
+// says so (ir.Line).
+fn calls(ss: List[ir.Stmt], at: Option[ast.Span]) -> List[(ir.Rhs, Option[ast.Span])] {
+    let mut out: List[(ir.Rhs, Option[ast.Span])] = []
+    let mut here = at
+    for s in ss {
+        match s {
+            Line(span) => { here = Some(span) },
+            Let(_, r) | Init(_, r) | Set(_, r, _) => out.push((r, here)),
+            If(_, a, b) | Guard(_, a, b) => { out = out + calls(a, here) + calls(b, here) },
+            Loop(b) | Scope(_, b) => { out = out + calls(b, here) },
+            _ => {},
+        }
+    }
+    out
+}
+
+fn called(r: ir.Rhs) -> Option[Str] {
+    match r {
+        Call(f, _) | CallMut(f, _) => Some(f),
+        _ => None,
+    }
+}
+
+// The arguments of a call; a place it changes is `AUnit`, since nothing here
+// asks for one.
+fn arguments(r: ir.Rhs) -> List[ir.Atom] {
+    match r {
+        Call(_, args) => args,
+        CallMut(_, args) => args.map(|a| match a {
+            ByValue(x) => x,
+            ByPlace(..) => AUnit,
+        }),
+        _ => [],
+    }
+}
+
+fn kube_call(r: ir.Rhs) -> Option[(Str, List[ir.Atom])] {
+    let name = kube_name(called(r)?)?
+    Some((name, arguments(r)))
+}
+
+// What `kube.collection(api, kind, plural, ...)` makes.
+fn made(args: List[ir.Atom]) -> Option[Kind] {
+    match args {
+        [AStr(api), _, AStr(plural), ..] => Some(Kind { api, plural }),
+        _ => None,
+    }
+}
+
+// What the variable of `a` is given in `f`; none for a parameter.
+fn given(f: ir.Fn, a: ir.Atom) -> List[ir.Rhs] {
+    match a {
+        V(v) | VDup(v) | VB(v) => given_in(f.body, v.id),
+        _ => [Use(a)],
+    }
+}
+
+fn given_in(ss: List[ir.Stmt], id: Int) -> List[ir.Rhs] {
+    ss.flat_map(|s| match s {
+        Let(v, r) | Init(v, r) | Set(v, r, _) if v.id == id => [r],
+        If(_, a, b) | Guard(_, a, b) => given_in(a, id) + given_in(b, id),
+        Loop(b) | Scope(_, b) => given_in(b, id),
+        _ => [],
+    })
+}
+
+fn returned(ss: List[ir.Stmt]) -> List[ir.Atom] {
+    ss.flat_map(|s| match s {
+        Return(a) => [a],
+        If(_, a, b) | Guard(_, a, b) => returned(a) + returned(b),
+        Loop(b) | Scope(_, b) => returned(b),
+        _ => [],
+    })
+}
+
+fn type_of(a: ir.Atom) -> Option[types.Ty] {
+    match a {
+        V(v) | VDup(v) | VB(v) => Some(v.ty),
+        _ => None,
+    }
+}
+
+// The kinds the collection (or the index over one) `a` can be in `f`; none
+// when that is not known.
+fn kinds(self: Reader, f: ir.Fn, a: ir.Atom, deep: Int) -> List[Kind] {
+    let all = given(f, a)
+    let found = if deep > 8 { [] } else {
+        all.map(|r| match r {
+            Use(b) => self.kinds(f, b, deep + 1),
+            Call(g, args) => match kube_name(g) {
+                Some("collection") => match made(args) {
+                    Some(k) => [k],
+                    None => [],
+                },
+                // `metadata`, `labelled`, `index`: of the one they are given
+                Some(_) if !args.is_empty() => self.kinds(f, args[0], deep + 1),
+                Some(_) => [],
+                None => match self.fns.get(g) {
+                    Some(h) => {
+                        let each = returned(h.body).map(|x| self.kinds(h, x, deep + 1))
+                        if each.any(|k| k.is_empty()) { [] } else { each.flat_map(|k| k).distinct() }
+                    },
+                    None => [],
+                },
+            },
+            _ => [],
+        })
+    }
+    if !found.is_empty() && !found.any(|k| k.is_empty()) {
+        return found.flat_map(|k| k).distinct()
+    }
+    // by its type, when that says it
+    let t = type_of(a)
+    let same = t.map(|t| self.of.get(lower.encode_ty(t)) ?? []) ?? []
+    if same.len() == 1 { same } else { [] }
+}
+
+// The texts `a` can be in `f`, each with a hole for what is not known.
+fn texts(self: Reader, f: ir.Fn, a: ir.Atom, deep: Int) -> List[Str] {
+    if deep > 8 {
+        return [hole()]
+    }
+    let joined = |xs: List[Str], ys: List[Str]| xs.flat_map(|x| ys.map(|y| x + y)).take(16)
+    let all = given(f, a)
+    if all.is_empty() {
+        return [hole()]
+    }
+    let found = all.flat_map(|r| match r {
+        Use(AStr(s)) => [s],
+        Use(V(v)) => self.texts(f, V(v), deep + 1),
+        Use(VDup(v)) => self.texts(f, V(v), deep + 1),
+        Bin(Add, TStr, x, y, _) => joined(self.texts(f, x, deep + 1), self.texts(f, y, deep + 1)),
+        Format(parts) => {
+            let mut out = [""]
+            for p in parts {
+                out = joined(out, match p {
+                    IStr(s) => [s],
+                    IVal(x, TStr) => self.texts(f, x, deep + 1),
+                    _ => [hole()],
+                })
+            }
+            out
+        },
+        Call(g, args) => match kube_name(g) {
+            Some("Collection__path") if !args.is_empty() => {
+                let ks = self.kinds(f, args[0], deep + 1)
+                if ks.is_empty() { [hole()] } else {
+                    ks.map(|k| (if k.api.contains("/") { "/apis/" } else { "/api/" }) + k.api + "/" + k.plural)
+                }
+            },
+            Some(_) => [hole()],
+            None => match self.fns.get(g) {
+                Some(h) => returned(h.body).flat_map(|x| self.texts(h, x, deep + 1)),
+                None => [hole()],
+            },
+        },
+        _ => [hole()],
+    })
+    found.distinct()
+}
+
+// A path of the API in its parts: the group, the resource with what comes
+// after the object's name ("deployments/status"), and whether it names one
+// object. None when a part that has to be known is not.
+fn place(path: Str) -> Option[(Str, Str, Bool)] {
+    let parts = path.split("?")[0].split("/").filter(|p| p != "")
+    let (api_group, rest) = match parts {
+        ["api", _, ..rest] => ("", rest),
+        ["apis", g, _, ..rest] => (g, rest),
+        _ => { return None },
+    }
+    let rest = if rest.len() > 2 && rest[0] == "namespaces" && !["status", "finalize"].contains(rest[2]) { rest.skip(2) } else { rest }
+    let resource = rest.get(0)?
+    let sub = rest.get(2)
+    if api_group.contains(hole()) || resource.contains(hole()) || (sub ?? "").contains(hole()) {
+        return None
+    }
+    Some((api_group, sub.map(|s| resource + "/" + s) ?? resource, rest.len() > 1))
+}
+
+fn rule(api_group: Str, resource: Str, verbs: List[Str]) -> cluster.Rule {
+    cluster.Rule { groups: [api_group], resources: [resource], names: [], verbs }
+}
+
+fn group_of(k: Kind) -> Str {
+    match k.api.index_of("/") {
+        Some(i) => k.api.slice(0, i),
+        None => "",
+    }
+}
+
+// What the call `name` of module kube with `args`, in `f`, asks for.
+fn call(self: Reader, f: ir.Fn, name: Str, args: List[ir.Atom], at: Option[ast.Span], mut a: Asked) {
+    let on = |i: Int| args.get(i).map(|x| self.kinds(f, x, 0)) ?? []
+    let method = if name.starts_with("Client__") { name.slice(8, name.len()) } else if name.starts_with("ExecClient__") { name.slice(12, name.len()) } else { "" }
+    // the typed calls: what each does with objects of its kind
+    let verbs = match if method == "" { name } else { "." + method } {
+        ".read" => ["get"],
+        ".all" | ".all_by" => ["list"],
+        ".add" => ["create"],
+        ".put" => if self.is_none(f, args.get(4)) { ["create", "patch"] } else { ["get", "create", "patch"] },
+        ".put_status" => ["patch"],
+        ".remove" => ["delete"],
+        ".hold" | ".release" => ["patch"],
+        ".send_keys" | "watch" | "owned" | "Collection__cached" => ["list", "watch"],
+        _ => [],
+    }
+    if !verbs.is_empty() || method == "event" {
+        let kinds = on(if method == "" { 0 } else { 1 })
+        if method == "event" {
+            // of any kind
+            a.rules.push(rule("", "events", ["get", "create", "patch"]))
+        } else if kinds.is_empty() {
+            a.unknown.push((if method == "" { "kube." + name } else { method }, at))
+        }
+        if method != "event" {
+            for k in kinds {
+                a.rules.push(rule(group_of(k), if method == "put_status" { k.plural + "/status" } else { k.plural }, verbs))
+            }
+        }
+        return
+    }
+    // the calls with a path
+    if ["get", "list", "list_all", "delete", "create", "apply", "replace", "patch", "patch_status", "watch", "lines"].contains(method) || name == "cursor" {
+        for path in args.get(if method == "" { 0 } else { 1 }).map(|x| self.texts(f, x, 0)) ?? [] {
+            match place(path) {
+                Some((api_group, resource, one)) => a.rules.push(rule(api_group, if method == "patch_status" { resource.replace("/status", "") + "/status" } else { resource }, match method {
+                    "get" | "lines" => [if one { "get" } else { "list" }],
+                    "list" | "list_all" => ["list"],
+                    "delete" => [if one { "delete" } else { "deletecollection" }],
+                    "create" => ["create"],
+                    "apply" => ["create", "patch"],
+                    "replace" => ["update"],
+                    "patch" | "patch_status" => ["patch"],
+                    _ => ["list", "watch"],
+                })),
+                None => a.unknown.push((if method == "" { "kube.cursor" } else { method }, at)),
+            }
+        }
+        return
+    }
+    match name {
+        "in_cluster" => { a.in_cluster = true },
+        "owner" => {
+            // OpenShift, and any cluster with OwnerReferencesPermissionEnforcement,
+            // lets only who may do this name an owner that blocks its deletion
+            for k in on(0) {
+                a.rules.push(rule(group_of(k), k.plural + "/finalizers", ["update"]))
+            }
+        },
+        "lease" => {
+            for n in args.get(1).map(|x| self.texts(f, x, 0)) ?? [] {
+                if n.contains(hole()) {
+                    a.unknown.push(("kube.lease", at))
+                } else {
+                    a.leases.push(n)
+                }
+            }
+        },
+        "webhooks" => {
+            a.webhooks = true
+            if !self.is_none(f, args.get(5)) {
+                // its certificate is files'
+                return
+            }
+            for service in args.get(2).map(|x| self.texts(f, x, 0)) ?? [] {
+                if service.contains(hole()) {
+                    a.unknown.push(("kube.webhooks", at))
+                    continue
+                }
+                a.own.push(rule("", "secrets", ["create"]))
+                a.own.push({ rule("", "secrets", ["get", "update"]) with names: [service + "-certificate"] })
+                let named = args.get(4).map(|x| self.texts(f, x, 0)) ?? [""]
+                let configuration = if named == [""] { service } else { named[0] }
+                for kind in ["validatingwebhookconfigurations", "mutatingwebhookconfigurations"] {
+                    a.rules.push({ rule("admissionregistration.k8s.io", kind, ["get", "patch"]) with names: if configuration.contains(hole()) { [] } else { [configuration] } })
+                }
+            }
+        },
+        "convert" => {
+            for k in on(0) {
+                a.rules.push({ rule("apiextensions.k8s.io", "customresourcedefinitions", ["get", "patch"]) with names: [k.plural + "." + group_of(k)] })
+            }
+        },
+        _ => {},
+    }
+}
+
+// Whether the option `a` is None in `f`, as an argument left out is.
+fn is_none(self: Reader, f: ir.Fn, a: Option[ir.Atom]) -> Bool {
+    match a {
+        None => true,
+        Some(x) => {
+            let all = given(f, x)
+            !all.is_empty() && all.all(|r| match r {
+                MkEnum(_, _, []) => true,
+                _ => false,
+            })
+        },
+    }
+}
+
+// The verbs in the order Kubernetes' own documents have them.
+fn ordered(verbs: List[Str]) -> List[Str] {
+    ["get", "list", "watch", "create", "update", "patch", "delete", "deletecollection"].filter(|v| verbs.contains(v))
+}
+
+// One rule for each resource (and the names it is for), by group and name.
+fn merged(rules: List[cluster.Rule]) -> List[cluster.Rule] {
+    let key = |r: cluster.Rule| r.groups.join(",") + " " + r.resources.join(",") + " " + r.names.join(",")
+    let mut by: Map[Str, cluster.Rule] = map()
+    for r in rules {
+        let had = by.get(key(r)).map(|o| o.verbs) ?? []
+        by[key(r)] = { r with verbs: ordered(had + r.verbs) }
+    }
+    by.keys().sort().map(|k| by[k])
+}
+
+test "a path of the API" {
+    assert_eq(place("/apis/apps/v1/namespaces/shop/deployments/web/status"), Some(("apps", "deployments/status", true)))
+    assert_eq(place("/api/v1/namespaces/\0/pods"), Some(("", "pods", false)))
+    assert_eq(place("/api/v1/namespaces/shop"), Some(("", "namespaces", true)))
+    assert_eq(place("/api/v1/nodes?limit=1"), Some(("", "nodes", false)))
+    assert_eq(place("/apis/apps/v1/\0"), None)
+    assert_eq(place("\0"), None)
+}
+
+test "the names of module kube" {
+    assert_eq(kube_name("wm4_kube_Client__put_status_4f207b1a"), Some("Client__put_status"))
+    assert_eq(kube_name("wm4_kube_collection_8d8f7e11_2"), Some("collection"))
+    assert_eq(kube_name("wm4_kube_lease"), Some("lease"))
+    assert_eq(kube_name("wm3_k8s_deployments"), None)
+}

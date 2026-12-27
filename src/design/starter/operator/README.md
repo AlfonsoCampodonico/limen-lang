@@ -9,7 +9,8 @@ limen test     # needs no cluster
 ```
 
 One of the tests runs `sync` on an API server in memory that lets the operator
-do what `deploy.yaml` does, so a rule you forget there fails the test.
+do what `deploy/base/rbac.yaml` says, so a role that is out of date fails the
+test. `limen deploy` writes it again.
 
 - `crd.yaml` describes your resource. `app.lmn` has its types, which
   `limen gen crd.yaml > app.lmn` writes again after a change.
@@ -18,9 +19,10 @@ do what `deploy.yaml` does, so a rule you forget there fails the test.
   and for each whose Deployment or Service did, tries again what failed, and
   lets one replica work at a time. The watches are `cached`, so what `sync`
   reads of those kinds comes from memory; `k.live()` asks the API server.
-- `deploy.yaml` runs it in a cluster with the permissions it needs. A new kind
-  goes in three places: `plan` and `sync`, `watches` in `main`, and the rules
-  in `deploy.yaml`.
+- `deploy/` runs it in a cluster. `limen deploy` writes `deploy/base/`, with the
+  role: it finds the kinds that the program reads and writes in its code. So a
+  new kind goes in two places, `plan` and `sync`, and `watches` in `main`.
+  `deploy/kustomization.yaml` is yours to change.
 
 ## Say no, or fill in
 
@@ -38,18 +40,22 @@ fn hooks() -> List[kube.Hook] {
 In `main`, take the port with
 `kube.webhooks(root.listen, "0.0.0.0:9443", "__NAME__", hooks())` and give it to
 `k.operate` as `webhooks: Some(...)`. The operator makes its certificate and
-renews it. `deploy.yaml` then needs:
+renews it. In limen.toml, `[deploy.grants]` then has `listen = "0.0.0.0:9443"`,
+and `limen deploy` writes the Service, the readiness probe and the rules for the
+certificate. The API server has to be told what to ask, in a file that goes in
+`include` beside `crd.yaml`:
 
-- a Service `__NAME__` with port 9443, and `--grant`, `listen=0.0.0.0:9443`
-  among the container's `args`;
-- a `readinessProbe` of `httpGet: { path: /ready, port: 9443, scheme: HTTPS }`;
-- in the Role, `create` of secrets, and `get` and `update` of the secret
-  `__NAME__-certificate`;
-- in the ClusterRole, `get` and `patch` of the
-  `validatingwebhookconfigurations` (group `admissionregistration.k8s.io`)
-  named `__NAME__`;
-- a ValidatingWebhookConfiguration `__NAME__`, whose webhook asks the Service
-  at `/check/example.com/v1/apps`.
+```
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata: { name: __NAME__ }
+webhooks:
+  - name: apps.example.com
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    clientConfig: { service: { namespace: __NAME__, name: __NAME__, port: 9443, path: /check/example.com/v1/apps } }
+    rules: [{ apiGroups: [example.com], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [apps] }]
+```
 
 `kube.change` fills in or corrects an object the same way, through a
 MutatingWebhookConfiguration. In a test, `kube.fake(..., webhooks: hooks())`
@@ -58,7 +64,7 @@ refuses what the cluster would.
 When `crd.yaml` gets a second version, `kube.convert` among the hooks converts
 between the two: `limen gen crd.yaml --version v1` writes the types of each.
 The definition then needs a `spec.conversion` that asks the Service at
-`/convert/example.com/apps`, and the ClusterRole `get` and `patch` of it.
+`/convert/example.com/apps`.
 
 ## Run it from here
 
@@ -95,14 +101,17 @@ Only signing in runs a program: `sync` gets a `kube.Client`, which can't.
 
 ## Run it in the cluster
 
-The image has the program and nothing else, for amd64 and arm64. Building for
-both needs [Zig](https://ziglang.org) (`brew install zig`).
+`limen deploy` builds the program for amd64 and arm64, puts it in an image with
+nothing else, and writes the YAML. Building for both needs
+[Zig](https://ziglang.org) (`brew install zig`).
 
 ```
-limen build --target linux-amd64 main.lmn -o __NAME__-amd64
-limen build --target linux-arm64 main.lmn -o __NAME__-arm64
-docker build -t __NAME__:dev .
-kind load docker-image __NAME__:dev     # or push it, and name it in deploy.yaml
-kubectl apply -f crd.yaml -f deploy.yaml
+limen deploy
+kind load image-archive deploy/__NAME__.oci.tar     # or name a registry in limen.toml, and `limen deploy --push`
+limen deploy --apply
 kubectl -n __NAME__ logs -l app.kubernetes.io/name=__NAME__
 ```
+
+`--apply` shows what would change in the cluster your kubeconfig names, and asks
+before it does it. In CI, `limen deploy --check` fails when `deploy/base/` is not
+what the program needs now.

@@ -1,0 +1,7 @@
+// Keeps files, and asks hosts out of the cluster.
+fn main(root: Root) -> Result[(), IoError] {
+    root.fs.write("seen", "1")?
+    let r = root.net.get("https://api.example.com/")?
+    root.stdout.print("{r.status}")
+    Ok(())
+}

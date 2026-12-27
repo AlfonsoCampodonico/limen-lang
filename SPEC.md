@@ -2910,7 +2910,7 @@ upat       = "_" | IDENT | tuplepat ;
 
   The libraries of other `foreign` blocks have to be the target's too, and come from you. `LIMEN_TARGET_LIBS` names a directory with a directory for each target, named as in the table, that has `include` and `lib` in it; a static target needs static libraries built for musl, as Alpine's `-static` packages are. An OpenSSL found there (`include/openssl/ssl.h`) is used instead of the downloaded one, and so is a SQLite (`include/sqlite3.h`, `lib/libsqlite3.a`). With `LIMEN_TARGET_CC` nothing is downloaded: they are in `LIMEN_TARGET_LIBS`, or where that compiler looks.
 
-  An image for both processors is then a build for each and a Dockerfile that copies the right one, with nothing compiled in the image (`docker buildx build --platform linux/arm64,linux/amd64 .`):
+  `limen deploy` (below) makes an image of a program by itself. With a Dockerfile of your own, for what else the image needs, an image for both processors is a build for each and a `COPY` of the right one, with nothing compiled in the image (`docker buildx build --platform linux/arm64,linux/amd64 .`):
 
   ```
   limen build --target linux-arm64 app.lmn -o app-arm64
@@ -2925,6 +2925,54 @@ upat       = "_" | IDENT | tuplepat ;
   ```
 
   A client that checks servers against the public certificate authorities needs their certificates in the image too, which `scratch` has not: `gcr.io/distroless/static` and `alpine` do. The first build for a target also builds its C library, and takes 20 to 30 seconds.
+- **A program in Kubernetes.** `limen deploy [FILE]` (`main.lmn` when it is left out) makes a program's container image and the YAML that runs it, from the program, its grants, and the `[deploy]` tables of limen.toml. There is no Dockerfile to write and no Docker needed: the image is the static program for `linux-amd64` and `linux-arm64`, built as `limen build --target` builds them (so with Zig), alone in one layer. The same source and `limen` give the same image, by its digest.
+
+  ```
+  deploy/kustomization.yaml       yours: written once, for patches and objects of your own
+  deploy/base/                    written again each time, to commit
+  deploy/NAME.oci.tar             the image, for `docker load` or `kind load image-archive`
+  ```
+
+  ```toml
+  [deploy]
+  image = "ghcr.io/you/orders"     # where --push sends it; a tag may follow
+  namespace = "shop"               # `default` without it
+  ready = "/readyz"                # paths Kubernetes asks; without `ready`, whether the port answers
+  live = "/healthz"
+  replicas = 2                     # 2 without it, and 1 with a disk
+  memory = "128Mi"                 # the limit; these are what it has without the lines
+  cpu = "50m"
+  storage = "1Gi"                  # the disk for an `fs` grant, which needs this line
+  include = ["crd.yaml"]           # files of the project that go along
+  platforms = ["linux-amd64"]      # both without it
+  network = "cilium"               # or "gke", "eks-auto": below
+
+  [deploy.grants]                  # what it may do there; without the table, [grants]
+  listen = "0.0.0.0:8080"
+  net = "postgres:5432"
+  env = ["DATABASE_URL", "LOG_LEVEL"]
+
+  [deploy.env]
+  DATABASE_URL = { secret = "orders" }     # its key DATABASE_URL, or `key = "url"`
+  LOG_LEVEL = "info"
+
+  [deploy.services]                # the pods behind a Service, and their port
+  postgres = { pods = { app = "postgres" }, port = 5432 }
+  ```
+
+  - **Without a flag** it changes nothing outside the project. `--push` also sends the image to its registry, signed in as Docker's config.json says (`docker login`, credential helpers), and writes the digest into `deploy/base`, so that what runs is that image and no other. `--check` writes nothing, and fails with status 1 when `deploy/base` is not what the program needs now; it needs no Zig, for CI.
+  - `--apply` runs `kubectl` with the kubeconfig's current context, or `--context NAME`: it prints `kubectl diff`, asks for the context's name to be typed, applies `deploy/`, making the namespace when it is not there, and waits up to 3 minutes for the pods. `--apply --context NAME --yes` does not ask.
+  - **The Deployment** starts the program with its grants, as a user that is not root, on a file system that is read-only, with no capabilities. A `listen` grant gives a Service (port 80, or 443 for 443 and 8443; the others keep theirs) and probes. An `fs` grant is a disk mounted at `/` and its path, `fs = "data"` at `/data`. `POD_NAME`, `POD_NAMESPACE`, `POD_IP` and `NODE_NAME` have the pod's own values when the program reads them. `exec`, `foreign` and `ui` have nothing to use in the image, so they are errors: say in `[deploy.grants]` what the program gets there.
+  - **The network policy** lets in what the `listen` grants name and out what the `net` grants do. Such a policy knows addresses, pods and ports, but no names. For a host out of the cluster it lets out that port to any address, but for `169.254.169.254`, where clouds keep a machine's credentials, and for a Service every pod of its namespace, unless `[deploy.services]` says which. Each such rule says so, and the program's own grant still refuses the rest. `network` names a network whose policies do know hosts, and writes its kind as well: `cilium` (CiliumNetworkPolicy), `gke` (Dataplane V2, with FQDN network policies on; `*.example.com` is there up to three names deep) or `eks-auto` (EKS Auto Mode).
+  - **The role** of a program that uses `kube.in_cluster` comes from its code: the kinds and verbs of the calls that `main` reaches, tests left out, with the lease it takes and what its webhooks need. The API server and its service account are granted by themselves. A call whose kind only a run can tell is an error that names the line; `[deploy.rbac]` then has the rules, and adds to the ones found:
+
+    ```toml
+    [deploy.rbac]
+    rules = [{ groups = ["apps"], resources = ["deployments"], verbs = ["get", "list"] }]     # `names` for some objects only
+    ```
+
+    A test on `kube.fake` that is given `role: embed("deploy/base/rbac.yaml")` checks the operator against it.
+  - An image with a `net` grant for a host out of the cluster has the certificates this machine trusts in it, at `/etc/ssl/certs/ca-certificates.crt`, for TLS.
 - **Microcontrollers.** `limen build --target rp2350 blink.lmn` makes a program that is all the chip runs, with nothing but Zig installed: `blink.uf2`, which a Pico 2 takes as a file (hold BOOTSEL while plugging it in, and copy the file to the drive that appears), and `blink.elf`, for a debugger. It says how much flash and RAM the program takes: hello world is about 45 KB of the 4 MB, and 10 KB of the 520. With `--target rp2040` the program is for the first Pico, whose chip has 264 KB of RAM. The RP2350 has two Arm processors and two RISC-V ones, and starts whichever pair the program is for: `--target rp2350-riscv` makes it for the second, which calculate `Float`s in code, not with instructions.
 
   The language is the same, with reference counting, panics that `catch` stops, and tasks: `group`, channels, `select`, timers and `Shared` run on one thread, one task at a time, and a task goes on until it waits. A program that starts none does not carry their code. What differs:
@@ -3160,7 +3208,7 @@ upat       = "_" | IDENT | tuplepat ;
   - What a pointer parameter points at does not say what C does with it, so the command takes the usual meaning: `const char *` is a `Str`, any other `const` pointer to numbers or to `void` is `Bytes`, `char *` or a pointer to bytes is `mut Bytes`, a pointer to another number or to a pointer is a `mut` parameter (which is right whether C reads it, writes it or both), a function pointer is a callback, and `void *` and pointers to structs are a `Handle`. `--as FUNCTION.PARAMETER=KIND` says otherwise for one parameter, where KIND is `Handle`, `Str`, `Bytes`, `mut Bytes`, `mut` (also for a struct that can be passed by value), `Out` or `Kept`, and `--as FUNCTION=Str` or `=Handle` for a result; `--blocking F,G` declares those functions `blocking`. The options are repeated in the file's first line, so that the command can be run again as it was.
   - The end of the file says what was left out and why: a function with a `long double`, `va_list` or a struct that cannot be passed by value, one that is `inline` in the header, variables, macros with arguments, and any declaration the command could not read. A comment before it gives the size of each of the header's structs and the offset of each field, for a struct that C reads or writes through a pointer.
   - The command cannot check the header against the library that is linked, nor know who frees a pointer or how long C keeps one. Read what it chose for the functions you call, as you would a declaration written by hand.
-- `limen new DIR [--web | --api | --app | --operator]` writes a project to start from into DIR, which must not exist or be empty; its name is DIR's last part (letters, digits, `-` and `_`). Without an option: limen.toml, main.lmn with a test, and a README. With `--web`, a small website with a login: main.lmn routes requests with `http.route`, pages.lmn embeds `pages/` (plain HTML inside `pages/layout.html`) and `assets/` (the stylesheet of limen-lang.org, the mark, the fonts it serves itself, a theme switch), and accounts.lmn has the pages to make an account, sign in and sign out, on `password`, `session` and a SQLite database in `data/`. Its limen.toml grants `listen`, `fs = "data"` and `env = "ADDRESS"`, which names another address to serve on, and its Dockerfile makes an image with only the program in it. With `--api`, a JSON API over Postgres: main.lmn has the settings, logs, metrics and the start and stop, api.lmn the routes and store.lmn the queries, whose tests are skipped until limen.toml's `[test]` names a Postgres. It listens on `0.0.0.0:8080`. With `--app`, an API and its page in TypeScript, served by one program: todos.lmn has the routes (`api`, section 19) and their queries on SQLite, web/ is a Vite project whose `src/api.ts` the program writes (`npm run client`), and what `npm run build` makes of it is embedded; a test says when `api.ts` is out of date. With `--operator`, a Kubernetes operator on `k.operate` (section 19) for a resource of your own: crd.yaml describes it, app.lmn has its types (`limen gen crd.yaml`), and main.lmn makes a Deployment and a Service for each. It depends on the `k8s` package, so its first build fetches that with git. `--api` and `--operator` also have a Dockerfile for an image with only the program in it and the manifests to run it in a cluster, and their name has to be one Kubernetes takes: lowercase letters, digits and `-`, a letter first, 63 at most. All of them pass `limen test`. What the files say can change in any release.
+- `limen new DIR [--web | --api | --app | --operator]` writes a project to start from into DIR, which must not exist or be empty; its name is DIR's last part (letters, digits, `-` and `_`). Without an option: limen.toml, main.lmn with a test, and a README. With `--web`, a small website with a login: main.lmn routes requests with `http.route`, pages.lmn embeds `pages/` (plain HTML inside `pages/layout.html`) and `assets/` (the stylesheet of limen-lang.org, the mark, the fonts it serves itself, a theme switch), and accounts.lmn has the pages to make an account, sign in and sign out, on `password`, `session` and a SQLite database in `data/`. Its limen.toml grants `listen`, `fs = "data"` and `env = "ADDRESS"`, which names another address to serve on. With `--api`, a JSON API over Postgres: main.lmn has the settings, logs, metrics and the start and stop, api.lmn the routes and store.lmn the queries, whose tests are skipped until limen.toml's `[test]` names a Postgres. It listens on `0.0.0.0:8080`. With `--app`, an API and its page in TypeScript, served by one program: todos.lmn has the routes (`api`, section 19) and their queries on SQLite, web/ is a Vite project whose `src/api.ts` the program writes (`npm run client`), and what `npm run build` makes of it is embedded; a test says when `api.ts` is out of date. With `--operator`, a Kubernetes operator on `k.operate` (section 19) for a resource of your own: crd.yaml describes it, app.lmn has its types (`limen gen crd.yaml`), and main.lmn makes a Deployment and a Service for each. It depends on the `k8s` package, so its first build fetches that with git. Each of the four has a `[deploy]` table, so `limen deploy` makes its image and what runs it in a cluster; `--operator` has those files already, and a test of its role. The name of `--api` and `--operator` has to be one Kubernetes takes: lowercase letters, digits and `-`, a letter first, 63 at most. All of them pass `limen test`. What the files say can change in any release.
 
 ```limen
 // Geometry helpers.
@@ -3294,6 +3342,7 @@ roots = ["../assets"]
 - `[test]` takes `net` and `env`, written as in `[grants]`: what tests that ask for `net: Net` or `env: Env` reach (section 12, Real servers).
 - `[board.NAME]` describes a microcontroller that `--target NAME` builds for (section 17, Microcontrollers). Only the program's own counts.
 - `[app]` says what the program is called as an app for macOS or iOS: `name`, `id`, `icon` and `version` (section 17, Apps for macOS and Apps for iOS). Only the program's own counts.
+- `[deploy]`, `[deploy.grants]`, `[deploy.env]`, `[deploy.services]` and `[deploy.rbac]` say what `limen deploy` needs to know to run the program in Kubernetes (section 17, A program in Kubernetes). Only the program's own count.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
 - A dependency is a directory holding `NAME.lmn`, plus any modules that file uses from the same directory. A program that lists it writes `use NAME`; the package's other modules are its own, except those its limen.toml lists: with `modules = ["s3", "util/dates"]` in its `[package]`, `use NAME/s3` is `s3.lmn` of its directory, used as `s3`, and any other `use NAME/x` is E0401. Only the modules a program uses are loaded and checked, so a package of many parts costs a program the parts it uses. `caps` holds for the whole package. It cannot be named `std`, which is the standard library's prefix (E0321).
@@ -4342,7 +4391,7 @@ k.watch("/apis/limen.dev/v1/staticsites", version, |line| ...)?
           let d = user.read(k8s.deployments("shop"), "web")? ?? panic("no Deployment")
           assert_eq(d.spec?.replicas, Some(2))
           Ok(())
-      }, role: embed("deploy.yaml"))
+      }, role: embed("deploy/base/rbac.yaml"))
   }
   ```
 

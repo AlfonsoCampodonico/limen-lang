@@ -1,0 +1,808 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "api: deploy/base is what the program needs",
+      "run": [
+        "limen",
+        "deploy",
+        "api/main.lmn",
+        "--check"
+      ],
+      "exit": 0,
+      "stdout": "deploy/base is up to date\n"
+    },
+    {
+      "name": "operator: deploy/base is what the program needs",
+      "run": [
+        "limen",
+        "deploy",
+        "operator/main.lmn",
+        "--check"
+      ],
+      "exit": 0,
+      "stdout": "deploy/base is up to date\n"
+    },
+    {
+      "name": "operator: its test, with the role of the program alone",
+      "run": [
+        "limen",
+        "test",
+        "operator/main.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
+      "name": "a file changed, one gone, one left over",
+      "run": [
+        "sh",
+        "-c",
+        "cp -r api old && cd old && sed -i.was 's/replicas: 2/replicas: 3/' deploy/base/workload.yaml && rm deploy/base/network.yaml && cp ../operator/deploy/base/rbac.yaml deploy/base/ && limen deploy --check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "deploy/base/workload.yaml is out of date",
+        "deploy/base/network.yaml is not there",
+        "deploy/base/rbac.yaml is no longer needed",
+        "`limen deploy` writes it again"
+      ]
+    },
+    {
+      "write": {
+        "bad/serve.lmn": "fn main(root: Root) -> Int {\n    root.stdout.print(\"hello\")\n    0\n}\n"
+      }
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\nimages = \"x\"\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n"
+      }
+    },
+    {
+      "name": "an unknown key",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "unknown or malformed key `images` in [deploy]"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\nimage = \"x\"\nimage = \"y\"\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n"
+      }
+    },
+    {
+      "name": "a key twice",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "image is listed twice"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n\n[deploy.role]\nx = 1\n"
+      }
+    },
+    {
+      "name": "an unknown table",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "unknown table [deploy.role]",
+        "[deploy.rbac]"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\nimage = \"x@sha256:1\"\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n"
+      }
+    },
+    {
+      "name": "an image by its digest",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "image is where the image goes, without a digest"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\nnamespace = \"My_shop\"\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n"
+      }
+    },
+    {
+      "name": "a namespace",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "namespace is lowercase letters"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\nready = \"ready\"\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n"
+      }
+    },
+    {
+      "name": "a path",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "starts with `/`"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\nmemory = \"128MB\"\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n"
+      }
+    },
+    {
+      "name": "a quantity",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "memory is a quantity as Kubernetes writes it"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\nplatforms = [\"macos-arm64\"]\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n"
+      }
+    },
+    {
+      "name": "a platform",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "platforms are \"linux-amd64\" and \"linux-arm64\""
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\nnetwork = \"calico\"\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n"
+      }
+    },
+    {
+      "name": "a network",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "\"cilium\", \"gke\" (Dataplane V2) or \"eks-auto\""
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n\n[deploy.env]\nA = { key = \"x\" }\n"
+      }
+    },
+    {
+      "name": "a variable",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "write a line of [deploy.env] as"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n\n[deploy.services]\ndb = { port = 1 }\n"
+      }
+    },
+    {
+      "name": "a service",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "write a line of [deploy.services] as"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n\n[deploy.rbac]\nrules = [{ groups = [\"apps\"] }]\n"
+      }
+    },
+    {
+      "name": "a rule",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "[deploy.rbac] takes"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\ninclude = [\"none.yaml\"]\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n"
+      }
+    },
+    {
+      "name": "a file to include",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "include: cannot read bad/none.yaml"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\nlisten = \"127.0.0.1:8080\"\n"
+      }
+    },
+    {
+      "name": "listening inside the pod",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "is reached only from inside the pod"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\nlisten = \"0.0.0.0:0\"\n"
+      }
+    },
+    {
+      "name": "listening on any port",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "does not say which port"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\nexec = \"git\"\n"
+      }
+    },
+    {
+      "name": "a program to run",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "the image has the program alone"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\nfs = \"data\"\n"
+      }
+    },
+    {
+      "name": "files without a disk",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "say how big in limen.toml, `storage = \"1Gi\"`"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\nstorage = \"1Gi\"\nreplicas = 2\n\n[deploy.grants]\nfs = \"data\"\n"
+      }
+    },
+    {
+      "name": "a disk for two",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "the disk of an `fs` grant is one pod's"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\nfs = \"data:ro\"\n"
+      }
+    },
+    {
+      "name": "files the image has not",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "the image has the program alone, so there is nothing to read there"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n\n[deploy.env]\nA = \"1\"\n"
+      }
+    },
+    {
+      "name": "a variable not granted",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "[deploy.env] A: the program is not granted it"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\nready = \"/x\"\n\n[deploy.grants]\n\n"
+      }
+    },
+    {
+      "name": "a path and nothing served",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "it has no `listen` grant for TCP"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\"\n\n[deploy]\n\n\n[deploy.grants]\nlisten = \"0.0.0.0:8080\"\n"
+      }
+    },
+    {
+      "name": "a name",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/serve.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "is not a name Kubernetes takes"
+      ]
+    },
+    {
+      "write": {
+        "bad/raw.lmn": "use kube\n\nfn main(root: Root) -> Result[(), dyn Error] {\n    let mut k = kube.in_cluster(root.fs.read_only(), root.env, root.net)?\n    let _ = k.get(root.args()[0])?\n    Ok(())\n}\n"
+      }
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\n\n"
+      }
+    },
+    {
+      "name": "a call whose kind is not in the text",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/raw.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "cannot tell which kind of object these calls are about",
+        "bad/raw.lmn:5: `",
+        "[deploy.rbac]"
+      ]
+    },
+    {
+      "write": {
+        "bad/limen.toml": "[package]\nname = \"bad\"\n\n[deploy]\n\n\n[deploy.grants]\n\n\n[deploy.rbac]\nrules = [{ groups = [\"\"], resources = [\"pods\"], verbs = [\"get\"] }]\n"
+      }
+    },
+    {
+      "name": "a rule for it",
+      "run": [
+        "limen",
+        "deploy",
+        "bad/raw.lmn",
+        "--check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "deploy/base/rbac.yaml is not there"
+      ]
+    },
+    {
+      "name": "--check looks only",
+      "run": [
+        "limen",
+        "deploy",
+        "--check",
+        "--push"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "it goes with neither --push nor --apply"
+      ]
+    },
+    {
+      "name": "--yes names the cluster",
+      "run": [
+        "limen",
+        "deploy",
+        "--apply",
+        "--yes"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "--context NAME"
+      ]
+    },
+    {
+      "name": "--context applies",
+      "run": [
+        "limen",
+        "deploy",
+        "--context",
+        "x"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "are for deploy --apply"
+      ]
+    },
+    {
+      "name": "an unknown option",
+      "run": [
+        "limen",
+        "deploy",
+        "--dry-run"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "unknown deploy option --dry-run"
+      ]
+    },
+    {
+      "name": "no program",
+      "run": [
+        "limen",
+        "deploy",
+        "none.lmn"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "no none.lmn here"
+      ]
+    },
+    {
+      "name": "files: the image and the YAML, twice the same",
+      "run": [
+        "sh",
+        "-c",
+        "sed -i.was s/NETWORK/cilium/ files/limen.toml && limen deploy files/main.lmn && cp files/deploy/files.oci.tar one.tar && limen deploy files/main.lmn | tail -4 && cmp one.tar files/deploy/files.oci.tar && limen deploy files/main.lmn --check && cat files/deploy/base/*.yaml && tar -tf one.tar"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "image   docker.io/library/files:dev  sha256:",
+        "amd64 ",
+        "arm64 ",
+        "wrote   files/deploy/kustomization.yaml, which is yours from now on",
+        "kept    files/deploy/kustomization.yaml, which is yours",
+        "strategy: { type: Recreate }",
+        "claimName: files",
+        "storage: 0.5Gi",
+        "mountPath: /data",
+        "fs=/data",
+        "kind: CiliumNetworkPolicy",
+        "matchPattern: \"**.example.org\"",
+        "newTag: dev",
+        "up to date",
+        "manifest.json",
+        "oci-layout"
+      ],
+      "when": "command -v zig && command -v python3"
+    },
+    {
+      "name": "--push needs a place",
+      "run": [
+        "limen",
+        "deploy",
+        "files/main.lmn",
+        "--push"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "--push needs to know where the image goes"
+      ],
+      "when": "command -v zig && command -v python3"
+    },
+    {
+      "run": [
+        "sh",
+        "-c",
+        "cp @TEST@/cli/deploy/files/limen.toml files/limen.toml; rm -rf files/deploy"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "--push to a registry: none",
+      "run": [
+        "python3",
+        "registry.py",
+        "none",
+        "sh",
+        "-c",
+        "sed -i.was \"s/NETWORK/gke/; s/^\\[deploy\\]/[deploy]\\nimage = \\\"$REGISTRY\\/shop\\/orders\\\"\\nplatforms = [\\\"linux-amd64\\\"]/\" files/limen.toml && mkdir -p docker && printf '%s' \"{\\\"auths\\\":{\\\"$REGISTRY\\\":{\\\"auth\\\":\\\"YW5uOnBhInNz\\\"}}}\" > docker/config.json && export DOCKER_CONFIG=\"$PWD/docker\" && limen deploy files/main.lmn --push && limen deploy files/main.lmn --push && cat files/deploy/base/kustomization.yaml"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "pushed  localhost:",
+        "there is localhost:",
+        "digest: sha256:",
+        "tags: 1, blobs: 2, uploads: 2"
+      ],
+      "when": "command -v zig && command -v python3"
+    },
+    {
+      "run": [
+        "sh",
+        "-c",
+        "cp @TEST@/cli/deploy/files/limen.toml files/limen.toml; rm -rf files/deploy"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "--push to a registry: basic",
+      "run": [
+        "python3",
+        "registry.py",
+        "basic",
+        "sh",
+        "-c",
+        "sed -i.was \"s/NETWORK/gke/; s/^\\[deploy\\]/[deploy]\\nimage = \\\"$REGISTRY\\/shop\\/orders\\\"\\nplatforms = [\\\"linux-amd64\\\"]/\" files/limen.toml && mkdir -p docker && printf '%s' \"{\\\"auths\\\":{\\\"$REGISTRY\\\":{\\\"auth\\\":\\\"YW5uOnBhInNz\\\"}}}\" > docker/config.json && export DOCKER_CONFIG=\"$PWD/docker\" && limen deploy files/main.lmn --push && limen deploy files/main.lmn --push && cat files/deploy/base/kustomization.yaml"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "pushed  localhost:",
+        "there is localhost:",
+        "digest: sha256:",
+        "tags: 1, blobs: 2, uploads: 2"
+      ],
+      "when": "command -v zig && command -v python3"
+    },
+    {
+      "run": [
+        "sh",
+        "-c",
+        "cp @TEST@/cli/deploy/files/limen.toml files/limen.toml; rm -rf files/deploy"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "--push to a registry: token",
+      "run": [
+        "python3",
+        "registry.py",
+        "token",
+        "sh",
+        "-c",
+        "sed -i.was \"s/NETWORK/gke/; s/^\\[deploy\\]/[deploy]\\nimage = \\\"$REGISTRY\\/shop\\/orders\\\"\\nplatforms = [\\\"linux-amd64\\\"]/\" files/limen.toml && mkdir -p docker && printf '%s' \"{\\\"auths\\\":{\\\"$REGISTRY\\\":{\\\"auth\\\":\\\"YW5uOnBhInNz\\\"}}}\" > docker/config.json && export DOCKER_CONFIG=\"$PWD/docker\" && limen deploy files/main.lmn --push && limen deploy files/main.lmn --push && cat files/deploy/base/kustomization.yaml"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "pushed  localhost:",
+        "there is localhost:",
+        "digest: sha256:",
+        "tags: 1, blobs: 2, uploads: 2"
+      ],
+      "when": "command -v zig && command -v python3"
+    },
+    {
+      "run": [
+        "sh",
+        "-c",
+        "cp @TEST@/cli/deploy/files/limen.toml files/limen.toml; rm -rf files/deploy"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "--push with a wrong password",
+      "run": [
+        "python3",
+        "registry.py",
+        "basic",
+        "sh",
+        "-c",
+        "sed -i.was \"s/NETWORK/gke/; s/^\\[deploy\\]/[deploy]\\nimage = \\\"$REGISTRY\\/shop\\/orders\\\"\\nplatforms = [\\\"linux-amd64\\\"]/\" files/limen.toml && mkdir -p docker && printf '%s' \"{\\\"auths\\\":{\\\"$REGISTRY\\\":{\\\"auth\\\":\\\"YW5uOng=\\\"}}}\" > docker/config.json && export DOCKER_CONFIG=\"$PWD/docker\" && limen deploy files/main.lmn --push && limen deploy files/main.lmn --push && cat files/deploy/base/kustomization.yaml"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "has a sign-in to it, which will not do",
+        "docker login localhost:"
+      ],
+      "when": "command -v zig && command -v python3"
+    },
+    {
+      "run": [
+        "sh",
+        "-c",
+        "cp @TEST@/cli/deploy/files/limen.toml files/limen.toml; rm -rf files/deploy"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "--apply, and another name typed",
+      "run": [
+        "sh",
+        "-c",
+        "export PATH=\"$PWD/bin:$PATH\" FAKE_LOG=\"$PWD/log\"; rm -f log; sed -i.was \"s/NETWORK/gke/\" files/limen.toml; echo yes | limen deploy files/main.lmn --apply; s=$?; echo; cat log; exit $s"
+      ],
+      "exit": 1,
+      "stdout_has": [
+        "+  replicas: 2",
+        "This goes to prod (https://10.0.0.1:6443), namespace default.",
+        "Type the name prod to apply it"
+      ],
+      "stdout_lacks": [
+        "kubectl apply"
+      ],
+      "stderr_has": [
+        "nothing was applied"
+      ],
+      "when": "command -v zig && command -v python3"
+    },
+    {
+      "name": "--apply, and the name typed",
+      "run": [
+        "sh",
+        "-c",
+        "export PATH=\"$PWD/bin:$PATH\" FAKE_LOG=\"$PWD/log\"; rm -f log; sed -i.was \"s/NETWORK/gke/\" files/limen.toml; echo prod | limen deploy files/main.lmn --apply; s=$?; echo; cat log; exit $s"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "successfully rolled out",
+        "kubectl apply -k files/deploy --context prod"
+      ],
+      "when": "command -v zig && command -v python3"
+    },
+    {
+      "name": "--apply --yes in a new namespace",
+      "run": [
+        "sh",
+        "-c",
+        "export PATH=\"$PWD/bin:$PATH\" FAKE_LOG=\"$PWD/log\"; rm -f log; sed -i.was \"s/NETWORK/gke/\" files/limen.toml; FAKE_NEW=1 limen deploy files/main.lmn --apply --context stage --yes; s=$?; echo; cat log; exit $s"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "Namespace default is not there",
+        "kubectl create namespace default --context stage",
+        "kubectl apply -k files/deploy --context stage"
+      ],
+      "stdout_lacks": [
+        "Type the name",
+        "kubectl diff"
+      ],
+      "when": "command -v zig && command -v python3"
+    },
+    {
+      "name": "--apply with nothing to do",
+      "run": [
+        "sh",
+        "-c",
+        "export PATH=\"$PWD/bin:$PATH\" FAKE_LOG=\"$PWD/log\"; rm -f log; sed -i.was \"s/NETWORK/gke/\" files/limen.toml; FAKE_DIFF=0 limen deploy files/main.lmn --apply; s=$?; echo; cat log; exit $s"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "has all of it already: nothing to apply",
+        "kubectl rollout restart deployment/files -n default --context prod"
+      ],
+      "stdout_lacks": [
+        "kubectl apply"
+      ],
+      "when": "command -v zig && command -v python3"
+    },
+    {
+      "name": "--apply when kubectl cannot",
+      "run": [
+        "sh",
+        "-c",
+        "export PATH=\"$PWD/bin:$PATH\" FAKE_LOG=\"$PWD/log\"; rm -f log; sed -i.was \"s/NETWORK/gke/\" files/limen.toml; FAKE_DIFF=2 limen deploy files/main.lmn --apply; s=$?; echo; cat log; exit $s"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "`kubectl diff` failed"
+      ],
+      "stdout_lacks": [
+        "kubectl apply"
+      ],
+      "when": "command -v zig && command -v python3"
+    }
+  ]
+}

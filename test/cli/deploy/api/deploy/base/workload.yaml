@@ -1,0 +1,77 @@
+# Written by `limen deploy` from the program and limen.toml. Do not edit it: your
+# changes go in ../kustomization.yaml, which it leaves alone.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shop-orders
+spec:
+  replicas: 2
+  selector: { matchLabels: { app.kubernetes.io/name: shop-orders } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: shop-orders }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: shop-orders
+          image: shop-orders
+          # what the program may do: nothing that is not here
+          args:
+            - --grant
+            - listen=0.0.0.0:8080
+            - --grant
+            - listen=0.0.0.0:9000/udp
+            - --grant
+            - net=postgres:5432
+            - --grant
+            - net=cache.infra.svc:6379
+            - --grant
+            - net=queue.infra.svc.cluster.local:4222
+            - --grant
+            - net=api.example.com:443
+            - --grant
+            - net=10.1.0.0/16:9100
+            - --grant
+            - "net=[fd00::1]:53/udp"
+            - --grant
+            - env=DATABASE_URL
+            - --grant
+            - env=LOG_LEVEL
+            - --grant
+            - env=TOKEN
+            - --grant
+            - env=POD_NAME
+          env:
+            - name: DATABASE_URL
+              valueFrom: { secretKeyRef: { name: orders, key: DATABASE_URL } }
+            - name: LOG_LEVEL
+              value: "info"
+            - name: TOKEN
+              valueFrom: { secretKeyRef: { name: stripe, key: token } }
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+          ports: [{ containerPort: 8080 }, { containerPort: 9000, protocol: UDP }]
+          readinessProbe: { httpGet: { path: /readyz, port: 8080 }, periodSeconds: 5, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8080 } }
+          resources:
+            requests: { cpu: 0.1, memory: 16Mi }
+            limits: { memory: 16Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: shop-orders
+spec:
+  selector: { app.kubernetes.io/name: shop-orders }
+  ports:
+    - { name: http, port: 80, targetPort: 8080 }
+    - { name: port-9000-udp, port: 9000, targetPort: 9000, protocol: UDP }

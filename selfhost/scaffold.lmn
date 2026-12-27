@@ -55,14 +55,14 @@ fn files(kind: Kind, name: Str) -> List[(Str, Str)] {
     })
     match kind {
         Plain => { return base },
-        // what `limen build --target` writes, for the image
-        Api | Operator => { return base + [(".gitignore", "/{name}-amd64\n/{name}-arm64\n")] },
+        // the image that `limen deploy` writes
+        Api | Operator => { return base + [(".gitignore", "/deploy/*.oci.tar\n")] },
         // page/ has what Vite writes, except the file that keeps it there
-        App => { return base + [(".gitignore", "/data/*.db*\n/page/*\n!/page/robots.txt\n/web/node_modules/\n/{name}-amd64\n/{name}-arm64\n"), (".dockerignore", "/data/*.db*\n/web\n")] },
+        App => { return base + [(".gitignore", "/data/*.db*\n/page/*\n!/page/robots.txt\n/web/node_modules/\n/deploy/*.oci.tar\n")] },
         Web => {},
     }
     let fonts = embed_dir("../src/design/fonts")
-    base + [(".gitignore", "/data/*.db*\n/{name}-amd64\n/{name}-arm64\n"), (".dockerignore", "/data/*.db*\n"), ("assets/style.css", font_faces() + embed("../src/design/limen.css")), ("assets/logo.svg", embed("../src/design/logo.svg"))] + fonts.keys().map(|p| ("assets/fonts/" + p, (fonts.get(p) ?? bytes([])).to_str()))
+    base + [(".gitignore", "/data/*.db*\n/deploy/*.oci.tar\n"), ("assets/style.css", font_faces() + embed("../src/design/limen.css")), ("assets/logo.svg", embed("../src/design/logo.svg"))] + fonts.keys().map(|p| ("assets/fonts/" + p, (fonts.get(p) ?? bytes([])).to_str()))
 }
 
 // The last name of `dir`, after one trailing `/` is cut.

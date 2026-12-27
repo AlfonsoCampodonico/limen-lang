@@ -1,0 +1,57 @@
+# Written by `limen deploy` from the program and limen.toml. Do not edit it: your
+# changes go in ../kustomization.yaml, which it leaves alone.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sites
+spec:
+  replicas: 2
+  selector: { matchLabels: { app.kubernetes.io/name: sites } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: sites }
+    spec:
+      serviceAccountName: sites
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: sites
+          image: sites
+          # what the program may do: nothing that is not here
+          args:
+            - --grant
+            - fs=/var/run/secrets/kubernetes.io/serviceaccount:ro
+            - --grant
+            - env=KUBERNETES_SERVICE_HOST
+            - --grant
+            - env=KUBERNETES_SERVICE_PORT
+            - --grant
+            - net=$(KUBERNETES_SERVICE_HOST):$(KUBERNETES_SERVICE_PORT)
+            - --grant
+            - listen=0.0.0.0:9443
+            - --grant
+            - env=POD_NAME
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+          ports: [{ containerPort: 9443 }]
+          readinessProbe: { httpGet: { path: /ready, port: 9443, scheme: HTTPS }, periodSeconds: 5, timeoutSeconds: 3 }
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sites
+spec:
+  selector: { app.kubernetes.io/name: sites }
+  ports:
+    - { name: port-9443, port: 9443, targetPort: 9443 }

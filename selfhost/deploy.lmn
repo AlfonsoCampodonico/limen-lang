@@ -1,0 +1,383 @@
+// `limen deploy`: a program as a container image and the YAML that runs it
+// in Kubernetes, both made from what the program is and may do. oci.lmn
+// makes the image, manifests.lmn the YAML, and roles.lmn finds what the
+// program asks of the API server; here is the command around them.
+//
+//     deploy/kustomization.yaml       the user's, written once
+//     deploy/base/                    written each time
+//     deploy/NAME.oci.tar             the image, for a cluster without a registry
+//
+// Without a flag it changes nothing outside the project. `--push` sends the
+// image to its registry, `--apply` the YAML to a cluster, with the user's own
+// `kubectl`, after showing what would change and being told the cluster's
+// name. `--check` writes nothing and fails when deploy/base is not what it
+// would write.
+use ast
+use cluster
+use diag
+use disk
+use gitdeps
+use manifests
+use oci
+use package
+use paths
+use roles
+
+pub struct Options {
+    pub file: Str,
+    pub check: Bool,
+    pub push: Bool,
+    pub apply: Bool,
+    // the kubectl context, "" for the current one
+    pub context: Str,
+    // whether to apply without asking
+    pub yes: Bool,
+}
+
+pub fn options(args: List[Str]) -> Result[Options, Str] {
+    let mut o = Options { file: "", check: false, push: false, apply: false, context: "", yes: false }
+    let mut i = 0
+    while i < args.len() {
+        match args[i] {
+            "--check" => { o.check = true },
+            "--push" => { o.push = true },
+            "--apply" => { o.apply = true },
+            "--yes" => { o.yes = true },
+            "--context" => {
+                i = i + 1
+                o.context = args.get(i) ?? ""
+                if o.context == "" {
+                    return Err("--context needs a name, one of `kubectl config get-contexts -o name`")
+                }
+            },
+            a if a.starts_with("-") => {
+                return Err("unknown deploy option " + a)
+            },
+            a => {
+                if o.file != "" {
+                    return Err("deploy takes one FILE, main.lmn when it is left out")
+                }
+                o.file = a
+            },
+        }
+        i = i + 1
+    }
+    if o.check && (o.push || o.apply) {
+        return Err("deploy --check only looks: it goes with neither --push nor --apply")
+    }
+    if !o.apply && (o.yes || o.context != "") {
+        return Err("--context and --yes are for deploy --apply")
+    }
+    if o.yes && o.context == "" {
+        return Err("--yes applies without asking, so it takes the cluster's name: --context NAME")
+    }
+    Ok(if o.file == "" { { o with file: "main.lmn" } } else { o })
+}
+
+// What the command works with.
+pub struct Project {
+    pub out: Stdout,
+    pub err: Stderr,
+    pub stdin: Stdin,
+    pub fs: Fs,
+    pub place: disk.Place,
+    pub exec: Exec,
+    pub env: Env,
+    // the directory of limen.toml, "" for this one
+    pub dir: Str,
+    pub manifest: package.Manifest,
+    // an empty directory to work in, an absolute path
+    pub work: Str,
+    // builds the program for a target at a path, and says what goes wrong
+    pub build: fn(Str, Str) -> Result[(), Int],
+}
+
+fn at(self: Project, path: Str) -> Str {
+    self.place.locate(paths.concat(self.dir, path))
+}
+
+fn write(self: Project, path: Str, text: Str) -> Result[(), Str] {
+    let to = self.at(path)
+    gitdeps.make_dirs(self.fs, paths.dirname(to))
+    self.fs.write(to, text).map_error(|e| "cannot write {paths.concat(self.dir, path)}: {e.message()}")
+}
+
+// The name of what is made: the package's, as Kubernetes takes one.
+fn name(self: Project, file: Str) -> Result[Str, Str] {
+    let given = if self.manifest.name == "" { paths.basename(file).split(".")[0] } else { self.manifest.name }
+    let name = given.to_lower().replace("_", "-")
+    if cluster.kube_name(name) { Ok(name) } else { Err("`{given}` is not a name Kubernetes takes (letters, digits and `-`): give the package another in limen.toml") }
+}
+
+// The grants in the cluster: [deploy.grants], or without one those of
+// [grants], whose directory is the project's.
+fn grants(self: Project) -> List[(Str, Str)] {
+    match self.manifest.deploy.grants {
+        Some(g) => g,
+        None => {
+            let own = paths.concat(paths.dirname(self.manifest.path), "")
+            self.manifest.grants.map(|g| if g.0 == "fs" && g.1.starts_with(own) { ("fs", g.1.slice(own.len(), g.1.len())) } else { g })
+        },
+    }
+}
+
+// The YAML, all of deploy/base by name, but for the image's place in
+// kustomization.yaml, which `image` is.
+struct Written {
+    name: Str,
+    files: List[(Str, Str)],
+    notes: List[Str],
+}
+
+// `sources` are the files spans are of.
+fn yaml(self: Project, file: Str, asked: roles.Asked, sources: List[diag.Source]) -> Result[Written, Str] {
+    let (d, name) = (self.manifest.deploy, self.name(file)?)
+    let place = |span: ast.Span| "{diag.path_of(sources, span.file)}:{diag.line_col(sources, span.file, span.lo).0}"
+    if !asked.unknown.is_empty() && asked.in_cluster && d.rules.is_empty() {
+        let lines = asked.unknown.map(|u| "  {u.1.map(place) ?? "somewhere"}: `{u.0}`").distinct()
+        return Err("cannot tell which kind of object these calls are about, so what role the program needs:\n{lines.join("\n")}\nSay it in limen.toml:\n  [deploy.rbac]\n  rules = [\{ groups = [\"apps\"], resources = [\"deployments\"], verbs = [\"get\"] \}]")
+    }
+    // (the standard library's own come with what it does with them)
+    let reads = asked.reads.filter(|r| !diag.path_of(sources, r.1.file).starts_with("<")).map(|r| r.0).distinct()
+    let plan = manifests.Plan { name, deploy: d, grants: self.grants(), in_cluster: asked.in_cluster, webhooks: asked.webhooks, reads, rules: asked.rules, own: asked.own, leases: asked.leases }
+    let made = manifests.make(plan)?
+    let mut files = made.files
+    for path in d.include {
+        let short = paths.basename(path)
+        if files.any(|f| f.0 == short) || short == "kustomization.yaml" || !(short.ends_with(".yaml") || short.ends_with(".yml")) {
+            return Err("[deploy] include: `{path}` cannot be deploy/base/{short}: give it another name, that ends in .yaml")
+        }
+        let text = self.fs.read(self.at(path)).map_error(|e| "[deploy] include: cannot read {paths.concat(self.dir, path)}: {e.message()}")?
+        files.push((short, "# Copied by `limen deploy` from {path}, which is the one to edit.\n" + text))
+    }
+    Ok(Written { name, files, notes: made.notes })
+}
+
+// The line in kustomization.yaml that says which image, as `had` has it, if
+// that is of the same place.
+fn image_line(had: Str, to: Str) -> Option[Str] {
+    let lines = had.split("\n")
+    let k = lines.take_while(|l| !l.trim().starts_with("newName:")).len()
+    let line = (lines.get(k + 1) ?? "").trim()
+    let place = (lines.get(k) ?? "").trim()
+    let same = place == "newName: " + to || place == "newName: " + diag.jstr(to)
+    if same && (line.starts_with("digest: ") || line.starts_with("newTag: ")) { Some(line) } else { None }
+}
+
+pub fn run(self: Project, o: Options, asked: roles.Asked, sources: List[diag.Source]) -> Int {
+    match self.deployed(o, asked, sources) {
+        Ok(_) => 0,
+        Err("") => 1,
+        Err(why) => {
+            self.err.print("limen: " + why)
+            1
+        },
+    }
+}
+
+fn deployed(self: Project, o: Options, asked: roles.Asked, sources: List[diag.Source]) -> Result[(), Str] {
+    let d = self.manifest.deploy
+    let w = self.yaml(o.file, asked, sources)?
+    let to = oci.reference(if d.image == "" { w.name } else { d.image })
+    let had = self.fs.read(self.at("deploy/base/kustomization.yaml")) ?? ""
+    let kept = image_line(had, to.text())
+    let base = |image: Str| w.files + [("kustomization.yaml", manifests.kustomization(w.name, w.files.map(|f| f.0), to.text(), image))]
+    let dev = if to.tag == "" { "newTag: dev" } else { "newTag: " + diag.jstr(to.tag) }
+    if o.check {
+        return self.checked(base(kept ?? dev))
+    }
+    if o.push && d.image == "" {
+        return Err("--push needs to know where the image goes: `image = \"ghcr.io/you/{w.name}\"` in [deploy]")
+    }
+
+    // the image
+    let work = oci.Work { fs: self.fs, exec: self.exec, dir: paths.concat(self.work, "image"), at: |p| self.place.locate(p) }
+    gitdeps.make_dirs(self.fs, self.place.locate(work.dir))
+    let mut programs: List[oci.Program] = []
+    for p in if d.platforms.is_empty() { ["linux-amd64", "linux-arm64"] } else { d.platforms } {
+        let path = paths.concat(self.work, p)
+        (self.build)(p, path).map_error(|_| "")?
+        programs.push(oci.Program { arch: p.replace("linux-", ""), path })
+    }
+    let (certificates, note) = self.certificates()
+    let image = work.make(w.name, programs, certificates)?
+    let sizes = image.parts.map(|p| "{p.arch} {megabytes(p.layer.size)}").join(", ")
+    let file = "deploy/{w.name}.oci.tar"
+    let tag = if to.tag != "" { to.tag } else if o.push { "sha-" + image.digest.slice(7, 19) } else { "dev" }
+    self.write("deploy/.gitignore", "*.oci.tar\n")?
+    work.archive(image, "{to.text()}:{tag}", paths.concat(self.dir, file))?
+    self.out.print("image   {to.text()}:{tag}  {image.digest.slice(0, 19)}  {sizes}")
+    self.out.print("wrote   {paths.concat(self.dir, file)}")
+    let line = if o.push {
+        let config = self.fs.read(self.place.locate(self.docker_config())) ?? ""
+        let sent = work.push(image, { to with tag }, config)?
+        self.out.print("{if sent { "pushed " } else { "there is" }} {to.text()}@{image.digest}")
+        "digest: " + image.digest
+    } else {
+        kept ?? dev
+    }
+
+    // the YAML
+    let files = base(line)
+    for f in self.fs.list(self.at("deploy/base")) ?? [] {
+        let path = "deploy/base/" + f
+        if !files.any(|x| x.0 == f) && manifests.written(self.fs.read(self.at(path)) ?? "") {
+            let _ = self.fs.remove(self.at(path))
+        }
+    }
+    for (f, text) in files {
+        self.write("deploy/base/" + f, text)?
+        self.out.print("wrote   {paths.concat(self.dir, "deploy/base/" + f)}")
+    }
+    let own = "deploy/kustomization.yaml"
+    let space = if d.namespace == "" { "default" } else { d.namespace }
+    let theirs = self.fs.read(self.at(own))
+    match theirs {
+        Ok(_) => self.out.print("kept    {paths.concat(self.dir, own)}, which is yours"),
+        Err(_) => {
+            self.write(own, manifests.first(space))?
+            self.out.print("wrote   {paths.concat(self.dir, own)}, which is yours from now on")
+        },
+    }
+    let said = (theirs ?? "").split("\n").find(|l| l.starts_with("namespace:")).map(|l| l.slice(10, l.len()).trim())
+    let more = if theirs.is_ok() && said != Some(space) {
+        ["{own} has {match said {
+        Some(s) => "namespace {s}",
+        None => "no namespace",
+    }}, and limen.toml {space}"]
+    } else { [] }
+    let old = if line.starts_with("digest: ") && line != "digest: " + image.digest { ["deploy/base still names the image pushed before, not this one: --push sends it"] } else { [] }
+    for n in w.notes + note + more + old {
+        self.out.print("note    " + n)
+    }
+    if o.apply { self.applied(o, w.name, space) } else { Ok(()) }
+}
+
+// A size as people read it: "2.7 MB".
+fn megabytes(n: Int) -> Str {
+    let tenths = (n + 50_000) / 100_000
+    "{tenths / 10}.{tenths % 10} MB"
+}
+
+fn checked(self: Project, files: List[(Str, Str)]) -> Result[(), Str] {
+    let mut wrong: List[Str] = []
+    for (f, text) in files {
+        match self.fs.read(self.at("deploy/base/" + f)) {
+            Ok(t) if t == text => {},
+            Ok(_) => wrong.push("deploy/base/{f} is out of date"),
+            Err(_) => wrong.push("deploy/base/{f} is not there"),
+        }
+    }
+    for f in self.fs.list(self.at("deploy/base")) ?? [] {
+        if !files.any(|x| x.0 == f) && manifests.written(self.fs.read(self.at("deploy/base/" + f)) ?? "") {
+            wrong.push("deploy/base/{f} is no longer needed")
+        }
+    }
+    if wrong.is_empty() {
+        self.out.print("deploy/base is up to date")
+        return Ok(())
+    }
+    Err(wrong.join("\nlimen: ") + "\nlimen: `limen deploy` writes it again")
+}
+
+// The certificates the image needs, when a grant names a host out of the
+// cluster, which may be asked over TLS: those this machine trusts.
+fn certificates(self: Project) -> (Option[Bytes], List[Str]) {
+    if !self.grants().any(|g| g.0 == "net" && manifests.is_outside(g.1)) {
+        return (None, [])
+    }
+    for path in [self.env.get("SSL_CERT_FILE") ?? "", "/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"] {
+        if path != "" && let Ok(pem) = self.fs.read(self.place.locate(path)) && pem.contains("BEGIN CERTIFICATE") {
+            return (Some(pem.to_bytes()), ["the image has this machine's trusted certificates ({path}), for TLS to the hosts out of the cluster"])
+        }
+    }
+    (None, ["this machine has no file of trusted certificates to put in the image, so the program can check no host's: name one in SSL_CERT_FILE"])
+}
+
+fn docker_config(self: Project) -> Str {
+    let dir = self.env.get("DOCKER_CONFIG") ?? ""
+    if dir != "" { paths.concat(dir, "config.json") } else { paths.concat(self.env.get("HOME") ?? "", ".docker/config.json") }
+}
+
+// ---------- the cluster ----------
+
+fn kubectl(self: Project, args: List[Str]) -> Result[ProcessOutput, Str] {
+    match self.exec.run("kubectl", args) {
+        Ok(r) if r.code == 127 => Err("--apply runs `kubectl`, which is not on the PATH"),
+        Ok(r) => Ok(r),
+        Err(_) => Err("--apply runs `kubectl`, which is not on the PATH"),
+    }
+}
+
+fn applied(self: Project, o: Options, name: Str, space: Str) -> Result[(), Str] {
+    let failed = |what: Str, r: ProcessOutput| Err("`kubectl {what}` failed: {(r.stderr + r.stdout).trim()}")
+    let context = if o.context != "" { o.context } else {
+        let r = self.kubectl(["config", "current-context"])?
+        if r.code != 0 {
+            return failed("config current-context", r)
+        }
+        r.stdout.trim()
+    }
+    let on = ["--context", context]
+    let server = self.kubectl(["config", "view", "--minify", "-o", "jsonpath=\{.clusters[0].cluster.server\}"] + on)?
+    if server.code != 0 {
+        return failed("config view", server)
+    }
+    // the namespace the user's own file has
+    let own = (self.fs.read(self.at("deploy/kustomization.yaml")) ?? "").split("\n").find(|l| l.starts_with("namespace:")).map(|l| l.slice(10, l.len()).trim().replace("\"", "")) ?? space
+    let there = self.kubectl(["get", "namespace", own, "--ignore-not-found", "-o", "name"] + on)?
+    if there.code != 0 {
+        return failed("get namespace", there)
+    }
+    let dir = paths.concat(self.dir, "deploy")
+    let new = there.stdout.trim() == ""
+    self.out.print("")
+    if new {
+        // (a diff asks the API server, which has no answer in a namespace
+        // that is not there)
+        self.out.print("Namespace {own} is not there: it is made, and all of {dir} in it.")
+    } else {
+        // 0: nothing differs, 1: something does, and more is an error
+        let r = self.kubectl(["diff", "-k", dir] + on)?
+        if r.code == 0 {
+            self.out.print("{context} ({server.stdout.trim()}) has all of it already: nothing to apply")
+            if !(self.fs.read(self.at("deploy/base/kustomization.yaml")) ?? "").contains("digest: ") {
+                // the same tag may now be another image
+                self.out.print("note    the image goes by its tag, so pods that run keep the one they started with: `kubectl rollout restart deployment/{name} -n {own} --context {context}` starts them again")
+            }
+            return Ok(())
+        }
+        if r.code != 1 {
+            return failed("diff", r)
+        }
+        self.out.write(r.stdout)
+    }
+    self.out.print("")
+    if !o.yes {
+        self.out.write("This goes to {context} ({server.stdout.trim()}), namespace {own}.\nType the name {context} to apply it: ")
+        if (self.stdin.read_line() ?? "").trim() != context {
+            self.out.print("")
+            return Err("nothing was applied")
+        }
+    }
+    if new {
+        let r = self.kubectl(["create", "namespace", own] + on)?
+        if r.code != 0 {
+            return failed("create namespace", r)
+        }
+        self.out.write(r.stdout)
+    }
+    let r = self.kubectl(["apply", "-k", dir] + on)?
+    self.out.write(r.stdout)
+    if r.code != 0 {
+        return failed("apply", r)
+    }
+    // whether it runs is the news, not that the API server took it
+    let r = self.kubectl(["rollout", "status", "deployment/" + name, "-n", own, "--timeout=3m"] + on)?
+    if r.code != 0 {
+        return Err("applied, but its pods are not ready after 3 minutes; `kubectl describe pods -n {own} -l app.kubernetes.io/name={name} --context {context}` says why: {r.stderr.trim()}")
+    }
+    self.out.write(r.stdout.trim().split("\n").last() ?? "")
+    self.out.print("")
+    Ok(())
+}

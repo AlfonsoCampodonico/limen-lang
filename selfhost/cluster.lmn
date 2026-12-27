@@ -1,0 +1,214 @@
+// The [deploy] tables of limen.toml: what `limen deploy` (deploy.lmn) needs
+// to know of the cluster a program goes to, besides what the program and its
+// grants say.
+//
+//     [deploy]
+//     image = "ghcr.io/you/orders"
+//     namespace = "shop"
+//     ready = "/readyz"
+//     live = "/healthz"
+//
+//     [deploy.grants]          # there, instead of [grants]
+//     listen = "0.0.0.0:8080"
+//     net = "postgres:5432"
+//     env = ["DATABASE_URL", "LOG_LEVEL"]
+//
+//     [deploy.env]
+//     DATABASE_URL = { secret = "orders" }
+//     LOG_LEVEL = "info"
+//
+//     [deploy.services]
+//     postgres = { pods = { app = "postgres" }, port = 5432 }
+//
+//     [deploy.rbac]
+//     rules = [{ groups = ["apps"], resources = ["deployments"], verbs = ["get"] }]
+//
+// package.lmn reads [deploy.grants], as it does [grants]; the rest is here.
+use ast
+use diag
+use tables
+
+pub struct Deploy {
+    // "" for what limen.toml leaves out
+    pub image: Str,
+    pub namespace: Str,
+    // the paths Kubernetes asks whether the program is ready, and alive
+    pub ready: Str,
+    pub live: Str,
+    pub replicas: Option[Int],
+    pub memory: Str,
+    pub cpu: Str,
+    // how big the disk of an `fs` grant is
+    pub storage: Str,
+    // targets as `limen build --target` takes them; none for both of Linux's
+    pub platforms: List[Str],
+    // files of the project that go with the ones written: a CRD
+    pub include: List[Str],
+    // whose rules can name a host: "cilium", "gke" or "eks-auto"
+    pub network: Str,
+    // None without a [deploy.grants]
+    pub grants: Option[List[(Str, Str)]],
+    pub env: List[Variable],
+    pub services: List[Service],
+    pub rules: List[Rule],
+}
+
+// The value of a variable: `text`, or with a `secret` its `key`.
+pub struct Variable {
+    pub name: Str,
+    pub text: Str,
+    pub secret: Str,
+    pub key: Str,
+}
+
+// The pods behind a Service that a grant names, and the port they listen on.
+pub struct Service {
+    pub name: Str,
+    pub pods: List[(Str, Str)],
+    pub port: Int,
+}
+
+// A rule of a role.
+pub struct Rule {
+    pub groups: List[Str],
+    pub resources: List[Str],
+    pub names: List[Str],
+    pub verbs: List[Str],
+}
+
+pub fn none() -> Deploy {
+    Deploy { image: "", namespace: "", ready: "", live: "", replicas: None, memory: "", cpu: "", storage: "", platforms: [], include: [], network: "", grants: None, env: [], services: [], rules: [] }
+}
+
+// The tables, for the message about one there is not.
+pub fn is_table(name: Str) -> Bool {
+    ["deploy", "deploy.grants", "deploy.env", "deploy.services", "deploy.rbac"].contains(name)
+}
+
+// `d` with a line more, of the table [`table`].
+pub fn line(d: Deploy, table: Str, k: tables.Key) -> Result[Deploy, diag.Diag] {
+    let made = match table {
+        "deploy.env" => variable(k).map(|v| { d with env: d.env + [v] }),
+        "deploy.services" => service(k).map(|s| { d with services: d.services + [s] }),
+        "deploy.rbac" => rules(k).map(|rs| { d with rules: rs }),
+        _ => setting(d, k),
+    }
+    made.map_error(|why| diag.error("E0321", k.span, why))
+}
+
+fn setting(d: Deploy, k: tables.Key) -> Result[Deploy, Str] {
+    match (k.name, k.value) {
+        (_, VStr("")) => Err("[deploy] {k.name} cannot be empty"),
+        ("image", VStr(s)) => {
+            if s.contains("@") || s.contains(" ") || s.to_lower() != s {
+                return Err("[deploy] image is where the image goes, without a digest: \"ghcr.io/you/orders\"")
+            }
+            Ok({ d with image: s })
+        },
+        ("namespace", VStr(s)) => if kube_name(s) { Ok({ d with namespace: s }) } else { Err("[deploy] namespace is lowercase letters, digits and `-`") },
+        ("ready", VStr(s)) => path(s).map(|p| { d with ready: p }),
+        ("live", VStr(s)) => path(s).map(|p| { d with live: p }),
+        ("replicas", VNum(n)) => Ok({ d with replicas: Some(n) }),
+        ("memory", VStr(s)) => quantity(k.name, s).map(|q| { d with memory: q }),
+        ("cpu", VStr(s)) => quantity(k.name, s).map(|q| { d with cpu: q }),
+        ("storage", VStr(s)) => quantity(k.name, s).map(|q| { d with storage: q }),
+        ("platforms", VArr(ps)) => {
+            if ps.is_empty() || !ps.all(|p| ["linux-amd64", "linux-arm64"].contains(p)) {
+                return Err("[deploy] platforms are \"linux-amd64\" and \"linux-arm64\"")
+            }
+            Ok({ d with platforms: ps.distinct() })
+        },
+        ("include", VArr(files)) => Ok({ d with include: files.distinct() }),
+        ("network", VStr(s)) => {
+            if !["cilium", "gke", "eks-auto"].contains(s) {
+                return Err("[deploy] network is whose network rules can name a host: \"cilium\", \"gke\" (Dataplane V2) or \"eks-auto\" (EKS Auto Mode); leave it out for others")
+            }
+            Ok({ d with network: s })
+        },
+        _ => Err("unknown or malformed key `{k.name}` in [deploy]; it takes image, namespace, ready, live, replicas, memory, cpu, storage, platforms, include and network"),
+    }
+}
+
+fn path(s: Str) -> Result[Str, Str] {
+    if s.starts_with("/") { Ok(s) } else { Err("a path the program serves starts with `/`: \"/healthz\"") }
+}
+
+// "128Mi", "0.5", "50m"
+fn quantity(key: Str, s: Str) -> Result[Str, Str] {
+    let digits = s.bytes().take_while(|c| c >= 48 && c <= 57 || c == 46).len()
+    let unit = s.slice(digits, s.len())
+    if digits == 0 || !["", "m", "k", "M", "G", "T", "Ki", "Mi", "Gi", "Ti"].contains(unit) {
+        return Err("[deploy] {key} is a quantity as Kubernetes writes it: {if key == "cpu" { "\"100m\"" } else { "\"256Mi\" or \"1Gi\"" }}")
+    }
+    Ok(s)
+}
+
+// Whether `s` is a name Kubernetes takes for a Service or a namespace.
+pub fn kube_name(s: Str) -> Bool {
+    s != "" && s.len() <= 63 && !s.starts_with("-") && !s.ends_with("-") && s.bytes().all(|c| c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45)
+}
+
+fn variable(k: tables.Key) -> Result[Variable, Str] {
+    let bad = "write a line of [deploy.env] as `NAME = \"value\"` or `NAME = \{ secret = \"SECRET\", key = \"KEY\" \}` (without `key`, the one called NAME)"
+    match k.value {
+        VStr(s) => Ok(Variable { name: k.name, text: s, secret: "", key: "" }),
+        VTable(fields) => {
+            let text = |f: Str| match fields.find(|x| x.0 == f) {
+                Some((_, VStr(s))) => s,
+                _ => "",
+            }
+            if text("secret") == "" || !fields.all(|f| f.0 == "secret" || f.0 == "key" && text("key") != "") {
+                return Err(bad)
+            }
+            Ok(Variable { name: k.name, text: "", secret: text("secret"), key: if text("key") == "" { k.name } else { text("key") } })
+        },
+        _ => Err(bad),
+    }
+}
+
+fn service(k: tables.Key) -> Result[Service, Str] {
+    let bad = Err("write a line of [deploy.services] as `NAME = \{ pods = \{ app = \"NAME\" \}, port = 5432 \}`: the labels of the pods behind the Service NAME, and the port they listen on")
+    let VTable(fields) = k.value else {
+        return bad
+    }
+    let port = match fields.find(|f| f.0 == "port") {
+        Some((_, VNum(n))) if n > 0 && n < 65536 => n,
+        _ => {
+            return bad
+        },
+    }
+    let mut pods: List[(Str, Str)] = []
+    if let Some((_, VTable(labels))) = fields.find(|f| f.0 == "pods") {
+        for (name, v) in labels {
+            match v {
+                VStr(s) => pods.push((name, s)),
+                _ => {
+                    return bad
+                },
+            }
+        }
+    }
+    if pods.is_empty() || fields.len() != 2 { bad } else { Ok(Service { name: k.name, pods, port }) }
+}
+
+fn rules(k: tables.Key) -> Result[List[Rule], Str] {
+    let bad = Err("[deploy.rbac] takes `rules = [\{ groups = [\"apps\"], resources = [\"deployments\"], verbs = [\"get\"] \}, ...]`, each with `names = [...]` for some objects only; the core group is \"\"")
+    let VTables(all) = k.value else {
+        return bad
+    }
+    if k.name != "rules" {
+        return bad
+    }
+    let mut made: List[Rule] = []
+    for fields in all {
+        let list = |name: Str| match fields.find(|f| f.0 == name) {
+            Some((_, VArr(xs))) => xs,
+            _ => [],
+        }
+        if !fields.all(|f| ["groups", "resources", "names", "verbs"].contains(f.0)) || ["groups", "resources", "verbs"].any(|n| list(n).is_empty()) {
+            return bad
+        }
+        made.push(Rule { groups: list("groups"), resources: list("resources"), names: list("names"), verbs: list("verbs") })
+    }
+    Ok(made)
+}

@@ -1,8 +1,7 @@
 [package]
 name = "__NAME__"
 
-# What `limen run` lets the program do. In a container the Dockerfile and
-# k8s.yaml say it.
+# What `limen run` lets the program do. [deploy.grants] says it for a cluster.
 [grants]
 listen = "0.0.0.0:8080"
 net = "127.0.0.1:5432"
@@ -13,3 +12,26 @@ env = ["DATABASE_URL", "LOG_LEVEL"]
 # [test]
 # net = "127.0.0.1:5432"
 # env = "DATABASE_URL"
+
+# `limen deploy` makes the image and the Kubernetes YAML from the program and
+# what follows (README.md).
+[deploy]
+# image = "ghcr.io/you/__NAME__"     # where `limen deploy --push` sends it
+replicas = 2
+ready = "/readyz"
+live = "/healthz"
+
+# What it may do there. The database's HOST:PORT is all it can connect to.
+[deploy.grants]
+listen = "0.0.0.0:8080"
+net = "postgres:5432"
+env = ["DATABASE_URL", "LOG_LEVEL"]
+
+[deploy.env]
+DATABASE_URL = { secret = "__NAME__" }
+LOG_LEVEL = "info"
+
+# The labels of the database's pods, when it runs in the cluster too. Without
+# them the network rules let the API reach every pod of its namespace.
+# [deploy.services]
+# postgres = { pods = { app = "postgres" }, port = 5432 }

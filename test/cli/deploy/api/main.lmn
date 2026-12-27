@@ -1,0 +1,10 @@
+// Serves, and reads variables; its database is another Service.
+use http
+
+fn main(root: Root) -> Result[(), IoError] {
+    let database = root.env.get("DATABASE_URL") ?? "none"
+    let pod = root.env.get("POD_NAME") ?? "none"
+    let region = root.env.get("REGION") ?? "none"
+    let l = root.listen.on("0.0.0.0:8080")?
+    http.server(root.clock).serve_until(l, root.signals.stop_requested(), |r| http.text(200, "{database.len()} {pod} {region}"))
+}

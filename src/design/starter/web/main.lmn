@@ -60,7 +60,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let db = sql.open(root.fs, "site.db")?
     let a = accounts.open(db, root.rand, root.clock, https())?
     let routes = routes(a, log.to_stderr(root.stderr).with_clock(root.clock))
-    // limen.toml must grant the same address, and Dockerfile another one
+    // limen.toml must grant the same address, here and in a container
     let address = root.env.get("ADDRESS") ?? "127.0.0.1:8080"
     let l = root.listen.on(address)?
     root.stdout.print("serving on http://{address}")

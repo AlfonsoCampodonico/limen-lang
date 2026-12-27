@@ -1,0 +1,29 @@
+[package]
+name = "Shop_Orders"
+
+[grants]
+listen = "127.0.0.1:8080"
+net = "127.0.0.1:5432"
+
+[deploy]
+image = "ghcr.io/you/orders:1.2"
+namespace = "shop"
+ready = "/readyz"
+live = "/healthz"
+memory = "16Mi"
+cpu = "0.1"
+platforms = ["linux-amd64"]
+
+[deploy.grants]
+listen = ["0.0.0.0:8080", "0.0.0.0:9000/udp"]
+net = ["postgres:5432", "cache.infra.svc:6379", "queue.infra.svc.cluster.local:4222", "api.example.com:443", "10.1.0.0/16:9100", "[fd00::1]:53/udp"]
+env = ["DATABASE_URL", "LOG_LEVEL", "TOKEN"]
+
+[deploy.env]
+DATABASE_URL = { secret = "orders" }
+TOKEN = { secret = "stripe", key = "token" }
+LOG_LEVEL = "info"
+
+[deploy.services]
+postgres = { pods = { app = "postgres", role = "primary" }, port = 5433 }
+cache = { pods = { app = "redis" }, port = 6380 }

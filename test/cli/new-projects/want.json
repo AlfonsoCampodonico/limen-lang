@@ -176,16 +176,18 @@
       "run": [
         "sh",
         "-c",
-        "cat shop-api/.gitignore shop-api/k8s.yaml shop-api/Dockerfile"
+        "cat shop-api/.gitignore shop-api/limen.toml && cd shop-api && limen deploy --check"
       ],
-      "exit": 0,
+      "exit": 1,
       "stdout_has": [
-        "/shop-api-amd64",
-        "image: shop-api:dev",
-        "COPY shop-api-$TARGETARCH /api"
+        "/deploy/*.oci.tar",
+        "secret = \"shop-api\""
       ],
       "stdout_lacks": [
         "__NAME__"
+      ],
+      "stderr_has": [
+        "deploy/base/workload.yaml is not there"
       ]
     },
     {
@@ -239,14 +241,14 @@
       "run": [
         "sh",
         "-c",
-        "cat notes/.gitignore notes/Dockerfile notes/web/package.json notes/web/index.html && test -f notes/page/robots.txt"
+        "cat notes/.gitignore notes/limen.toml notes/web/package.json notes/web/index.html && test -f notes/page/robots.txt"
       ],
       "exit": 0,
       "stdout_has": [
         "/web/node_modules/",
-        "COPY notes-$TARGETARCH /app",
         "\"notes-web\"",
-        "<title>notes</title>"
+        "<title>notes</title>",
+        "storage = \"1Gi\""
       ],
       "stdout_lacks": [
         "__NAME__"
@@ -311,16 +313,26 @@
       "run": [
         "sh",
         "-c",
-        "cat app-operator/deploy.yaml app-operator/Dockerfile"
+        "cat app-operator/deploy/base/*.yaml app-operator/deploy/kustomization.yaml"
       ],
       "exit": 0,
       "stdout_has": [
         "resourceNames: [app-operator]",
-        "COPY app-operator-$TARGETARCH /operator"
+        "namespace: app-operator"
       ],
       "stdout_lacks": [
         "__NAME__"
       ]
+    },
+    {
+      "name": "new-app-operator-deploy-is-current",
+      "run": [
+        "sh",
+        "-c",
+        "cd app-operator && limen deploy --check"
+      ],
+      "exit": 0,
+      "stdout": "deploy/base is up to date\n"
     },
     {
       "name": "new-kube-name",

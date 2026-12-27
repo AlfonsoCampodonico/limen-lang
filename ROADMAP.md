@@ -330,6 +330,10 @@ kubeconfig.
 - Projects to start from (done): `limen new DIR --operator` writes an operator
   with its resource, permissions and image, and `limen new DIR --api` a JSON
   API over Postgres, also with what runs it in a cluster.
+- `limen deploy` (done): the image and the YAML of a program from its grants,
+  with a network policy and, for an operator, the role its calls need; `--push`,
+  `--apply` and `--check`. The host rules for Cilium, GKE and EKS Auto Mode were
+  checked against their definitions, not yet on such a cluster.
 - A work queue (done): `kube.work` takes the keys of what changed on a
   channel and hands them to worker tasks, a burst as one call, a key to one
   worker at a time, with exponential backoff for `Retry` and a delay for

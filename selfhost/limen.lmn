@@ -30,6 +30,7 @@ use cgen
 use clocks
 use consts
 use coverage
+use deploy
 use derive
 use deriving
 use diag
@@ -81,6 +82,7 @@ use registry
 use release
 use repl
 use rename
+use roles
 use scaffold
 use schemagen
 use svdgen
@@ -275,6 +277,7 @@ fn main(root: Root) -> Int {
         },
         ["test", ..rest] => test_args(cx, root, rest),
         ["flash", ..rest] => flash_cmd(cx, root, rest),
+        ["deploy", ..rest] => deploy_cmd(cx, root, rest),
         ["new", ..rest] => new_cmd(cx, rest),
         // the language server (selfhost/lsp.lmn)
         ["lsp"] => lsp.serve(lsp.Server { out: root.stdout, err, stdin: root.stdin, fs: root.fs, place, exec: root.exec, env: root.env, rand: root.rand, tm }),
@@ -5047,6 +5050,66 @@ fn flash_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
         Err(code) => code,
     }
     remove_tree(cx.fs, cx.place.locate(dir))
+    status
+}
+
+// `deploy [FILE]`: the program's image and the YAML that runs it in
+// Kubernetes (selfhost/deploy.lmn).
+fn deploy_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
+    let o = match deploy.options(args) {
+        Ok(o) => o,
+        Err(why) => {
+            return die_usage(cx.err, why)
+        },
+    }
+    if !cx.fs.exists(cx.place.locate(o.file)) {
+        return die_usage(cx.err, "deploy needs a program: no {o.file} here")
+    }
+    let man = match program_toml(cx, o.file) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            cx.err.print("limen: deploy reads what the program may do in the cluster from limen.toml, and {o.file} has none")
+            return 2
+        },
+        Err(code) => {
+            return code
+        },
+    }
+    let on = match target.named("linux-amd64", [], root.exec, root.env) {
+        Ok(t) => t,
+        Err(why) => {
+            return die_usage(cx.err, why)
+        },
+    }
+    let f = match load(cx, o.file) {
+        Ok(f) => on_platform(cx, Some(on), o.file, f),
+        Err(code) => {
+            return code
+        },
+    }
+    let c = match f.checked {
+        Some(c) if f.errors.is_empty() => c,
+        _ => {
+            report(cx.err, f)
+            return 1
+        },
+    }
+    let (prog, _) = lower.lower_program(c.prelude, c.items, c.cx, c.state, false, true)
+    let asked = roles.asked(prog)
+    let dir = paths.dirname(man.path)
+    let work = scratch(cx, root.env, root.rand, "limen-deploy-")
+    // a password goes in a file here, so nobody else reads it
+    if let Err(e) = root.exec.run("chmod", ["700", work]) {
+        cx.err.print("limen: cannot work in {work}: {e.message()}")
+        return 1
+    }
+    let build = |name: Str, path: Str| match target.named(name, [], root.exec, root.env) {
+        Ok(t) => built(cx, root.exec, root.env, root.rand, o.file, { run_mode(Some(path), false) with on: Some(t), dev: false, for_run: false, granted: true }, false).map(|_| ()),
+        Err(why) => Err(die_usage(cx.err, why)),
+    }
+    let p = deploy.Project { out: cx.out, err: cx.err, stdin: root.stdin, fs: cx.fs, place: cx.place, exec: root.exec, env: root.env, dir: if dir == "." { "" } else { dir }, manifest: man, work, build }
+    let status = p.run(o, asked, f.files)
+    remove_tree(cx.fs, cx.place.locate(work))
     status
 }
 

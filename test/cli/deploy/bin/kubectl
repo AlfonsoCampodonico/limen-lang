@@ -1,0 +1,13 @@
+#!/bin/sh
+# What `limen deploy --apply` asks of kubectl, answered without a cluster;
+# FAKE_DIFF is the status of a diff, and FAKE_NEW says the namespace is new.
+echo "kubectl $*" >> "$FAKE_LOG"
+case "$1 $2" in
+    "config current-context") echo prod ;;
+    "config view") printf 'https://10.0.0.1:6443' ;;
+    "get namespace") [ -n "$FAKE_NEW" ] || echo "namespace/$3" ;;
+    "diff -k") echo "+  replicas: 2"; exit "${FAKE_DIFF:-1}" ;;
+    "apply -k") echo "deployment.apps/files created" ;;
+    "rollout status") echo "waiting"; echo "deployment \"files\" successfully rolled out" ;;
+    "create namespace") echo "namespace/$3 created" ;;
+esac

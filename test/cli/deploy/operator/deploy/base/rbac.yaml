@@ -1,0 +1,72 @@
+# Written by `limen deploy` from the program and limen.toml. Do not edit it: your
+# changes go in ../kustomization.yaml, which it leaves alone.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sites
+---
+# What the program's calls need, its tests left out, then [deploy.rbac]'s.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: sites
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch, create, patch]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations]
+    resourceNames: [sites]
+    verbs: [get, patch]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [validatingwebhookconfigurations]
+    resourceNames: [sites]
+    verbs: [get, patch]
+  - apiGroups: [example.com]
+    resources: [sites]
+    verbs: [get, list, watch]
+  - apiGroups: [example.com]
+    resources: [sites/finalizers]
+    verbs: [update]
+  - apiGroups: [example.com]
+    resources: [sites/status]
+    verbs: [patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [one]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sites
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: sites }
+subjects: [{ kind: ServiceAccount, name: sites, namespace: sites }]
+---
+# In its own namespace: the lease that says which pod works, and its webhooks' certificate.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sites
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [sites]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [sites-certificate]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sites
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: sites }
+subjects: [{ kind: ServiceAccount, name: sites, namespace: sites }]
