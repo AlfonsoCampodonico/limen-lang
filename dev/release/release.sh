@@ -140,7 +140,7 @@ else
   start linux sh dev/release/linux.sh "$v"
   linux=linux
 fi
-start macos sh -c 'sh bootstrap/build.sh && sh dev/release/macos.sh "$1"' macos "$v"
+start macos sh dev/release/macos.sh "$v"
 finish macos
 
 step "macos binary"
