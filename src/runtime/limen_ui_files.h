@@ -319,6 +319,10 @@ static void ui_files_start(const char *(*picked)(const char *token, const char *
   posix_spawn_file_actions_adddup2(&f, up[1], 3);
   posix_spawn_file_actions_adddup2(&f, up[2], 4);
   if (far >= 0) posix_spawn_file_actions_adddup2(&f, far, 5);
+  /* A pipe that the program writes to ends with the program, not with the
+     helper: it can be a moment behind, or wait at a dialog. */
+  posix_spawn_file_actions_addopen(&f, 0, "/dev/null", O_RDONLY, 0);
+  posix_spawn_file_actions_addopen(&f, 1, "/dev/null", O_WRONLY, 0);
   char *argv[] = { UI_FILES_NAME, NULL };
   pid_t pid;
   if (posix_spawn(&pid, self, &f, NULL, argv, environ) == 0) uf_to = up[0]; else { close(up[0]); close(up[3]); }
