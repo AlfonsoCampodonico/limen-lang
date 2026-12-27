@@ -9,11 +9,12 @@
      3 X Y  moved        4 X Y  went up    5 X Y  the other button went down
      6 X Y  the wheel    7 HELD KEY  a key, or the text it types
      8 FROM TO TEXT      the field's text, and what is selected in bytes
+     9 ID   a control was pressed           10 ID   a tab is to close
    The pointer and the wheel say more than a program can draw. So of 1, 3 and
    6 there is one on its way at a time, with its number as the event's change;
    what comes meanwhile is kept, the last place and the sum of the wheel's,
    until the program has drawn what came of that one (the operation Y). */
-enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED };
+enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED };
 enum { UI_SHIFT = 1, UI_ALT = 2, UI_COMMAND = 4 };
 typedef struct { int id; int64_t sent, heard; int sized, moved; double width, height, x, y, dx, dy; } UiBoard;
 
@@ -52,6 +53,16 @@ static void ui_board_down(UiBoard *b, double x, double y, int times, int held) {
   ui_event(b->id, 0, UI_DOWN, s);
 }
 static void ui_board_at(UiBoard *b, int what, double x, double y) { ui_board_flush(b); ui_board_say(b, what, 0, x, y); }
+static void ui_board_control(UiBoard *b, int what, int which) {
+  char s[24];
+  ui_board_flush(b);
+  snprintf(s, sizeof s, "%d", which);
+  ui_event(b->id, 0, what, s);
+}
+/* The controls come as so many texts each: its id, x, y, width, height, style
+   (p, m, q, t or f), text, icon, 1 when on, 2 when off and 4 for both text
+   and icon, and hint. */
+#define UI_CONTROL 10
 /* numbers, a space, and a text */
 static void ui_board_text(UiBoard *b, int what, int64_t seq, long long one, long long two, const char *text) {
   size_t n = strlen(text) + 64;

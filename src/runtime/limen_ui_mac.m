@@ -5,6 +5,7 @@
 // AppKit runs on the process's first thread alone; Limen's tasks run on
 // others. What they call here, the events they get back and the operations
 // on widgets are those of limen_ui_gtk.c, which describes them.
+#import <objc/runtime.h>
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -1184,12 +1185,34 @@ static NSString *ui_key(NSEvent *e) {
 @end
 @implementation LimenEdit
 @end
-// The ground the field is in the middle of.
+// One of the tabs over what the window shows: its title, and what closes it
+// while the pointer is there.
+@interface LimenTab : NSView
+@property (weak) LimenWin *win;
+@property NSInteger nth;
+@property BOOL seen, over;
+@property NSString *said;                  // its title as it came
+@property NSTextField *title;
+@property NSButton *shut;
+@property (copy) void (^does)(BOOL shut);  // for one of a canvas's
+@end
+// A field of a canvas that has not got the keyboard: a press on it is told.
+@interface LimenIdle : NSTextField
+@property (copy) void (^does)(BOOL shut);
+@end
+@implementation LimenIdle
+- (void)mouseDown:(NSEvent *)e { self.does(NO); }
+- (NSView *)hitTest:(NSPoint)p { return [super hitTest:p] ? self : nil; }
+- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.IBeamCursor]; }
+- (BOOL)accessibilityPerformPress { self.does(NO); return YES; }
+@end
+// The ground the field is in the middle of, or what is around one with an edge.
 @interface LimenPaper : NSView
+@property BOOL bezel;
 @end
 @implementation LimenPaper
 - (BOOL)isFlipped { return YES; }
-- (void)drawRect:(NSRect)dirty { [ui_ink(UI_PAPER, NSColor.textBackgroundColor) set]; NSRectFill(self.bounds); }
+- (void)drawRect:(NSRect)dirty { if (self.bezel) return; [ui_ink(UI_PAPER, NSColor.textBackgroundColor) set]; NSRectFill(self.bounds); }
 - (void)mouseDown:(NSEvent *)e {}   // not the canvas's
 @end
 
@@ -1413,6 +1436,7 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 @property (weak) LimenUi *of;
 @property LimenPaper *paper;          // the field and its ground, while there
 @property LimenEdit *edit;
+@property NSMutableDictionary<NSNumber *, NSView *> *controls;
 @property NSArray<NSString *> *takes;
 @property NSInteger from, to;         // what the program has selected, in bytes
 @property NSString *was;              // the field's text as last said or given
@@ -1879,6 +1903,8 @@ static NSDictionary *ui_writing(LimenEditor *t);
 - (void)mouseDown:(NSEvent *)e {
   if (self.off) return;
   if (e.modifierFlags & NSEventModifierFlagControl) { [self rightMouseDown:e]; return; }
+  // one that is off passes a press on
+  for (NSView *v in self.controls.allValues) if (NSPointInRect([self place:e], v.frame)) return;
   [self focus];
   [self tell];
   self.last = [self place:e];
@@ -1933,7 +1959,7 @@ static NSDictionary *ui_writing(LimenEditor *t);
 // text and the keys the program takes; or nothing, and it goes. `late` when
 // the user has changed it since the program last heard.
 - (void)place:(NSArray<NSString *> *)f late:(BOOL)late {
-  if (f.count < 8) {
+  if (f.count < 9) {
     if (!self.edit) return;
     // the keyboard comes back, unless the user took it elsewhere
     BOOL mine = self.editing || self.window.firstResponder == self.window;
@@ -1946,13 +1972,18 @@ static NSDictionary *ui_writing(LimenEditor *t);
     [paper removeFromSuperview];
     return;
   }
+  BOOL bezel = (f[6].intValue & 8) != 0;
+  if (self.edit && self.paper.bezel != bezel) [self place:@[] late:NO];
   BOOL new = !self.edit;
   if (new) {
     LimenEdit *e = [[LimenEdit alloc] init];
-    e.bezeled = NO;
-    e.bordered = NO;
-    e.drawsBackground = NO;
-    e.focusRingType = NSFocusRingTypeNone;
+    e.bezeled = bezel;
+    if (bezel) e.bezelStyle = NSTextFieldRoundedBezel;
+    else {
+      e.bordered = NO;
+      e.drawsBackground = NO;
+      e.focusRingType = NSFocusRingTypeNone;
+    }
     e.cell.usesSingleLineMode = YES;
     e.cell.wraps = NO;
     e.cell.scrollable = YES;
@@ -1968,17 +1999,20 @@ static NSDictionary *ui_writing(LimenEditor *t);
     e.editor = t;
     self.edit = e;
     self.paper = [[LimenPaper alloc] init];
+    self.paper.bezel = bezel;
     [self.paper addSubview:e];
     [self addSubview:self.paper];
   }
   LimenEdit *e = self.edit;
-  NSFont *font = sketch_font(13, f[6].intValue);
+  NSFont *font = sketch_font(13, f[6].intValue & 7);
   if (![e.font isEqual:font]) e.font = font;
   NSRect r = CGRectStandardize(NSMakeRect(f[0].doubleValue, f[1].doubleValue, f[2].doubleValue, f[3].doubleValue));
-  CGFloat tall = ceil(e.cell.cellSize.height);
-  self.paper.frame = r;
-  e.frame = NSMakeRect(0, floor((NSHeight(r) - tall) / 2), NSWidth(r), tall);
-  self.takes = [f subarrayWithRange:NSMakeRange(8, f.count - 8)];
+  if (bezel) e.controlSize = NSHeight(r) >= 28 ? NSControlSizeLarge : NSControlSizeRegular;
+  CGFloat tall = ceil(e.cell.cellSize.height), ring = bezel ? 4 : 0;   // the ring is around it
+  self.paper.frame = NSInsetRect(r, -ring, -ring);
+  e.frame = NSMakeRect(ring, ring + floor((NSHeight(r) - tall) / 2), NSWidth(r), tall);
+  if (![e.placeholderString ?: @"" isEqual:f[8]]) e.placeholderString = f[8];
+  self.takes = [f subarrayWithRange:NSMakeRange(9, f.count - 9)];
   if (new || !late) {
     self.from = f[4].integerValue;
     self.to = f[5].integerValue;
@@ -1993,6 +2027,106 @@ static NSDictionary *ui_writing(LimenEditor *t);
   }
   // it takes the keyboard as it comes, and not from another widget after
   if (new && self.window) [self focus];
+}
+
+// ---------- its buttons and tabs
+
+static char ui_style, ui_made;   // of a control: its style, and when it came
+// One pressed: what was typed before goes first.
+- (void)control:(int)which closes:(BOOL)closes {
+  NSEvent *e = NSApp.currentEvent;
+  BOOL second = (e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeLeftMouseUp) && e.clickCount > 1;
+  NSNumber *made = objc_getAssociatedObject(self.controls[@(which)], &ui_made);
+  if (second && e.timestamp - made.doubleValue < NSEvent.doubleClickInterval) return;   // the first was for another
+  [self tell];
+  ui_board_control(&board, closes ? UI_CLOSED : UI_CLICKED, which);
+}
+- (void)clicked:(NSButton *)b { b.state = [b.identifier isEqual:@"on"] ? NSControlStateValueOn : NSControlStateValueOff; [self control:(int)b.tag closes:NO]; }
+- (NSView *)made:(int)which style:(char)style {
+  __weak LimenCanvas *me = self;
+  if (style == 't') {
+    LimenTab *t = [[LimenTab alloc] init];
+    t.does = ^(BOOL shut) { [me control:which closes:shut]; };
+    return t;
+  }
+  if (style == 'f') {
+    LimenIdle *i = [[LimenIdle alloc] init];
+    i.editable = NO;
+    i.selectable = NO;
+    i.bezeled = YES;
+    i.bezelStyle = NSTextFieldRoundedBezel;
+    i.cell.usesSingleLineMode = YES;
+    i.cell.lineBreakMode = NSLineBreakByTruncatingTail;
+    i.font = [NSFont systemFontOfSize:13];
+    i.does = ^(BOOL shut) { [me control:which closes:NO]; };
+    return i;
+  }
+  NSButton *b = [NSButton buttonWithTitle:@"" target:self action:@selector(clicked:)];
+  b.tag = which;
+  b.refusesFirstResponder = YES;
+  b.lineBreakMode = NSLineBreakByTruncatingTail;
+  if (style == 'q') {
+    b.bezelStyle = NSBezelStyleRecessed;
+    [b setButtonType:NSButtonTypePushOnPushOff];
+    b.showsBorderOnlyWhileMouseInside = YES;
+  }
+  return b;
+}
+// They stay what they are from one view to the next, by their ids.
+- (void)controls:(NSArray<NSString *> *)f {
+  NSMutableDictionary<NSNumber *, NSView *> *old = self.controls, *now = [NSMutableDictionary dictionary];
+  for (NSUInteger i = 0; i + UI_CONTROL <= f.count; i += UI_CONTROL) {
+    int which = f[i].intValue, flags = f[i + 8].intValue;
+    char style = (char)[f[i + 5] characterAtIndex:0];
+    NSString *text = f[i + 6], *icon = f[i + 7], *kind = f[i + 5];
+    NSView *v = old[@(which)];
+    if (!v || ![objc_getAssociatedObject(v, &ui_style) isEqual:kind]) {
+      [v removeFromSuperview];
+      v = [self made:which style:style];
+      objc_setAssociatedObject(v, &ui_style, kind, OBJC_ASSOCIATION_COPY);
+      objc_setAssociatedObject(v, &ui_made, @(NSProcessInfo.processInfo.systemUptime), OBJC_ASSOCIATION_RETAIN);
+      [self addSubview:v];
+    }
+    [old removeObjectForKey:@(which)];
+    now[@(which)] = v;
+    NSRect r = NSMakeRect(f[i + 1].doubleValue, f[i + 2].doubleValue, MAX(f[i + 3].doubleValue, 0), MAX(f[i + 4].doubleValue, 0));
+    if (style == 't') {
+      LimenTab *t = (LimenTab *)v;
+      t.seen = (flags & 1) != 0;
+      t.title.stringValue = text;
+      t.toolTip = text;
+      t.needsDisplay = YES;
+      t.frame = r;
+      continue;
+    }
+    if (style == 'f') {   // where place:late: has the real one
+      LimenIdle *t = (LimenIdle *)v;
+      t.controlSize = NSHeight(r) >= 28 ? NSControlSizeLarge : NSControlSizeRegular;
+      t.stringValue = text;
+      t.placeholderString = f[i + 9];
+      CGFloat tall = ceil(t.cell.cellSize.height);
+      t.frame = NSMakeRect(NSMinX(r), NSMinY(r) + floor((NSHeight(r) - tall) / 2), NSWidth(r), tall);
+      continue;
+    }
+    NSButton *b = (NSButton *)v;
+    BOOL words = !icon.length || flags & 4;
+    NSControlSize size = NSHeight(r) >= 28 ? NSControlSizeLarge : NSHeight(r) >= 20 ? NSControlSizeRegular : NSControlSizeSmall;
+    if (b.controlSize != size) b.controlSize = size;
+    b.font = [NSFont systemFontOfSize:style == 'q' && size != NSControlSizeSmall ? 12 : [NSFont systemFontSizeForControlSize:size]];
+    if (![b.title isEqual:words ? text : @""]) b.title = words ? text : @"";
+    b.image = icon.length ? ui_icon(icon, text) : nil;
+    b.imagePosition = !icon.length ? NSNoImage : words ? NSImageLeading : NSImageOnly;
+    b.toolTip = words ? nil : text;
+    b.accessibilityLabel = text;
+    b.enabled = !(flags & 2);
+    b.identifier = flags & 1 ? @"on" : nil;
+    if (style == 'q') b.contentTintColor = flags & 1 ? nil : NSColor.secondaryLabelColor;
+    if (style == 'm') b.bezelColor = ui_ink(UI_ACCENT, NSColor.controlAccentColor);
+    b.state = flags & 1 ? NSControlStateValueOn : NSControlStateValueOff;
+    b.frame = [b frameForAlignmentRect:r];
+  }
+  for (NSView *v in old.allValues) [v removeFromSuperview];
+  self.controls = now;
 }
 - (void)select {
   NSTextView *t = (NSTextView *)self.edit.currentEditor;
@@ -4012,16 +4146,6 @@ static void ui_win_end(LimenWin *w) {
 // ---------- tabs ----------
 
 #define UI_STRIP 36
-// One of the tabs over what the window shows: its title, and what closes it
-// while the pointer is there.
-@interface LimenTab : NSView
-@property (weak) LimenWin *win;
-@property NSInteger nth;
-@property BOOL seen, over;
-@property NSString *said;                  // its title as it came
-@property NSTextField *title;
-@property NSButton *shut;
-@end
 @implementation LimenTab
 - (instancetype)init {
   if (!(self = [super initWithFrame:NSZeroRect])) return nil;
@@ -4066,10 +4190,10 @@ static void ui_win_end(LimenWin *w) {
 }
 - (void)mouseEntered:(NSEvent *)e { self.over = YES; self.shut.hidden = NO; self.needsDisplay = YES; }
 - (void)mouseExited:(NSEvent *)e { self.over = NO; self.shut.hidden = YES; self.needsDisplay = YES; }
-- (void)go { if (!self.seen) ui_event(-17, self.win.ident, self.nth, self.said.UTF8String); }
+- (void)go { if (self.does) self.does(NO); else if (!self.seen) ui_event(-17, self.win.ident, self.nth, self.said.UTF8String); }
 - (void)mouseDown:(NSEvent *)e { [self go]; }
 - (void)otherMouseUp:(NSEvent *)e { [self close:nil]; }
-- (void)close:(id)from { ui_event(-17, self.win.ident, -1 - self.nth, self.said.UTF8String); }
+- (void)close:(id)from { if (self.does) self.does(YES); else ui_event(-17, self.win.ident, -1 - self.nth, self.said.UTF8String); }
 - (BOOL)isAccessibilityElement { return YES; }
 - (NSAccessibilityRole)accessibilityRole { return NSAccessibilityRadioButtonRole; }
 - (NSAccessibilitySubrole)accessibilitySubrole { return NSAccessibilityTabButtonSubrole; }
@@ -4260,6 +4384,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     case 'K':
       if (u.kind == 'e') { ui_write(u, [f subarrayWithRange:NSMakeRange(3, f.count - 3)], f[2].longLongValue < u.seq); break; }
       [(LimenCanvas *)u.inner place:[f subarrayWithRange:NSMakeRange(3, f.count - 3)] late:f[2].longLongValue < u.seq]; break;
+    case 'x': [(LimenCanvas *)u.inner controls:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
     case 'J': ui_tint(u, f[3].UTF8String, f[2].longLongValue < u.typed); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
     case 'U': ui_pop(u, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]); break;

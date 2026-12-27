@@ -81,8 +81,16 @@ fn board(a: App) -> ui.Board {
         ui.Box(60.0, 0.0, 20.0, 20.0, ui.Paper),
         ui.Placed(80.0, 0.0, ui.picture(20.0, 20.0, [ui.Box(-5.0, 0.0, 99.0, 10.0, ui.Red), ui.Lettered(2.0, 10.0, "in it", 13.0, false, false, ui.Beside, ui.Plain)])),
     ]
-    let e = { ui.edit(0.0, 0.0, 50.0, 20.0, "in the field", 0, 2) with takes: ["Enter"], bold: true }
-    { ui.board(shapes) with edit: if a.on { Some(e) } else { None } }
+    let e = { ui.edit(0.0, 0.0, 50.0, 20.0, "in the field", 0, 2) with takes: ["Enter"], bold: true, bezel: true, hint: "to fill" }
+    let controls = [
+        ui.control(1, ui.Push, 0.0, 24.0, 60.0, 24.0, "Push it"),
+        { ui.control(2, ui.Main, 64.0, 24.0, 60.0, 24.0, "Main") with off: true },
+        { ui.control(3, ui.Quiet, 128.0, 24.0, 24.0, 24.0, "Put in") with icon: Some(ui.Plus) },
+        { ui.control(4, ui.Quiet, 156.0, 24.0, 60.0, 24.0, "Both") with icon: Some(ui.Gear), both: true, on: a.on },
+        { ui.control(5, ui.Tab, 0.0, 52.0, 120.0, 27.0, "a tab") with on: true },
+        { ui.control(6, ui.Unfocused, 130.0, 52.0, 120.0, 24.0, "") with hint: "to press" },
+    ]
+    { ui.board(shapes) with edit: if a.on { Some(e) } else { None }, controls: controls }
 }
 
 fn shapes() -> ui.Sketch {
@@ -124,6 +132,8 @@ fn step(mut a: App, m: Msg) {
                 ui.Down(x, y, times, held) => "down {x} {y} {times} {held.shift}\n",
                 ui.Pressed(key, held) => "{key} {held.command}\n",
                 ui.Edited(text, from, to) => "{text} {from} {to}\n",
+                ui.Clicked(id) => "clicked {id}\n",
+                ui.Closed(id) => "closed {id}\n",
                 ui.Sized(_, _) => "",
                 _ => "another\n",
             }
@@ -170,6 +180,12 @@ test "every widget" {
     assert(t.menu("Ten"))
     assert_eq(t.state.log, "1.5 2.0\ndown 1.0 2.0 2 true\nLeft true\né 0 2\nanother\nten\n")
     assert(t.shows("in the field"))
+    assert(t.click("Push it"))
+    assert(t.click("Put in"))
+    assert(!t.click("Main"))
+    assert(t.shows("a tab"))
+    assert(t.hear("a canvas", ui.Closed(5)))
+    assert(t.state.log.ends_with("ten\nclicked 1\nclicked 3\nclosed 5\n"))
     assert(!t.menu("Eleven"))
     assert(!t.menu("Twelve"))
     assert(!t.hear("not to hear", ui.Up(0.0, 0.0)))
