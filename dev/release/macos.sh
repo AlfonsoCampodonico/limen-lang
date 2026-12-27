@@ -2,7 +2,8 @@
 # Build the macOS release (Apple silicon) into dist-release/.
 #   dev/release/macos.sh 0.3.1
 # bin/limen, the compiler written in Limen, is built from
-# dist-release/limen-VERSION.c.gz (written by release.sh) with only cc; it
+# dist-release/limen-VERSION.c.gz (written by release.sh) with only cc, or is
+# the _build/limen that was already built from that same C; it
 # links no OpenSSL (native programs that use TLS need it installed).
 # bin/limen-lsp, for one release, is a script that runs `limen lsp`.
 set -e
@@ -12,7 +13,11 @@ c="dist-release/limen-$v.c.gz"
 [ -s "$c" ] || { echo "macos.sh: no $c; write it first: sh dev/compiler-c.sh c dist-release/limen-$v.c && gzip -9 -n dist-release/limen-$v.c" >&2; exit 1; }
 d=$(mktemp -d)
 mkdir -p "$d/limen-$v/bin" dist-release
-sh dev/compiler-c.sh bin "$c" "$d/limen-$v/bin/limen"
+if [ -x _build/limen ] && [ -f _build/limen.c ] && gzip -dc "$c" | cmp -s - _build/limen.c; then
+  cp _build/limen "$d/limen-$v/bin/limen"
+else
+  sh dev/compiler-c.sh bin "$c" "$d/limen-$v/bin/limen"
+fi
 strip "$d/limen-$v/bin/limen"
 # without it, programs that use TLS need clang
 grep -q -a 'LIMEN-PREBUILT-TLS-1 [0-9a-z]* [0-9]' "$d/limen-$v/bin/limen" \

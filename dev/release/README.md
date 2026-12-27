@@ -1,22 +1,44 @@
 # Releasing Limen
 
-Tag the release commit, check the tag out, and write the notes to
-`dist-release/notes-VERSION.md`. Then:
+A release is prepared ahead of time, and published when it is wanted:
 
 ```bash
-dev/release/release.sh --dry-run 0.9.0
-dev/release/release.sh 0.9.0
+dev/release/release.sh --prepare 0.9.0   # build and check everything
+dev/release/test.sh --release 0.9.0      # test the limen it built
+git tag v0.9.0
+dev/release/release.sh 0.9.0             # publish those files
 ```
 
-It builds the Linux `.deb`s and tarballs (Docker), the macOS tarball and
-the playground's wasm into `dist-release/`, writes one `SHA256SUMS` over
-them and signs it (`SHA256SUMS.asc`), checks that the macOS binary runs and
-builds a program, creates the GitHub release on the Homebrew tap, pushes
-the formula bump and adds the `.deb`s to the signed apt repository
-(`apt.sh`). `--dry-run` stops before uploading or pushing and
-shows the formula change. It needs Docker running, a C compiler, `gh`
-signed in, the wasm toolchain (`dev/wasm/build.sh`), and the
-signing key in your GnuPG keyring with its fingerprint in `LIMEN_APT_KEY`.
+Both steps of `release.sh` run from a clean checkout of the release commit,
+whose `selfhost/release.lmn` has the version, with the notes in
+`dist-release/notes-VERSION.md`. Run the tests after preparing, not beside
+it: each uses every core.
+
+`--prepare` uploads and pushes nothing. It writes the compiler as one C
+file, builds the Linux `.deb`s and tarballs (Docker) and the macOS tarball
+from it at the same time, then the playground's wasm and the book, all into
+`dist-release/`. It writes one `SHA256SUMS` over the files and signs it
+(`SHA256SUMS.asc`), checks that the macOS binary runs and builds a program,
+indexes and signs the apt repository, and shows the formula change. What
+each build printed is in `dist-release/log-NAME`.
+
+Without `--prepare` it creates the GitHub release on the Homebrew tap,
+pushes the formula bump, adds the `.deb`s to the signed apt repository
+(`apt.sh`) and pushes the book (`book.sh`). It takes the prepared files when
+they are of this commit and match their signed sums, and prepares them first
+otherwise. The book is built again when its date, the notes or its main
+branch changed since.
+
+`test.sh` runs every test mode, or the ones it is given, and writes what
+passed into `dist-release/tested`, which `release.sh` prints: it warns about
+a mode that has not passed, and does not stop. The tests count for every
+commit with the same files, but for the version and the documents, so main
+can be tested before the version is set. `dist-release/` belongs to one
+clone, so prepare, test and publish in the same one.
+
+It needs Docker running, a C compiler, `gh` signed in, the wasm toolchain
+(`dev/wasm/build.sh`), and the signing key in your GnuPG keyring with its
+fingerprint in `LIMEN_APT_KEY`.
 
 The key is made once, with `apt-key.sh`, which prints how to
 back it up and when to extend it. The apt repository is
@@ -24,8 +46,7 @@ back it up and when to extend it. The apt repository is
 GitHub Pages; each release replaces its one commit. Tools written in Limen
 are published there too: `apt.sh --package limq 0.1.0`, with
 `LIMEN_APT_DIST` naming the directory of their `.deb`s. `linux.sh`, `macos.sh` and
-`wasm.sh` still build one platform each. The book's release page and
-playground are updated by hand.
+`wasm.sh` still build one platform each.
 
 ## npm
 

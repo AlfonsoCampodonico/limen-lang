@@ -1,6 +1,8 @@
 #!/bin/sh
 # Build `limen` from the C seed: a C compiler is all it takes.
 #   sh bootstrap/build.sh [OUT]     OUT is _build/limen unless given
+#   sh bootstrap/build.sh --c OUT.c only the C, at the fixed point: what a
+#                                   release builds every platform from, at once
 #
 # The seed (bootstrap/seed.txt) is the self-hosted compiler
 # (selfhost/limen.lmn) as one C file, from an earlier commit. It is
@@ -22,6 +24,12 @@
 #   CC                the C compiler (cc)
 set -e
 cd "$(dirname "$0")/.."
+only=
+if [ "$1" = --c ]; then
+  only=${2:?usage: bootstrap/build.sh --c OUT.c}
+  shift 2
+  mkdir -p "$(dirname "$only")"
+fi
 out=${1:-_build/limen}
 case "$out" in /*) ;; *) out=$PWD/$out ;; esac
 mkdir -p "$(dirname "$out")" _build/seed
@@ -50,6 +58,7 @@ if [ -x "$out" ] && [ -f "$out.c" ]; then
   tmp=$(mktemp -d "$PWD/_build/bootstrap.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
   if emit "$out" "$tmp/now.c" 2> /dev/null && cmp -s "$tmp/now.c" "$out.c"; then
+    if [ -n "$only" ]; then cp "$tmp/now.c" "$only"; fi
     echo "bootstrap: $out is up to date"
     exit 0
   fi
@@ -108,6 +117,10 @@ while :; do
   round=$((round + 1))
 done
 echo "fixed point: the compiler emits the C it was built from ($(wc -l < "$from" | tr -d ' ') lines)"
+if [ -n "$only" ]; then
+  cp "$from" "$only"
+  exit 0
+fi
 
 step "limen: cc -O3"
 cp "$from" "$tmp/limen.c"

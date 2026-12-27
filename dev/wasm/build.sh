@@ -53,6 +53,7 @@ fi
 
 sh bootstrap/build.sh
 mkdir -p _build/wasm
+rm -f _build/wasm/of
 LIMEN_STAMP=off LIMEN_CACHE=off _build/limen build --target wasi-wasm32 selfhost/limen.lmn --emit-c -o _build/wasm/limen > /dev/null
 # The flags: the native build's (-fwrapv -ffp-contract=off), wasm
 # exception handling for the runtime's setjmp/longjmp panics, WASI's
@@ -74,6 +75,8 @@ if command -v wasm-opt > /dev/null 2>&1; then
     -o _build/wasm/limen.opt.wasm _build/wasm/limen.wasm
   mv _build/wasm/limen.opt.wasm _build/wasm/limen.wasm
 fi
+# what it was built from, for dev/release/book.sh
+shasum -a 256 < _build/limen.c > _build/wasm/of
 raw=$(wc -c < _build/wasm/limen.wasm)
 gz=$(gzip -9 -c _build/wasm/limen.wasm | wc -c)
 echo "_build/wasm/limen.wasm: $((raw / 1024)) KB, $((gz / 1024)) KB gzipped"

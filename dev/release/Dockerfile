@@ -9,6 +9,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc libc6-dev libssl-dev dpkg-dev binutils \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
-COPY . .
+COPY LICENSE-MIT LICENSE-APACHE ./
+COPY dev/compiler-c.sh dev/
+COPY dev/release/limen-lsp dev/release/
 COPY dev/release/deb.sh /deb.sh
 CMD ["sh", "/deb.sh"]
