@@ -442,32 +442,24 @@ pub fn transaction[T](self: Db, body: fn() -> Result[T, IoError]) -> Result[T, I
     if !self.using(|db| Ok(sqlite3_get_autocommit(db)))? {
         return Err(Failed("sql: a transaction is already open on this connection"))
     }
-    self.exec(raw("BEGIN"))?
-    // a cancellation passes every `catch`: roll back then too
-    let mut settled = false
-    defer if !settled {
+    // whatever ends this early, a cancellation while BEGIN or COMMIT runs too,
+    // the connection is not left in the transaction
+    let mut open = true
+    defer if open {
         let _ = self.exec(raw("ROLLBACK"))
     }
-    let r = catch(body)
-    settled = true
-    match r {
+    if let Err(e) = self.exec(raw("BEGIN")) {
+        open = false
+        return Err(e)
+    }
+    match catch(body) {
         Ok(Ok(v)) => {
-            match self.exec(raw("COMMIT")) {
-                Ok(_) => Ok(v),
-                Err(e) => {
-                    self.exec(raw("ROLLBACK"))
-                    Err(e)
-                },
-            }
+            self.exec(raw("COMMIT"))?
+            open = false
+            Ok(v)
         },
-        Ok(Err(e)) => {
-            self.exec(raw("ROLLBACK"))
-            Err(e)
-        },
-        Err(msg) => {
-            self.exec(raw("ROLLBACK"))
-            panic(msg)
-        },
+        Ok(Err(e)) => Err(e),
+        Err(msg) => panic(msg),
     }
 }
 
