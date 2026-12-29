@@ -35,6 +35,8 @@ pub struct Checked {
     pub parts: Map[Int, env.State],
     // what each of the program's functions can do
     pub infos: List[FnInfo],
+    // the capabilities given to dependencies through a bound
+    pub lent: List[Lent],
     // the declarations, for the backend: interfaces' methods, fields,
     // variants
     pub cx: env.Cx,
@@ -70,10 +72,40 @@ pub struct FnInfo {
     // them on to a function that is pure if they are: it is pure when the
     // functions it is given are
     pub pure_if: List[Str],
+    // the capabilities it can be handed besides those: by a closure it
+    // writes that takes one, wherever that closure goes, or through a channel
+    // or a `Shared` it returns
+    pub later: List[Later],
     // the platforms it is for, "" for every one ("linux", "macos on arm64")
     pub platforms: Str,
     // the compiler wrote it, as the `to_bits` of a `bits` type
     pub made: Bool,
+}
+
+// A capability a function's code can be handed after its call: which,
+// through which field when no type writes it, where, and the type it
+// returns with the channel or `Shared` (None: a closure's parameter does).
+pub struct Later {
+    pub cap: Str,
+    pub via: Option[Str],
+    pub span: ast.Span,
+    pub ret: Option[Str],
+}
+
+// A type holding a capability given to a dependency's type parameter that
+// has a bound: the dependency uses the capability by calling the bound's
+// methods.
+pub struct Lent {
+    // the dependency, and its function
+    pub dep: Str,
+    pub to: Str,
+    // the type parameter and its bound, `W: Writes`
+    pub param: Str,
+    // the type given, a capability it holds and through which field
+    pub shown: Str,
+    pub cap: Str,
+    pub via: Option[Str],
+    pub span: ast.Span,
 }
 
 // A function and its signature.
@@ -478,7 +510,14 @@ pub fn check(p: loader.Program, methods: Str, how: How) -> Checked {
             }
         }
     }
-    let infos = if brief { [] } else { reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? [])) }
+    let mut closures: Map[Str, List[(ast.Span, List[types.Ty])]] = map()
+    for (f, sp, ts) in if brief { [] } else { st.closures } {
+        if !st.authority_of(ts).is_empty() {
+            closures[f] = (closures.get(f) ?? []) + [(sp, ts)]
+        }
+    }
+    let infos = if brief { [] } else { reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? [], closures.get(f.decl.name) ?? [])) }
+    let lent = if brief { [] } else { lent_caps(cx, st, p.packages) }
     let rw = st.rewrites
     // a check of one file rewrote only its bodies
     let rewrite = |i: ast.Item| match how.only {
@@ -487,7 +526,7 @@ pub fn check(p: loader.Program, methods: Str, how: How) -> Checked {
         None if !skip.is_empty() && skip.contains(item_file(i)) && !always_checked(i) => i,
         _ => rewritten_item(rw, i),
     }
-    let done = Checked { items: par.map(loaded, rewrite, how.tasks), diags: in_order(cx, st.diags), state: st, parts, infos, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
+    let done = Checked { items: par.map(loaded, rewrite, how.tasks), diags: in_order(cx, st.diags), state: st, parts, infos, lent, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
     let _ = phases.mark(tm, name + ": summary", t0)
     done
 }
@@ -860,7 +899,7 @@ fn fn_authority(st: env.State, ps: List[types.Ty], through: List[(Str, List[type
     })
 }
 
-fn fn_info(cx: env.Cx, st: env.State, f: Fn, pure_if: List[Str], libs: List[Str]) -> FnInfo {
+fn fn_info(cx: env.Cx, st: env.State, f: Fn, pure_if: List[Str], libs: List[Str], closures: List[(ast.Span, List[types.Ty])]) -> FnInfo {
     let bounds = cx.fn_cur_bounds.get(f.decl.name) ?? []
     let through = reached_types(cx, st, bounds)
     let held = fn_authority(st, f.sig.params, through)
@@ -874,10 +913,192 @@ fn fn_info(cx: env.Cx, st: env.State, f: Fn, pure_if: List[Str], libs: List[Str]
         Some(p) => [(h.0, p)],
         None => [],
     })
-    FnInfo { name: f.decl.name, span: f.decl.span, caps: held.map(|h| h.0), via, callbacks, callbacks_via, shares, libs, pure_if, platforms: match f.decl.plat {
+    FnInfo { name: f.decl.name, span: f.decl.span, caps: held.map(|h| h.0), via, callbacks, callbacks_via, shares, libs, pure_if, later: later(st, f, held.map(|h| h.0), closures), platforms: match f.decl.plat {
         Some((p, _)) if !ast.plat_is_any(p) => ast.plat_text(p),
         _ => "",
     }, made: f.decl.name.contains("$") || ast.is_beside(f.decl) && !f.decl.name.ends_with("::to_str") && bits_method(cx, f.decl.name).is_some() }
+}
+
+// The capabilities `f`, which takes `held`, can be handed after its call
+// (FnInfo.later), each once.
+fn later(st: env.State, f: Fn, held: List[Str], closures: List[(ast.Span, List[types.Ty])]) -> List[Later] {
+    let mut out: List[Later] = []
+    let new = |c: Str, out: List[Later]| c != "Revoker" && !held.contains("Root") && !held.contains(c) && !out.any(|l| l.cap == c)
+    for (span, ts) in closures {
+        for (cap, via) in st.authority_of(ts) {
+            if new(cap, out) {
+                out.push(Later { cap, via, span, ret: None })
+            }
+        }
+    }
+    for (cap, via) in st.authority_of(shared_in(st, f.sig.ret)) {
+        if new(cap, out) {
+            out.push(Later { cap, via, span: f.decl.span, ret: Some(st.show(f.sig.ret)) })
+        }
+    }
+    out
+}
+
+// The types in `t` of what tasks share, channels and the like: what one
+// holds may have been put there by whoever else has it.
+fn shared_in(st: env.State, t: types.Ty) -> List[types.Ty] {
+    match st.subst.repr(t) {
+        TChan(a) | TShared(a) => [a],
+        u => st.subst.children(u).flat_map(|c| shared_in(st, c)),
+    }
+}
+
+// The dependency whose module declares `name`, by `packages` (module to
+// dependency), or "".
+fn package_of(packages: List[(Str, Str)], name: Str) -> Str {
+    let m = name.index_of(".").map(|k| name.slice(0, k)) ?? ""
+    if m == "" { "" } else { packages.find(|p| p.0 == m).map(|p| p.1) ?? "" }
+}
+
+// Whether a type holding a capability is given to a type parameter that has
+// a bound, by any of the bodies checked.
+pub fn lends(c: Checked) -> Bool {
+    let st = c.state
+    st.generic_uses.any(|u| u.3.any(|x| !st.authority_of([x.1]).is_empty() && !bounds_on(c.cx, st, u.2, x.0).is_empty()))
+}
+
+// The bounds with methods that type parameter `p` of function `g` has.
+fn bounds_on(cx: env.Cx, st: env.State, g: Str, p: Str) -> List[env.Bound] {
+    (cx.fn_cur_bounds.get(g) ?? []).filter(|b| b.param == p).flat_map(|b| b.bounds).filter(|b| !checker.iface_methods(st, cx, b).is_empty())
+}
+
+// `s`, a method's receiver type, side by side with type `t` of a receiver:
+// what `t` gives each of the method's type parameters.
+fn receiver_gives(st: env.State, s: types.Ty, t: types.Ty) -> List[(Str, types.Ty)] {
+    match st.subst.repr(s) {
+        TParam(h) => [(h, t)],
+        u => {
+            let (a, xs) = type_parts(st, u)
+            let (b, ys) = type_parts(st, t)
+            if a == b { xs.zip(ys).flat_map(|x| receiver_gives(st, x.0, x.1)) } else { [] }
+        },
+    }
+}
+
+// The capabilities given to the program's dependencies through a bound. In
+// `pub fn save[W: Writes](w: W)`, `w.write(...)` on an `Fs` is the
+// dependency writing a file, though its signature says only `Writes`; so
+// each use of such a function with a type that holds a capability is one
+// that the dependency has to be granted. It is followed through the generic
+// functions that pass their own type parameter on, through the methods of
+// the types given (`fn walk[T: Writes](self: Box[T])` for a `W: Walk`), and
+// through the methods an interface has by default.
+//
+// A type whose methods are the caller's own code is not counted, as a closure
+// the caller passes is not. One that has them from another package's struct,
+// which it embeds, is.
+fn lent_caps(cx: env.Cx, st: env.State, packages: List[(Str, Str)]) -> List[Lent] {
+    if packages.is_empty() {
+        return []
+    }
+    let mark = env.dispatch_mark()
+    // the uses, then those they lead to: the methods the bounds call
+    let mut uses = st.generic_uses.reverse().filter(|u| !u.2.starts_with(mark))
+    let mut seen: Map[Str, Bool] = map()
+    let mut i = 0
+    while i < uses.len() {
+        let (caller, sp, g, inst) = uses[i]
+        i = i + 1
+        for (p, t) in inst {
+            let t = st.subst.repr(t)
+            if params_in(st, [], t).is_empty() && st.authority_of([t]).is_empty() {
+                continue
+            }
+            for b in bounds_on(cx, st, g, p) {
+                for m in checker.iface_methods(st, cx, b) {
+                    let own = match t {
+                        TNamed(n, _) => cx.fns.get(n + "::" + m.name).map(|s| (n + "::" + m.name, s)),
+                        _ => None,
+                    }
+                    let by_default = checker.default_of(b.iface, m.name)
+                    let next = match own {
+                        Some((k, s)) => if s.gen.is_empty() || s.params.is_empty() { None } else { Some((k, receiver_gives(st, s.params[0], t))) },
+                        None => if cx.fns.contains(by_default) { Some((by_default, [("Self", t)])) } else { None },
+                    }
+                    if let Some((k, gives)) = next {
+                        let key = "{caller} {sp.file}:{sp.lo} {k} " + gives.map(|x| x.0 + "=" + st.show(x.1)).join(" ")
+                        if !seen.contains(key) {
+                            seen[key] = true
+                            uses.push((caller, sp, k, gives))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // the dependencies that call the methods of each function's bounded type
+    // parameter, each with its function and parameter: at first its own ones,
+    // then those it is passed on to, until nothing changes
+    let mut asked: Map[Str, List[(Str, Str, Str)]] = map()
+    for g in cx.fn_cur_bounds.keys() {
+        let dep = package_of(packages, g)
+        for bs in if dep == "" { [] } else { cx.fn_cur_bounds.get(g) ?? [] } {
+            if let [b, ..] = bounds_on(cx, st, g, bs.param) {
+                asked[g + " " + bs.param] = [(dep, g, "{bs.param}: {st.show_bound(b)}")]
+            }
+        }
+    }
+    // whose code a type's methods are, and whether the methods of `p`'s
+    // bounds are the caller's own on type `t`
+    let whose = |n: Str, here: Int| home(cx, packages, n, cx.structs.get(n).map(|s| s.span.file) ?? (cx.enums.get(n).map(|e| e.span.file) ?? here))
+    let own_code = |caller: Str, here: Int, g: Str, p: Str, t: types.Ty| match t {
+        TNamed(n, _) if env.own_type(cx, n) => bounds_on(cx, st, g, p).all(|b| checker.iface_methods(st, cx, b).all(|m| whose(checker.declares(cx, n, m.name), here) == home(cx, packages, caller, here))),
+        _ => false,
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for (caller, sp, g, inst) in uses {
+            for (p, t) in inst {
+                let t = st.subst.repr(t)
+                let from = asked.get(g + " " + p) ?? []
+                if from.is_empty() || own_code(caller, sp.file, g, p, t) {
+                    continue
+                }
+                for q in params_in(st, [], t) {
+                    let have = asked.get(caller + " " + q) ?? []
+                    let more = from.filter(|a| !have.any(|h| h.0 == a.0))
+                    if !more.is_empty() {
+                        asked[caller + " " + q] = have + more
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let mut out: List[Lent] = []
+    for (caller, span, g, inst) in uses {
+        for (p, t) in inst {
+            let t = st.subst.repr(t)
+            let from = asked.get(g + " " + p) ?? []
+            if from.is_empty() || own_code(caller, span.file, g, p, t) {
+                continue
+            }
+            for (cap, via) in st.authority_of([t]) {
+                for (dep, to, param) in from {
+                    if !out.any(|l| l.dep == dep && l.cap == cap) {
+                        out.push(Lent { dep, to, param, shown: st.show(t), cap, via, span })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// Whose code declares `name`: a dependency's name, "std" for the standard
+// library, or "" for the program. `file` is the one it is in.
+fn home(cx: env.Cx, packages: List[(Str, Str)], name: Str, file: Int) -> Str {
+    let dep = package_of(packages, name)
+    if dep != "" {
+        return "=" + dep
+    }
+    if cx.files.get(file).map(|f| f.path.starts_with("<std>")) ?? false { "std" } else { "" }
 }
 
 // `A::sub` as `A` and `sub`, when `A` is a `bits` type.

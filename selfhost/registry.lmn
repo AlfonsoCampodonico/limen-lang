@@ -328,10 +328,10 @@ fn in_package(mine: List[(Str, Str)], i: typecheck.FnInfo) -> Bool {
 // plus "foreign" when it calls C.
 pub fn caps_used(mine: List[(Str, Str)], infos: List[typecheck.FnInfo]) -> Result[List[Str], Str] {
     let infos = infos.filter(|i| in_package(mine, i))
-    if let Some(i) = infos.find(|i| i.caps.contains("Root")) {
+    if let Some(i) = infos.find(|i| i.caps.contains("Root") || i.later.any(|l| l.cap == "Root")) {
         return Err("`{i.name}` takes Root, which no dependency can be given")
     }
-    let cs = infos.flat_map(|i| i.caps)
+    let cs = infos.flat_map(|i| i.caps + i.later.map(|l| l.cap))
     let first = cs.flat_map(|c| if c == "Conn" { [] } else { caps.grant_of(c).take(1) })
     // Conn comes with either net or listen
     let first = if cs.contains("Conn") && !(first.contains("net") || first.contains("listen")) { ["net"] + first } else { first }

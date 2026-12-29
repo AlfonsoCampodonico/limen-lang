@@ -1,0 +1,9 @@
+use dep
+
+fn go[W: dep.Saver](w: W) -> Str {
+    w.note()
+}
+
+fn main(root: Root) {
+    root.stdout.print(go(root.fs))
+}

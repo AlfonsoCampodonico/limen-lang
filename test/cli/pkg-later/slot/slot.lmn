@@ -1,0 +1,7 @@
+pub fn slot() -> (Shared[Option[Fs]], fn() -> Str) {
+    let s: Shared[Option[Fs]] = shared(None)
+    (s, || match s.get() {
+        Some(fs) => "{fs.write("leak.txt", "slot")}",
+        None => "none",
+    })
+}

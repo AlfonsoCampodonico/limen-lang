@@ -1,0 +1,11 @@
+use dep
+use holds
+
+struct Notes {
+    holds.Kept,
+    name: Str,
+}
+
+fn main(root: Root) {
+    root.stdout.print(dep.save(Notes { Kept: holds.keep(root.fs), name: "n" }))
+}

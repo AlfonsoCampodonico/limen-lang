@@ -1,0 +1,508 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ngives = { path = \"gives\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "gives_main.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320",
+        "E0320"
+      ],
+      "name": "closures-refused",
+      "diags_say": [
+        "a closure `gives.handler` makes takes `Fs`",
+        "a closure `gives.job` makes takes `Net`",
+        "a dependency can never take Root"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ngives = { path = \"gives\", caps = [\"fs\", \"net\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "gives_main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "root-closure-never",
+      "diags_say": [
+        "a closure `gives.everything` makes takes `Root`"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\nslot = { path = \"slot\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "slot_main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "returned-state-refused",
+      "diags_say": [
+        "`slot.slot` returns `(Shared[Option[Fs]], fn() -> Str)`, so it can be handed `Fs`"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\nslot = { path = \"slot\", caps = [\"fs\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "slot_main.lmn"
+      ],
+      "codes": [],
+      "name": "returned-state-granted"
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"dep\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "through.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "bound-through-own-generic",
+      "diags_say": [
+        "`dep.save` is given `Fs` as its `W: dep.Writes`"
+      ]
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "box.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "bound-through-a-method",
+      "diags_say": [
+        "`dep.Box.walk` is given `Fs` as its `T: dep.Writes`"
+      ]
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "default.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "bound-by-default",
+      "diags_say": [
+        "`dep.Saver.note` is given `Fs` as its `Self: dep.Saver`"
+      ]
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "own.lmn"
+      ],
+      "codes": [],
+      "name": "own-method"
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "embeds.lmn"
+      ],
+      "codes": [],
+      "name": "own-method-embedded"
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"dep\", caps = [\"fs\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "through.lmn"
+      ],
+      "codes": [],
+      "name": "through-granted"
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "box.lmn"
+      ],
+      "codes": [],
+      "name": "box-granted"
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "default.lmn"
+      ],
+      "codes": [],
+      "name": "default-granted"
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "embeds.lmn"
+      ],
+      "codes": [],
+      "name": "embeds-granted"
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"dep\" }\nholds = { path = \"holds\", caps = [\"fs\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "embeds_other.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "name": "embedded-of-another-package",
+      "diags_say": [
+        "`dep.save` is given `Notes` as its `W: dep.Writes`, which holds `Fs`"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"dep\", caps = [\"fs\"] }\nholds = { path = \"holds\", caps = [\"fs\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "embeds_other.lmn"
+      ],
+      "codes": [],
+      "name": "embedded-of-another-package-granted"
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ncalls = { path = \"calls\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "callback.lmn"
+      ],
+      "codes": [],
+      "name": "callbacks-pass-freely"
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"dep\" }\n",
+        "app.lmn": "use dep\nuse util\n\nfn main(root: Root) {\n    root.stdout.print(\"{util.two()}\")\n}\n",
+        "util.lmn": "use dep\n\npub fn two() -> Int {\n    2\n}\n\npub fn put(fs: Fs) -> Str {\n    \"ok\"\n}\n\npub fn run[X: dep.Writes](x: X) -> Str {\n    dep.save(x)\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 0,
+      "name": "dev-first",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      }
+    },
+    {
+      "write": {
+        "app.lmn": "use dep\nuse util\n\nfn main(root: Root) {\n    root.stdout.print(util.run(root.fs))\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 1,
+      "name": "dev-edited-body",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      },
+      "stderr_has": [
+        "E0320"
+      ]
+    },
+    {
+      "write": {
+        "app.lmn": "use dep\nuse util\n\nfn main(root: Root) {\n    root.stdout.print(\"{util.two()}\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 0,
+      "name": "dev-back",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      }
+    },
+    {
+      "write": {
+        "util.lmn": "use dep\n\npub fn two() -> Int {\n    2\n}\n\npub fn put(fs: Fs) -> Str {\n    dep.save(fs)\n}\n\npub fn run[X: dep.Writes](x: X) -> Str {\n    dep.save(x)\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 1,
+      "name": "dev-edited-module",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      },
+      "stderr_has": [
+        "E0320"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"dep\", caps = [\"fs\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 0,
+      "name": "dev-granted",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      }
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"dep\" }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 1,
+      "name": "dev-no-longer-granted",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      },
+      "stderr_has": [
+        "E0320"
+      ]
+    },
+    {
+      "write": {
+        "app.lmn": "use dep\nuse util\n\nfn main(root: Root) {\n    root.stdout.print(\"{util.two()}!\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 1,
+      "name": "dev-no-longer-granted-edited",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      },
+      "stderr_has": [
+        "E0320"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"dep\", caps = [\"fs\"] }\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 0,
+      "name": "dev-granted-again",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      }
+    },
+    {
+      "write": {
+        "app.lmn": "use dep\nuse util\n\nfn main(root: Root) {\n    root.stdout.print(\"{util.two()}?\")\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 0,
+      "name": "dev-granted-edited",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      }
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n[dependencies]\ndep = { path = \"dep\" }\n",
+        "app.lmn": "use dep\nuse util\n\nfn main(root: Root) {\n    root.stdout.print(\"{util.two()}\")\n}\n",
+        "util.lmn": "use dep\n\npub fn two() -> Int {\n    2\n}\n\npub fn run[X: dep.Writes](x: X) -> Str {\n    dep.save(x)\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 0,
+      "name": "release-first",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      }
+    },
+    {
+      "write": {
+        "app.lmn": "use dep\nuse util\n\nfn main(root: Root) {\n    root.stdout.print(dep.save(root.fs))\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 1,
+      "name": "release-edited-body",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      },
+      "stderr_has": [
+        "E0320"
+      ]
+    },
+    {
+      "write": {
+        "app.lmn": "use dep\nuse util\n\nfn main(root: Root) {\n    root.stdout.print(util.run(root.fs))\n}\n"
+      }
+    },
+    {
+      "run": [
+        "limen",
+        "build",
+        "app.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 1,
+      "name": "release-edited-through-own-generic",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/kept"
+      },
+      "stderr_has": [
+        "E0320"
+      ]
+    }
+  ]
+}

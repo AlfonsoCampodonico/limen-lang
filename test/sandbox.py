@@ -7,7 +7,7 @@ cache and the developer directory.
 
   python3 test/sandbox.py LIMEN_EXE
 """
-import os, platform, random, shutil, socket, subprocess, sys, tempfile, threading
+import ctypes, os, platform, random, shutil, socket, subprocess, sys, tempfile, threading
 
 limen = os.path.abspath(sys.argv[1]) if os.sep in sys.argv[1] else sys.argv[1]
 here = os.path.dirname(os.path.abspath(__file__))
@@ -60,6 +60,7 @@ src = """foreign "c" {
     fn open(path: Str, flags: Int32) -> Int32
     fn creat(path: Str, mode: Int32) -> Int32
     fn close(fd: Int32) -> Int32
+    fn truncate(path: Str, len: Int) -> Int32
     fn system(cmd: Str) -> Int32
 }
 
@@ -78,13 +79,24 @@ fn main(root: Root) {
     let read = try_open(c, "SECRET", false)
     let write = try_open(c, "ESCAPE", true)
     let run = system(c, "true") == 0
-    root.stdout.print("{read} {write} {run}")
+    let emptied = truncate(c, "VICTIM", 0) == 0
+    root.stdout.print("{read} {write} {emptied} {run}")
     let mine = try_open(c, fs.full_path("a.txt") ?? "", false)
     root.stdout.print("{fs.read("a.txt")} {fs.write("b.txt", "x").is_ok()} {mine}")
 }
 """
-smain = put("sbox/main.lmn", src.replace("SECRET", secret).replace("ESCAPE", escape_file))
+victim = put("sbox/victim.txt", "victim")
+smain = put("sbox/main.lmn", src.replace("SECRET", secret).replace("ESCAPE", escape_file).replace("VICTIM", victim))
 grant = ["--grant", "foreign=c", "--grant", "fs=" + data]
+
+
+# what the kernel's Landlock knows, 0 without it (and elsewhere): a program
+# granted `foreign` is told when that is less than its grants need
+landlock = 0
+if sys.platform.startswith("linux"):
+    landlock = max(0, ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1))
+elif sys.platform == "darwin":
+    landlock = 99
 
 
 def gone(p):
@@ -94,11 +106,11 @@ def gone(p):
         pass
 
 
-for name, extra, want in [("sandbox-native", ["--native"], "false false false\nOk(\"granted\") true true\n"),
-                          ("sandbox-off", ["--no-sandbox"], "true true true\nOk(\"granted\") true true\n")]:
+for name, extra, want in [("sandbox-native", ["--native"], "false false false false\nOk(\"granted\") true true\n"),
+                          ("sandbox-off", ["--no-sandbox"], "true true true true\nOk(\"granted\") true true\n")]:
     gone(escape_file)
     code, o, e = cli(["run"] + extra + [smain] + grant)
-    ok(name, code == 0 and o == want and os.path.exists(escape_file) == (extra == ["--no-sandbox"]), "%d %r %r" % (code, o, e))
+    ok(name, code == 0 and o == want and ("does not hold C code" in e) == (extra != ["--no-sandbox"] and landlock == 0) and os.path.exists(escape_file) == (extra == ["--no-sandbox"]), "%d %r %r" % (code, o, e))
 
 # directories granted by name: one to write in, one to read, and nothing beside
 more = put("sbox/more/a.txt", "more")
