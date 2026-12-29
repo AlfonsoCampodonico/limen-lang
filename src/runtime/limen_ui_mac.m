@@ -726,7 +726,7 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
 - (BOOL)noted:(NSInteger)i { return self.places[(NSUInteger)i * 3].length == 0 && ![self.places[(NSUInteger)i * 3 + 2] containsString:@"\x1c"]; }
 - (BOOL)section:(NSInteger)i { return ui_is_section(self.places[(NSUInteger)i * 3 + 1]); }
 - (CGFloat)tableView:(NSTableView *)t heightOfRow:(NSInteger)i { return [self section:i] ? 34 : [self noted:i] ? 44 : t.rowHeight; }
-- (BOOL)tableView:(NSTableView *)t shouldSelectRow:(NSInteger)i { return ![self section:i]; }
+- (BOOL)tableView:(NSTableView *)t shouldSelectRow:(NSInteger)i { return !(ui_signs(self.places[(NSUInteger)i * 3 + 1]) & (UI_SECTION | UI_FOLDS)); }
 - (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)i {
   LimenLine *v = [t makeViewWithIdentifier:@"line" owner:nil] ?: [[LimenLine alloc] initWith:2];
   NSUInteger at = (NSUInteger)i * 3;
@@ -738,12 +738,14 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
   NSInteger i = self.side.selectedRow;
   if (!ui_applying && i >= 0) ui_event(-6, self.ident, i, self.places[(NSUInteger)i * 3 + 1].UTF8String);
 }
-// A section that folds is never the place the window is at, so it is pressed.
-- (void)pressed:(NSTableView *)t { [self press:t.clickedRow]; }
+// What folds is pressed and not chosen: the list comes anew while the button is
+// still down, and AppKit would choose the row once more as it goes up, which
+// folds it again. The second press of a double one is not another.
+- (void)pressed:(NSTableView *)t { if (NSApp.currentEvent.clickCount < 2) [self press:t.clickedRow]; }
 - (void)press:(NSInteger)i {
   if (i < 0 || i >= self.side.numberOfRows) return;
   NSString *title = self.places[(NSUInteger)i * 3 + 1];
-  if (ui_is_section(title) && ui_signs(title) & UI_FOLDS) ui_event(-6, self.ident, i, title.UTF8String);
+  if (ui_signs(title) & UI_FOLDS) ui_event(-6, self.ident, i, title.UTF8String);
 }
 // The program is asked for the lines of a place's menu, which then shows `at`.
 - (void)asks:(NSInteger)i at:(NSPoint)at {
