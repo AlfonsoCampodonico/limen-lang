@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-commit-cancel.lmn",
+  "grants": ["fs=@FIXTURE@"],
+  "args": [],
+  "stdout": "[None] Ok(1) [[Int(2)]]\n",
+  "stderr": "",
+  "exit": 0
+}

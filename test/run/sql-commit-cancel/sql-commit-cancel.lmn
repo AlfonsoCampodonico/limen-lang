@@ -1,0 +1,22 @@
+use sql
+
+// A task cancelled while its COMMIT waits for a reader leaves no transaction
+// open: the next one on the connection works.
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let clock = root.clock
+    let writer = sql.open(fs, "commit.db")?
+    writer.exec(sql"PRAGMA journal_mode = DELETE; CREATE TABLE t (x)")?
+    let reader = sql.open(fs, "commit.db")?
+    reader.exec(sql"BEGIN; SELECT count(*) FROM t")?
+    let r = group g until clock.after(50ms) {
+        g.go(|| writer.transaction(|| writer.exec(sql"INSERT INTO t VALUES (1)")).is_ok())
+    }
+    reader.exec(sql"COMMIT")?
+    let next = writer.transaction(|| writer.exec(sql"INSERT INTO t VALUES (2)"))
+    let rows = reader.query(sql"SELECT x FROM t")?
+    root.stdout.print("{r} {next} {rows.map(|row| row.values)}")
+    writer.close()?
+    reader.close()?
+    fs.remove("commit.db")
+}
