@@ -200,7 +200,7 @@ static void ui_worded(GtkWidget *b, const char *s) {
 /* A line of a list or of the sidebar: an icon, a title and a note at its end,
    or, without an icon, the note under the title. */
 static GtkWidget *place_new(void) {
-  GtkWidget *b = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, UI_NEAR), *title = gtk_label_new(""), *note = gtk_label_new("");
+  GtkWidget *b = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, UI_NEAR), *title = gtk_label_new(""), *note = gtk_label_new(""), *aside = gtk_label_new("");
   gtk_widget_add_css_class(b, "limen-line");
   GtkWidget *arrow = gtk_image_new();
   gtk_image_set_pixel_size(GTK_IMAGE(arrow), 10);
@@ -214,18 +214,27 @@ static GtkWidget *place_new(void) {
   gtk_widget_add_css_class(note, "limen-note");
   gtk_label_set_xalign(GTK_LABEL(note), 0);
   gtk_box_append(GTK_BOX(b), note);
+  gtk_widget_add_css_class(aside, "limen-note");
+  gtk_label_set_xalign(GTK_LABEL(aside), 0);
+  gtk_label_set_ellipsize(GTK_LABEL(aside), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_hexpand(aside, TRUE);
+  gtk_box_insert_child_after(GTK_BOX(b), aside, title);
   return b;
 }
 static void place_ink(GtkWidget *image, const UiMark *m);
 static GtkWidget *place_title(GtkWidget *b) { return gtk_widget_get_next_sibling(gtk_widget_get_next_sibling(gtk_widget_get_first_child(b))); }
 static void place_set(GtkWidget *b, const char *icon, const char *text, const char *said) {
-  GtkWidget *arrow = gtk_widget_get_first_child(b), *image = gtk_widget_get_next_sibling(arrow), *title = gtk_widget_get_next_sibling(image), *note = gtk_widget_get_next_sibling(title);
+  GtkWidget *arrow = gtk_widget_get_first_child(b), *image = gtk_widget_get_next_sibling(arrow), *title = gtk_widget_get_next_sibling(image), *aside = gtk_widget_get_next_sibling(title), *note = gtk_widget_get_next_sibling(aside);
   /* before the title a tab is a step in, 2 says that it is a section, and 3
      and 4 that others are under it, shown and not, and 5 that it has a menu;
      after an icon's names and \x1d is its ink */
   /* the buttons after the note are not shown here: its menu has the same */
   char *plain = g_strndup(said, strcspn(said, "\x1d"));
   said = plain;
+  /* one line without an icon: its end, what is after the title, and its ink */
+  char *after = strchr(plain, '\x1c'), *tint = after ? strchr(after + 1, '\x1c') : NULL;
+  if (after) *after++ = 0;
+  if (tint) *tint++ = 0;
   int steps = 0, is = 0;
   gboolean over = FALSE;
   for (; *text && strchr("\t\2\3\4\5\6", *text); text++) if (*text == '\t') steps++; else if (*text == 2) over = TRUE; else if (*text < 5) is = *text;
@@ -235,16 +244,22 @@ static void place_set(GtkWidget *b, const char *icon, const char *text, const ch
   gtk_widget_set_visible(arrow, is >= 3);
   if (is >= 3) gtk_image_set_from_icon_name(GTK_IMAGE(arrow), is == 3 ? "pan-down-symbolic" : "pan-end-symbolic");
   if (over) gtk_widget_add_css_class(b, "limen-over"); else gtk_widget_remove_css_class(b, "limen-over");
-  gboolean under = !*icon;
-  gtk_widget_set_visible(image, !under);
+  gboolean bare = !*icon, under = bare && !after;
+  gtk_widget_set_visible(aside, after != NULL);
+  gtk_label_set_text(GTK_LABEL(aside), after ? after : "");
+  gtk_widget_set_hexpand(title, !after);
+  gtk_label_set_ellipsize(GTK_LABEL(title), after && *after ? PANGO_ELLIPSIZE_NONE : PANGO_ELLIPSIZE_END);
+  gtk_widget_set_visible(image, !bare);
   gtk_widget_set_visible(note, *said != 0);
   gtk_orientable_set_orientation(GTK_ORIENTABLE(b), under && !over ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL);
   gtk_box_set_spacing(GTK_BOX(b), under && !over ? 1 : UI_NEAR);
   gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
   if (under && *said) gtk_widget_add_css_class(b, "limen-two"); else gtk_widget_remove_css_class(b, "limen-two");
   gtk_label_set_ellipsize(GTK_LABEL(note), under ? PANGO_ELLIPSIZE_END : PANGO_ELLIPSIZE_NONE);
-  if (!under) gtk_image_set_from_icon_name(GTK_IMAGE(image), strchr(icon, '=') ? "accessories-calculator-symbolic" : ui_icon(icon));
-  if (ink && !under) {
+  if (!bare) gtk_image_set_from_icon_name(GTK_IMAGE(image), strchr(icon, '=') ? "accessories-calculator-symbolic" : ui_icon(icon));
+  UiMark end = { 0 };
+  place_ink(note, tint && sscanf(tint, "%d %lf", &end.color, &end.much) == 2 ? &end : NULL);
+  if (ink && !bare) {
     UiMark m = { 0 };
     if (sscanf(ink, "%d %lf", &m.color, &m.much) == 2) place_ink(image, &m);
   } else place_ink(image, NULL);
@@ -455,7 +470,7 @@ static void place_ink(GtkWidget *image, const UiMark *m) {
   }
   GdkRGBA c = { 0 };
   if (m) c = sketch_color(image, m);
-  char *said = gdk_rgba_to_string(&c), *css = m ? g_strdup_printf("image { color: %s; }", said) : g_strdup("");
+  char *said = gdk_rgba_to_string(&c), *css = m ? g_strdup_printf("image, label { color: %s; }", said) : g_strdup("");
   gtk_css_provider_load_from_data(had, css, -1);
   g_free(css);
   g_free(said);
@@ -2329,6 +2344,16 @@ static gboolean on_aside_key(GtkEventControllerKey *c, guint key, guint code, Gd
 }
 static void on_search(GtkEditable *e, gpointer w) { if (!ui_applying) ui_event(-8, ((Win *)w)->id, 0, gtk_editable_get_text(e)); }
 /* The text of the window's first editor gets the keys. */
+/* F1 to F12 do nothing in a list: they are for what the window shows */
+static gboolean on_side_key(GtkEventControllerKey *k, guint key, guint code, GdkModifierType s, gpointer p) {
+  (void)k; (void)code;
+  if (key < GDK_KEY_F1 || key > GDK_KEY_F12) return FALSE;
+  for (int i = 1; i < 100000; i++) {
+    Ui *u = g_hash_table_lookup(ui_all, GINT_TO_POINTER(i));
+    if (u && u->kind == 'v' && ui_win_of(u->outer) == p) { canvas_pressed((LimenCanvas *)u->inner, ui_key(key), s); return TRUE; }
+  }
+  return FALSE;
+}
 static void ui_to_text(Win *w) {
   for (int i = 1; i < 100000; i++) {
     Ui *u = g_hash_table_lookup(ui_all, GINT_TO_POINTER(i));
@@ -2402,8 +2427,16 @@ static char *words_text(Win *w) {
   gtk_text_buffer_get_bounds(t, &a, &b);
   return gtk_text_buffer_get_text(t, &a, &b, FALSE);
 }
+/* The main button stands out once something is written. */
+static void words_main(Win *w) {
+  GtkWidget *b = gtk_widget_get_first_child(w->deeds);
+  if (!b || !GTK_IS_BUTTON(b)) return;
+  if (gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(GTK_TEXT_VIEW(w->words)))) gtk_widget_add_css_class(b, "limen-default");
+  else gtk_widget_remove_css_class(b, "limen-default");
+}
 static void on_words(GtkTextBuffer *t, gpointer d) {
   Win *w = d;
+  words_main(w);   /* the program does not send back what is typed */
   gtk_widget_set_visible(g_object_get_data(G_OBJECT(w->words), "limen-hint"), !gtk_text_buffer_get_char_count(t));
   if (ui_applying) return;
   char *s = words_text(w);
@@ -2420,7 +2453,7 @@ static gboolean on_words_key(GtkEventControllerKey *c, guint key, guint code, Gd
   if (key == GDK_KEY_Escape) { ui_to_text(w); return TRUE; }
   if ((key != GDK_KEY_Return && key != GDK_KEY_KP_Enter) || !(with & GDK_CONTROL_MASK)) return FALSE;
   GtkWidget *b = gtk_widget_get_first_child(w->deeds);
-  if (b && GTK_IS_BUTTON(b) && gtk_widget_get_sensitive(b)) g_signal_emit_by_name(b, "clicked");
+  if (b && GTK_IS_BUTTON(b) && gtk_widget_get_sensitive(b) && gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(GTK_TEXT_VIEW(w->words)))) g_signal_emit_by_name(b, "clicked");
   return TRUE;
 }
 static void ui_words_new(Win *w, GtkWidget *in) {
@@ -2508,7 +2541,6 @@ static void ui_words(Win *w, char **f, int n) {
         if (first) {
           gtk_button_set_label(GTK_BUTTON(b), f[i * 4 + 2]);
           gtk_label_set_ellipsize(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(b))), PANGO_ELLIPSIZE_END);
-          gtk_widget_add_css_class(b, "limen-default");
           gtk_widget_set_hexpand(b, TRUE);
         } else {
           ui_pictured(GTK_BUTTON(b), f[i * 4 + 1]);
@@ -2523,6 +2555,7 @@ static void ui_words(Win *w, char **f, int n) {
     g_object_set_data_full(G_OBJECT(w->deeds), "limen-is", g_strdup(is->str), g_free);
   }
   g_string_free(is, TRUE);
+  words_main(w);
   for (GtkWidget *k = gtk_widget_get_first_child(w->deeds); k; k = gtk_widget_get_next_sibling(k)) {
     if (!GTK_IS_BUTTON(k)) continue;
     int i = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(k), "limen-line"));
@@ -2598,6 +2631,9 @@ static void ui_side(Win *w, int at, char **f, int n) {
     gtk_widget_add_css_class(w->side, "navigation-sidebar");
     gtk_accessible_update_property(GTK_ACCESSIBLE(w->side), GTK_ACCESSIBLE_PROPERTY_LABEL, "Sidebar", -1);
     g_signal_connect(w->side, "row-selected", G_CALLBACK(on_place), w);
+    GtkEventController *far = gtk_event_controller_key_new();
+    g_signal_connect(far, "key-pressed", G_CALLBACK(on_side_key), w);
+    gtk_widget_add_controller(w->side, far);
     GtkGesture *other = gtk_gesture_click_new();
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(other), GDK_BUTTON_SECONDARY);
     g_signal_connect(other, "pressed", G_CALLBACK(on_place_asked), w);

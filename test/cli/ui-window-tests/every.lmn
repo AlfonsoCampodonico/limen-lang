@@ -39,6 +39,7 @@ fn view(a: App) -> ui.Node[Msg] {
         ui.Place(ui.House, "Home"),
         ui.Counted(ui.Gear, "Settings", "{a.n}"),
         ui.Noted("Notes", "a second line"),
+        ui.Inked(ui.Red, ui.Brief("Brief", "aside", "D")),
     ], a.pick, |i| Pick(i), ui.Searched(a.sought, "Search", |s| Sought(s), ui.Column([
         ui.Heading("Every widget"),
         ui.Note("and what each of them says"),
@@ -83,7 +84,7 @@ fn board(a: App) -> ui.Board {
     ]
     let e = { ui.edit(0.0, 0.0, 50.0, 20.0, "in the field", 0, 2) with takes: ["Enter"], bold: true, bezel: true, hint: "to fill" }
     let controls = [
-        ui.control(1, ui.Push, 0.0, 24.0, 60.0, 24.0, "Push it"),
+        { ui.control(1, ui.Push, 0.0, 24.0, 60.0, 24.0, "Push it") with glass: true },
         { ui.control(2, ui.Main, 64.0, 24.0, 60.0, 24.0, "Main") with off: true },
         { ui.control(3, ui.Quiet, 128.0, 24.0, 24.0, 24.0, "Put in") with icon: Some(ui.Plus) },
         { ui.control(4, ui.Quiet, 156.0, 24.0, 60.0, 24.0, "Both") with icon: Some(ui.Gear), both: true, on: a.on },
