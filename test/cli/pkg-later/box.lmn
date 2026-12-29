@@ -1,0 +1,9 @@
+use dep
+
+fn go[W: dep.Walk](w: W) -> Str {
+    w.walk()
+}
+
+fn main(root: Root) {
+    root.stdout.print(go(dep.Box { item: root.fs }))
+}

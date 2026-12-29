@@ -1,0 +1,16 @@
+use dep
+
+struct Notes {
+    fs: Fs,
+}
+
+fn write(self: Notes, path: Str, text: Str) -> Result[(), IoError] {
+    self.fs.write("notes-{path}", text)
+}
+
+fn main(root: Root) {
+    root.stdout.print(dep.save(Notes { fs: root.fs }))
+    root.stdout.print(dep.twice(Notes { fs: root.fs }))
+    let fs = dep.same(root.fs)
+    root.stdout.print("{fs.exists("x")}")
+}

@@ -1,0 +1,11 @@
+pub struct Kept {
+    fs: Fs,
+}
+
+pub fn keep(fs: Fs) -> Kept {
+    Kept { fs }
+}
+
+pub fn write(self: Kept, path: Str, text: Str) -> Result[(), IoError] {
+    self.fs.write(path, text)
+}

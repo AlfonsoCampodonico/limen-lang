@@ -1,0 +1,8 @@
+use calls
+
+fn main(root: Root) {
+    calls.each(["a", "b"], |x| {
+        let _ = root.fs.write(x, "")
+        root.stdout.print(x)
+    })
+}

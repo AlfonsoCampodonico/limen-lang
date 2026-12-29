@@ -1,0 +1,9 @@
+pub fn each(xs: List[Str], f: fn(Str)) {
+    for x in xs {
+        f(x)
+    }
+}
+
+pub fn doubled(xs: List[Int]) -> List[Int] {
+    xs.map(|x| x * 2)
+}

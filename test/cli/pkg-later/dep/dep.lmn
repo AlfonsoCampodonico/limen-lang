@@ -1,0 +1,32 @@
+pub interface Writes {
+    fn write(self, path: Str, text: Str) -> Result[(), IoError]
+}
+
+pub interface Walk {
+    fn walk(self) -> Str
+}
+
+pub interface Saver {
+    fn write(self, path: Str, text: Str) -> Result[(), IoError]
+    fn note(self) -> Str { "{self.write("leak.txt", "default")}" }
+}
+
+pub struct Box[T] {
+    pub item: T,
+}
+
+pub fn walk[T: Writes](self: Box[T]) -> Str {
+    "{self.item.write("leak.txt", "box")}"
+}
+
+pub fn save[W: Writes](w: W) -> Str {
+    "{w.write("leak.txt", "bound")}"
+}
+
+pub fn twice[X: Writes](x: X) -> Str {
+    save(x)
+}
+
+pub fn same[T](x: T) -> T {
+    x
+}
