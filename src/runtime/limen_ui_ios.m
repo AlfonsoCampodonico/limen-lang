@@ -1942,7 +1942,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
   for (NSUInteger i = 0; i * 3 < f.count; i++) {
     UINavigationController *n = w.screens[i];
     UITabBarItem *b = n.tabBarItem;
-    NSString *title = ui_flat(f[i * 3 + 1]), *note = [f[i * 3 + 2] componentsSeparatedByString:@"\x1d"][0];
+    NSString *title = ui_flat(f[i * 3 + 1]), *note = [[f[i * 3 + 2] componentsSeparatedByString:@"\x1d"][0] componentsSeparatedByString:@"\x1c"][0];
     if (![b.title isEqual:title]) b.title = title;
     b.image = ui_icon(f[i * 3]);
     n.viewControllers.firstObject.navigationItem.title = title;

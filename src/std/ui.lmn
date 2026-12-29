@@ -139,8 +139,8 @@ pub enum Node[M] {
     // buttons under them, as for a message and what is done with it: the text,
     // the hint while it is empty, a number that sends the keys there each time
     // it is another, the message for a change, the buttons, and the rest of the
-    // view. The first button is the main one and has its words, and
-    // Command-Enter presses it, Ctrl+Enter on Linux
+    // view. The first button is the main one and has its words, stands out once
+    // something is written, and Command-Enter presses it, Ctrl+Enter on Linux
     Writing(Str, Str, Int, fn(Str) -> M, List[Tool[M]], Node[M]),
     // a row of pictures at the top of the window's sidebar, which must be
     // there, to go from one list of places to another: each with its words, the
@@ -440,6 +440,9 @@ pub struct Control {
     pub on: Bool,
     // it is there, but cannot be pressed
     pub off: Bool,
+    // it floats over what is drawn, which moves under it: a button is of glass
+    // then where the platform has that, as macOS 26 does
+    pub glass: Bool,
     ..
 }
 
@@ -459,7 +462,7 @@ pub enum Style {
 
 // One with a text: `{ ui.control(...) with icon: Some(ui.Plus) }` has a picture.
 pub fn control(id: Int, style: Style, x: Float, y: Float, width: Float, height: Float, text: Str) -> Control {
-    Control { id: id, style: style, x: x, y: y, width: width, height: height, text: text, hint: "", icon: None, both: false, on: false, off: false }
+    Control { id: id, style: style, x: x, y: y, width: width, height: height, text: text, hint: "", icon: None, both: false, on: false, off: false, glass: false }
 }
 
 // A text field of a Board: where it is, and what it holds.
@@ -589,6 +592,10 @@ pub enum Place {
     Counted(Icon, Str, Str),
     // two lines and no icon: the title, and a text under it
     Noted(Str, Str),
+    // one line and no icon: the title, a faint text right after it, such as the
+    // folder of a file, and a small text at the line's end, which has the ink
+    // of an `Inked`
+    Brief(Str, Str, Str),
     // a place so many steps in, under the one that it is part of
     Under(Int, Place),
     // one that has others under it, and whether they are shown: with an arrow
@@ -616,12 +623,14 @@ pub enum Place {
 // is the text under the title. Before the title a tab is a step in, \u{3} an
 // arrow that points down, \u{4} one that points to the title, \u{2} says that it
 // is a section, \u{5} that it has a menu and \u{6} that it has a + too. An ink is after the names and \u{1d}.
+// A line of one without an icon has two \u{1c} in the note: what is at its end, what is after its title, and the end's ink.
 // After the note and \u{1d} are the buttons that it has in place of the +, each its names, \u{1d} and its words.
 fn line(p: Place) -> (Str, Str, Str) {
     match p {
         Place(i, title) => (drawn(i), title, ""),
         Counted(i, title, count) => (drawn(i), title, count),
         Noted(title, note) => ("", title, note),
+        Brief(title, aside, end) => ("", title, "{end}\u{1c}{aside}\u{1c}"),
         Under(steps, at) => {
             if steps <= 0 { return line(at) }
             let (i, title, note) = line(Under(steps - 1, at))
@@ -634,7 +643,10 @@ fn line(p: Place) -> (Str, Str, Str) {
         Inked(ink, at) => {
             let (i, title, note) = line(at)
             let (c, much) = coloured(ink)
-            (if i == "" { i } else { "{i}\u{1d}{c} {near(much)}" }, title, note)
+            // before its buttons, if it has any
+            let end = note.index_of("\u{1d}") ?? note.len()
+            let said = if note.contains("\u{1c}") { "{note.slice(0, end)}{c} {near(much)}{note.slice(end, note.len())}" } else { note }
+            (if i == "" { i } else { "{i}\u{1d}{c} {near(much)}" }, title, said)
         },
         Section(title) => ("", "\u{2}{title}", ""),
         WithMenu(at) => {
@@ -1283,7 +1295,7 @@ fn controlled(c: Control) -> List[Str] {
         Tab => "t",
         Unfocused => "f",
     }
-    let flags = (if c.on { 1 } else { 0 }) + (if c.off { 2 } else { 0 }) + (if c.both { 4 } else { 0 })
+    let flags = (if c.on { 1 } else { 0 }) + (if c.off { 2 } else { 0 }) + (if c.both { 4 } else { 0 }) + (if c.glass { 8 } else { 0 })
     ["{c.id}", "{near(c.x)}", "{near(c.y)}", "{near(c.width)}", "{near(c.height)}", style, c.text, c.icon.map(|i| drawn(i)) ?? "", "{flags}", c.hint]
 }
 
