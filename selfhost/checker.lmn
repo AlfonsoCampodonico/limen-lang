@@ -3782,6 +3782,7 @@ fn waits(rt: types.Ty, name: Str) -> Option[Str] {
         (TShared(_), _) => Some("takes a lock another task can hold"),
         (TCap("Clock"), "sleep") | (TCap("Stdin"), _) | (TCap("Listener"), "accept") | (TCap("Conn"), "read" | "write" | "read_within" | "write_within" | "start_tls") | (TCap("Exec"), "run") => Some("can wait"),
         (TCap("UdpConn") | TCap("UdpListener") | TCap("UdpPeer"), "send" | "recv" | "recv_within") => Some("can wait"),
+        (TCap("Process"), "read" | "read_full" | "write" | "wait") => Some("can wait"),
         (TCap("Net"), "get" | "connect" | "connect_tls" | "udp") => Some("can wait"),
         _ => None,
     }

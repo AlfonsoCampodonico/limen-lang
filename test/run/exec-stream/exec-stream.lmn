@@ -1,0 +1,113 @@
+fn say(root: Root, name: Str, r: Result[ProcessOutput, IoError]) {
+    match r {
+        Ok(o) => root.stdout.print("{name}: {o.code} {o.stdout.len()} [{o.stdout.slice(0, if o.stdout.len() < 40 { o.stdout.len() } else { 40 })}] [{o.stderr.trim()}]"),
+        Err(e) => root.stdout.print("{name}: {e}"),
+    }
+}
+
+fn cat(root: Root) -> Result[(), IoError] {
+    let p = root.exec.start("cat", [])?
+    p.write("hello ")?
+    root.stdout.print("first: {p.read_full(6)?}")
+    p.write("world")?
+    say(root, "wait gives the rest", p.wait())
+    say(root, "wait again", p.wait())
+    match p.write("x") {
+        Ok(_) => root.stdout.print("wrote?"),
+        Err(e) => root.stdout.print("write after wait: {e}"),
+    }
+    match p.read() {
+        Ok(b) => root.stdout.print("read after wait: {b.len()}"),
+        Err(e) => root.stdout.print("read after wait: {e}"),
+    }
+    Ok(())
+}
+
+// 20 MB through, both ways at once: neither side can hold it all
+fn big(root: Root) -> Result[(), IoError] {
+    let p = root.exec.start("cat", [])?
+    let got = group g {
+        g.go(|| {
+            let piece = bytes_of(65, 1000000).to_str()
+            for _ in 0..<20 {
+                if p.write(piece).is_err() { return -1 }
+            }
+            p.close_input()
+            0
+        })
+        g.go(|| {
+            let mut n = 0
+            while let Ok(b) = p.read() {
+                if b == "" { break }
+                n = n + b.len()
+            }
+            n
+        })
+    }
+    root.stdout.print("through cat: {got[1]}")
+    say(root, "cat", p.wait())
+    Ok(())
+}
+
+fn others(root: Root) -> Result[(), IoError] {
+    let clock = root.clock
+    let p = root.exec.start("sh", ["-c", "echo oops >&2; echo out; exit 3"])?
+    say(root, "code and stderr", p.wait())
+    let p = root.exec.start("head", ["-c", "3"])?
+    let big = bytes_of(65, 100000).to_str()
+    let mut e: Result[(), IoError] = Ok(())
+    while e.is_ok() { e = p.write(big) }
+    root.stdout.print("it stopped reading: {e}")
+    say(root, "head", p.wait())
+    let t = clock.now_ms()
+    let p = root.exec.start("sleep", ["100"])?
+    p.stop()
+    say(root, "stopped", p.wait())
+    let p = root.exec.start("sh", ["-c", "sleep 100 & wait"])?
+    p.stop()
+    say(root, "its child has the pipe", p.wait())
+    let p = root.exec.start("sleep", ["100"])?
+    let waits = group g {
+        g.go(|| p.wait())
+        clock.sleep(100ms)
+        p.stop()
+    }
+    say(root, "stopped while waited for", waits[0])
+    let p = root.exec.start("sleep", ["101"])?
+    let _ = catch(|| {
+        group g until clock.after(100ms) {
+            g.go(|| p.read())
+        }
+    })
+    let two = group g {
+        g.go(|| p.read())
+        clock.sleep(50ms)
+        root.stdout.print("a second reader: {p.read()}")
+        p.stop()
+    }
+    root.stdout.print("the first: {two[0]}")
+    root.stdout.print("quick: {clock.now_ms() - t < 4s}")
+    let (x, off) = root.exec.revocable()
+    let p = x.start("cat", [])?
+    off.revoke()
+    root.stdout.print("revoked: {p.write("a")} {p.read()} {x.start("cat", []).is_err()}")
+    match root.exec.start("nothing-here", []) {
+        Ok(_) => (),
+        Err(e) => root.stdout.print("{e}"),
+    }
+    match root.exec.start("ls", []) {
+        Ok(_) => (),
+        Err(e) => root.stdout.print("{e}"),
+    }
+    let p = root.exec.start("sleep", ["777"])?
+    root.stdout.print("dropped {p.write("").is_ok()}")
+    Ok(())
+}
+
+fn main(root: Root) {
+    for f in [cat, big, others] {
+        if let Err(e) = f(root) { root.stdout.print("failed: {e}") }
+    }
+    root.clock.sleep(100ms)
+    root.stdout.print("left: [{(root.exec.run("pgrep", ["-f", "sleep (777|101)"]).map(|o| o.stdout)).ok() ?? "?"}]")
+}

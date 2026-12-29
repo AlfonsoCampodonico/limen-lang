@@ -2406,11 +2406,11 @@ static void w_uring_last(WCap *c);
 #else
 #define w_uring_last(c) ((void)0)
 #endif
-W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->train) w_udp_train_free(c->train); if (c->kept) w_kept_drop(c->kept); if (c->fd >= 0) { w_uring_last(c); w_sock_release_fd(c->fd); } w_free(c); }
+W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->train) w_udp_train_free(c->train); if (c->kept) w_kept_drop(c->kept); if (c->child) w_child_drop(c->child); if (c->fd >= 0) { w_uring_last(c); w_sock_release_fd(c->fd); } w_free(c); }
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
 W_RT void Cap_show(WBuf *b, WCap *c, bool top) {
   (void)top;
-  static const char *names[] = { "<Root>", "<Net>", "<Fs>", "<Stdout>", "<Clock>", "<Listen>", "<Listener>", "<Conn>", "<Rand>", "<Stdin>", "<Env>", "<Exec>", "<Foreign>", "<Stderr>", "<Revoker>", "<Signals>", "<UdpConn>", "<UdpListener>", "<UdpPeer>", "<Ui>", "<Faults>" };
+  static const char *names[] = { "<Root>", "<Net>", "<Fs>", "<Stdout>", "<Clock>", "<Listen>", "<Listener>", "<Conn>", "<Rand>", "<Stdin>", "<Env>", "<Exec>", "<Foreign>", "<Stderr>", "<Revoker>", "<Signals>", "<UdpConn>", "<UdpListener>", "<UdpPeer>", "<Ui>", "<Faults>", "<Process>" };
   buf_puts(b, names[c->kind]);
 }
 pthread_mutex_t w_rv_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -8224,7 +8224,7 @@ static int w_uring_rest_of(WCap *c, int fd) {
 static void w_uring_last(WCap *c) {
   WWorker *w = w_self();
   WFiber *f = w ? w->current : NULL;
-  if (c->kind != CAP_CONN || !f || f->in_cb || f->in_update) return;
+  if (c->kind != CAP_CONN || c->pipe || !f || f->in_cb || f->in_update) return;
   int fd = w_sock_enter(c);
   if (fd < 0) return;
   w_uring_settle(fd);
@@ -8588,6 +8588,7 @@ W_RT ssize_t w_conn_step(WCap *c, int fd, int wr, char *buf, size_t n, int *dir,
     /* the socket calls, which cost less than read and write, and without
        the C library's part: a check for pthread_cancel, never used here */
     ssize_t k = w_is_mem(fd) ? (wr ? w_mem_write(fd, buf, n) : w_mem_read(fd, buf, n)) :
+      c->pipe ? (wr ? write(fd, buf, n) : read(fd, buf, n)) :
       wr ? syscall(SYS_sendto, fd, buf, n, MSG_NOSIGNAL, NULL, 0) : syscall(SYS_recvfrom, fd, buf, n, 0, NULL, NULL);
 #else
     ssize_t k = w_is_mem(fd) ? (wr ? w_mem_write(fd, buf, n) : w_mem_read(fd, buf, n)) : wr ? write(fd, buf, n) : read(fd, buf, n);
@@ -8655,7 +8656,7 @@ static int w_conn_drained(WCap *c, int fd) {
   (void)c; (void)fd;
   return 0;
 #else
-  if (!__atomic_load_n(&c->drained, __ATOMIC_RELAXED)) return 0;
+  if (c->pipe || !__atomic_load_n(&c->drained, __ATOMIC_RELAXED)) return 0;
   WFdState *st = w_fd_known(fd);
   return st && !__atomic_load_n(&st->ended, __ATOMIC_ACQUIRE);
 #endif
@@ -8726,7 +8727,7 @@ W_RT WIo Cap_conn_write_until(WCap *c, WStr *s, int64_t at, int64_t ms) {
      part of its data before finding the slot taken would mix the two */
   if (!w_sock_claim(&c->writing, &held)) { w_sock_leave(c); return io_err(2, "another task is already writing this connection"); }
 #ifndef LIMEN_ONE
-  if (!c->tls) {
+  if (!c->tls && !c->pipe) {
     w_uring_settle(fd);
     if (w_uring_finish(fd) == -2) cancelled = 1;
     else if (!w_sock_closing(c) && w_uring_queue(fd, s->data, s->len)) off = s->len;
@@ -11384,11 +11385,17 @@ static WIo w_tool_child(const char *what, char **args, int64_t nargs) {
   return io_ok_ptr(p);
 }
 #endif
-W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
-  if (w_revoked(x)) return io_err(1, "exec: revoked");
-  if (memchr(prog_s->data, 0, (size_t)prog_s->len)) return io_err(2, "exec: the program name contains a NUL byte");
+/* What run and start share. The program and its arguments for C, when they
+   are allowed; else false, and why in *no. */
+static void w_exec_args_free(char **argv) {
+  for (char **a = argv; *a; a++) free(*a);
+  free(argv);
+}
+static bool w_exec_args(WCap *x, WStr *prog_s, L_Str *args, char **prog_to, char ***argv_to, WIo *no) {
+  if (w_revoked(x)) { *no = io_err(1, "exec: revoked"); return false; }
+  if (memchr(prog_s->data, 0, (size_t)prog_s->len)) { *no = io_err(2, "exec: the program name contains a NUL byte"); return false; }
   for (int64_t i = 0; i < args->len; i++)
-    if (memchr(args->data[i]->data, 0, (size_t)args->data[i]->len)) return io_err(2, "exec: an argument contains a NUL byte");
+    if (memchr(args->data[i]->data, 0, (size_t)args->data[i]->len)) { *no = io_err(2, "exec: an argument contains a NUL byte"); return false; }
   char *prog = w_strndup(prog_s->data, (size_t)prog_s->len);
   char **argv = (char **)w_raw(sizeof(char *) * (size_t)(args->len + 2));
   argv[0] = prog;
@@ -11398,21 +11405,21 @@ W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
     WBuf b; buf_init(&b);
     buf_puts(&b, "exec: `"); buf_puts(&b, prog);
     buf_puts(&b, exec_permits(x, prog, NULL, -1) ? "` is not granted with these arguments" : "` is not granted");
-    for (int64_t i = 0; i <= args->len; i++) free(argv[i]);
-    free(argv);
-    WIo r = { 1, NULL, buf_take(&b), NULL };
-    return r;
+    w_exec_args_free(argv);
+    *no = (WIo){ 1, NULL, buf_take(&b), NULL };
+    return false;
   }
-#ifdef LIMEN_TOOL
-  if (strncmp(prog, "limen:", 6) == 0) {
-    WIo r = w_tool_child(prog + 6, argv + 1, args->len);
-    for (int64_t i = 0; i <= args->len; i++) free(argv[i]);
-    free(argv);
-    return r;
-  }
-#endif
-  /* the temporary directory the sandbox lets this process write
-     (w_sb_tmpdir): TMPDIR, else on macOS the user's own, else /tmp */
+  *prog_to = prog;
+  *argv_to = argv;
+  return true;
+}
+/* A file without a name for its stderr, in the temporary directory the
+   sandbox lets this process write (w_sb_tmpdir): TMPDIR, else on macOS the
+   user's own, else /tmp. Descriptors are close-on-exec from birth where the
+   system allows, so a program spawned at the same moment by another worker
+   cannot inherit our pipe and hold it open; on macOS the spawn closes
+   everything else anyway. */
+static int w_exec_errfd(void) {
   const char *tmp = getenv("TMPDIR");
 #ifdef __APPLE__
   char user[1024];
@@ -11420,31 +11427,31 @@ W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
 #endif
   char tpl[1100];
   snprintf(tpl, sizeof tpl, "%s/limen-exec-XXXXXX", tmp && tmp[0] ? tmp : "/tmp");
-  /* Descriptors are close-on-exec from birth where the system allows, so a
-     program spawned at the same moment by another worker cannot inherit our
-     pipe and hold it open; on macOS the spawn closes everything else anyway. */
 #ifdef __APPLE__
-  int errfd = mkstemp(tpl);
+  int fd = mkstemp(tpl);
+  if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
 #else
-  int errfd = mkostemp(tpl, O_CLOEXEC);
+  int fd = mkostemp(tpl, O_CLOEXEC);
 #endif
-  if (errfd >= 0) unlink(tpl);
-  int out[2] = { -1, -1 };
-  char **envp = NULL; int nenvp = 0;
-  int stopped = 0;   /* the task was cancelled while the program ran */
-  WIo res;
+  if (fd >= 0) unlink(tpl);
+  return fd;
+}
+static int w_exec_pipe(int to[2]) {
 #ifdef __APPLE__
-  if (errfd < 0 || pipe(out) != 0) { res = w_errno_io(); goto done; }
-  fcntl(errfd, F_SETFD, FD_CLOEXEC);
-  fcntl(out[0], F_SETFD, FD_CLOEXEC);
-  fcntl(out[1], F_SETFD, FD_CLOEXEC);
+  if (pipe(to) != 0) return -1;
+  fcntl(to[0], F_SETFD, FD_CLOEXEC);
+  fcntl(to[1], F_SETFD, FD_CLOEXEC);
+  return 0;
 #else
-  if (errfd < 0 || pipe2(out, O_CLOEXEC) != 0) { res = w_errno_io(); goto done; }
+  return pipe2(to, O_CLOEXEC);
 #endif
-  /* the child's environment: PATH and the variables the Env grant names */
-  for (char **e = environ; *e; e++) nenvp++;
-  envp = (char **)w_raw(sizeof(char *) * (size_t)(nenvp + 1));
-  nenvp = 0;
+}
+/* its environment: PATH and the variables the Env grant names */
+static char **w_exec_env(void) {
+  int n = 0;
+  for (char **e = environ; *e; e++) n++;
+  char **envp = (char **)w_raw(sizeof(char *) * (size_t)(n + 1));
+  n = 0;
   for (char **e = environ; *e; e++) {
     const char *eq = strchr(*e, '=');
     if (!eq) continue;
@@ -11452,9 +11459,28 @@ W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
     bool keep = kl == 4 && strncmp(*e, "PATH", 4) == 0;
     for (int i = 0; i < g_nenv && !keep; i++)
       keep = strcmp(g_env[i], "*") == 0 || (strlen(g_env[i]) == kl && strncmp(g_env[i], *e, kl) == 0);
-    if (keep) envp[nenvp++] = *e;
+    if (keep) envp[n++] = *e;
   }
-  envp[nenvp] = NULL;
+  envp[n] = NULL;
+  return envp;
+}
+W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
+  char *prog, **argv;
+  WIo res;
+  if (!w_exec_args(x, prog_s, args, &prog, &argv, &res)) return res;
+#ifdef LIMEN_TOOL
+  if (strncmp(prog, "limen:", 6) == 0) {
+    res = w_tool_child(prog + 6, argv + 1, args->len);
+    w_exec_args_free(argv);
+    return res;
+  }
+#endif
+  int errfd = w_exec_errfd();
+  int out[2] = { -1, -1 };
+  char **envp = NULL;
+  int stopped = 0;   /* the task was cancelled while the program ran */
+  if (errfd < 0 || w_exec_pipe(out) != 0) { res = w_errno_io(); goto done; }
+  envp = w_exec_env();
   posix_spawn_file_actions_t fa;
   posix_spawn_file_actions_init(&fa);
   posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
@@ -11519,10 +11545,232 @@ done:
   if (out[1] >= 0) close(out[1]);
   if (errfd >= 0) close(errfd);
   free(envp);
-  for (int64_t i = 0; i <= args->len; i++) free(argv[i]);
-  free(argv);
+  w_exec_args_free(argv);
   if (stopped) w_cancel_unwind();
   return res;
+}
+/* `exec.start(program, args)`: a program that runs beside this one, as a
+   Process. Its stdin and stdout are pipes, each a Conn of its own, so that
+   what holds for a connection's tasks holds for them: one that waits parks,
+   and one that closes wakes the other. Its stderr goes to a file without a
+   name, as run's does, for `wait` to read. The last holder gone, it is
+   stopped as a cancelled run is. */
+typedef struct WChild {
+  int refs;                    /* the Process, and the thread that kills it after `stop` */
+  pthread_mutex_t mu;          /* pid is ours to signal only while !ended */
+  pid_t pid;
+  int ended, stopped, status, errfd;
+  WCap *in, *out;
+} WChild;
+static void w_child_unref(WChild *p) {
+  if (__atomic_sub_fetch(&p->refs, 1, __ATOMIC_SEQ_CST) > 0) return;
+  pthread_mutex_destroy(&p->mu);
+  free(p);
+}
+/* Has it ended? Collects it when it has. */
+static bool w_child_ended(WChild *p) {
+  pthread_mutex_lock(&p->mu);
+  if (!p->ended) {
+    int status = 0;
+    pid_t r = waitpid(p->pid, &status, WNOHANG);
+    if (r == p->pid || (r < 0 && errno != EINTR)) { p->ended = 1; p->status = status; }
+  }
+  bool e = p->ended;
+  pthread_mutex_unlock(&p->mu);
+  return e;
+}
+static void w_child_signal(WChild *p, int sig) {
+  pthread_mutex_lock(&p->mu);
+  if (!p->ended) kill(p->pid, sig);
+  pthread_mutex_unlock(&p->mu);
+}
+static void *w_child_kill_later(void *v) {
+  WChild *p = (WChild *)v;
+  for (int i = 0; i < 500 && !w_child_ended(p); i++) usleep(10000);
+  w_child_signal(p, SIGKILL);
+  w_child_unref(p);
+  return NULL;
+}
+W_RT void w_child_drop(struct WChild *p) {
+  Cap_drop(p->in);
+  Cap_drop(p->out);
+  if (p->errfd >= 0) close(p->errfd);
+  if (!w_child_ended(p)) {
+    /* from here on its pid is w_exec_stop's, not that of `stop`'s thread */
+    pthread_mutex_lock(&p->mu);
+    bool mine = !p->ended;
+    p->ended = 1;
+    pthread_mutex_unlock(&p->mu);
+    if (mine) w_exec_stop(p->pid);
+  }
+  w_child_unref(p);
+}
+static WCap *w_child_pipe(WCap *x, int fd) {
+  WCap *c = cap_new(CAP_CONN);
+  w_nonblock(fd);
+  c->fd = fd;
+  c->pipe = 1;
+#ifdef F_SETPIPE_SZ
+  fcntl(fd, F_SETPIPE_SZ, 1 << 20);   /* fewer turns for much data; as large as it is when not allowed */
+#endif
+  w_rv_inherit(c, x);
+  return c;
+}
+W_RT WIo Cap_exec_start(WCap *x, WStr *prog_s, L_Str *args) {
+  char *prog, **argv;
+  WIo res;
+  if (!w_exec_args(x, prog_s, args, &prog, &argv, &res)) return res;
+  int in[2] = { -1, -1 }, out[2] = { -1, -1 };
+  char **envp = NULL;
+  int errfd = w_exec_errfd();
+  if (errfd < 0 || w_exec_pipe(in) != 0 || w_exec_pipe(out) != 0) { res = w_errno_io(); goto done; }
+  envp = w_exec_env();
+  posix_spawn_file_actions_t fa;
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, in[0], 0);
+  posix_spawn_file_actions_adddup2(&fa, out[1], 1);
+  posix_spawn_file_actions_adddup2(&fa, errfd, 2);
+  posix_spawnattr_t sa;
+  posix_spawnattr_init(&sa);
+  /* a program at the end of a pipe expects SIGPIPE, which this one ignores */
+  short flags = POSIX_SPAWN_SETSIGDEF;
+#ifdef POSIX_SPAWN_CLOEXEC_DEFAULT
+  flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+  posix_spawnattr_setflags(&sa, flags);
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGPIPE);
+  posix_spawnattr_setsigdefault(&sa, &set);
+  pid_t pid;
+  int rc = posix_spawnp(&pid, prog, &fa, &sa, argv, envp);
+  posix_spawnattr_destroy(&sa);
+  posix_spawn_file_actions_destroy(&fa);
+  if (rc != 0) {
+    WBuf b; buf_init(&b);
+    buf_puts(&b, "exec: cannot run `"); buf_puts(&b, prog); buf_puts(&b, "`: "); buf_puts(&b, strerror(rc));
+    res = (WIo){ 2, NULL, buf_take(&b), NULL };
+    goto done;
+  }
+  {
+    WChild *p = (WChild *)w_raw(sizeof *p);
+    memset(p, 0, sizeof *p);
+    p->refs = 1;
+    pthread_mutex_init(&p->mu, NULL);
+    p->pid = pid;
+    p->errfd = errfd;
+    p->in = w_child_pipe(x, in[1]);
+    p->out = w_child_pipe(x, out[0]);
+    errfd = in[1] = out[0] = -1;
+    WCap *c = cap_new(CAP_PROCESS);
+    w_rv_inherit(c, x);
+    c->child = p;
+    res = io_ok_ptr(c);
+  }
+done:
+  for (int i = 0; i < 2; i++) { if (in[i] >= 0) close(in[i]); if (out[i] >= 0) close(out[i]); }
+  if (errfd >= 0) close(errfd);
+  free(envp);
+  w_exec_args_free(argv);
+  return res;
+}
+/* a Conn's errors in a Process's words */
+static WIo w_child_said(WCap *c, WIo r, const char *closed, const char *twice) {
+  if (r.kind != 2) return r;
+  const char *m = w_revoked(c) ? "exec: revoked" : strncmp(r.msg->data, "connection is closed", 20) == 0 ? closed
+    : strncmp(r.msg->data, "another task", 12) == 0 ? twice : strcmp(r.msg->data, strerror(EPIPE)) == 0 ? "exec: the program reads no more of its input" : NULL;
+  if (!m) return r;
+  Str_drop(r.msg);
+  return io_err(w_revoked(c) ? 1 : 2, m);
+}
+#define W_CHILD_READING "exec: another task is already reading this program's output"
+W_RT WIo Cap_process_read(WCap *c) { return w_child_said(c, Cap_conn_read(c->child->out), "exec: the program's output is closed", W_CHILD_READING); }
+W_RT WIo Cap_process_write(WCap *c, WStr *s) { return w_child_said(c, Cap_conn_write(c->child->in, s), "exec: the program's input is closed", "exec: another task is already writing this program's input"); }
+W_RT void Cap_process_close_input(WCap *c) { Cap_sock_close(c->child->in); }
+/* All of its output from here on when n < 0, else n bytes, fewer at the end.
+   0, or -1 when there is an error in *r, or -2 when the task is cancelled:
+   what was read is freed then. */
+static int w_child_take(WCap *out, int64_t n, WStr **to, WIo *r) {
+  int fd = w_sock_enter(out);
+  if (fd < 0) { *r = io_err(2, "connection is closed"); return -1; }
+  int held = 0, end = 0;
+  if (!w_sock_claim(&out->reading, &held)) { w_sock_leave(out); *r = io_err(2, "another task"); return -1; }
+  int64_t cap = n >= 0 ? n : 65536, got = 0;
+  WStr *s = Str_new(cap);
+  while (n < 0 || got < n) {
+    if (got == cap) {
+      WStr *more = Str_new(cap *= 2);
+      memcpy(more->data, s->data, (size_t)got);
+      Str_drop(s); s = more;
+    }
+    ssize_t k = w_sock_closing(out) ? 0 : read(fd, s->data + got, (size_t)(cap - got));
+    if (k > 0) { got += k; continue; }
+    if (k == 0) break;
+    if (errno == EINTR) continue;
+    if (errno != EAGAIN && errno != EWOULDBLOCK) { *r = io_err(2, strerror(errno)); end = -1; break; }
+    int w = w_wait_fd(fd, 0);
+    if (w == -2 && !w_current()->unwinding) { end = -2; break; }
+    if (w < 0) w_nap(1);   /* in a `defer` of a cancelled task */
+  }
+  w_sock_unclaim(&out->reading, held);
+  w_sock_leave(out);
+  if (end) { Str_drop(s); return end; }
+  s->len = got;
+  s->data[got] = 0;
+  *to = s;
+  return 0;
+}
+W_RT WIo Cap_process_read_full(WCap *c, int64_t n) {
+  if (n < 0 || n > W_READ_AT_MAX) return io_err(2, "exec: read_full reads 0 to 64 MB at a time");
+  WStr *s = NULL;
+  WIo r;
+  int e = w_child_take(c->child->out, n, &s, &r);
+  if (e == -2) w_cancel_unwind();
+  return e == 0 ? io_ok(s) : w_child_said(c, r, "exec: the program's output is closed", W_CHILD_READING);
+}
+W_RT void Cap_process_stop(WCap *c) {
+  WChild *p = c->child;
+  if (__atomic_exchange_n(&p->stopped, 1, __ATOMIC_SEQ_CST)) return;
+  w_child_signal(p, SIGTERM);
+  /* what it started may hold its output open for long: nobody waits for that */
+  Cap_sock_close(p->in);
+  Cap_sock_close(p->out);
+  __atomic_fetch_add(&p->refs, 1, __ATOMIC_SEQ_CST);
+  pthread_t th;
+  if (pthread_create(&th, NULL, w_child_kill_later, p) == 0) { pthread_detach(th); return; }
+  w_child_signal(p, SIGKILL);
+  w_child_unref(p);
+}
+W_RT WIo Cap_process_wait(WCap *c) {
+  WChild *p = c->child;
+  WStr *rest = NULL;
+  WIo r;
+  Cap_sock_close(p->in);
+  if (__atomic_load_n(&p->stopped, __ATOMIC_SEQ_CST) || w_sock_closing(p->out)) rest = Str_from("", 0);
+  else {
+    int e = w_child_take(p->out, -1, &rest, &r);
+    if (e == -2) w_cancel_unwind();
+    if (e != 0 && !w_sock_closing(p->out)) return w_child_said(c, r, "", W_CHILD_READING);
+    if (e != 0) { Str_drop(r.msg); rest = Str_from("", 0); }
+  }
+  for (int i = 0; !w_child_ended(p); i++) {
+    if (i < 100) { usleep(50); continue; }
+    if (w_nap(i < 200 ? 1 : 20) != -2) continue;
+    if (w_current()->unwinding) usleep(1000);
+    else { Str_drop(rest); w_cancel_unwind(); }
+  }
+  /* the end of what it wrote to stderr: all a long run said is too much */
+  struct stat st;
+  int64_t size = fstat(p->errfd, &st) == 0 ? st.st_size : 0, from = size > (1 << 20) ? size - (1 << 20) : 0;
+  WStr *said = Str_new(size - from);
+  ssize_t k = pread(p->errfd, said->data, (size_t)(size - from), (off_t)from);
+  said->len = k > 0 ? k : 0;
+  said->data[said->len] = 0;
+  WProc *o = (WProc *)w_raw(sizeof *o);
+  o->code = WIFEXITED(p->status) ? WEXITSTATUS(p->status) : WIFSIGNALED(p->status) ? 128 + WTERMSIG(p->status) : 1;
+  o->out = rest;
+  o->err = said;
+  return io_ok_ptr(o);
 }
 /* `exec.replace(program, args)`: this process becomes `program`, as execve
    does, so it gets the terminal, stdin, the exit status and the signals,
@@ -12593,6 +12841,14 @@ static WIo w_one_exec(WCap *x, WStr *prog_s, L_Str *args) {
 }
 W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) { return w_one_exec(x, prog_s, args); }
 W_RT WIo Cap_exec_replace(WCap *x, WStr *prog_s, L_Str *args) { return w_one_exec(x, prog_s, args); }
+W_RT WIo Cap_exec_start(WCap *x, WStr *prog_s, L_Str *args) { return w_one_exec(x, prog_s, args); }
+W_REFUSE(WIo, Cap_process_read, (WCap *c))
+W_REFUSE(WIo, Cap_process_read_full, (WCap *c, int64_t n))
+W_REFUSE(WIo, Cap_process_write, (WCap *c, WStr *s))
+W_REFUSE(void, Cap_process_close_input, (WCap *c))
+W_REFUSE(void, Cap_process_stop, (WCap *c))
+W_REFUSE(WIo, Cap_process_wait, (WCap *c))
+W_RT void w_child_drop(struct WChild *p) { (void)p; }
 W_REFUSE(WIo, Cap_accept, (WCap *l))
 W_REFUSE(WIo, Cap_udp_recv, (WCap *c))
 W_REFUSE(WIo, Cap_udp_recv_within, (WCap *c, WCap *clock, int64_t ms))

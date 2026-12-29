@@ -1404,7 +1404,7 @@ W_RT void w_dyn_own(WDyn **d, const WElem *e);
 
 /* ---------- capabilities ---------- */
 
-enum { CAP_ROOT, CAP_NET, CAP_FS, CAP_STDOUT, CAP_CLOCK, CAP_LISTEN, CAP_LISTENER, CAP_CONN, CAP_RAND, CAP_STDIN, CAP_ENV, CAP_EXEC, CAP_FOREIGN, CAP_STDERR, CAP_REVOKER, CAP_SIGNALS, CAP_UDP_CONN, CAP_UDP_LISTENER, CAP_UDP_PEER, CAP_UI, CAP_FAULTS };
+enum { CAP_ROOT, CAP_NET, CAP_FS, CAP_STDOUT, CAP_CLOCK, CAP_LISTEN, CAP_LISTENER, CAP_CONN, CAP_RAND, CAP_STDIN, CAP_ENV, CAP_EXEC, CAP_FOREIGN, CAP_STDERR, CAP_REVOKER, CAP_SIGNALS, CAP_UDP_CONN, CAP_UDP_LISTENER, CAP_UDP_PEER, CAP_UI, CAP_FAULTS, CAP_PROCESS };
 typedef struct WCap WCap;
 /* A revocation switch (`x.revocable()`): once `off`, every capability made
    from it, narrowed from those or obtained through them, is withdrawn.
@@ -1427,6 +1427,8 @@ struct WCap {
   void *to;                      /* UdpPeer: its WUdpTo */
   void *train;                   /* UdpConn, UdpListener: its WUdpTrain once QUIC runs over it, or NULL */
   struct WKept *kept;            /* Fs: the files it keeps in memory (`cached`), or NULL */
+  int pipe;                      /* a Conn that is one end of a pipe to a program (w_child) */
+  struct WChild *child;          /* Process: the program that runs */
   WCap *rnext, *rprev;           /* a socket with a switch: in w_revocable_socks, closed at revoke */
 };
 W_RT WCap *cap_new(int kind);
@@ -2727,6 +2729,14 @@ W_RT WCap *Cap_exec_only(WCap *x, WStr *prog_s);
 W_RT WCap *Cap_exec_only_args(WCap *x, WStr *prog_s, L_Str *qs);
 typedef struct { int64_t code; WStr *out; WStr *err; } WProc;
 W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args);
+W_RT WIo Cap_exec_start(WCap *x, WStr *prog_s, L_Str *args);   /* r.ptr is the Process */
+W_RT WIo Cap_process_read(WCap *c);
+W_RT WIo Cap_process_read_full(WCap *c, int64_t n);
+W_RT WIo Cap_process_write(WCap *c, WStr *s);
+W_RT void Cap_process_close_input(WCap *c);
+W_RT void Cap_process_stop(WCap *c);
+W_RT WIo Cap_process_wait(WCap *c);                    /* r.ptr is a WProc, the caller's to free */
+W_RT void w_child_drop(struct WChild *p);
 W_RT WIo Cap_exec_replace(WCap *x, WStr *prog_s, L_Str *args);
 
 /* ---------- Net.get: plain HTTP/1.1 over a socket ----------
