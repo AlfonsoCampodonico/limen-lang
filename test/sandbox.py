@@ -79,12 +79,13 @@ fn main(root: Root) {
     let read = try_open(c, "SECRET", false)
     let write = try_open(c, "ESCAPE", true)
     let run = system(c, "true") == 0
-    let emptied = truncate(c, "VICTIM", 0) == 0
+    let emptied = truncate(c, "VICTIM", 0) == 0 || open(c, "VICTIM", TRUNC) >= 0 || open(c, "VICTIM", TRUNC3) >= 0
     root.stdout.print("{read} {write} {emptied} {run}")
     let mine = try_open(c, fs.full_path("a.txt") ?? "", false)
     root.stdout.print("{fs.read("a.txt")} {fs.write("b.txt", "x").is_ok()} {mine}")
 }
 """
+src = src.replace("TRUNC3", str(os.O_TRUNC + 3)).replace("TRUNC", str(os.O_TRUNC))
 victim = put("sbox/victim.txt", "victim")
 smain = put("sbox/main.lmn", src.replace("SECRET", secret).replace("ESCAPE", escape_file).replace("VICTIM", victim))
 grant = ["--grant", "foreign=c", "--grant", "fs=" + data]

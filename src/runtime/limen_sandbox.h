@@ -942,7 +942,7 @@ static int w_seccomp(const WSandboxSpec *s, char *err, size_t en) {
   return 1;
 #else
   if (s->net && s->exec) return 0;
-  struct sock_filter f[64];
+  struct sock_filter f[96];
   pid_t self = getpid();
   int n = 0;
 #define W_SB(code, k, jt, jf) (f[n++] = (struct sock_filter){ (unsigned short)(code), (unsigned char)(jt), (unsigned char)(jf), (unsigned int)(k) })
@@ -983,12 +983,36 @@ static int w_seccomp(const WSandboxSpec *s, char *err, size_t en) {
     W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM, 0, 0);
 #endif
   }
-  /* Landlock lets truncate() empty any file before ABI 3 (Linux 6.2). The
-     runtime and SQLite use ftruncate, on files that are open; programs that
-     Exec starts may need truncate, and keep it */
+  /* Before ABI 3 (Linux 6.2) Landlock does not know what empties a file.
+     truncate() asks it nothing. O_TRUNC is asked as the open it comes with:
+     reading, or nothing at all with the access mode 3. openat2 has its flags
+     in memory, where a filter cannot look, and with ENOSYS the runtime walks
+     paths name by name (w_fs_open_plain). The runtime and SQLite use
+     ftruncate, on files open for writing; programs that Exec starts may need
+     all of these, and keep them */
   if (!s->exec && w_ll_abi() < 3) {
     W_SB(BPF_JMP | BPF_JEQ | BPF_K, __NR_truncate, 0, 1);
     W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES, 0, 0);
+    const struct { long nr; int flags; } opens[] = {
+#ifdef __NR_open
+      { __NR_open, 1 },
+#endif
+      { __NR_openat, 2 }, { __NR_open_by_handle_at, 2 }, { -1, 0 } };
+    for (int i = 0; opens[i].nr >= 0; i++) {
+      W_SB(BPF_JMP | BPF_JEQ | BPF_K, opens[i].nr, 0, 6);
+      W_SB(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args) + 8 * (size_t)opens[i].flags, 0, 0);
+      W_SB(BPF_ALU | BPF_AND | BPF_K, O_TRUNC | 3, 0, 0);
+      W_SB(BPF_JMP | BPF_JEQ | BPF_K, O_TRUNC | O_RDONLY, 1, 0);
+      W_SB(BPF_JMP | BPF_JEQ | BPF_K, O_TRUNC | 3, 0, 1);
+      W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES, 0, 0);
+      W_SB(BPF_RET | BPF_K, SECCOMP_RET_ALLOW, 0, 0);
+    }
+    W_SB(BPF_JMP | BPF_JEQ | BPF_K, 437 /* openat2 */, 0, 1);
+    W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS, 0, 0);
+#ifdef __NR_io_uring_setup   /* it opens files without a system call for each */
+    W_SB(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_setup, 0, 1);
+    W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM, 0, 0);
+#endif
   }
   if (!s->net) {
     /* io_uring can open sockets without the socket system call */
