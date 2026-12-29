@@ -2631,6 +2631,22 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("cap_allows", TCap("Foreign")) => self.set(ind, dst, "Cap_foreign_allows({arg(0)}, {arg(1)})"),
         ("cap_copy", TCap("Foreign")) => self.set(ind, dst, "Cap_foreign_copy({arg(0)}, ({arg(1)}).f0, {arg(2)}, {self.where(sp)})"),
         ("cap_replace", TCap("Exec")) => self.io_result(ind, dst, t, "Cap_exec_replace({arg(0)}, {arg(1)}, {arg(2)})", "0"),
+        ("cap_start", TCap("Exec")) => self.io_result(ind, dst, t, "Cap_exec_start({arg(0)}, {arg(1)}, {arg(2)})", "(WCap*)r_.ptr"),
+        ("cap_read", TCap("Process")) => self.io_result(ind, dst, t, "Cap_process_read({arg(0)})", "r_.val"),
+        ("cap_read_full", TCap("Process")) => self.io_result(ind, dst, t, "Cap_process_read_full({arg(0)}, {arg(1)})", "r_.val"),
+        ("cap_write", TCap("Process")) => self.io_result(ind, dst, t, "Cap_process_write({arg(0)}, {arg(1)})", "0"),
+        ("cap_close_input", TCap("Process")) => {
+            self.line(ind, "Cap_process_close_input({arg(0)});")
+            self.set(ind, dst, "0")
+        },
+        ("cap_stop", TCap("Process")) => {
+            self.line(ind, "Cap_process_stop({arg(0)});")
+            self.set(ind, dst, "0")
+        },
+        ("cap_wait", TCap("Process")) => {
+            let po = self.ctype(TNamed("ProcessOutput", []))
+            self.io_result(ind, dst, t, "Cap_process_wait({arg(0)})", "(\{ WProc *p_ = (WProc*)r_.ptr; {po} v_ = \{ p_->code, p_->out, p_->err }; free(p_); v_; })")
+        },
         ("cap_run", TCap("Exec")) => {
             let po = self.ctype(TNamed("ProcessOutput", []))
             self.io_result(ind, dst, t, "Cap_exec_run({arg(0)}, {arg(1)}, {arg(2)})", "(\{ WProc *p_ = (WProc*)r_.ptr; {po} v_ = \{ p_->code, p_->out, p_->err }; free(p_); v_; })")
