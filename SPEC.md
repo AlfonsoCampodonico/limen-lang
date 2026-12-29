@@ -3724,7 +3724,7 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `handle(conn, handler) -> Bool` | answer one request, then close |
 | `accept_forever(listener, f) -> IoError` | run `f: fn(Conn) -> Int` on each accepted connection in its own task, until accepting fails; an `interleaved` group too |
 | `serve_stream(conn, handler) -> Int` | like `serve_conn` for a handler `fn(Request, Conn) -> Result[(), IoError]` that writes its own response; an error or panic closes the connection |
-| `server(clock) -> Server`, `struct Server { head_ms, body_ms, write_ms, idle_ms, conn_ms, stop_ms, max_body, log_panics, streams }` | time limits for a server's connections (below), defaults 10 s, 30 s, 30 s, 60 s, 10 minutes and, to stop, 25 s; `0` turns one off. `max_body` (8 MiB) is the largest request body: `{ http.server(clock) with max_body: 100MiB }`. `log_panics` (`true`) writes a line to stderr for each handler that panics and each body over `max_body` (below); `false` turns that off. `streams` gives, for a request answered on the connection itself (a WebSocket, a body with no end), the function that does it, `fn(Conn) -> Result[(), IoError]`; the connection is closed after it, and the other requests go to the handler. `\|_\| None` unless given |
+| `server(clock) -> Server`, `struct Server { head_ms, body_ms, write_ms, idle_ms, conn_ms, stop_ms, max_body, log_panics, streams, uploads }` | time limits for a server's connections (below), defaults 10 s, 30 s, 30 s, 60 s, 10 minutes and, to stop, 25 s; `0` turns one off. `max_body` (8 MiB) is the largest request body: `{ http.server(clock) with max_body: 100MiB }`. `log_panics` (`true`) writes a line to stderr for each handler that panics and each body over `max_body` (below); `false` turns that off. `streams` gives, for a request answered on the connection itself (a WebSocket, a body with no end), the function that does it, `fn(Conn) -> Result[(), IoError]`; the connection is closed after it, and the other requests go to the handler. `\|_\| None` unless given. `uploads` gives the function that answers a request while its body arrives (below) |
 | `panic_line(method, path, message) -> Str` | the line a server writes to stderr when a handler panics: `http: GET /todos/7: handler panicked: index 3 is out of range for a list of length 2`, with control characters in the three parts escaped (`\n`, `\r`, `\t`, `\u001b`), so it is always one line |
 | `s.serve_forever(listener, handler)`, `s.serve(listener, count, handler)`, `s.serve_conn(conn, handler)`, `s.serve_stream(conn, handler)` | the functions of the same name, within the limits of `Server` `s` |
 | `s.serve_until(listener, stop, handler) -> Result[(), IoError]` | `s.serve_forever` until the channel `stop` closes or gives a value, then stop cleanly (below): `Ok(())` once every connection has ended, or the error if accepting failed |
@@ -3828,6 +3828,34 @@ fs.write("photos/{id}", photo.body)?
 - A file field left empty sends no file: `file` is `None`. A field that sends a file is not among `get`, `all` and `pairs`.
 - The whole form is in memory, up to the server's `max_body` (8 MiB; a larger one is a 413 before the handler runs). Raise it for larger files: `{ http.server(clock) with max_body: 50MiB }`.
 - `problem` tells a body that was cut short, has no boundary, more than 1000 parts, or more than 16 KiB of headers in one, from a form with nothing in it. Without asking, such a form is empty, so its fields are missing.
+
+A body too large for memory is read a piece at a time, by the function that a `Server`'s `uploads` gives for its request, in place of the handler:
+
+```
+fn save(fs: Fs, mut body: http.Body) -> Result[http.Response, IoError] {
+    fs.write("upload", "")?
+    let mut piece = body.read()?
+    while piece != "" {
+        fs.append("upload", piece)?
+        piece = body.read()?
+    }
+    Ok(http.text(201, "kept"))
+}
+
+// in main:
+let s = {
+    http.server(root.clock) with
+    conn_ms: 1h,
+    uploads: |r| if r.method == "PUT" { Some(|mut body: http.Body| save(fs, mut body) ?? http.text(500, "")) } else { None },
+}
+```
+
+- `uploads` is asked once the headers of a request are read, unless it is a GET or HEAD, and sees an empty `body`. Requests for which it gives `None` (all, unless it is given) are read whole for the handler, as ever. What it or the function it gives does in a panic is as for a handler: 500.
+- `body.read() -> Result[Str, IoError]` waits for the next piece and gives it, decoded if the body is chunked, and `""` at the end. It is an error when the client goes away before the end, breaks the framing or sends nothing for `body_ms`, and then so is every later `read`. `body.length() -> Option[Int]` is the Content-Length, `None` for a chunked body.
+- `max_body` does not limit it: count what you read, or look at `length`, and answer 413 when it is too much. `conn_ms` (10 minutes) still ends the whole connection, so raise it for uploads that take longer.
+- A client that asks to be told to go on (`Expect: 100-continue`, as curl does for a large file) is told so by the first `read`. So a function that answers 401 or 413 without reading is not sent the body.
+- The connection goes on to the next request only if the body was read to its end. Otherwise it is closed after the answer, once the client has had up to 5 seconds to stop sending.
+- Only `serve_conn`, `serve`, `serve_forever` and `serve_until` of a `Server` ask `uploads`. `serve_stream` and `serve_raw` read each body whole.
 - `multipart` writes a form as `form` reads it. Names may hold anything: `"` and the ends of lines are written `%22`, `%0D` and `%0A`, as browsers do, and read back.
 
 `from_other_site` keeps other sites from acting in a visitor's name (cross-site request forgery), without a hidden token in each form. A browser sends the visitor's cookies along with a form that another site's page posts, and says where the request came from in `Sec-Fetch-Site`; for browsers from before 2023, which do not, `Origin` is compared with `Host`. A request with neither header is not from a browser, or from a very old one, and counts as the site's own. A GET, HEAD or OPTIONS never counts as another site's, so they must change nothing. Another subdomain or port is another site; `trusted` lists the origins (`"https://admin.example.com"`) that are not.

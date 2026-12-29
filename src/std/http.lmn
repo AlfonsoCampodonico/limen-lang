@@ -1277,43 +1277,10 @@ fn read_chunked[T](c: Conn, buf: Str, limit: Int, init: T, f: fn(T, Str) -> T, s
     let mut data = buf
     let mut total = 0
     while true {
-        let eol = data.index_of("\r\n") ?? -1
-        if eol < 0 {
-            if data.len() > 4096 {
-                return Err(bad("bad chunk size"))
-            }
-            data = more(c, data, by)?
-            continue
-        }
-        // a chunk size may carry `;extensions`
-        let line = data.slice(0, eol)
-        if !is_field_text(line) || line.starts_with(" ") || line.starts_with("\t") {
-            return Err(bad("bad chunk size"))
-        }
-        let size_text = match line.index_of(";") {
-            Some(k) => line.slice(0, k),
-            None => line,
-        }
-        let size = hex_value(size_text) ?? { return Err(bad("bad chunk size")) }
-        data = data.slice(eol + 2, data.len())
+        let (size, left) = chunk_size(c, data, by)?
+        data = left
         if size == 0 {
-            // trailer lines, up to a blank line
-            while true {
-                let e = data.index_of("\r\n") ?? -1
-                if e == 0 {
-                    return Ok((acc, data.slice(2, data.len())))
-                }
-                if e > 0 {
-                    if !is_field_text(data.slice(0, e)) {
-                        return Err(bad("control character in a trailer"))
-                    }
-                    data = data.slice(e + 2, data.len())
-                } else if data.len() > max_head() {
-                    return Err(bad("trailers too large"))
-                } else {
-                    data = more(c, data, by)?
-                }
-            }
+            return Ok((acc, after_chunks(c, data, by)?))
         }
         total = total + size
         if limit >= 0 && total > limit {
@@ -1325,15 +1292,69 @@ fn read_chunked[T](c: Conn, buf: Str, limit: Int, init: T, f: fn(T, Str) -> T, s
         if stop(acc) {
             return Ok((acc, ""))
         }
-        while data.len() < 2 {
-            data = more(c, data, by)?
-        }
-        if !data.starts_with("\r\n") {
-            return Err(bad("missing CRLF after a chunk"))
-        }
-        data = data.slice(2, data.len())
+        data = chunk_end(c, data, by)?
     }
     Ok((acc, data))
+}
+
+// The size on the line a chunk starts with, 0 for the last one, and what was
+// read after that line.
+fn chunk_size(c: Conn, buf: Str, by: By) -> Result[(Int, Str), IoError] {
+    let mut data = buf
+    let mut eol = data.index_of("\r\n") ?? -1
+    while eol < 0 {
+        if data.len() > 4096 {
+            return Err(bad("bad chunk size"))
+        }
+        data = more(c, data, by)?
+        eol = data.index_of("\r\n") ?? -1
+    }
+    // a chunk size may carry `;extensions`
+    let line = data.slice(0, eol)
+    if !is_field_text(line) || line.starts_with(" ") || line.starts_with("\t") {
+        return Err(bad("bad chunk size"))
+    }
+    let size_text = match line.index_of(";") {
+        Some(k) => line.slice(0, k),
+        None => line,
+    }
+    let size = hex_value(size_text) ?? { return Err(bad("bad chunk size")) }
+    Ok((size, data.slice(eol + 2, data.len())))
+}
+
+// What was read after the line break that ends a chunk's bytes.
+fn chunk_end(c: Conn, buf: Str, by: By) -> Result[Str, IoError] {
+    let mut data = buf
+    while data.len() < 2 {
+        data = more(c, data, by)?
+    }
+    if !data.starts_with("\r\n") {
+        return Err(bad("missing CRLF after a chunk"))
+    }
+    Ok(data.slice(2, data.len()))
+}
+
+// What was read after the trailer lines that follow the last chunk, up to a
+// blank line.
+fn after_chunks(c: Conn, buf: Str, by: By) -> Result[Str, IoError] {
+    let mut data = buf
+    while true {
+        let e = data.index_of("\r\n") ?? -1
+        if e == 0 {
+            return Ok(data.slice(2, data.len()))
+        }
+        if e > 0 {
+            if !is_field_text(data.slice(0, e)) {
+                return Err(bad("control character in a trailer"))
+            }
+            data = data.slice(e + 2, data.len())
+        } else if data.len() > max_head() {
+            return Err(bad("trailers too large"))
+        } else {
+            data = more(c, data, by)?
+        }
+    }
+    Ok(data)
 }
 
 // Refuse headers that would not go out as the caller meant: a name that is
@@ -1833,9 +1854,10 @@ fn refused(e: IoError, limits: Option[Server]) -> Response {
 // reads, or a proxy in between, would lose the answer.
 fn let_finish(c: Conn, e: IoError, limits: Option[Server]) {
     let s = limits ?? { return }
-    if !is_over(e) {
-        return
-    }
+    if is_over(e) { drain(c, s) }
+}
+
+fn drain(c: Conn, s: Server) {
     let end = s.clock.now_ms() + 5s
     while s.clock.now_ms() < end {
         if let Ok("") | Err(_) = c.read_within(s.clock, 500ms) { return }
@@ -1924,6 +1946,52 @@ fn line(mut self: Stamp, limits: Option[Server]) -> Str {
 // bytes after it (the start of the next one). None if the peer closed
 // before sending anything.
 fn read_message(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Result[Option[(Request, Str)], IoError] {
+    let (req, body) = read_front(c, buf, limits, head_by)? ?? { return Ok(None) }
+    whole(c, req, body, limits).map(|x| Some(x))
+}
+
+// How a request's body comes: `left` bytes, or in chunks, after what `rest`
+// has of it.
+struct Coming {
+    rest: Str,
+    left: Int,
+    chunked: Bool,
+    expects: Bool,   // the client waits to be told to send it
+}
+
+// `r`, whose body is still to come, with all of it, and the bytes after it.
+fn whole(c: Conn, r: Request, b: Coming, limits: Option[Server]) -> Result[(Request, Str), IoError] {
+    if !b.chunked && b.left == 0 {
+        return Ok((r, b.rest))
+    }
+    let limit = body_limit(limits)
+    if !b.chunked && b.left > limit {
+        return Err(over(r.method, r.path, Some(b.left), limit))
+    }
+    go_ahead(c, b, limits)?
+    let body_by = deadline(limits, |s| s.body_ms)
+    let (body, after) = if b.chunked {
+        read_chunks(c, b.rest, r.method, r.path, limit, body_by)?
+    } else {
+        read_sized(c, b.rest, b.left, "", |a, s| a + s, |_| false, body_by)?
+    }
+    Ok(({ r with body }, after))
+}
+
+// Tell a client that waits for it to send the body, unless it already does.
+fn go_ahead(c: Conn, b: Coming, limits: Option[Server]) -> Result[(), IoError] {
+    if b.expects && (b.chunked || b.rest.len() < b.left) {
+        let mut go = go_on().to_bytes()
+        if !flush(c, mut go, limits) {
+            return Err(bad("the connection failed"))
+        }
+    }
+    Ok(())
+}
+
+// Read one request's line and headers, the first bytes already in `buf`:
+// the request with an empty body, and the body to read.
+fn read_front(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Result[Option[(Request, Coming)], IoError] {
     let (text, end) = read_head(c, buf, head_by, true)? ?? { return Ok(None) }
     let h = parse_head(text, end)?
     let (sp, last, version) = request_line(text.to_bytes(), 0, h.line)?
@@ -1967,27 +2035,71 @@ fn read_message(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Resul
     }
     let n = length ?? 0
     let method = text.slice(0, sp)
-    let limit = body_limit(limits)
-    if !chunked && n > limit {
-        return Err(over(method, path, Some(n), limit))
-    }
     let rest = after_head(text, end)
-    if !chunked && n == 0 {
-        return Ok(Some((Request { method, path, version, headers, body: "" }, rest)))
+    Ok(Some((Request { method, path, version, headers, body: "" }, Coming { rest, left: n, chunked, expects })))
+}
+
+// A request's body as it arrives, for a handler of a `Server`'s `uploads`.
+pub struct Body {
+    conn: Conn,
+    limits: Option[Server],
+    coming: Coming,   // `left` counts the bytes of a chunk when it is chunked
+    size: Int,        // its Content-Length
+    started: Bool,
+    ended: Bool,
+    failed: Bool,
+}
+
+// The next piece of the body, as soon as there is one, `""` at its end. An
+// error when the client goes away before the end, or sends nothing for the
+// server's `body_ms`; then every later read is one too.
+pub fn read(mut self: Body) -> Result[Str, IoError] {
+    if self.failed {
+        return Err(bad("the body could not be read"))
     }
-    if expects && (chunked || rest.len() < n) {
-        let mut go = go_on().to_bytes()
-        if !flush(c, mut go, limits) {
-            return Err(bad("the connection failed"))
+    if self.ended {
+        return Ok("")
+    }
+    let r = self.piece()
+    if r.is_err() { self.failed = true }
+    r
+}
+
+// The length the client says the body has; None when it does not say.
+pub fn length(self: Body) -> Option[Int] {
+    if self.coming.chunked { None } else { Some(self.size) }
+}
+
+fn piece(mut self: Body) -> Result[Str, IoError] {
+    let by = deadline(self.limits, |s| s.body_ms)
+    if !self.started { go_ahead(self.conn, self.coming, self.limits)? }
+    if self.coming.chunked && self.coming.left == 0 {
+        if self.started { self.coming.rest = chunk_end(self.conn, self.coming.rest, by)? }
+        let (size, rest) = chunk_size(self.conn, self.coming.rest, by)?
+        self.coming.left = size
+        self.coming.rest = rest
+        if size == 0 {
+            self.coming.rest = after_chunks(self.conn, self.coming.rest, by)?
+            self.ended = true
+            return Ok("")
         }
     }
-    let body_by = deadline(limits, |s| s.body_ms)
-    let (body, after) = if chunked {
-        read_chunks(c, rest, method, path, limit, body_by)?
-    } else {
-        read_sized(c, rest, n, "", |a, s| a + s, |_| false, body_by)?
+    self.started = true
+    let mut data = self.coming.rest
+    self.coming.rest = ""
+    if data == "" {
+        data = read_by(self.conn, by)?
+        if data == "" {
+            return Err(bad("connection closed before the body was complete"))
+        }
     }
-    Ok(Some((Request { method, path, version, headers, body }, after)))
+    if data.len() > self.coming.left {
+        self.coming.rest = data.slice(self.coming.left, data.len())
+        data = data.slice(0, self.coming.left)
+    }
+    self.coming.left = self.coming.left - data.len()
+    if self.coming.left == 0 && !self.coming.chunked { self.ended = true }
+    Ok(data)
 }
 
 // The whole chunked body of a request.
@@ -2230,6 +2342,34 @@ pub fn serve_conn(c: Conn, handler: fn(Request) -> Response) -> Int {
     n
 }
 
+// Answer `r` by the function that the server's `uploads` gives for it, None
+// when there is none: the bytes after its body when the connection goes on.
+fn uploaded(c: Conn, r: Request, b: Coming, limits: Option[Server], told: Told, stamp: Stamp) -> Option[Option[Str]] {
+    let s = limits?
+    let mut body = Body { conn: c, limits, coming: b, size: b.left, started: false, ended: !b.chunked && b.left == 0, failed: false }
+    let mut date = stamp
+    let resp = match catch(|| (s.uploads)(r)) {
+        Ok(None) => { return None },
+        Ok(Some(run)) => match catch(|| {
+            let mut read = body
+            let x = run(mut read)
+            (x, read)
+        }) {
+            Ok((x, read)) => {
+                body = read
+                sendable(x)
+            },
+            Err(msg) => failed(r, msg, limits),
+        },
+        Err(msg) => failed(r, msg, limits),
+    }
+    // where the next request starts is known only once the body has ended
+    let keep = body.ended && keeps_alive(r) && !has_token(resp.headers, "Connection", "close") && !is_told(told)
+    let sent = send_checked(c, resp, keep, r.method == "HEAD", deadline(limits, |s| s.write_ms), date.line(limits)).is_ok()
+    if !body.ended && !body.failed { drain(c, s) }
+    Some(if keep && sent { Some(body.coming.rest) } else { None })
+}
+
 fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -> Response, answered: Atomic) -> Int {
     let mut buf = ""
     let mut open = true
@@ -2255,7 +2395,24 @@ fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -
                 head_by = deadline(limits, |s| s.head_ms)
             }
         }
-        match read_message(c, buf, limits, head_by) {
+        // most requests have nothing to upload: their way is the short one
+        let got = if buf.starts_with("GET ") {
+            read_message(c, buf, limits, head_by)
+        } else {
+            match read_front(c, buf, limits, head_by) {
+                Ok(Some((req, body))) => {
+                    if req.method != "GET" && req.method != "HEAD" && let Some(next) = uploaded(c, req, body, limits, told, stamp) {
+                        let _ = answered.add(1)
+                        buf = next ?? { return answered.get() }
+                        continue
+                    }
+                    whole(c, req, body, limits).map(|x| Some(x))
+                },
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        match got {
             Ok(Some((req, rest))) => {
                 if let Some(s) = limits {
                     match catch(|| (s.streams)(req)) {
@@ -2479,6 +2636,14 @@ pub struct Server {
     //
     //   { http.server(clock) with streams: |r| if websocket.is_upgrade(r) { Some(|c| chat(r, c)) } else { None } }
     pub streams: fn(Request) -> Option[fn(Conn) -> Result[(), IoError]],
+    // The requests answered while their body still arrives, by the function
+    // this gives, in place of the handler: for uploads of any size, which
+    // `max_body` does not limit. It is asked for all but GET and HEAD, with an empty `body`, before
+    // the client is told to send it. `body_ms` is then the longest wait for
+    // a piece, and `conn_ms` still ends the connection.
+    //
+    //   { http.server(clock) with uploads: |r| if r.method == "PUT" { Some(|mut body| save(r, mut body)) } else { None } }
+    pub uploads: fn(Request) -> Option[fn(mut Body) -> Response],
 }
 
 // The default limits: 10 s for the headers, 30 s for the body and for
@@ -2486,7 +2651,7 @@ pub struct Server {
 // connection, 25 s to stop, and bodies of up to 8 MiB. A request that runs out of time before it is complete gets
 // 408 and the connection is closed; an idle connection is just closed.
 pub fn server(clock: Clock) -> Server {
-    Server { clock, head_ms: 10s, body_ms: 30s, write_ms: 30s, idle_ms: 1min, conn_ms: 10min, stop_ms: 25s, max_body: 8MiB, log_panics: true, streams: |_| None }
+    Server { clock, head_ms: 10s, body_ms: 30s, write_ms: 30s, idle_ms: 1min, conn_ms: 10min, stop_ms: 25s, max_body: 8MiB, log_panics: true, streams: |_| None, uploads: |_| None }
 }
 
 // When a phase whose limit `ms` picks must end, starting now; none

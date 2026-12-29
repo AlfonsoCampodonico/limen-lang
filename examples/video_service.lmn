@@ -3,15 +3,23 @@
 // to arrive while `ffmpeg` still encodes it, so neither side holds a whole
 // file. A client that goes away stops its `ffmpeg`: the write fails, the
 // handler returns, and with it goes the last holder of the process.
-// Run: limen run examples/video_service.lmn --grant listen=127.0.0.1:8080 --grant exec=ffmpeg --grant fs=videos:ro -- 8080 videos
+// PUT /videos/talk.mp4 takes a video of any size and keeps it as an MP4:
+// `ffmpeg` reads the upload while it arrives, so no copy of it is made. An
+// MP4 whose index is at its end can't be read that way (ffmpeg's
+// `-movflags +faststart` puts it first); MKV, WebM and MPEG-TS can.
+// Run: limen run examples/video_service.lmn --grant listen=127.0.0.1:8080 --grant exec=ffmpeg --grant fs=videos -- 8080 videos
 use http
+
+fn is_name(name: Str) -> Bool {
+    name != "" && !name.contains("/") && !name.starts_with(".")
+}
 
 fn clip(exec: Exec, dir: Str, r: http.Request, c: Conn) -> Result[(), IoError] {
     let q = r.query()
     let name = q.get("name") ?? ""
     let from = (q.get("from") ?? "0").parse_int() ?? -1
     let seconds = (q.get("seconds") ?? "10").parse_int() ?? 0
-    if name == "" || name.contains("/") || name.starts_with(".") || from < 0 || seconds < 1 || seconds > 600 {
+    if !is_name(name) || from < 0 || seconds < 1 || seconds > 600 {
         return http.write_response(c, http.text(400, "clip?name=FILE&from=SECONDS&seconds=1 to 600\n"))
     }
     let p = exec.start("ffmpeg", [
@@ -53,11 +61,45 @@ fn clip(exec: Exec, dir: Str, r: http.Request, c: Conn) -> Result[(), IoError] {
     http.end_body(c)
 }
 
+fn keep(exec: Exec, fs: Fs, dir: Str, name: Str, mut body: http.Body) -> Result[http.Response, IoError] {
+    if !is_name(name) { return Ok(http.text(400, "PUT /videos/NAME\n")) }
+    let part = ".{name}.part"
+    let p = exec.start("ffmpeg", [
+        "-v", "error", "-y", "-i", "pipe:0", "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac",
+        "-movflags", "+faststart", "-f", "mp4", "file:{dir}/{part}",
+    ])?
+    // a client that goes away ends this function here, and `ffmpeg` with it
+    errdefer {
+        let _ = fs.remove(part)
+    }
+    let mut piece = body.read()?
+    while piece != "" {
+        // it takes no more when the video is damaged, and `wait` says why
+        if p.write(piece).is_err() { break }
+        piece = body.read()?
+    }
+    let o = p.wait()?
+    if o.code != 0 {
+        let _ = fs.remove(part)
+        return Ok(http.text(422, o.stderr))
+    }
+    fs.rename(part, name)?
+    Ok(http.text(201, "{name}\n"))
+}
+
 fn main(root: Root) -> Result[(), IoError] {
     let a = root.args()
     if a.len() != 2 { return Err(Failed("usage: video_service PORT FOLDER")) }
-    let (exec, dir) = (root.exec, a[1])
+    let (exec, fs, dir) = (root.exec, root.fs, a[1])
     let l = root.listen.on("127.0.0.1:{a[0]}")?
+    let server = {
+        http.server(root.clock) with
+        conn_ms: 2h,
+        streams: |r| if r.method == "GET" && r.path.starts_with("/clip?") { Some(|c| clip(exec, dir, r, c)) } else { None },
+        uploads: |r| if r.method == "PUT" && r.path.starts_with("/videos/") {
+            Some(|mut body: http.Body| keep(exec, fs, dir, r.path.slice(8, r.path.len()), mut body) ?? http.text(500, "it could not be kept\n"))
+        } else { None },
+    }
     root.stdout.print("on http://127.0.0.1:{l.port()}")
-    Err(http.accept_forever(l, |c| http.serve_stream(c, |r, c| clip(exec, dir, r, c))))
+    Err(server.serve_forever(l, |_| http.text(404, "GET /clip or PUT /videos/NAME\n")))
 }
