@@ -965,8 +965,9 @@ fn caps_json(cx: Ctx, file: Str) -> Int {
             None => "",
         }
         let pure = i.caps.is_empty() && !i.callbacks && !i.shares
+        let later = if i.later.is_empty() { "" } else { "\"later\":[{strs(i.later.map(|l| l.cap))}]," }
         let libs = if i.caps.contains("Foreign") { i.libs } else { [] }
-        "\{\"name\":{diag.jstr(i.name)},\"caps\":[{strs(i.caps)}],\"via\":\{{via}},\"callbacks\":{i.callbacks},{cb_via}\"shares\":{i.shares},\"pure\":{pure},\"pure_if\":[{strs(i.pure_if)}],\"libs\":[{strs(libs)}]{if i.platforms == "" { "" } else { ",\"platforms\":" + diag.jstr(i.platforms) }}}"
+        "\{\"name\":{diag.jstr(i.name)},\"caps\":[{strs(i.caps)}],\"via\":\{{via}},{later}\"callbacks\":{i.callbacks},{cb_via}\"shares\":{i.shares},\"pure\":{pure},\"pure_if\":[{strs(i.pure_if)}],\"libs\":[{strs(libs)}]{if i.platforms == "" { "" } else { ",\"platforms\":" + diag.jstr(i.platforms) }}}"
     }
     let emb = |e: rename.Embedded| "\{\"module\":{diag.jstr(e.module)},\"path\":{diag.jstr(e.path)},\"bytes\":{e.size}}"
     let roots = (f.loaded.manifest.map(|m| m.embed_roots) ?? []).map(|r| diag.jstr(r.0))
@@ -3973,6 +3974,11 @@ fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: Li
     let c = typecheck.check(p, methods, how)
     let conv = derive.conversions(p.items, c)
     if (c.diags + conv.diags).any(|d| !d.warning) {
+        return None
+    }
+    // whether a dependency may have what a bound gives it, all the program
+    // says (caps.check)
+    if w.placed.any(|m| m.package.is_some()) && typecheck.lends(c) {
         return None
     }
     if !copies {

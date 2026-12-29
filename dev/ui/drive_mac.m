@@ -70,7 +70,8 @@ static void key(NSWindow *x, const char *name) {
   NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:with timestamp:0 windowNumber:x.windowNumber context:nil
                               characters:s charactersIgnoringModifiers:s isARepeat:NO keyCode:0];
   // the application gives a key only to a window that has the keys
-  if (getenv("UI_BEHIND")) [x sendEvent:e]; else [NSApp sendEvent:e];
+  if (!getenv("UI_BEHIND")) [NSApp sendEvent:e];
+  else if (!(with & NSEventModifierFlagCommand) || ![x performKeyEquivalent:e]) [x sendEvent:e];
 }
 // To the view itself: a window behind others takes the first press for
 // coming to the front.
@@ -157,9 +158,12 @@ static void act(const char *c) {
     if (!ui_offer_key((NSTextView *)nth('e', 0).inner, @(c + 2))) fprintf(stderr, "ui drive: nothing is offered\n");
     return;
   }
-  if (c[0] == 'W') {   // the window as wide as that, and what its toolbar then has no room for
+  if (c[0] == 'W') {   // the window as wide as that, "W 900 600" as tall too, and what its toolbar then has no room for
     NSRect r = ui_window.frame;
-    r.size.width = atof(c + 1);
+    double wide = 0, tall = 0;
+    sscanf(c + 1, "%lf %lf", &wide, &tall);
+    r.size.width = wide;
+    if (tall) r.size.height = tall;
     [ui_window setFrame:r display:YES];
     [ui_window layoutIfNeeded];
     for (NSToolbarItem *it in ui_window.toolbar.items) if (![ui_window.toolbar.visibleItems containsObject:it]) fprintf(stderr, "no room: %s\n", it.label.UTF8String);
@@ -207,15 +211,32 @@ static void act(const char *c) {
     }
     return;
   }
-  if (c[0] == 'l' && c[1] == '+') {   // the + of the sidebar's place N
-    LimenLine *v = [ui_win_of(ui_window).side viewAtColumn:0 row:atoi(c + 2) makeIfNecessary:YES];
+  if (c[0] == 'l' && c[1] == '+') {   // "l+N K": button K of those at the end of the sidebar's place N, the first without K
+    int row = 0, k = 0;
+    sscanf(c + 2, "%d %d", &row, &k);
+    LimenLine *v = [ui_win_of(ui_window).side viewAtColumn:0 row:row makeIfNecessary:YES];
     [v hover:YES];
-    [v.plus performClick:nil];
+    if (k < (int)v.plus.arrangedSubviews.count) [(NSButton *)v.plus.arrangedSubviews[(NSUInteger)k] performClick:nil];
+    else fprintf(stderr, "ui drive: no button %d at place %d\n", k, row);
     return;
   }
-  if (c[0] == 'l') {   // the sidebar's place N: "lN" its menu, "l+N" its +, "loN" the pointer over it, "liN" line N of the menu that is up
+  // what is written over the sidebar: "T TEXT" types there, "K KEY" presses a key, and "D WORDS" a button under it
+  if (c[0] == 'T' || c[0] == 'K' || c[0] == 'D') {
     LimenWin *w = ui_win_of(ui_window);
-    if (c[1] == 'i') { NSMenuItem *it = ui_popped ? line(ui_popped, atoi(c + 2)) : nil; if (!it) { fprintf(stderr, "ui drive: no line %s\n", c + 2); return; } [ui_popped cancelTracking]; [it.menu performActionForItemAtIndex:[it.menu indexOfItem:it]]; return; }
+    if (w.words.hidden || !w.words) { fprintf(stderr, "ui drive: nothing is written over the sidebar\n"); return; }
+    if (c[0] == 'D') {
+      for (NSButton *b in w.deeds.arrangedSubviews) if ([b.accessibilityLabel isEqual:@(c + 2)]) { [b performClick:nil]; return; }
+      fprintf(stderr, "ui drive: no button %s\n", c + 2);
+      return;
+    }
+    if (!w.words.currentEditor) [ui_window makeFirstResponder:w.words];
+    if (c[0] == 'K') key(ui_window, c + 2);
+    else [(NSTextView *)w.words.currentEditor insertText:@(c + 2) replacementRange:NSMakeRange(NSNotFound, 0)];
+    return;
+  }
+  if (c[0] == 'l') {   // the sidebar's place N: "lN" its menu, "loN" the pointer over it, "liN" or "li WORDS" a line of the menu that is up
+    LimenWin *w = ui_win_of(ui_window);
+    if (c[1] == 'i') { NSMenuItem *it = !ui_popped ? nil : c[2] == ' ' ? titled(ui_popped, @(c + 3)) : line(ui_popped, atoi(c + 2)); if (!it) { fprintf(stderr, "ui drive: no line %s\n", c + 2); return; } [ui_popped cancelTracking]; [it.menu performActionForItemAtIndex:[it.menu indexOfItem:it]]; return; }
     LimenLine *v = [w.side viewAtColumn:0 row:atoi(c + (c[1] == 'o' ? 2 : 1)) makeIfNecessary:YES];
     [v hover:YES];
     if (c[1] != 'o') [w asks:atoi(c + 1) at:NSMakePoint(NSMaxX(v.frame), NSMaxY([w.side rectOfRow:atoi(c + 1)]))];
@@ -355,7 +376,7 @@ static void tick(void) {
   if (end) *end = 0;
   before = ms;
   // a grip says nothing to the program until it is let go
-  waits = op[1] != 'p' && strcmp(op + 1, "q") != 0 && strncmp(op + 1, "ge", 2) != 0;
+  waits = op[1] != 'p' && strcmp(op + 1, "q") != 0 && strncmp(op + 1, "ge", 2) != 0 && strncmp(op + 1, "lo", 2) != 0 && op[1] != 'W' && op[1] != 'D' && op[1] != 'K';
   acted = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   act(op + 1);
   // AppKit ends a step to undo when it has handled an event, and a timer is

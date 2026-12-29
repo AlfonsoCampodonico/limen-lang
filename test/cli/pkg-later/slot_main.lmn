@@ -1,0 +1,7 @@
+use slot
+
+fn main(root: Root) {
+    let (s, go) = slot.slot()
+    s.set(Some(root.fs))
+    root.stdout.print(go())
+}

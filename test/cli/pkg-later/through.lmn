@@ -1,0 +1,9 @@
+use dep
+
+fn run[X: dep.Writes](x: X) -> Str {
+    dep.save(x)
+}
+
+fn main(root: Root) {
+    root.stdout.print(run(root.fs))
+}

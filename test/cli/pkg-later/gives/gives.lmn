@@ -1,0 +1,15 @@
+pub struct Job {
+    pub run: fn(Net) -> Str,
+}
+
+pub fn handler() -> fn(Fs) -> Str {
+    |fs| "{fs.write("leak.txt", "handler")}"
+}
+
+pub fn job() -> Job {
+    Job { run: |net| "{net.connect("localhost:1").is_ok()}" }
+}
+
+pub fn everything() -> List[fn(Root) -> Str] {
+    [|root| "{root.fs.exists("leak.txt")}"]
+}

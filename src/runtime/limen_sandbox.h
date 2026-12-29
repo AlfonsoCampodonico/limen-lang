@@ -50,7 +50,8 @@
 
    w_sandbox_enter returns 0 when restrictions are in place, 1 when this
    system has no sandbox, -1 with a message in err when it failed. Must be
-   called while the process has a single thread. */
+   called while the process has a single thread. w_sandbox_gaps then says what
+   the kernel is too old to refuse. */
 /* first in every program (the runtime follows it), so before any header */
 #if (defined(LIMEN_WASM) || defined(LIMEN_BOARD)) && !defined(LIMEN_ONE)   /* before limen_rt.h, which says what it means */
 #define LIMEN_ONE
@@ -805,8 +806,25 @@ static int w_ll_port(int ruleset, int port, uint64_t access, uint64_t handled) {
 /* whether a is b, or one lies inside the other (real paths) */
 static int w_sb_overlap(const char *a, const char *b) { return w_sb_within(a, b) || w_sb_within(b, a); }
 
+/* what this kernel's Landlock knows; below 1 without it */
+static long w_ll_abi(void) { return syscall(__NR_landlock_create_ruleset, NULL, 0, 1 /* LANDLOCK_CREATE_RULESET_VERSION */); }
+
+/* What C code can do past the grants because this kernel cannot refuse it,
+   as the end of a sentence in out: 0 when there is nothing. */
+static int w_sandbox_gaps(const WSandboxSpec *s, char *out, size_t n) {
+  long abi = w_ll_abi();
+  const char *files = "", *tcp = "";
+  if (abi < 1) files = "read and write any file this user can (Linux 5.13 or later with Landlock refuses that)";
+  else if (abi < 3 && s->exec) files = "empty any file this user can write (Linux 6.2 or later refuses that)";
+  if (s->net && abi < 4 && !(s->tcp_out.any && s->tcp_in.any)) tcp = "use any TCP port (Linux 6.7 or later refuses that)";
+  /* (UDP ports wait for Linux 7.2: a warning nearly every machine gives says
+     nothing. SPEC 9 does.) */
+  snprintf(out, n, "%s%s%s", files, *files && *tcp ? "; " : "", tcp);
+  return *out != 0;
+}
+
 static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
-  long abi = syscall(__NR_landlock_create_ruleset, NULL, 0, 1 /* LANDLOCK_CREATE_RULESET_VERSION */);
+  long abi = w_ll_abi();
   if (abi < 1) return 1; /* no Landlock in this kernel */
   uint64_t handled = W_LL_ABI1_ALL | (abi >= 2 ? W_LL_REFER : 0) | (abi >= 3 ? W_LL_TRUNCATE : 0);
   /* ABI 4 and later also handle TCP: with Net or Listen, by port, unless an
@@ -964,6 +982,13 @@ static int w_seccomp(const WSandboxSpec *s, char *err, size_t en) {
     W_SB(BPF_JMP | BPF_JEQ | BPF_K, __NR_pidfd_send_signal, 0, 1);
     W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM, 0, 0);
 #endif
+  }
+  /* Landlock lets truncate() empty any file before ABI 3 (Linux 6.2). The
+     runtime and SQLite use ftruncate, on files that are open; programs that
+     Exec starts may need truncate, and keep it */
+  if (!s->exec && w_ll_abi() < 3) {
+    W_SB(BPF_JMP | BPF_JEQ | BPF_K, __NR_truncate, 0, 1);
+    W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EACCES, 0, 0);
   }
   if (!s->net) {
     /* io_uring can open sockets without the socket system call */

@@ -2957,6 +2957,11 @@ W_RT void w_init(int argc, char **argv) {
       fprintf(stderr, g_built_in ? "limen: %s\n" : "limen: %s (run with --no-sandbox to go without it)\n", err);
       exit(1);
     }
+#if defined(__linux__) && !defined(LIMEN_TOOL)
+    /* only C code can reach what the kernel leaves open: Limen's own checks
+       hold on every kernel */
+    if (g_nforeign > 0 && w_sandbox_gaps(&sb, err, sizeof err)) fprintf(stderr, "limen: warning: this kernel does not hold C code to every grant: it can %s\n", err);
+#endif
     free(pb.p);
     free(ports);
   }
@@ -5077,7 +5082,9 @@ W_RT void w_fiber_stack(WFiber *f) {
 #endif
 #endif
   } else {
-    map = (char *)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    /* main's is reserved, not used: without MAP_NORESERVE Linux refuses it
+       where memory and swap together are smaller (a machine of 1 GB) */
+    map = (char *)mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (map == MAP_FAILED) w_stack_none();
     if (mprotect(map, guard, PROT_NONE) != 0) w_guard_none();
   }

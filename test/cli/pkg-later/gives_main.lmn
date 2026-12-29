@@ -1,0 +1,6 @@
+use gives
+
+fn main(root: Root) {
+    let write = gives.handler()
+    root.stdout.print(write(root.fs))
+}

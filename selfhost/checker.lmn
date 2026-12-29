@@ -2877,6 +2877,15 @@ fn promote(st: env.State, cx: env.Cx, file: Int, fields: Bool, n: Str, name: Str
     lookup_member(cx, |s, f| st.shows(cx, s, file, f), fields, n, name)
 }
 
+// The struct or enum that declares the method `name` of `n`: `n`, or the
+// struct it embeds that has it.
+pub fn declares(cx: env.Cx, n: Str, name: Str) -> Str {
+    match lookup_member(cx, |_, _| true, false, n, name) {
+        Path(_, t) => t,
+        _ => n,
+    }
+}
+
 // `sees(s, f)`: whether field `f` of struct `s` counts.
 fn lookup_member(cx: env.Cx, sees: fn(ast.StructDecl, Str) -> Bool, fields: Bool, n: Str, name: Str) -> Found {
     let has = |t: Str| (fields && has_field(cx, sees, t, name)) || own_method(cx, t, name)
@@ -5100,6 +5109,9 @@ fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.Closure
         }
         scope.vars[p.name] = env.Var { ty: vty, mutable, span: p.span, kind: KParam }
         pts.push(t)
+    }
+    if !pts.is_empty() {
+        st.closures.push((st.cur_fn, body.span, pts))
     }
     let ret = match want_ret {
         Some(r) => r,

@@ -1942,7 +1942,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
   for (NSUInteger i = 0; i * 3 < f.count; i++) {
     UINavigationController *n = w.screens[i];
     UITabBarItem *b = n.tabBarItem;
-    NSString *title = ui_flat(f[i * 3 + 1]), *note = f[i * 3 + 2];
+    NSString *title = ui_flat(f[i * 3 + 1]), *note = [f[i * 3 + 2] componentsSeparatedByString:@"\x1d"][0];
     if (![b.title isEqual:title]) b.title = title;
     b.image = ui_icon(f[i * 3]);
     n.viewControllers.firstObject.navigationItem.title = title;
@@ -2111,7 +2111,7 @@ static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'w' || op == 'g' || op == 'h' || op == 't') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'w' || op == 'g' || op == 'h' || op == 't' || op == 'c' || op == 'b') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     NSArray<NSString *> *rest = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
     if (op == 'w') { if (!w) ui_win_new(f[1].intValue, f[2], f[3].intValue); return; }
@@ -2130,7 +2130,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'Z') w.marks = rest;
     else if (op == 'g') {}   // no files are dropped or pasted yet
     else if (op == 'O') {}   // nothing is offered at the caret yet
-    else if (op == 'h' || op == 't') {}   // nor are there grips or tabs
+    else if (op == 'h' || op == 't' || op == 'c' || op == 'b') {}   // nor are there grips or tabs, or what is over the sidebar's list
     else if (op == 'L') ui_name(w, rest);
     else if (op == 'Q') { w.searched = rest; ui_search(w); }
     else if (op == 'q') { w.seeks = rest; ui_search(w); }

@@ -44,7 +44,9 @@ pub fn check(fs: Fs, place: disk.Place, files: List[diag.Source], std_file: Int,
         errors = enforce(files, true, numbered, std_modules, c.infos)
     }
     if let Some(m) = manifest && errors.is_empty() {
-        errors = enforce(files, false, m, packages, c.infos) + placed_devices(files, m, packages, items)
+        let taken = enforce(files, false, m, packages, c.infos)
+        let given = lent(files, m, c.lent).filter(|d| !taken.any(|t| t.message == d.message))
+        errors = taken + given + placed_devices(files, m, packages, items)
         if errors.is_empty() {
             errors = foreign_lock(fs, place, m, c_users(items, packages))
         }
@@ -52,10 +54,74 @@ pub fn check(fs: Fs, place: disk.Place, files: List[diag.Source], std_file: Int,
     errors + warnings
 }
 
+// Who takes capabilities: the standard library module or dependency `name`,
+// with what it is granted.
+struct Taker {
+    std: Bool,
+    pkg: package.Manifest,
+    name: Str,
+    dep: Option[package.Dep],
+}
+
+fn taker(std: Bool, pkg: package.Manifest, name: Str) -> Taker {
+    Taker { std, pkg, name, dep: pkg.deps.find(|d| d.name == name) }
+}
+
+fn granted(self: Taker) -> List[Str] {
+    self.dep.map(|d| d.caps) ?? []
+}
+
+fn span(self: Taker) -> ast.Span {
+    self.dep.map(|d| d.span) ?? diag.nowhere()
+}
+
+// Whether its functions may take the capability `c`.
+fn may(self: Taker, c: Str) -> Bool {
+    let granted = self.granted()
+    match c {
+        "Root" => false,
+        // a standard library module that names its own library
+        "Foreign" => if self.std { foreign_libs(granted).is_some() } else { self.pkg.trust.contains(self.name) },
+        // revoking only takes authority away: any code may hold a switch
+        "Revoker" => true,
+        _ => grant_of(c).any(|g| granted.contains(g)),
+    }
+}
+
+fn shown(self: Taker) -> Str {
+    match self.dep {
+        Some(d) if !d.listed => "package `{self.name}`, which {package.brought_by(d)},",
+        _ => "dependency `{self.name}`",
+    }
+}
+
+// E0320: it uses `c`, as `notes` say, and may not.
+fn refused(self: Taker, c: Str, notes: List[Str]) -> diag.Diag {
+    let dn = self.name
+    let with_notes = |d: diag.Diag, ns: List[Str]| ns.fold(d, |d, n| d.note(n))
+    if self.std {
+        return with_notes(diag.error("E0320", self.span(), "standard library module `{dn}` uses capability `{c}`, which <std>/limen.toml does not declare"), notes + ["this is a bug in the standard library: declare the capability in src/std/limen.toml, or stop taking it"])
+    }
+    let how = match c {
+        "Root" => "a dependency can never take Root: pass it the narrower capability it needs",
+        "Foreign" => "calling C is full trust: if you trust `{dn}` with everything the program can do, add [trust] foreign = [\"{dn}\"] to limen.toml",
+        _ if !(self.dep.map(|d| d.listed) ?? true) => "to allow it, add to limen.toml: [caps] {dn} = [{(self.granted() + [grant_of(c)[0]]).map(|g| "\"" + g + "\"").join(", ")}]",
+        _ => "to allow it, add \"{grant_of(c)[0]}\" to its caps",
+    }
+    with_notes(diag.error("E0320", self.span(), "{self.shown()} uses capability `{c}`, which limen.toml does not grant it"), notes + [how])
+}
+
+// ` through `PATH``, for a capability a type holds in a field.
+fn through(via: Option[Str]) -> Str {
+    via.map(|p| " through `{p}`") ?? ""
+}
+
 // E0320: each function of a module that `module_pkg` maps to a dependency
-// takes only capabilities the dependency is granted. With `std`, `pkg` is
-// the standard library's manifest, and a module it does not list may take
-// nothing.
+// takes only capabilities the dependency is granted, when it is called or
+// later, by a closure it wrote or through a channel it returned
+// (FnInfo.later).
+// With `std`, `pkg` is the standard library's manifest, and a module it does
+// not list may take nothing.
 pub fn enforce(files: List[diag.Source], std: Bool, pkg: package.Manifest, module_pkg: List[(Str, Str)], infos: List[typecheck.FnInfo]) -> List[diag.Diag] {
     let mut out: List[diag.Diag] = []
     for i in infos {
@@ -68,52 +134,45 @@ pub fn enforce(files: List[diag.Source], std: Bool, pkg: package.Manifest, modul
         let Some((_, dn)) = module_pkg.find(|x| x.0 == module) else {
             continue
         }
-        let dep = pkg.deps.find(|d| d.name == dn)
-        let granted = dep.map(|d| d.caps) ?? []
-        let span = dep.map(|d| d.span) ?? diag.nowhere()
-        let who = match dep {
-            Some(d) if !d.listed => "package `{dn}`, which {package.brought_by(d)},",
-            _ => "dependency `{dn}`",
-        }
-        let allowed = |c: Str| match c {
-            "Root" => false,
-            // a standard library module that names its own library
-            "Foreign" => if std { foreign_libs(granted).is_some() } else { pkg.trust.contains(dn) },
-            // revoking only takes authority away: any code may hold a switch
-            "Revoker" => true,
-            _ => grant_of(c).any(|g| granted.contains(g)),
-        }
-        let missing = i.caps.filter(|c| c != "Root" && !allowed(c))
+        let who = taker(std, pkg, dn)
+        let missing = i.caps.filter(|c| c != "Root" && !who.may(c))
         let missing = if i.caps.contains("Root") { ["Root"] + missing } else { missing }
-        let [c, ..] = missing else {
-            // the C libraries it reaches, when its caps name them
-            if let Some(ok) = foreign_libs(granted) {
-                if let [l, ..] = i.libs.filter(|l| !ok.contains(l)) {
-                    let what = if std { "standard library module `{dn}` calls C library `{l}`, which <std>/limen.toml does not declare" } else { "{who} calls C library `{l}`, which limen.toml does not grant it" }
-                    out.push(diag.error("E0320", span, what).note("`{i.name}` reaches `{l}` ({where(files, i.span)})").note("its caps allow C libraries {ok.join(", ")}; to allow this one, add \"foreign={l}\" to them"))
-                }
+        if let [c, ..] = missing {
+            // held through a struct or enum: say which field
+            let via = i.via.find(|v| v.0 == c).map(|v| v.1)
+            out.push(who.refused(c, ["`{i.name}` takes `{c}`{through(via)} ({where(files, i.span)})"]))
+            continue
+        }
+        if let [l, ..] = i.later.filter(|l| !who.may(l.cap)) {
+            let how = match l.ret {
+                Some(t) => "`{i.name}` returns `{t}`, so it can be handed `{l.cap}`{through(l.via)} ({where(files, l.span)})",
+                None => "a closure `{i.name}` makes takes `{l.cap}`{through(l.via)} ({where(files, l.span)})",
             }
+            out.push(who.refused(l.cap, [how]))
             continue
         }
-        // held through a struct or enum: say which field
-        let through = match i.via.find(|v| v.0 == c) {
-            Some((_, p)) => " through `{p}`",
-            None => "",
+        // the C libraries it reaches, when its caps name them
+        if let Some(ok) = foreign_libs(who.granted()) {
+            if let [l, ..] = i.libs.filter(|l| !ok.contains(l)) {
+                let what = if std { "standard library module `{dn}` calls C library `{l}`, which <std>/limen.toml does not declare" } else { "{who.shown()} calls C library `{l}`, which limen.toml does not grant it" }
+                out.push(diag.error("E0320", who.span(), what).note("`{i.name}` reaches `{l}` ({where(files, i.span)})").note("its caps allow C libraries {ok.join(", ")}; to allow this one, add \"foreign={l}\" to them"))
+            }
         }
-        let takes = "`{i.name}` takes `{c}`{through} ({where(files, i.span)})"
-        if std {
-            out.push(diag.error("E0320", span, "standard library module `{dn}` uses capability `{c}`, which <std>/limen.toml does not declare").note(takes).note("this is a bug in the standard library: declare the capability in src/std/limen.toml, or stop taking it"))
-            continue
-        }
-        let how = match c {
-            "Root" => "a dependency can never take Root: pass it the narrower capability it needs",
-            "Foreign" => "calling C is full trust: if you trust `{dn}` with everything the program can do, add [trust] foreign = [\"{dn}\"] to limen.toml",
-            _ if !(dep.map(|d| d.listed) ?? true) => "to allow it, add to limen.toml: [caps] {dn} = [{(granted + [grant_of(c)[0]]).map(|g| "\"" + g + "\"").join(", ")}]",
-            _ => "to allow it, add \"{grant_of(c)[0]}\" to its caps",
-        }
-        out.push(diag.error("E0320", span, "{who} uses capability `{c}`, which limen.toml does not grant it").note(takes).note(how))
     }
     out
+}
+
+// E0320: a capability given to a dependency through the bound of a type
+// parameter is one the dependency is granted.
+fn lent(files: List[diag.Source], pkg: package.Manifest, given: List[typecheck.Lent]) -> List[diag.Diag] {
+    given.flat_map(|l| {
+        let who = taker(false, pkg, l.dep)
+        if who.may(l.cap) {
+            return []
+        }
+        let holds = if l.shown == l.cap { "" } else { ", which holds `{l.cap}`{through(l.via)}" }
+        [who.refused(l.cap, ["`{l.to.replace("::", ".").replace("$", ".")}` is given `{l.shown}` as its `{l.param}`{holds} ({where(files, l.span)})"])]
+    })
 }
 
 // E0320: a dependency that says where hardware is, with a `device` or a
@@ -281,7 +340,12 @@ pub fn describe(i: typecheck.FnInfo) -> Str {
         ([], true, [..fs, last]) => "pure if {fs.join(", ")} and {last} are",
         (cs, cb, _) => cs.join(", ") + if cb { " + callbacks" } else { "" },
     }
-    what
+    // what it can be handed after the call
+    let later = i.later.map(|l| match l.via {
+        Some(p) => "{l.cap} (via {p})",
+        None => l.cap,
+    })
+    if later.is_empty() { what } else { what + ", later takes " + later.join(", ") }
 }
 
 // The codes `limen check` gives `src`, with `extra` added to the standard
