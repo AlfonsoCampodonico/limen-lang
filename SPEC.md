@@ -89,7 +89,7 @@ Statements are separated by a newline or `;`. Two statements on one line without
 | `Float` | IEEE 754 double | No fused multiply-add, so both backends give identical results. |
 | `Float32` | IEEE 754 single | Each result is rounded once to single precision, never computed wider, so both backends agree. A float literal takes the type where one is expected (`let x: Float32 = 0.1`, `[1.5, 2.0]` as a `List[Float32]`, `x * 2.0`): it is read as a `Float` and rounded to the nearest `Float32`. It does not mix with `Float` (E0201, with a note naming the conversion): `x.to_float()` is exact, `f.to_float32()` rounds to the nearest (past the largest, an infinity), and every integer type has `to_float32()`. It prints with 6 significant digits (`0.1`, `0.333333`, `1.67772e+07`), and one decimal for a whole number under 10^7 (`3.0`). For SIMD lanes (`Simd[Float32, 8]`), graphics and machine-learning data, and C's `float`. |
 | `Bool` | `true`, `false` | |
-| `Str` | immutable byte strings | `len()` counts bytes. |
+| `Str` | immutable byte strings | `len()` counts bytes, and `slice` cuts at bytes. The bytes are UTF-8 when they came from a literal, but nothing checks it: `slice` can cut a character in two, and a file or a request may hold anything. `to_upper` and `to_lower` change ASCII letters only; the `unicode` and `text` modules (section 19) work on characters. |
 | `Bytes` | binary data | Built with `bytes([104, 105])`, `bytes_of(0, n)` or `s.to_bytes()`; prints as `bytes([104, 105])`. A value like `List`: `b[i] = x`, `push` and the other changes (section 11) change a `mut` place in place, copying only when the bytes are shared. |
 | `()` | the unit value `()` | Type of statements and of functions without `->`. |
 | `List[T]` | growable sequence | A value: assigning or passing it never shares mutation (section 8). |
@@ -1359,7 +1359,7 @@ Memory is managed by reference counting, natively, with no garbage collector (`a
 
 ## 9. Capabilities
 
-`Root` has thirteen fields, each a capability or, for `chip`, holding them, and one method:
+`Root` has fourteen fields, each a capability or, for `chip`, holding them, and one method:
 
 | Field | Type | Granted |
 | --- | --- | --- |
@@ -1633,9 +1633,20 @@ What stays in Limen's own checks, not the kernel's: which hosts `Net` and `Liste
 How:
 
 - macOS: a sandbox profile (`sandbox_init`), allowing by default and denying the above. It also refuses Apple events and LaunchServices opens, so the program cannot have another application act for it. Mach services stay reachable, as for every process.
-- Linux: Landlock (kernel 5.13 or later) for files, on kernels with Landlock ABI 4 or later for TCP, and with ABI 10 (kernel 7.2) for UDP, plus a seccomp filter that, without `Net` or `Listen`, refuses every socket, Unix ones included (one could reach another program, such as a Docker daemon, and act with its authority), but for a Unix `socketpair`, which connects only to itself, and refuses io_uring, and without `Exec` refuses `execve`; it also refuses x32 system calls. It has been run on arm64 Linux (kernel 7.0, and 7.3 for the UDP rules); on x86-64 it compiles but has not been run on a real kernel.
-- A system without a sandbox (another OS, a Linux kernel without Landlock or seccomp filters, an emulator) runs the program without one, silently, as before. A sandbox that exists but cannot be entered stops the program with a message naming `--no-sandbox`.
+- Linux: Landlock (kernel 5.13 or later) for files, on kernels with Landlock ABI 4 or later for TCP, and with ABI 10 (kernel 7.2) for UDP, plus a seccomp filter that, without `Net` or `Listen`, refuses every socket, Unix ones included (one could reach another program, such as a Docker daemon, and act with its authority), but for a Unix `socketpair`, which connects only to itself, and refuses io_uring, and without `Exec` refuses `execve`; it also refuses x32 system calls. It is tested on x86-64 (kernels 6.12 and 6.18, and Ubuntu 26.04's on every change) and on arm64 (kernel 7.0, and 7.3 for the UDP rules).
+- An older Linux kernel enforces less, and only C code can tell: Limen's own checks are the same on every kernel. Before 5.13, or with Landlock turned off, C code can read and write any file the user can. Before 6.2 Landlock does not cover `truncate`, so the seccomp filter refuses that call, unless `Exec` is granted: the programs it starts may need it, and C code can then empty any file the user can write. Before 6.7 every TCP port is open once `Net` or `Listen` is granted, and before 7.2 every UDP port. A program granted `foreign` says so on stderr when it starts, all but the last: "limen: warning: this kernel does not hold C code to every grant: it can use any TCP port (Linux 6.7 or later refuses that)".
+- A system without a sandbox (another OS, a Linux kernel without Landlock or seccomp filters, an emulator) runs the program without one; on Linux a program granted `foreign` then says so, as above. A sandbox that exists but cannot be entered stops the program with a message naming `--no-sandbox`.
 - `limen test` runs native tests in the sandbox too (a test that takes `fs: Fs` gets its temporary directory).
+
+### What this protects against
+
+The person who runs a program is trusted, and so is what they write in the grants. So are the compiler, the runtime, the standard library and the C libraries a program names. What is not trusted is the rest of the program's code, whether a dependency brought it or a tool wrote it, and the data the program reads.
+
+- **Code you did not read.** Write `main` yourself, or read it, since it is handed `root`, and pass each part the narrowest capability it needs: `fetch(root.net.only("api.example.com:443"))`. Code that is not handed a capability cannot use it, whatever it says, and `limen caps` lists what each function takes. The grants bound the whole program, a `main` you did not read included.
+- **Hostile data.** Indexes and lengths are checked, memory is safe, and a path or a host that data chooses is still held to the capability it is used with. What the program does with its grants is its own: a program granted `net=*` and a secret can be talked into sending one to the other.
+- **C code, and mistakes in the runtime.** Only the operating-system sandbox above holds those, and it sees files, ports and programs, not hosts or variables. Granting `foreign`, or trusting a dependency with it, is trusting that C with everything the program was granted.
+
+Not protected against: using up memory, processor time or disk (a container's limits are for that), what can be learned from how long something takes, except where a function says that it takes the same time whatever the secret, another program of the same user, and the machine itself.
 
 ### Assembly
 
@@ -5814,6 +5825,7 @@ Only the latest minor release gets patch releases, security fixes included. A fi
 - New fields in a JSON output, new keys a later release accepts in limen.toml, new commands and flags, and new tools in `limen mcp`. A reader of the JSON ignores a field it does not know.
 - The C the compiler writes, its names and layout, the flags it gives the C compiler, and the runtime's own C functions. Only foreign blocks (section 9) are an interface to C.
 - Performance: speed, memory use, binary size and build time. A release may be faster or slower, though a slower one is treated as a bug.
+- The environment variables that tune the runtime, such as `LIMEN_THREADS`, `LIMEN_BLOCKING_THREADS`, `LIMEN_STACK_KB`, `LIMEN_URING` and `LIMEN_LEAKCHECK`. A release may ignore one or give it another default; a program behaves the same without them.
 - `limen eval`, `limen repl` and the playground, which run a subset of the language and may change what they refuse, and what the REPL prints.
 - Which platforms releases are built for (section 21).
 - What is marked experimental: the `ui` module and its capability `Ui`, and the `quic` module (section 19).
