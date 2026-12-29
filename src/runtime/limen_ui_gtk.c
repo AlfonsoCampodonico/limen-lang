@@ -2412,7 +2412,7 @@ static void ui_switch(Win *w, char **f, int n) {
       ui_pictured(GTK_BUTTON(b), f[i * 2 + 1]);
       ui_worded(b, f[i * 2 + 2]);
       g_object_set_data(G_OBJECT(b), "limen-line", GINT_TO_POINTER(i));
-      g_signal_connect_data(b, "toggled", G_CALLBACK(on_switched), g_strdup(f[i * 2 + 2]), (GClosureNotify)(void (*)(void))g_free, 0);
+      g_signal_connect_data(b, "clicked", G_CALLBACK(on_switched), g_strdup(f[i * 2 + 2]), (GClosureNotify)(void (*)(void))g_free, 0);
       gtk_box_append(GTK_BOX(w->switcher), b);
     }
     g_object_set_data_full(G_OBJECT(w->switcher), "limen-is", is, g_free);
