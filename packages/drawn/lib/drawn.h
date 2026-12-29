@@ -74,7 +74,9 @@ static uint32_t sub_of(double pen, double scale) { double q = floor(pen * scale 
 
 // By name, which is its place here and one more: RGBA with its colours times
 // its alpha, and what the GPU has of it.
-typedef struct { int64_t w, h; uint8_t *px; const void *gpu; } Pic;
+// `moves` is a picture that is filled again and again, and `fresh` one whose
+// pixels the GPU has not seen since.
+typedef struct { int64_t w, h; uint8_t *px; const void *gpu; int moves, fresh; } Pic;
 static Pic *pics;
 static int64_t pics_n;
 static pthread_mutex_t pics_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -87,9 +89,34 @@ static int64_t pic_add(uint8_t *px, int64_t w, int64_t h) {
     pics = realloc(pics, (size_t)++pics_n * sizeof *pics);
     if (!pics) abort();
   }
-  pics[i] = (Pic){ w, h, px, NULL };
+  pics[i] = (Pic){ .w = w, .h = h, .px = px };
   pthread_mutex_unlock(&pics_mu);
   return i + 1;
+}
+
+// A picture to fill, black until then: 0 when it is too large.
+int64_t drawn_image_blank(int64_t w, int64_t h) {
+  if (w < 1 || h < 1 || w > 8192 || h > 8192) return 0;
+  uint8_t *px = calloc((size_t)(w * h), 4);
+  if (!px) return 0;
+  for (int64_t i = 0; i < w * h; i++) px[i * 4 + 3] = 255;
+  int64_t id = pic_add(px, w, h);
+  pthread_mutex_lock(&pics_mu);
+  pics[id - 1].moves = 1;
+  pthread_mutex_unlock(&pics_mu);
+  return id;
+}
+
+// Fills one from `drawn_image_blank` with RGBA pixels, as many as it has.
+int32_t drawn_image_fill(int64_t id, const uint8_t *px, int64_t len) {
+  int ok = 0;
+  pthread_mutex_lock(&pics_mu);
+  if (id > 0 && id <= pics_n && pics[id - 1].moves && len == pics[id - 1].w * pics[id - 1].h * 4) {
+    memcpy(pics[id - 1].px, px, (size_t)len);
+    pics[id - 1].fresh = ok = 1;
+  }
+  pthread_mutex_unlock(&pics_mu);
+  return ok;
 }
 
 // The mean of the pixels of `p` in a box, in pixels of it.

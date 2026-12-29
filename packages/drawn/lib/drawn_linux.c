@@ -527,13 +527,18 @@ static GLuint picture(uint32_t name) {
       glGenTextures(1, &t);
       glBindTexture(GL_TEXTURE_2D, t);
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)p->w, (GLsizei)p->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, p->px);
-      pGenerateMipmap(GL_TEXTURE_2D);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+      // (smaller ones for every frame of a video would cost more than they give)
+      if (!p->moves) pGenerateMipmap(GL_TEXTURE_2D);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, p->moves ? GL_LINEAR : GL_LINEAR_MIPMAP_LINEAR);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
       p->gpu = (const void *)(uintptr_t)t;
+    } else if (p->fresh) {
+      glBindTexture(GL_TEXTURE_2D, t);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)p->w, (GLsizei)p->h, GL_RGBA, GL_UNSIGNED_BYTE, p->px);
     }
+    p->fresh = 0;
   }
   pthread_mutex_unlock(&pics_mu);
   return t;

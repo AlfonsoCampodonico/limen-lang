@@ -1,0 +1,102 @@
+// Reads the pictures of a video, one after the other. An existing decoder does
+// the work (FFmpeg's libraries on Linux), behind `foreign "video"`. It is
+// handed the bytes of the file, which come from an `Fs`, and opens nothing
+// itself.
+//
+//   let v = video.open(root.foreign, root.fs, "clip.mp4")?
+//   defer v.close()
+//   let mut px = v.blank()
+//   while let Some(at) = v.next(mut px)? { ... }
+
+foreign "video" {
+    fn video_open(size: Int) -> Int
+    blocking fn video_wait(id: Int, first: Int32, from: Out[Int], n: Out[Int]) -> Int32
+    fn video_give(id: Int, data: Bytes, len: Int)
+    fn video_take(id: Int, mut out: Bytes, cap: Int) -> Float
+    fn video_info(id: Int, w: Out[Int], h: Out[Int], fps: Out[Float], seconds: Out[Float])
+    fn video_why(id: Int) -> Str
+    fn video_seek(id: Int, to: Float)
+    blocking fn video_close(id: Int)
+}
+
+// An open video. One task at a time reads it. `close` it when done.
+pub struct Video {
+    f: Foreign,
+    fs: Fs,
+    path: Str,
+    id: Int,
+    pub width: Int,
+    pub height: Int,
+    // pictures a second, 0.0 when the file doesn't say
+    pub fps: Float,
+    // how long it is, 0.0 when the file doesn't say
+    pub seconds: Float,
+}
+
+// Opens `path` of `fs` and reads what it is, not yet its pictures.
+pub fn open(f: Foreign, fs: Fs, path: Str) -> Result[Video, IoError] {
+    let id = video_open(f, (fs.info(path)?).size)
+    if id == 0 {
+        return Err(Failed("video: no memory"))
+    }
+    errdefer video_close(f, id)
+    if wait(f, fs, path, id, true)? {
+        let (w, h, fps, seconds) = video_info(f, id)
+        return Ok(Video { f: f, fs: fs, path: path, id: id, width: w, height: h, fps: fps, seconds: seconds })
+    }
+    Err(Failed("video: it has no pictures"))
+}
+
+// Whether there is a next picture, reading the file for the decoder meanwhile.
+fn wait(f: Foreign, fs: Fs, path: Str, id: Int, first: Bool) -> Result[Bool, IoError] {
+    while true {
+        let (what, from, n) = video_wait(f, id, if first { 1 } else { 0 })
+        match what.to_int() {
+            0 => {
+                return Ok(false)
+            },
+            1 => {
+                return Ok(true)
+            },
+            2 => {
+                let piece = fs.read_at(path, from, n)
+                match piece {
+                    Ok(b) => video_give(f, id, b, b.len()),
+                    Err(e) => {
+                        video_give(f, id, bytes([]), -1)
+                        return Err(e)
+                    },
+                }
+            },
+            _ => {
+                return Err(Failed(video_why(f, id)))
+            },
+        }
+    }
+    Ok(false)
+}
+
+// Room for one picture: four bytes a pixel, red, green, blue and 255.
+pub fn blank(self: Video) -> Bytes {
+    bytes_of(0, self.width * self.height * 4)
+}
+
+// Puts the next picture in `px`, from `blank`, and gives the second it is for.
+// `None` after the last one.
+pub fn next(self: Video, mut px: Bytes) -> Result[Option[Float], IoError] {
+    assert_eq(px.len(), self.width * self.height * 4)
+    if !wait(self.f, self.fs, self.path, self.id, false)? {
+        return Ok(None)
+    }
+    let at = video_take(self.f, self.id, mut px, px.len())
+    Ok(if at < 0.0 { None } else { Some(at) })
+}
+
+// Goes to a second of the video: `next` gives the first picture from there on.
+pub fn seek(self: Video, to: Float) {
+    video_seek(self.f, self.id, to)
+}
+
+pub fn close(self: Video) {
+    video_close(self.f, self.id)
+}

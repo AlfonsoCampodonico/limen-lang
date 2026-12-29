@@ -644,9 +644,11 @@ static id<MTLTexture> picture(uint32_t name) {
   pthread_mutex_lock(&pics_mu);
   if (name && name <= pics_n && pics[name - 1].px) {
     Pic *p = &pics[name - 1];
+    if (p->fresh && p->gpu) { CFRelease(p->gpu); p->gpu = NULL; }   // (a frame may still be drawn from it: a new one)
+    p->fresh = 0;
     t = (__bridge id<MTLTexture>)p->gpu;
     if (!t) {
-      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:(NSUInteger)p->w height:(NSUInteger)p->h mipmapped:YES];
+      MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:(NSUInteger)p->w height:(NSUInteger)p->h mipmapped:!p->moves];
       t = [gpu newTextureWithDescriptor:d];
       if (t) {
         [t replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)p->w, (NSUInteger)p->h) mipmapLevel:0 withBytes:p->px bytesPerRow:(NSUInteger)p->w * 4];

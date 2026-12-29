@@ -1,0 +1,37 @@
+// Decodes every picture of a video and says how long it took.
+//
+//   sh build.sh
+//   LIBRARY_PATH=build limen build count.lmn -o build/count
+//   build/count --grant fs=DIR:ro --grant foreign=video -- clip.mp4
+use video
+
+fn count(root: Root, path: Str) -> Result[(), IoError] {
+    let t0 = root.clock.now_ns().value()
+    let v = video.open(root.foreign, root.fs, path)?
+    defer v.close()
+    let mut px = v.blank()
+    let mut n = 0
+    let mut last = 0.0
+    while let Some(at) = v.next(mut px)? {
+        n = n + 1
+        last = at
+    }
+    let took = (root.clock.now_ns().value() - t0).to_float() / 1000000.0
+    root.stdout.print("{v.width}x{v.height}, {v.fps:.2} a second, {v.seconds:.2} s: {n} pictures, the last at {last:.3} s, in {took:.0} ms, {took / n.to_float():.2} ms each")
+    v.seek(v.seconds / 2.0)
+    let t1 = root.clock.now_ns().value()
+    if let Some(at) = v.next(mut px)? {
+        root.stdout.print("the middle: {at:.3} s, in {(root.clock.now_ns().value() - t1).to_float() / 1000000.0:.1} ms")
+    }
+    Ok(())
+}
+
+fn main(root: Root) -> Int {
+    match count(root, root.args().first() ?? "clip.mp4") {
+        Ok(_) => 0,
+        Err(e) => {
+            root.stderr.print("{e}")
+            1
+        },
+    }
+}

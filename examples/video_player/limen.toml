@@ -1,0 +1,9 @@
+[package]
+name = "video_player"
+
+[dependencies]
+drawn = { path = "../../packages/drawn", caps = ["foreign=drawn"] }
+video = { path = "../../packages/video", caps = ["fs", "foreign=video"] }
+
+[trust]
+foreign = ["drawn", "video"]

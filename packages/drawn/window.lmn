@@ -14,6 +14,8 @@ foreign "drawn" {
     fn drawn_pointer(bar: Int)
     fn drawn_image(data: Bytes, len: Int, w: Out[Int], h: Out[Int]) -> Int
     fn drawn_image_gone(id: Int)
+    fn drawn_image_blank(w: Int, h: Int) -> Int
+    fn drawn_image_fill(id: Int, px: Bytes, len: Int) -> Int32
     fn drawn_snap(shapes: Bytes, n: Int, w: Int, h: Int, scale: Float, ground: Int, mut out: Bytes)
     fn drawn_gpu_snap(shapes: Bytes, n: Int, w: Int, h: Int, scale: Float, ground: Int, mut out: Bytes) -> Int32
 }
@@ -41,6 +43,20 @@ pub fn letters(f: Foreign, scale: Float) -> drawn.Measure {
 pub fn image(f: Foreign, file: Bytes) -> Option[drawn.Image] {
     let (id, w, h) = drawn_image(f, file, file.len())
     if id == 0 { None } else { Some(drawn.Image { id: id, width: w, height: h }) }
+}
+
+// A picture to `fill`, as a video's: black until then. `None` when it is larger
+// than 8192 pixels a side.
+pub fn blank(f: Foreign, width: Int, height: Int) -> Option[drawn.Image] {
+    let id = drawn_image_blank(f, width, height)
+    if id == 0 { None } else { Some(drawn.Image { id: id, width: width, height: height }) }
+}
+
+// Gives a `blank` picture its pixels: red, green, blue and 255 for each. The
+// next frame shows them, and only something new to see makes a frame: send the
+// window a message too.
+pub fn fill(f: Foreign, p: drawn.Image, px: Bytes) {
+    assert(drawn_image_fill(f, p.id, px, px.len()).to_int() == 1)
 }
 
 // Lets go of a picture that is not shown any more.
