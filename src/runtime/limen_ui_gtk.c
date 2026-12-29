@@ -2453,7 +2453,7 @@ static gboolean on_words_key(GtkEventControllerKey *c, guint key, guint code, Gd
   if (key == GDK_KEY_Escape) { ui_to_text(w); return TRUE; }
   if ((key != GDK_KEY_Return && key != GDK_KEY_KP_Enter) || !(with & GDK_CONTROL_MASK)) return FALSE;
   GtkWidget *b = gtk_widget_get_first_child(w->deeds);
-  if (b && GTK_IS_BUTTON(b) && gtk_widget_get_sensitive(b)) g_signal_emit_by_name(b, "clicked");
+  if (b && GTK_IS_BUTTON(b) && gtk_widget_get_sensitive(b) && gtk_text_buffer_get_char_count(gtk_text_view_get_buffer(GTK_TEXT_VIEW(w->words)))) g_signal_emit_by_name(b, "clicked");
   return TRUE;
 }
 static void ui_words_new(Win *w, GtkWidget *in) {

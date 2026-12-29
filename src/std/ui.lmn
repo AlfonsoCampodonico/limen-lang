@@ -140,7 +140,7 @@ pub enum Node[M] {
     // the hint while it is empty, a number that sends the keys there each time
     // it is another, the message for a change, the buttons, and the rest of the
     // view. The first button is the main one and has its words, stands out once
-    // something is written, and Command-Enter presses it, Ctrl+Enter on Linux
+    // something is written, when Command-Enter presses it, Ctrl+Enter on Linux
     Writing(Str, Str, Int, fn(Str) -> M, List[Tool[M]], Node[M]),
     // a row of pictures at the top of the window's sidebar, which must be
     // there, to go from one list of places to another: each with its words, the
@@ -762,6 +762,8 @@ pub enum Icon {
     Sheet,
     Book,
     Web,
+    // a line that leaves another, as in a tree of commits
+    Branch,
     ..
 }
 
@@ -851,6 +853,9 @@ fn drawn(i: Icon) -> Str {
         },
         Web => {
             return "point.3.connected.trianglepath.dotted =∴"
+        },
+        Branch => {
+            return "arrow.triangle.branch =⎇"
         },
     }
     "{mac} {gtk}-symbolic"

@@ -4051,7 +4051,7 @@ static void ui_switch(LimenWin *w) {
   NSSegmentedControl *c = w.switcher;
   if (!c) return;
   c.hidden = f.count < 3;
-  ui_over(w);
+  ui_side_top(w);
   if (f.count < 3) return;
   NSInteger n = (NSInteger)(f.count - 1) / 2;
   if (c.segmentCount != n) c.segmentCount = n;
@@ -4067,7 +4067,10 @@ static void ui_switch(LimenWin *w) {
 // is off, as macOS has them.
 static void ui_words_main(LimenWin *w) {
   NSButton *b = w.deeds.arrangedSubviews.firstObject;
-  b.bezelColor = b.enabled && w.words.stringValue.length ? ui_ink(UI_ACCENT, NSColor.controlAccentColor) : nil;
+  BOOL out = b.enabled && w.words.stringValue.length;
+  b.keyEquivalent = out ? @"\r" : @"";   // AppKit paints a button with this key in the accent
+  b.keyEquivalentModifierMask = out ? NSEventModifierFlagCommand : 0;
+  b.bezelColor = out ? ui_ink(UI_ACCENT, NSColor.controlAccentColor) : nil;
 }
 static void ui_words(LimenWin *w) {
   NSArray<NSString *> *f = w.writing;
@@ -4109,10 +4112,6 @@ static void ui_words(LimenWin *w) {
       b.lineBreakMode = NSLineBreakByTruncatingTail;
       b.imageHugsTitle = YES;   // both in the middle, side by side
       if (k) [b.widthAnchor constraintEqualToConstant:30].active = YES;
-      else {
-        b.keyEquivalent = @"\r";
-        b.keyEquivalentModifierMask = NSEventModifierFlagCommand;
-      }
       [w.deeds addArrangedSubview:b];
     }
     w.deeds.identifier = is;
