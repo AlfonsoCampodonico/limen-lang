@@ -852,6 +852,31 @@ fn nice_length(level: Int) -> Int {
     [0, 8, 16, 32, 16, 32, 128, 128, 258, 258][level]
 }
 
+// A held match this long is taken without looking for a longer one.
+fn lazy_limit(level: Int) -> Int {
+    [0, 0, 0, 0, 4, 16, 16, 32, 128, 258][level]
+}
+
+// How many bytes from `a` and from `b` on are the same, `limit` at most.
+fn match_length(data: Bytes, a: Int, b: Int, limit: Int) -> Int {
+    let mut l = 0
+    while l + 8 <= limit {
+        let mut x = data.i64_le(a + l) ^ data.i64_le(b + l)
+        if x != 0 {
+            while x & 255 == 0 {
+                x = x >> 8
+                l = l + 1
+            }
+            return l
+        }
+        l = l + 8
+    }
+    while l < limit && data[a + l] == data[b + l] {
+        l = l + 1
+    }
+    l
+}
+
 // The symbols of a block: a literal byte as itself, a repeat as its
 // length times 65536 plus its distance.
 fn compress_blocks(data: Bytes, level: Int) -> Bytes {
@@ -859,6 +884,7 @@ fn compress_blocks(data: Bytes, level: Int) -> Bytes {
     let chain = chain_limit(level)
     let nice = nice_length(level)
     let lazy = level >= 4
+    let lazy_length = lazy_limit(level)
     let wmask = 32767
     let mut head = (0..<32768).map(|_| -1)
     let mut prev = (0..<32768).map(|_| -1)
@@ -870,20 +896,21 @@ fn compress_blocks(data: Bytes, level: Int) -> Bytes {
     let mut held_len = 0
     let mut held_dist = 0
     while i < n {
-        // the longest earlier match for the bytes at i
-        let mut best = 0
+        // the longest earlier match for the bytes at i, if it is longer than
+        // the held one
+        let mut best = held_len
         let mut best_dist = 0
         if i + 2 < n {
             let h = (data[i] << 10 ^ data[i + 1] << 5 ^ data[i + 2]) & wmask
             let mut cand = head[h]
             let limit = (n - i).min(258)
-            let mut tries = chain
+            // the longer the held match, the less it is worth to look on
+            let mut tries = if held_len > 0 && (held_len >= lazy_length || held_len >= limit) { 0 } else if held_len >= 8 { chain / 4 } else { chain }
             while cand >= 0 && i - cand <= 32768 && tries > 0 {
-                if best == 0 || data[cand + best] == data[i + best] {
-                    let mut l = 0
-                    while l < limit && data[cand + l] == data[i + l] {
-                        l = l + 1
-                    }
+                // a longer match has the same last bytes as well
+                let hopeful = if best >= 3 { data.u32_le(cand + best - 3) == data.u32_le(i + best - 3) } else { data[cand + best] == data[i + best] }
+                if hopeful {
+                    let l = match_length(data, cand, i, limit)
                     if l > best {
                         best = l
                         best_dist = i - cand
@@ -899,7 +926,8 @@ fn compress_blocks(data: Bytes, level: Int) -> Bytes {
             prev[i & wmask] = head[h]
             head[h] = i
         }
-        if best < 3 {
+        // three bytes from far back take more room than the bytes themselves
+        if best < 3 || best == 3 && best_dist > 4096 {
             best = 0
         }
         let mut step = 1
