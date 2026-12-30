@@ -95,7 +95,7 @@ pub fn connect(net: Net, rand: Rand, address: Str) -> Result[Socket, IoError] {
         let more = conn.read()?
         if more == "" {
             conn.close()
-            return Err(Failed("websocket: the server closed the connection during the handshake"))
+            return Err(Closed("websocket: the server closed the connection during the handshake"))
         }
         head = head + more
         if head.len() > 65536 {

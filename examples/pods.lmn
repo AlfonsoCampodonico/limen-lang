@@ -465,7 +465,8 @@ fn keep(clock: Clock, follow: Follow, path: Str, inbox: Chan[Msg], change: fn(ku
 
 fn why(e: IoError) -> Str {
     match e {
-        Failed(why) | Denied(why) => why,
+        Denied(why) => why,
+        _ => e.message(),
     }
 }
 

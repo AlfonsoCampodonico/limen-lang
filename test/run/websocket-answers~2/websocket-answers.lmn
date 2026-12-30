@@ -38,7 +38,7 @@ fn talk(net: Net, clock: Clock, port: Int, name: Str, pieces: List[Bytes]) -> St
         match c.read_within(clock, 200ms) {
             Ok("") => { end = "closed" },
             Ok(s) => got.push_all(s.to_bytes()),
-            Err(Failed(m)) if m.starts_with("timed out") => { break },
+            Err(TimedOut(_)) => { break },
             Err(_) => { end = "closed" },
         }
     }

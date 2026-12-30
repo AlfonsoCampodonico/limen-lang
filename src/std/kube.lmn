@@ -153,10 +153,7 @@ struct Credential {
 }
 
 fn failed(what: Str, e: IoError) -> IoError {
-    match e {
-        Denied(m) => Denied("kube: {what}: {m}"),
-        Failed(m) => Failed("kube: {what}: {m}"),
-    }
+    e.prefix("kube: {what}: ")
 }
 
 fn read_account(fs: Fs, name: Str) -> Result[Str, IoError] {

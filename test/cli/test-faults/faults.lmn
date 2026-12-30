@@ -67,7 +67,7 @@ test "refused, then back" (net: virtual Net, listen: virtual Listen, faults: Fau
     let _ = group g {
         g.go(|| serve(l, 1))
         faults.refuse("api:80")
-        assert_eq(net.connect("api:80").map(|_| ()), Err(Failed("Connection refused")))
+        assert_eq(net.connect("api:80").map(|_| ()), Err(Refused("Connection refused")))
         faults.clear()
         assert(http.get(net, "http://api/").is_ok())
     }
@@ -80,13 +80,13 @@ test "an open connection is reset" (net: virtual Net, listen: virtual Listen, fa
         g.go(|| {
             let c = l.accept() ?? panic("accept")
             assert_eq(c.read(), Ok("hi"))
-            assert_eq(c.read(), Err(Failed("Connection reset by peer")))
+            assert_eq(c.read(), Err(Closed("Connection reset by peer")))
         })
         let c = net.connect("db:5432") ?? panic("connect")
         assert_eq(c.write("hi"), Ok(()))
         g.go(|| faults.reset("db:5432"))
-        assert_eq(c.read(), Err(Failed("Connection reset by peer")))
-        assert_eq(c.write("more"), Err(Failed("Connection reset by peer")))
+        assert_eq(c.read(), Err(Closed("Connection reset by peer")))
+        assert_eq(c.write("more"), Err(Closed("Connection reset by peer")))
     }
     // a new one works
     let c = net.connect("db:5432") ?? panic("connect")
@@ -100,7 +100,7 @@ test "silence is ended by a timeout" (net: virtual Net, listen: virtual Listen, 
     let _ = group g {
         g.go(|| {
             let c = l.accept() ?? panic("accept")
-            assert_eq(c.read_within(clock, 1s), Err(Failed("timed out after 1000 ms")))
+            assert_eq(c.read_within(clock, 1s), Err(TimedOut("timed out after 1000 ms")))
             // what was said is not lost: it arrives when the network is back
             assert_eq(c.read(), Ok("one"))
             assert_eq(c.read(), Ok(""))
@@ -138,7 +138,7 @@ test "late data" (net: virtual Net, listen: virtual Listen, clock: virtual Clock
         assert_eq(c.write("a"), Ok(()))
         clock.sleep(100ms)
         assert_eq(c.write("b"), Ok(()))
-        assert_eq(c.read_within(clock, 200ms), Err(Failed("timed out after 200 ms")))
+        assert_eq(c.read_within(clock, 200ms), Err(TimedOut("timed out after 200 ms")))
         assert_eq(c.read(), Ok("c"))
         assert_eq(clock.now_ms() - start, 700ms)
         assert_eq(c.read(), Ok(""))

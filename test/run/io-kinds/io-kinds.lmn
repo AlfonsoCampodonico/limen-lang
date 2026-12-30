@@ -1,0 +1,75 @@
+use path
+use time
+
+// Which variant of IoError each failure is, and that its text is as before.
+fn kind(e: IoError) -> Str {
+    match e {
+        Denied(_) => "denied",
+        NotFound(_) => "not found",
+        AlreadyExists(_) => "already exists",
+        TimedOut(_) => "timed out",
+        Refused(_) => "refused",
+        Closed(_) => "closed",
+        Failed(_) => "failed",
+        _ => "another",
+    }
+}
+
+fn said[T](o: Stdout, what: Str, r: Result[T, IoError]) {
+    match r {
+        Ok(_) => o.print("{what}: ok"),
+        Err(e) => o.print("{what}: {kind(e)}: {e.message()}"),
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let o = root.stdout
+    let fs = root.fs
+    let clock = root.clock
+    said(o, "read", fs.read("no"))
+    said(o, "read_at", fs.read_at("no", 0, 1))
+    said(o, "info", fs.info("no"))
+    said(o, "list", fs.list("no"))
+    said(o, "remove", fs.remove("no"))
+    said(o, "rename", fs.rename("no", "x"))
+    said(o, "copy", fs.copy("no", "x"))
+    said(o, "write", fs.write("no/x", "a"))
+    fs.make_dir("dir")?
+    defer {
+        let _ = fs.remove("dir")
+    }
+    said(o, "make_dir", fs.make_dir("dir"))
+    fs.write("f", "a")?
+    defer {
+        let _ = fs.remove("f")
+    }
+    said(o, "write_new", path.write_new(fs, "f", "b"))
+    said(o, "make_link", path.make_link(fs, "f", "b"))
+    o.print("read a folder: {fs.read("dir").err().map(kind)}")
+    said(o, "escape", fs.read("../f"))
+    said(o, "run", root.exec.run("no-such-program", []))
+    said(o, "zone", clock.zone_data("No/Such"))
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let c = root.net.connect(addr)?
+    said(o, "read_within", c.read_within(clock, 10ms))
+    said(o, "within", time.within(clock, 10ms, || c.read()))
+    let s = l.accept()?
+    s.close()
+    let mut gone: Result[(), IoError] = Ok(())
+    while gone.is_ok() {
+        gone = c.write("the other side has closed")
+        clock.sleep(5ms)
+    }
+    o.print("write: {gone.err().map(kind)}")
+    c.close()
+    said(o, "closed here", c.read())
+    l.close()
+    said(o, "connect", root.net.connect(addr))
+    said(o, "get", root.net.get("http://{addr}/"))
+    said(o, "tls", root.net.connect_tls(addr))
+    said(o, "not granted", root.net.connect("10.0.0.1:80"))
+    said(o, "prefix", fs.read("no").map_error(|e| e.prefix("config: ")))
+    said(o, "prefix denied", fs.read("../f").map_error(|e| e.prefix("config: ")))
+    Ok(())
+}

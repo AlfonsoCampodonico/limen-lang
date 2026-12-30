@@ -566,7 +566,7 @@ pub fn get(self: Client, path: Str, headers: List[http.Header] = []) -> Result[h
 }
 
 // `request`, giving up after `ms`: the stream is then given up
-// and the result is `Err(Failed("http3: timed out after MS ms"))`. The
+// and the result is `Err(TimedOut("http3: timed out after MS ms"))`. The
 // connection stays usable.
 pub fn request_within(self: Client, ms: Int[ms], method: Str, path: Str, headers: List[http.Header], body: Bytes) -> Result[http2.Response, IoError] {
     self.exchange(method, path, headers, body, ms.max(1ms))
@@ -637,7 +637,7 @@ pub fn open(self: Client, method: Str, path: Str, headers: List[http.Header]) ->
 }
 
 // `open`, with every wait of the exchange ending `ms` from now:
-// a wait still going then is `Err(Failed("http3: timed out after MS ms"))`.
+// a wait still going then is `Err(TimedOut("http3: timed out after MS ms"))`.
 pub fn open_within(self: Client, ms: Int[ms], method: Str, path: Str, headers: List[http.Header]) -> Result[Exchange, IoError] {
     self.start(method, path, headers, ms.max(1ms), false)
 }
@@ -673,7 +673,7 @@ fn start(self: Client, method: Str, path: Str, headers: List[http.Header], ms: I
 // The error of a wait that ran out of time, with the limit it was given.
 fn timed(e: IoError, ms: Int[ms]) -> IoError {
     match e {
-        Failed(m) if m == "quic: timed out" => Failed("http3: timed out after {ms} ms"),
+        TimedOut(_) => TimedOut("http3: timed out after {ms} ms"),
         other => other,
     }
 }
@@ -1088,7 +1088,7 @@ pub fn read(self: Call) -> Result[Option[Bytes], IoError] {
 
 fn waited(e: IoError, what: Str) -> IoError {
     match e {
-        Failed(m) if m == "quic: timed out" => Failed("http3: timed out waiting {what}"),
+        TimedOut(_) => TimedOut("http3: timed out waiting {what}"),
         other => other,
     }
 }

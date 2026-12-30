@@ -20,7 +20,7 @@ fn main(root: Root) {
         match root.net.get(u) {
             Ok(_) => out.print("ok?!"),
             Err(Denied(m)) => out.print("denied: {m}"),
-            Err(Failed(m)) => out.print("failed: {m}"),
+            Err(e) => out.print("failed: {e.message()}"),
         }
     }
 }

@@ -18,7 +18,7 @@ fn echo(c: Conn) -> Str {
                     line = ""
                 }
             },
-            Err(Failed(e)) => { return seen.join(" ") + ", " + e },
+            Err(e) => { return seen.join(" ") + ", " + e.message() },
             Err(e) => { return "{e}" },
         }
     }

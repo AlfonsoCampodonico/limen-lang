@@ -61,6 +61,12 @@ fn place(ns: List[Str], p: fn(Str) -> Bool) -> Option[Int] {
 
 // ---------- patterns ----------
 
+// `found`, places in `heads`, without IoError's when there is another.
+fn last_io(heads: List[Str], found: List[Int]) -> List[Int] {
+    let others = found.filter(|i| heads[i] != "IoError")
+    if others.is_empty() { found } else { others }
+}
+
 // `p` as a pattern for the enum that stands for the set `ms`, when it is
 // for one member.
 fn for_member(cx: env.Cx, s: types.Subst, ms: List[types.Ty], p: ast.Pat) -> Option[ast.Pat] {
@@ -74,8 +80,10 @@ fn for_member(cx: env.Cx, s: types.Subst, ms: List[types.Ty], p: ast.Pat) -> Opt
         PVariant(Some("#type"), n, ps) => place(heads, |h| h == n).map(|i| wrap(i, ps)),
         PVariant(None, v, ps) => match place(heads, |h| names(cx, h, v, p.span.file)) {
             Some(i) => Some(wrap(i, ps)),
-            // a variant of the only member that has one of that name
-            None => match (0..<ms.len()).filter(|i| has(i, v)) {
+            // a variant of the only member that has one of that name;
+            // IoError comes last, so that one it gains is not mistaken for
+            // another error's
+            None => match last_io(heads, (0..<ms.len()).filter(|i| has(i, v))) {
                 [i] => Some(wrap(i, [{ p with desc: PVariant(Some(heads[i]), v, ps) }])),
                 _ => None,
             },

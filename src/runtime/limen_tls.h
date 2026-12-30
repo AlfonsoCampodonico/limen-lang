@@ -703,6 +703,16 @@ static SSL_CTX *vtls_now(SSL_CTX *c) {
   return n;
 }
 
+/* Why this thread's last vtls_step failed, as an errno: ECONNRESET when the
+   other side is gone, 0 for what only the message tells. */
+static __thread int vtls_errno;
+__attribute__((noinline)) static int vtls_why(void) { return vtls_errno; }
+/* `errno` as a message, and for vtls_why. */
+static void vtls_sys_err(char *err, size_t en) {
+  vtls_errno = errno;
+  snprintf(err, en, "tls: %s", strerror(vtls_errno));
+}
+
 static void vtls_fail(VTls *t, int e, char *err, size_t en) {
   if (e == SSL_ERROR_SSL && !t->server) {
     long v = SSL_get_verify_result(t->ssl);
@@ -714,8 +724,8 @@ static void vtls_fail(VTls *t, int e, char *err, size_t en) {
   }
   if (e == SSL_ERROR_SSL) { vtls_queue_err(err, en, "handshake or record error"); return; }
   if (e == SSL_ERROR_SYSCALL) {
-    if (errno != 0) snprintf(err, en, "tls: %s", strerror(errno));
-    else snprintf(err, en, "tls: the connection was closed during the handshake");
+    if (errno != 0) vtls_sys_err(err, en);
+    else { snprintf(err, en, "tls: the connection was closed during the handshake"); vtls_errno = ECONNRESET; }
     ERR_clear_error();
     return;
   }
@@ -967,7 +977,7 @@ static int vtls_own_write(VTls *t, const char *p, int n, char *err, size_t en) {
     if (rec == 0) { vtls_queue_err(err, en, "cannot encrypt"); return VTLS_ERROR; }
     full += rec; done += k;
   }
-  if (!vtls_send(t, room, full)) { snprintf(err, en, "tls: %s", strerror(errno)); return VTLS_ERROR; }
+  if (!vtls_send(t, room, full)) { vtls_sys_err(err, en); return VTLS_ERROR; }
   return done;
 }
 /* The end of a session whose client sent what it must not: it is told, and
@@ -1060,7 +1070,10 @@ static int vtls_own_read(VTls *t, char *buf, int n, char *err, size_t en) {
       o->rec_n += (size_t)k;
     } else {
       if (k < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) res = VTLS_WANT_READ;
-      else { snprintf(err, en, k < 0 ? "tls: %s" : "%s", k < 0 ? strerror(errno) : VTLS_CUT_MSG); res = VTLS_ERROR; }
+      else {
+        if (k < 0) vtls_sys_err(err, en); else { snprintf(err, en, "%s", VTLS_CUT_MSG); vtls_errno = ECONNRESET; }
+        res = VTLS_ERROR;
+      }
       break;
     }
   }
@@ -1100,11 +1113,12 @@ static int vtls_step(VTls *t, int op, void *buf, int n, char *err, size_t en) {
   int own = op != VTLS_HANDSHAKE && vtls_owns(t);
   if (!own) ERR_clear_error();
   errno = 0;
+  vtls_errno = 0;
   int res, r;
   if (op == VTLS_WRITE && (t->held_n > 0 || n == 0)) {
     r = vtls_unhold(t);
     if (r <= 0 || n == 0) {
-      if (r < 0) snprintf(err, en, "tls: %s", strerror(errno));
+      if (r < 0) vtls_sys_err(err, en);
       pthread_mutex_unlock(&t->mu);
       return r < 0 ? VTLS_ERROR : r == 0 ? VTLS_WANT_WRITE : 0;
     }
@@ -1116,7 +1130,7 @@ static int vtls_step(VTls *t, int op, void *buf, int n, char *err, size_t en) {
   }
   r = op == VTLS_READ ? SSL_read(t->ssl, buf, n) : op == VTLS_WRITE ? vtls_write(t, (const char *)buf, n) : SSL_do_handshake(t->ssl);
   if (r > 0) { res = op == VTLS_HANDSHAKE ? 0 : r; if (op == VTLS_WRITE) t->stuck = 0; }
-  else if (r == VTLS_SENT_NONE) { snprintf(err, en, "tls: %s", strerror(errno)); res = VTLS_ERROR; }
+  else if (r == VTLS_SENT_NONE) { vtls_sys_err(err, en); res = VTLS_ERROR; }
   else {
     int e = SSL_get_error(t->ssl, r);
     if (op == VTLS_WRITE || e == SSL_ERROR_WANT_WRITE) t->stuck = e == SSL_ERROR_WANT_WRITE;
@@ -1125,11 +1139,13 @@ static int vtls_step(VTls *t, int op, void *buf, int n, char *err, size_t en) {
     else if (e == SSL_ERROR_ZERO_RETURN && op == VTLS_READ) res = 0;
     else if (vtls_is_cut(e)) {
       snprintf(err, en, "%s", op == VTLS_HANDSHAKE ? "tls: the connection was closed during the handshake" : VTLS_CUT_MSG);
+      vtls_errno = ECONNRESET;
       ERR_clear_error();
       res = VTLS_ERROR;
     }
     else if (e == SSL_ERROR_ZERO_RETURN) {
       snprintf(err, en, op == VTLS_HANDSHAKE ? "tls: the connection was closed during the handshake" : "tls: the peer closed the connection");
+      vtls_errno = ECONNRESET;
       res = VTLS_ERROR;
     }
     else { vtls_fail(t, e, err, en); res = VTLS_ERROR; }

@@ -4,7 +4,7 @@
   "setup": "TZ=UTC touch -t 200109090146.40 fixture/far.txt",
   "grants": ["fs=@FIXTURE@"],
   "args": [],
-  "stdout": "Ok(()) Ok(\"\") Ok(true)\nOk(()) true Ok(\"old\") Ok(())\nOk(()) true Ok(\"t.txt\")\nErr(Denied(\"fs: path resolves outside the granted directory\")) 1000000000000\nErr(Denied(\"fs: path escapes the granted directory\")) Err(Failed(\"fs: directory of `nodir/x` does not exist\")) Ok(())\n",
+  "stdout": "Ok(()) Ok(\"\") Ok(true)\nOk(()) true Ok(\"old\") Ok(())\nOk(()) true Ok(\"t.txt\")\nErr(Denied(\"fs: path resolves outside the granted directory\")) 1000000000000\nErr(Denied(\"fs: path escapes the granted directory\")) Err(NotFound(\"fs: directory of `nodir/x` does not exist\")) Ok(())\n",
   "stderr": "",
   "exit": 0
 }

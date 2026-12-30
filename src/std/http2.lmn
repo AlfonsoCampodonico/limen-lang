@@ -357,11 +357,11 @@ pub fn get(self: Client, path: Str, headers: List[http.Header] = []) -> Result[R
 }
 
 // The same, giving up after `ms` on `clock`: the stream is
-// then reset (CANCEL) and the result is `Err(Failed("http2: timed out
+// then reset (CANCEL) and the result is `Err(TimedOut("http2: timed out
 // after MS ms"))`. The connection stays usable.
 pub fn request_within(self: Client, clock: Clock, ms: Int[ms], method: Str, path: Str, headers: List[http.Header], body: Bytes) -> Result[Response, IoError] {
     match self.exchange(method, path, headers, body, Some((clock, clock.now_ms() + ms))) {
-        Err(Failed(m)) if m == "timed out" => Err(Failed("http2: timed out after {ms} ms")),
+        Err(TimedOut(_)) => Err(TimedOut("http2: timed out after {ms} ms")),
         r => r,
     }
 }
@@ -393,16 +393,16 @@ fn exchange(self: Client, method: Str, path: Str, headers: List[http.Header], bo
         None => true,
     })?
     match st.stream {
-        Some(x) if x.failed != "" => Err(Failed("http2: {x.failed}")),
+        Some(x) if x.failed != "" => Err(lost(x.failed)),
         Some(x) if x.has_head && x.ended => Ok(Response {
             status: x.status,
             headers: x.headers,
             body: joined(x.data),
             trailers: x.trailers,
         }),
-        Some(_) if st.error != "" => Err(Failed("http2: {st.error}")),
+        Some(_) if st.error != "" => Err(lost(st.error)),
         Some(_) => Err(Failed("http2: the server ended the stream without a response")),
-        None => Err(Failed("http2: {if st.error != "" { st.error } else { "the stream was lost" }}")),
+        None => Err(lost(if st.error != "" { st.error } else { "the stream was lost" })),
     }
 }
 
@@ -453,20 +453,20 @@ pub fn open_within(self: Client, clock: Clock, ms: Int[ms], method: Str, path: S
 // The error of a wait that ran out of time, with the limit it was given.
 fn timed[T](self: Exchange, r: Result[T, IoError]) -> Result[T, IoError] {
     match r {
-        Err(Failed(m)) if m == "timed out" => Err(Failed("http2: timed out after {self.ms} ms")),
+        Err(TimedOut(_)) => Err(TimedOut("http2: timed out after {self.ms} ms")),
         other => other,
     }
 }
 
 // Why the stream cannot go on, if it cannot.
-fn trouble(self: Exchange) -> Option[Str] {
+fn trouble(self: Exchange) -> Option[IoError] {
     let id = self.id
     let st = (self.client.hub.with)(|mut s: St| got(s, id, 0))
     match st.stream {
-        Some(x) if x.failed != "" => Some("http2: {x.failed}"),
-        Some(_) if st.error != "" => Some("http2: {st.error}"),
+        Some(x) if x.failed != "" => Some(lost(x.failed)),
+        Some(_) if st.error != "" => Some(lost(st.error)),
         Some(_) => None,
-        None => Some("http2: {if st.error != "" { st.error } else { "the stream was lost" }}"),
+        None => Some(lost(if st.error != "" { st.error } else { "the stream was lost" })),
     }
 }
 
@@ -474,13 +474,13 @@ fn trouble(self: Exchange) -> Option[Str] {
 // already ended its side takes no more: the piece is dropped, and its
 // response says why.
 pub fn send(self: Exchange, data: Bytes) -> Result[(), IoError] {
-    if let Some(m) = self.trouble() { return Err(Failed(m)) }
+    if let Some(e) = self.trouble() { return Err(e) }
     self.timed(self.client.send_body(self.id, data, self.by, false))
 }
 
 // End the body: the server sees the end of the request.
 pub fn close_send(self: Exchange) -> Result[(), IoError] {
-    if let Some(m) = self.trouble() { return Err(Failed(m)) }
+    if let Some(e) = self.trouble() { return Err(e) }
     let id = self.id
     let _ = (self.client.hub.with)(|mut s: St| {
         put_frame(mut s.out, 0, 1, id, 0)
@@ -497,10 +497,10 @@ pub fn head(self: Exchange) -> Result[(Int, List[http.Header]), IoError] {
     }))?
     match st.stream {
         Some(x) if x.has_head => Ok((x.status, x.headers)),
-        Some(x) if x.failed != "" => Err(Failed("http2: {x.failed}")),
-        Some(_) if st.error != "" => Err(Failed("http2: {st.error}")),
+        Some(x) if x.failed != "" => Err(lost(x.failed)),
+        Some(_) if st.error != "" => Err(lost(st.error)),
         Some(_) => Err(Failed("http2: the server ended the stream without a response")),
-        None => Err(Failed("http2: {if st.error != "" { st.error } else { "the stream was lost" }}")),
+        None => Err(lost(if st.error != "" { st.error } else { "the stream was lost" })),
     }
 }
 
@@ -525,10 +525,12 @@ pub fn read(self: Exchange) -> Result[Option[Bytes], IoError] {
             return Ok(Some(joined(st.data)))
         }
         match st.stream {
-            Some(x) if x.failed != "" => { return Err(Failed("http2: {x.failed}")) },
+            Some(x) if x.failed != "" => { return Err(lost(x.failed)) },
             Some(x) if x.ended => { return Ok(None) },
-            Some(_) if st.error != "" => { return Err(Failed("http2: {st.error}")) },
-            None => { return Err(Failed("http2: {if st.error != "" { st.error } else { "the stream was lost" }}")) },
+            Some(_) if st.error != "" => { return Err(lost(st.error)) },
+            None => {
+                return Err(lost(if st.error != "" { st.error } else { "the stream was lost" }))
+            },
             Some(_) => {},
         }
         let _ = self.timed(self.client.await(id, self.by, |s, i| match s.streams.get(i) {
@@ -568,7 +570,7 @@ fn open_stream(self: Client, block: Bytes, last: Bool) -> Result[Int, IoError] {
         got(s, 0, id)
     })
     if st.note == 0 {
-        return Err(Failed("http2: {st.error}"))
+        return Err(lost(st.error))
     }
     if st.note > 1 {
         // the tasks that are ready go first, so that one write has all
@@ -696,10 +698,10 @@ fn await(self: Client, id: Int, by: By, done: fn(St, Int) -> Bool) -> Result[Got
         } else if !opened {
             opened = (self.hub.open)(id)
         } else if !(self.hub.wait)(id, by) {
-            return Err(Failed("timed out"))
+            return Err(TimedOut("timed out"))
         }
     }
-    Err(Failed("timed out"))
+    Err(TimedOut("timed out"))
 }
 
 // Pass the reading to the first waiting task, or to no one.
@@ -734,18 +736,17 @@ fn read_some(self: Client, id: Int, by: By, done: fn(St, Int) -> Bool) -> Result
             None => self.conn.read(),
         }
         let timed_out = match more {
-            Err(Failed(m)) => m.starts_with("timed out"),
+            Err(TimedOut(_)) => true,
             _ => false,
         }
         let st = (self.hub.with)(|mut s: St| {
             match more {
-                Ok(b) if b == "" => fail(mut s, -1, "the server closed the connection"),
+                Ok(b) if b == "" => fail(mut s, -1, server_gone()),
                 Ok(b) => take(mut s, b.to_bytes()),
                 Err(_) if timed_out => (),
                 // a server that closes with something unread resets the connection
-                Err(Failed("Connection reset by peer")) => fail(mut s, -1, "the server closed the connection"),
-                Err(Failed(m)) => fail(mut s, -1, m),
-                Err(e) => fail(mut s, -1, "{e}"),
+                Err(Closed(_)) => fail(mut s, -1, server_gone()),
+                Err(e) => fail(mut s, -1, e.message()),
             }
             let last = timed_out || s.error != "" || done(s, id)
             if last {
@@ -764,7 +765,7 @@ fn read_some(self: Client, id: Int, by: By, done: fn(St, Int) -> Bool) -> Result
             self.no_more("{e}")
         }
         if timed_out {
-            return Err(Failed("timed out"))
+            return Err(TimedOut("timed out"))
         }
     }
     Ok(())
@@ -1102,6 +1103,15 @@ fn fail(mut s: St, code: Int, why: Str) {
         s.out.push_all(frame(7, 0, 0, u32(0) + u32(code) + detail.to_bytes()))
     }
     s.wakes = s.streams.keys() + s.waiting
+}
+
+fn server_gone() -> Str {
+    "the server closed the connection"
+}
+
+// The error of a request, or a stream, that ended because of `why`.
+fn lost(why: Str) -> IoError {
+    if why == server_gone() || why == gone() { Closed("http2: {why}") } else { Failed("http2: {why}") }
 }
 
 // The names of HTTP/2's error codes (RFC 9113 section 7).
@@ -1484,8 +1494,8 @@ fn next(self: Call) -> Result[Step, IoError] {
                 }
                 { step(if x.ended { 1 } else { 0 }) with data: x.data, trailers: x.trailers }
             },
-            Some(x) if x.failed != "" => { step(0) with why: Some(Failed("http2: {x.failed}")) },
-            Some(_) if s.error != "" => { step(0) with why: Some(Failed("http2: {s.error}")) },
+            Some(x) if x.failed != "" => { step(0) with why: Some(lost(x.failed)) },
+            Some(_) if s.error != "" => { step(0) with why: Some(lost(s.error)) },
             Some(_) => step(-1),
             None => { step(0) with why: Some(Failed("http2: the stream is closed")) },
         })
@@ -1498,7 +1508,7 @@ fn next(self: Call) -> Result[Step, IoError] {
         if !opened {
             opened = (self.hub.open)(reads(id))
         } else if !(self.hub.wait)(reads(id), self.by()) {
-            return Err(Failed("http2: timed out waiting for the request's body"))
+            return Err(TimedOut("http2: timed out waiting for the request's body"))
         }
     }
     Ok(step(1))
@@ -1655,7 +1665,7 @@ fn put(self: Call, data: Bytes, from: Int, last: Bool) -> Result[(), IoError] {
         if !opened {
             opened = (self.hub.open)(sends(id))
         } else if st.note == start && !(self.hub.wait)(sends(id), self.by()) {
-            return Err(Failed("http2: timed out waiting for the client to take the response"))
+            return Err(TimedOut("http2: timed out waiting for the client to take the response"))
         }
         at = st.note
     }
@@ -1997,7 +2007,7 @@ fn run_conn(c: Conn, limits: Limits, told: Option[Chan[()]], handler: fn(Call) -
                 match got {
                     Ok(more) if more == "" => serve_fail(mut s, -1, gone()),
                     Ok(more) => serve_take(mut s, more.to_bytes()),
-                    Err(Failed(m)) if m.starts_with("timed out") => {
+                    Err(TimedOut(_)) => {
                         if s.running == 0 && now - s.active >= limits.idle_ms {
                             serve_fail(mut s, 0, "the connection was idle")
                         }
@@ -2874,7 +2884,7 @@ fn quick_loop(c: Conn, limits: Limits, told: Option[Chan[()]], shared: fn(Raw, m
                 q.buf = if q.at == q.buf.len() { bs } else { q.buf.slice(q.at, q.buf.len()) + bs }
                 q.at = 0
             },
-            Some(Err(Failed(m))) if m.starts_with("timed out") => quick_fail(mut q, 0, ""),
+            Some(Err(TimedOut(_))) => quick_fail(mut q, 0, ""),
             Some(_) => { return q.answered },
             None => {
                 told = None

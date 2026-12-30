@@ -1,0 +1,14 @@
+{
+  "kind": "out",
+  "file": "io-kinds.lmn",
+  "grants": [
+    "fs=@FIXTURE@",
+    "exec=*",
+    "net=127.0.0.1",
+    "listen=127.0.0.1:0"
+  ],
+  "args": [],
+  "stdout": "read: not found: fs: `no` does not exist\nread_at: not found: fs: `no` does not exist\ninfo: not found: fs: `no` does not exist\nlist: not found: fs: `no` does not exist\nremove: not found: fs: `no` does not exist\nrename: not found: fs: `no` does not exist\ncopy: not found: fs: `no` does not exist\nwrite: not found: fs: directory of `no/x` does not exist\nmake_dir: already exists: fs: `dir`: File exists\nwrite_new: already exists: fs: `f`: File exists\nmake_link: already exists: fs: `f`: File exists\nread a folder: Some(\"failed\")\nescape: denied: denied: fs: path escapes the granted directory\nrun: not found: exec: cannot run `no-such-program`: No such file or directory\nzone: not found: time: no zone `No/Such` in the system's zone database\nread_within: timed out: timed out after 10 ms\nwithin: timed out: timed out after 10 ms\nwrite: Some(\"closed\")\nclosed here: failed: connection is closed\nconnect: refused: Connection refused\nget: refused: Connection refused\ntls: refused: Connection refused\nnot granted: denied: denied: net: 10.0.0.1:80 is not granted\nprefix: not found: config: fs: `no` does not exist\nprefix denied: denied: denied: config: fs: path escapes the granted directory\n",
+  "stderr": "",
+  "exit": 0
+}

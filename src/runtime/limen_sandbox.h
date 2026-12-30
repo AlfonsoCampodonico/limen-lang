@@ -1102,7 +1102,27 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
    real path) and the entry's name in it, "." for the directory itself. With
    W_FS_FOLLOW a final link is followed too (read, write, list, info); without
    it the operation acts on the link itself (remove, rename, make_dir).
-   Errors: kind 1 is Denied, 2 Failed, with the message in e->msg. */
+   Errors: the kind is a W_IO_ below, with the message in e->msg. */
+
+/* The variants of IoError (selfhost/prelude.lmn), in its order, from 1: 0 is
+   no error. */
+enum { W_IO_DENIED = 1, W_IO_FAILED, W_IO_NOT_FOUND, W_IO_EXISTS, W_IO_TIMED_OUT, W_IO_REFUSED, W_IO_CLOSED };
+/* The variant for an error of the system. Denied is only what the program
+   was not granted, so what the system itself refuses is Failed. */
+static inline int w_io_kind(int err) {
+  switch (err) {
+    case ENOENT: return W_IO_NOT_FOUND;
+    case EEXIST: return W_IO_EXISTS;
+    case ETIMEDOUT: return W_IO_TIMED_OUT;
+    case ECONNREFUSED: return W_IO_REFUSED;
+    case ECONNRESET: case ECONNABORTED: case EPIPE: return W_IO_CLOSED;
+    default: return W_IO_FAILED;
+  }
+}
+/* The same on a connection that was made: one the system gave up on, since
+   the other side no longer answers, is gone. TimedOut there is only the
+   program's own deadline, after which the connection is still good. */
+static inline int w_io_kind_conn(int err) { return err == ETIMEDOUT ? W_IO_CLOSED : w_io_kind(err); }
 
 enum { W_FS_FOLLOW = 1, W_FS_CREATE = 2, W_FS_EXIST = 4 };
 #define W_FS_MAX_LINKS 40
@@ -1372,7 +1392,7 @@ static int w_fs_root_fd(const char *top, const char *root, int *borrowed) {
 }
 
 static void w_fs_missing(WFsErr *e, int how, const char *rel, size_t len) {
-  e->kind = 2;
+  e->kind = W_IO_NOT_FOUND;
   if (how & W_FS_CREATE) snprintf(e->msg, sizeof e->msg, "fs: directory of `%.*s` does not exist", (int)len, rel);
   else snprintf(e->msg, sizeof e->msg, "fs: `%.*s` does not exist", (int)len, rel);
 }
@@ -1546,7 +1566,7 @@ static int w_fs_at(const char *top, const char *root, const char *rel, size_t le
 }
 
 static void w_fs_sys(WFsErr *e, const char *rel, size_t len, int err) {
-  e->kind = 2;
+  e->kind = w_io_kind(err);
   snprintf(e->msg, sizeof e->msg, "fs: `%.*s`: %s", (int)len, rel, strerror(err));
 }
 
@@ -1572,7 +1592,7 @@ static int w_fs_open_st(const char *top, const char *root, const char *rel, size
       if (S_ISDIR(st->st_mode)) { close(fd); fd = -1; err = EISDIR; }
     }
     if (fd < 0) {
-      e->kind = 2;
+      e->kind = w_io_kind(err);
       if (err == ENOENT && mode == W_FS_READ) w_fs_missing(e, 0, rel, len);
       else snprintf(e->msg, sizeof e->msg, "%s: %s", at.shown, strerror(err));
     }

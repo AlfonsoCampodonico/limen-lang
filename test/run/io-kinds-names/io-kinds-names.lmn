@@ -1,0 +1,33 @@
+use files
+use term
+
+// IoError may gain variants, so a variant of a module this file uses keeps
+// its short name.
+fn next(line: Option[Str]) -> term.Read {
+    match line {
+        Some(l) => Typed(l),
+        None => Closed,
+    }
+}
+
+fn said(r: Result[Int, term.Found | IoError]) -> Str {
+    match r {
+        Ok(n) => "{n}",
+        Err(IoError(NotFound(p))) => "no file {p}",
+        Err(NotFound(p)) => "found no {p}",
+        Err(TimedOut(p)) => "timed out {p}",
+        Err(IoError(e)) => e.message(),
+    }
+}
+
+fn main(root: Root) {
+    let o = root.stdout
+    o.print("{next(Some("a"))} {next(None)}")
+    let io: IoError = IoError.Closed("c")
+    o.print("{io} {files.over()} {files.over() == io}")
+    if let Closed(why) = files.over() { o.print(why) }
+    o.print(said(Err(NotFound("x"))))
+    o.print(said(Err(IoError.NotFound("y"))))
+    o.print(said(Err(TimedOut("z"))))
+    o.print(said(Err(files.over())))
+}

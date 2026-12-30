@@ -33,12 +33,14 @@ pub enum Answer {
     Lacks(Str),
 }
 
+// `Err(e)`. The variant is found by its name: the seed, which has only the
+// first two, compiles this file too (bootstrap/README.md).
 fn failure(e: IoError) -> eval_value.Value {
-    let inner: eval_value.Value = match e {
-        Denied(m) => VTag(0, [VText(m)]),
-        Failed(m) => VTag(1, [VText(m)]),
-    }
-    VTag(1, [inner])
+    let shown = "{e}"
+    let variant = shown.slice(0, shown.index_of("(") ?? 0)
+    let tag = ["Denied", "Failed", "NotFound", "AlreadyExists", "TimedOut", "Refused", "Closed"].with_index().find(|x| x.1 == variant).map(|x| x.0) ?? 1
+    let text = if tag == 0 { e.message().slice("denied: ".len(), e.message().len()) } else { e.message() }
+    VTag(1, [VTag(tag, [VText(text)])])
 }
 
 fn told[T](r: Result[T, IoError], f: fn(T) -> eval_value.Value) -> Answer {

@@ -1357,9 +1357,14 @@ fn io_result(mut self: Cg, ind: Str, dst: Str, t: types.Ty, call: Str, ok: Str) 
     let ioe = types.io_err()
     self.line(ind, "\{")
     self.line(ind, "  WIo r_ = {call};")
-    let failed = self.mk_enum(ioe, 1, ["r_.msg"])
-    let denied = self.mk_enum(ioe, 0, ["r_.msg"])
-    let err = self.mk_enum(t, 1, ["(r_.kind == 1 ? {denied} : {failed})"])
+    // the runtime's kinds are IoError's variants, from 1 (W_IO_DENIED in
+    // limen_sandbox.h); 2 is Failed
+    let mut one = self.mk_enum(ioe, 1, ["r_.msg"])
+    for k in [7, 6, 5, 4, 3, 1] {
+        let kind = self.mk_enum(ioe, k - 1, ["r_.msg"])
+        one = "r_.kind == {k} ? {kind} : {one}"
+    }
+    let err = self.mk_enum(t, 1, ["({one})"])
     let good = self.mk_enum(t, 0, [ok])
     self.line(ind, "  if (r_.kind == 0) {dst} = {good}; else {dst} = {err};")
     self.line(ind, "}")

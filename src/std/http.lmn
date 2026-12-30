@@ -789,6 +789,11 @@ fn bad(msg: Str) -> IoError {
     Failed("http: " + msg)
 }
 
+// The other side closed the connection in the middle of a message.
+fn cut(msg: Str) -> IoError {
+    Closed("http: " + msg)
+}
+
 // A byte a token may hold (RFC 9110 5.6.2): letters, digits and
 // ! # $ % & ' * + - . ^ _ ` | ~, each a bit of one of these two words.
 fn token_byte(b: Int) -> Bool {
@@ -1125,7 +1130,7 @@ fn read_head(c: Conn, buf: Str, by: By, asked: Bool) -> Result[Option[(Str, Int)
             if data == "" {
                 return Ok(None)
             }
-            return Err(bad("connection closed before the headers were complete"))
+            return Err(cut("connection closed before the headers were complete"))
         }
         data = data + chunk
     }
@@ -1241,7 +1246,7 @@ fn read_sized[T](c: Conn, buf: Str, n: Int, init: T, f: fn(T, Str) -> T, stop: f
         }
         data = read_by(c, by)?
         if data == "" {
-            return Err(bad("connection closed before the body was complete"))
+            return Err(cut("connection closed before the body was complete"))
         }
     }
     Ok((acc, ""))
@@ -1264,7 +1269,7 @@ fn read_to_end[T](c: Conn, buf: Str, init: T, f: fn(T, Str) -> T, stop: fn(T) ->
 fn more(c: Conn, data: Str, by: By) -> Result[Str, IoError] {
     let chunk = read_by(c, by)?
     if chunk == "" {
-        return Err(bad("truncated chunk"))
+        return Err(cut("truncated chunk"))
     }
     Ok(data + chunk)
 }
@@ -1455,7 +1460,7 @@ fn target(text: Str) -> Result[Target, IoError] {
 
 // A response's status line and headers, and the bytes read after them.
 fn read_status(c: Conn) -> Result[(Response, Str), IoError] {
-    let (text, end) = read_head(c, "", None, false)? ?? { return Err(bad("connection closed before the response")) }
+    let (text, end) = read_head(c, "", None, false)? ?? { return Err(cut("connection closed before the response")) }
     status_of(text, end)
 }
 
@@ -1710,13 +1715,13 @@ pub fn request(self: Client, method: Str, url: Str, headers: List[Header] = [], 
         match self.exchange(c, server, method, text, true)? {
             Some(r) => { return decoded(r) },
             None => if ["POST", "PATCH"].contains(method) {
-                return Err(bad("connection closed before the response"))
+                return Err(cut("connection closed before the response"))
             },
         }
     }
     match self.exchange(dial(self.net, u)?, server, method, text, false)? {
         Some(r) => decoded(r),
-        None => Err(bad("connection closed before the response")),
+        None => Err(cut("connection closed before the response")),
     }
 }
 
@@ -1743,7 +1748,7 @@ fn exchange(self: Client, c: Conn, server: Str, method: Str, text: Str, used: Bo
     }
     let first = match start {
         Err(_) | Ok("") if used => { return Ok(None) },
-        Ok("") => { return Err(bad("connection closed before the response")) },
+        Ok("") => { return Err(cut("connection closed before the response")) },
         _ => start?,
     }
     let (data, end) = read_head(c, first, None, false)? ?? { return Ok(None) }
@@ -2090,7 +2095,7 @@ fn piece(mut self: Body) -> Result[Str, IoError] {
     if data == "" {
         data = read_by(self.conn, by)?
         if data == "" {
-            return Err(bad("connection closed before the body was complete"))
+            return Err(cut("connection closed before the body was complete"))
         }
     }
     if data.len() > self.coming.left {
@@ -2116,7 +2121,7 @@ fn read_chunks(c: Conn, rest: Str, method: Str, path: Str, limit: Int, by: By) -
 pub fn read_request(c: Conn) -> Result[Request, IoError] {
     match read_message(c, "", None, None)? {
         Some((r, _)) => Ok(r),
-        None => Err(bad("connection closed before the request was complete")),
+        None => Err(cut("connection closed before the request was complete")),
     }
 }
 
@@ -2665,7 +2670,7 @@ fn deadline(limits: Option[Server], ms: fn(Server) -> Int[ms]) -> By {
 
 fn is_timeout(e: IoError) -> Bool {
     match e {
-        Failed(m) => m.starts_with("timed out after "),
+        TimedOut(_) => true,
         _ => false,
     }
 }
@@ -3175,7 +3180,7 @@ fn raw_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Raw, mut Re
                         timed = true
                     }
                     match read_by(c, by) {
-                        Ok("") => Err(bad("connection closed before the headers were complete")),
+                        Ok("") => Err(cut("connection closed before the headers were complete")),
                         Ok(more) => {
                             text = text.slice(at, text.len()) + more
                             at = 0
