@@ -22,6 +22,8 @@ grammar = {
             {"include": "#foreign-block"},
             {"include": "#fn-decl"},
             {"include": "#type-decl"},
+            {"include": "#bits-decl"},
+            {"include": "#device-decl"},
             {"include": "#alias-decl"},
             {"include": "#unit-decl"},
             {"include": "#use"},
@@ -101,6 +103,32 @@ grammar = {
                 "2": {"name": "entity.name.type.limen"},
             },
         },
+        # `bits Name: UInt8 { ready at 0 }` and `device Name { ... }`, at the start of a line only
+        "bits-decl": {
+            "begin": rf"^\s*(?:pub\s+)?(bits)\s+({ID})\s*(?=:)",
+            "beginCaptures": {
+                "1": {"name": "storage.type.bits.limen"},
+                "2": {"name": "entity.name.type.limen"},
+            },
+            "end": r"\}",
+            "patterns": [
+                {"match": r"\b(at)\b(?=\s+[0-9])", "name": "keyword.other.at.limen"},
+                {"include": "#code"},
+            ],
+        },
+        "device-decl": {
+            "begin": rf"^\s*(?:pub\s+)?(device|chip)\s+({ID})\s*(?=\{{)",
+            "beginCaptures": {
+                "1": {"name": "storage.type.device.limen"},
+                "2": {"name": "entity.name.type.limen"},
+            },
+            "end": r"\}",
+            "patterns": [
+                {"match": r"\b(at|step)\b(?=\s+[0-9])", "name": "keyword.other.at.limen"},
+                {"match": r"(?<=:)\s*(read|write)\b(?=\s+[A-Z])", "captures": {"1": {"name": "storage.modifier.access.limen"}}},
+                {"include": "#code"},
+            ],
+        },
         # `type Name = ...` at the start of a line only: `type` is a plain name elsewhere
         "alias-decl": {
             "match": rf"^\s*(?:pub\s+)?(type)\s+({ID})",
@@ -132,6 +160,7 @@ grammar = {
             {"match": r"\b(let|fn|struct|enum|interface)\b", "name": "storage.type.limen"},
             {"match": r"\b(mut|pub|dyn)\b", "name": "storage.modifier.limen"},
             {"match": r"\b(with|as)\b", "name": "keyword.other.with.limen"},
+            {"match": r"\b(blocking)\b(?=\s+fn\b)", "name": "storage.modifier.blocking.limen"},
             {"match": r"\b(virtual)\b", "name": "storage.modifier.limen"},
             {"match": r"\b(use)\b", "name": "keyword.other.use.limen"},
             {"match": r"\b(true|false)\b", "name": "constant.language.boolean.limen"},
@@ -144,7 +173,7 @@ grammar = {
         },
         "type": {"patterns": [
             {"match": r"\b(Some|None|Ok|Err)\b", "name": "support.function.variant.limen"},
-            {"match": r"\b(Int|Int32|Float|Bool|Str|Bytes|List|Map|Option|Result|Chan|Error|Handle)\b",
+            {"match": r"\b(U?Int(?:8|16|32)|UInt64|Int|Float32|Float|Bool|Str|Bytes|List|Map|Option|Result|Chan|Shared|Atomic|Error|Handle)\b",
              "name": "support.type.builtin.limen"},
             {"match": r"\b[A-Z][A-Za-z0-9_]*\b", "name": "entity.name.type.limen"},
         ]},

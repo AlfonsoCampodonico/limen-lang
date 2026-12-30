@@ -173,7 +173,7 @@ let bits = at
 `);
   check("bits", scopeOf(bt, "bits") === "storage.type.bits.limen", scopeOf(bt, "bits"));
   check("bits type's name", scopeOf(bt, "Ctrl") === "entity.name.type.limen", scopeOf(bt, "Ctrl"));
-  check("bits base", scopeOf(bt, "UInt32") === "entity.name.type.limen", scopeOf(bt, "UInt32"));
+  check("bits base", scopeOf(bt, "UInt32") === "support.type.builtin.limen", scopeOf(bt, "UInt32"));
   check("at", scopeOf(bt, "at", 1) === "keyword.other.at.limen", scopeOf(bt, "at", 1));
   check("bits as a name", !bt.lines[4].some(([, s]) => s.includes("storage.type.bits")), JSON.stringify(bt.lines[4]));
   check("bits ends at top level", bt.stack.depth === 1, `depth ${bt.stack.depth}`);

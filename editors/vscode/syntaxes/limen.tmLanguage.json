@@ -339,6 +339,10 @@
           "name": "keyword.other.with.limen"
         },
         {
+          "match": "\\b(blocking)\\b(?=\\s+fn\\b)",
+          "name": "storage.modifier.blocking.limen"
+        },
+        {
           "match": "\\b(virtual)\\b",
           "name": "storage.modifier.limen"
         },
@@ -367,7 +371,7 @@
           "name": "support.function.variant.limen"
         },
         {
-          "match": "\\b(Int|Int32|Float|Bool|Str|Bytes|List|Map|Option|Result|Chan|Error|Handle)\\b",
+          "match": "\\b(U?Int(?:8|16|32)|UInt64|Int|Float32|Float|Bool|Str|Bytes|List|Map|Option|Result|Chan|Shared|Atomic|Error|Handle)\\b",
           "name": "support.type.builtin.limen"
         },
         {
