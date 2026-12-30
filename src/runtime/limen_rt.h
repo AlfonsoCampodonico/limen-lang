@@ -2557,7 +2557,7 @@ W_RT void w_irq_handle(uint32_t at, WClo *run, const char *where);
 /* src/std/vmnet.lmn's calls to limen_vm.c, by number. */
 W_RT void w_vm_start(void (*run)(void));
 #ifdef LIMEN_VM
-int64_t vm_device(int64_t i), vm_reg_get(int64_t i, int64_t at), vm_dma(void), vm_dma_get(int64_t at, int64_t width), vm_dma_sum(int64_t at, int64_t n, int64_t sum), vm_now(void), vm_random(void), vm_net_event(void), vm_sock(int64_t id, int64_t what), vm_born(int64_t addr, int64_t port, int64_t peer, int64_t peer_port), vm_gram(int64_t id, int64_t what), vm_ip_option(int64_t i), vm_gram_in(int64_t addr, int64_t port, int64_t peer, int64_t peer_port, int64_t at, int64_t n);
+int64_t vm_device(int64_t i), vm_reg_get(int64_t i, int64_t at), vm_dma(void), vm_dma_get(int64_t at, int64_t width), vm_dma_sum(int64_t at, int64_t n, int64_t sum), vm_now(void), vm_random(void), vm_net_look(int64_t at, int64_t seen), vm_net_event(void), vm_sock(int64_t id, int64_t what), vm_born(int64_t addr, int64_t port, int64_t peer, int64_t peer_port), vm_gram(int64_t id, int64_t what), vm_ip_option(int64_t i), vm_gram_in(int64_t addr, int64_t port, int64_t peer, int64_t peer_port, int64_t at, int64_t n);
 void vm_reg_put(int64_t i, int64_t at, int64_t v), vm_irq_on(int64_t i), vm_dma_put(int64_t at, int64_t width, int64_t v), vm_net_wait(int64_t until), vm_up(int64_t id), vm_in(int64_t id, int64_t ahead, int64_t at, int64_t n), vm_in_add(int64_t id, int64_t n, int64_t more_ahead), vm_in_over(int64_t id), vm_out(int64_t id, int64_t from, int64_t at, int64_t n), vm_out_done(int64_t id, int64_t n), vm_gone(int64_t id, int64_t error), vm_gram_refused(int64_t port, int64_t peer, int64_t peer_port), vm_gram_out(int64_t id, int64_t at), vm_net_up(int64_t addr, int64_t dns, int64_t dns2), vm_net_ready(void);
 __attribute__((always_inline)) static inline int64_t w_vm(int64_t op, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e) {
   switch (op) {
@@ -2594,6 +2594,7 @@ __attribute__((always_inline)) static inline int64_t w_vm(int64_t op, int64_t a,
   case 31: vm_net_up(a, b, c); return 0;
   case 32: return vm_ip_option(a);
   case 34: vm_gram_refused(a, b, c); return 0;
+  case 35: return vm_net_look(a, b);
   case 33: __atomic_thread_fence(__ATOMIC_SEQ_CST); return 0;
   }
   return -1;

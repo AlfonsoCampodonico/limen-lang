@@ -16,14 +16,17 @@
      (Linux's own protocol, which Firecracker has too), to the C library's
      _start with arguments and an environment from the kernel command line;
    - memory: every page is given when it is first touched, as Linux does it;
-   - threads, on one processor, and the timer that shares it out;
+   - threads, on all the machine's processors, and the timers that share
+     those out;
    - descriptors: the console, eventfd, epoll and sockets. A socket here is
      two rings of bytes and a state. Ethernet, IP, TCP and the driver of the
      network card are Limen (src/std/vmnet.lmn), in a thread of their own, which
      uses the functions at the end of this file.
 
-   The rules. Code here runs with interrupts off and is never interrupted, so
-   nothing needs a lock. It uses no floating point or vector register (it is
+   The rules. Code here runs with interrupts off, and has the one lock there is
+   (lock, unlock): the program runs on every processor at once, and this file
+   on one. A lock taken by a thread is let go by the next one on the same
+   processor, when that thread waits. It uses no floating point or vector register (it is
    compiled with -mgeneral-regs-only), so a call need not save them. Each
    thread has a stack of its own for it, the kernel stack, where calls and
    interrupts both begin at the top: at most one of them is under way. */
@@ -93,6 +96,8 @@ static inline u64 rdtsc(void) { u32 a, d; __asm__ volatile("lfence\n\trdtsc" : "
 static inline void cpuid(u32 leaf, u32 sub, u32 *r) { __asm__ volatile("cpuid" : "=a"(r[0]), "=b"(r[1]), "=c"(r[2]), "=d"(r[3]) : "a"(leaf), "c"(sub)); }
 #define CR(n) ({ u64 v_; __asm__ volatile("mov %%cr" #n ", %0" : "=r"(v_)); v_; })
 #define SET_CR(n, v) __asm__ volatile("mov %0, %%cr" #n : : "r"((u64)(v)) : "memory")
+static inline void outw(u16 p, u16 v) { __asm__ volatile("outw %0, %1" : : "a"(v), "Nd"(p)); }
+static inline void pause_(void) { __asm__ volatile("pause"); }
 static inline u64 irq_off(void) { u64 f; __asm__ volatile("pushfq\n\tpopq %0\n\tcli" : "=r"(f) : : "memory"); return f; }
 static inline void irq_back(u64 f) { if (f & 512) __asm__ volatile("sti" : : : "memory"); }
 
@@ -172,15 +177,113 @@ __asm__(
   "  xorl %ebp, %ebp\n"
   "  call vm_main\n"
   "  hlt\n"
+  /* where the other processors begin, copied to AP_START: 16 bits, then 32,
+     then on with the memory map the first one made */
+  ".code16\n"
+  "vm_others:\n"
+  "  cli\n cld\n xorw %ax, %ax\n movw %ax, %ds\n"
+  "  lgdtl 0x8000 + (vm_others_gdt - vm_others)\n"
+  "  movl %cr0, %eax\n orl $1, %eax\n movl %eax, %cr0\n"
+  "  ljmpl $24, $vm_others32\n"
+  "vm_others_gdt: .word 31\n .long vm_boot_gdt\n"
+  "vm_others_end:\n"
+  ".code32\n"
+  "vm_others32:\n"
+  "  movw $16, %ax\n movw %ax, %ds\n movw %ax, %es\n movw %ax, %ss\n"
+  "  movl $0x20, %eax\n movl %eax, %cr4\n"
+  "  movl vm_others_map, %eax\n movl %eax, %cr3\n"
+  "  movl $0xC0000080, %ecx\n rdmsr\n orl $0x900, %eax\n wrmsr\n"
+  "  movl $0x80010011, %eax\n movl %eax, %cr0\n"
+  "  ljmp $8, $1f\n"
+  ".code64\n"
+  "1: movl $1, %edi\n"
+  "  lock xaddl %edi, vm_others_came(%rip)\n"
+  "2: cmpl vm_others_most(%rip), %edi\n"
+  "  jb 3f\n cli\n hlt\n jmp 2b\n"
+  "3: movq vm_others_stacks(%rip), %rax\n"
+  "  movl %edi, %ecx\n"
+  "  movq (%rax, %rcx, 8), %rsp\n"
+  "  xorl %ebp, %ebp\n"
+  "  call vm_other\n"
+  "  hlt\n"
   ".popsection\n"
   ".pushsection .data\n .balign 16\n"
-  "vm_boot_gdt: .quad 0, 0x00AF9A000000FFFF, 0x00CF92000000FFFF\n"
-  "vm_boot_gdt_at: .word 23\n .long vm_boot_gdt\n"
+  "vm_boot_gdt: .quad 0, 0x00AF9A000000FFFF, 0x00CF92000000FFFF, 0x00CF9A000000FFFF\n"
+  "vm_boot_gdt_at: .word 31\n .long vm_boot_gdt\n"
   ".popsection\n");
 __attribute__((used, aligned(4096))) char vm_boot_tables[6 * 4096];
 __attribute__((used, aligned(16))) char vm_boot_stack[32768];
 
 static char cmdline[4096];
+
+/* ---------- the processors, and the lock ---------- */
+
+typedef struct Thread Thread;
+/* KVM's clock, as it says it to each */
+typedef struct { u32 version, pad; u64 tsc, ns; u32 mul; int8_t shift; u8 flags, pad2[2]; } PvClock;
+typedef struct Cpu Cpu;
+struct Cpu {                 /* gs is where a processor's own is; the first three are the assembly's too */
+  Cpu *self;
+  u64 user_sp, kernel_sp;
+  Thread *now_on, *idler;    /* whose turn it is, and what runs when there is nothing to do */
+  Thread *ended;             /* ended, its stack still in use for the last switch */
+  u64 slice_end;
+  u64 timer_at;              /* when its timer rings, by now() */
+  u32 apic;
+  int held;                  /* it has the lock */
+  int kicked;                /* it idles, and was told of a thread that can run */
+  volatile int polling;      /* it idles, and looks for one by itself */
+  volatile int outside;      /* it runs the program, with what it remembers of the memory map */
+  volatile u64 flushed;      /* the last change of the map it knows */
+  volatile PvClock pv __attribute__((aligned(64)));
+  u64 gdt[5];
+  struct { u32 pad; u64 rsp[3], pad2, ist[7]; u64 pad3; u16 pad4, io; } __attribute__((packed)) tss;
+  u8 fault_stack[8192] __attribute__((aligned(16)));
+  u8 idle_stack[4096] __attribute__((aligned(16)));
+};
+#define MAX_CPUS 64
+static Cpu first_cpu;
+static Cpu *cpus[MAX_CPUS] = { &first_cpu };
+static int ncpus = 1;
+static inline Cpu *me(void) { Cpu *c; __asm__ volatile("mov %%gs:0, %0" : "=r"(c)); return c; }
+/* (what runs may go on on another processor after any switch, so these are looked up each time) */
+#define cur (me()->now_on)
+#define idle (me()->idler)
+#define dead (me()->ended)
+
+static volatile int the_lock;
+static volatile u64 map_changes;
+static void lock(void) {
+  Cpu *c = me();
+  c->outside = 0;
+  while (__atomic_exchange_n(&the_lock, 1, __ATOMIC_SEQ_CST)) while (the_lock) pause_();
+  c->held = 1;
+  if (c->flushed != map_changes) { c->flushed = map_changes; SET_CR(3, CR(3)); }
+}
+static void unlock(void) {
+  Cpu *c = me();
+  c->held = 0;
+  c->outside = c->now_on != c->idler;
+  __atomic_store_n(&the_lock, 0, __ATOMIC_SEQ_CST);
+}
+/* What the network's thread calls, as the program, begins and ends with these. */
+static u64 begin(void) { u64 f = irq_off(); lock(); return f; }
+static void end(u64 f) { unlock(); irq_back(f); }
+
+enum { V_TIMER = 32, V_DEVICE = 33, V_KICK = 34, V_FLUSH = 35, V_SPURIOUS = 63 };
+static void ring(Cpu *c, u32 what);
+/* Pages are no longer where they were, or may not be used as before: every
+   other processor that runs the program forgets what it knows before this one
+   goes on. One that waits for the lock does so when it has it. */
+static void others_forget(void) {
+  if (ncpus < 2) return;
+  Cpu *m = me();
+  u64 k = map_changes + 1;
+  __atomic_store_n(&map_changes, k, __ATOMIC_SEQ_CST);
+  m->flushed = k;
+  for (int i = 0; i < ncpus; i++) if (cpus[i] != m && cpus[i]->outside) ring(cpus[i], V_FLUSH);
+  for (int i = 0; i < ncpus; i++) while (cpus[i] != m && cpus[i]->outside && cpus[i]->flushed < k) pause_();
+}
 typedef struct { u64 at, end; } Range;
 static Range ram[16];
 static int nram;
@@ -321,7 +424,8 @@ static void area_add(u64 at, u64 end, int prot) {
 /* Each page there is from `at` to `end`: `how` 0 gives it back, 1 has it
    follow `prot`, 2 gives it back and leaves a guard, 3 takes a guard away. */
 static void pages_do(u64 at, u64 end, int how, int prot) {
-  u64 done = 0;
+  static u64 gone[256];      /* given back once no processor can write to them any more */
+  u64 done = 0, ngone = 0;
   for (u64 a = at; a < end;) {
     u64 *e = entry(a, 0, how == 2);
     if (!e) {
@@ -340,13 +444,20 @@ static void pages_do(u64 at, u64 end, int how, int prot) {
       }
     } else if (how == 3) { if (old & P_GUARD) *e = 0; }
     else {
-      if (old & (P_HERE | P_KEPT) && !(old & P_ZEROS)) page_give(P_AT(old));
+      if (old & (P_HERE | P_KEPT) && !(old & P_ZEROS)) gone[ngone++] = P_AT(old);
       if (how == 2 || !(old & P_GUARD) || (how == 0 && prot)) *e = how == 2 ? P_GUARD : 0;
     }
     if (old & P_HERE && done++ < 64) flush(a);
     a += PAGE;
+    if (ngone == LEN(gone)) {
+      SET_CR(3, CR(3)); others_forget();
+      while (ngone) page_give(gone[--ngone]);
+      done = 0;
+    }
   }
   if (done > 64) SET_CR(3, CR(3));
+  if (done) others_forget();
+  while (ngone) page_give(gone[--ngone]);
 }
 static void unmap(u64 at, u64 end) {
   area_split(at); area_split(end);
@@ -405,11 +516,13 @@ static int page_missing(u64 va, u64 why) {
   va &= ~(PAGE - 1);
   u64 *e = entry(va, 0, 1), old = *e;
   if (old & P_GUARD) return 0;
+  if (old & P_HERE && (!write || old & P_WRITE) && !(why & 16 && old & P_NX)) { flush(va); return 1; }   /* another processor was first */
   if (old & P_HERE && !(old & P_ZEROS && write)) return 0;
   u64 x = prot & PROT_EXEC ? 0 : P_NX;
   if (write) *e = page_zeros() | P_HERE | P_WRITE | x;
   else *e = zeros | P_HERE | P_ZEROS | x;
-  if (old & P_HERE) flush(va);
+  /* (another processor would go on reading the page of zeros) */
+  if (old & P_HERE) { flush(va); others_forget(); }
   return 1;
 }
 
@@ -450,8 +563,6 @@ static void give(void *p) {
 
 /* KVM says how its clock follows from the processor's counter; elsewhere the
    counter's speed is measured once against the timer all PCs have. */
-typedef struct { u32 version, pad; u64 tsc, ns; u32 mul; int8_t shift; u8 flags, pad2[2]; } PvClock;
-static volatile PvClock pv __attribute__((aligned(64)));
 static volatile struct { u32 version, s, ns; } pv_wall __attribute__((aligned(16)));
 static int has_pv;
 static u64 khz;                       /* the counter's */
@@ -461,13 +572,22 @@ static i64 wall0_ns;
 static u64 now(void) {
   if (!has_pv) return (u64)((unsigned __int128)(rdtsc() - tsc0) * tsc_mul >> 32);
   for (;;) {
-    u32 v = pv.version;
+    volatile PvClock *pv = &me()->pv;
+    u32 v = pv->version;
     __asm__ volatile("" : : : "memory");
-    u64 d = rdtsc() - pv.tsc;
-    d = pv.shift < 0 ? d >> -pv.shift : d << pv.shift;
-    u64 t = pv.ns + (u64)((unsigned __int128)d * pv.mul >> 32);
+    u64 d = rdtsc() - pv->tsc;
+    d = pv->shift < 0 ? d >> -pv->shift : d << pv->shift;
+    u64 t = pv->ns + (u64)((unsigned __int128)d * pv->mul >> 32);
+    int same_for_all = pv->flags & 1;
     __asm__ volatile("" : : : "memory");
-    if (!(v & 1) && v == pv.version) return t;
+    if (v & 1 || v != pv->version) continue;
+    if (!same_for_all && ncpus > 1) {      /* never earlier than another processor has said */
+      static u64 last;
+      u64 l = __atomic_load_n(&last, __ATOMIC_SEQ_CST);
+      while (l < t && !__atomic_compare_exchange_n(&last, &l, t, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+      if (l > t) t = l;
+    }
+    return t;
   }
 }
 static u8 cmos(u8 r) { outb(0x70, r); return inb(0x71); }
@@ -485,7 +605,6 @@ static i64 cmos_time(void) {
   i64 days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + t[3] - 1 - 719468;
   return days * 86400 + t[2] * 3600 + t[1] * 60 + t[0];
 }
-enum { V_TIMER = 32, V_SPURIOUS = 63, V_DEVICE = 33 };
 static int x2apic, has_deadline;
 static u64 apic_khz;
 #define APIC 0xfee00000ul
@@ -493,18 +612,25 @@ static u64 apic_khz;
 static void apic_w(u32 r, u32 v) { if (x2apic) wrmsr(0x800 + r / 16, v); else *(volatile u32 *)(APIC + r) = v; }
 static u32 apic_r(u32 r) { return x2apic ? (u32)rdmsr(0x800 + r / 16) : *(volatile u32 *)(APIC + r); }
 static void ioapic_w(u32 r, u32 v) { *(volatile u32 *)IOAPIC = r; *(volatile u32 *)(IOAPIC + 16) = v; }
+static void ring(Cpu *c, u32 what) {
+  if (x2apic) { __asm__ volatile("mfence\n\tlfence"); wrmsr(0x830, (u64)c->apic << 32 | what); return; }
+  while (apic_r(0x300) & 1 << 12) pause_();
+  apic_w(0x310, c->apic << 24);
+  apic_w(0x300, what);
+}
 static void clock_init(void) {
   u32 r[4];
   cpuid(0x40000000, 0, r);
   if (r[1] == 0x4b4d564b && r[2] == 0x564b4d56) {        /* "KVMKVMKVM" */
     cpuid(0x40000001, 0, r);
     if (r[0] & 8) {
-      wrmsr(0x4b564d01, (u64)&pv | 1);
+      volatile PvClock *pv = &me()->pv;
+      wrmsr(0x4b564d01, (u64)pv | 1);
       wrmsr(0x4b564d00, (u64)&pv_wall);
-      if (pv.mul) {
+      if (pv->mul) {
         has_pv = 1;
-        khz = (1000000ul << 32) / pv.mul;
-        khz = pv.shift < 0 ? khz << -pv.shift : khz >> pv.shift;
+        khz = (1000000ul << 32) / pv->mul;
+        khz = pv->shift < 0 ? khz << -pv->shift : khz >> pv->shift;
         wall0 = pv_wall.s; wall0_ns = pv_wall.ns;
         return;
       }
@@ -544,10 +670,10 @@ __asm__(
      back to, r11 the flags. The program may keep things below its stack
      pointer, so nothing is put there. */
   ".balign 16\nvm_syscall:\n"
-  "  mov %rsp, vm_user_sp(%rip)\n"
-  "  mov vm_kernel_sp(%rip), %rsp\n"
+  "  mov %rsp, %gs:8\n"
+  "  mov %gs:16, %rsp\n"
   "  push $16\n"
-  "  push vm_user_sp(%rip)\n"
+  "  push %gs:8\n"
   "  push %r11\n push $8\n push %rcx\n push $0\n push %rax\n"
   PUSH_ALL
   "  mov %rsp, %rdi\n"
@@ -564,7 +690,9 @@ __asm__(
      goes back to these two, which take nothing from it */
   "  mov %r11, %rsp\n"
   "  jmp *%rcx\n"
-  ".balign 16\nvm_back:\n"
+  ".balign 16\nvm_begins:\n"        /* a thread's first turn */
+  "  call vm_unlock\n"
+  "vm_back:\n"
   POP_KEPT
   "  pop %r11\n pop %r10\n pop %r9\n pop %r8\n pop %rax\n pop %rcx\n pop %rdx\n pop %rsi\n pop %rdi\n"
   "  add $16, %rsp\n"
@@ -590,33 +718,34 @@ __asm__(
   "  mov %rsi, %rsp\n"
   "  pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbp\n pop %rbx\n"
   "  ret\n"
-  "vm_idle: hlt\n jmp vm_idle\n"
   ".popsection\n");
-extern char vm_syscall[], vm_back[], vm_traps[], vm_idle[];
+extern char vm_syscall[], vm_back[], vm_begins[], vm_traps[], vm_others[], vm_others_end[];
 void vm_switch(u64 *from, u64 to);
-__attribute__((used)) u64 vm_user_sp, vm_kernel_sp;
+__attribute__((used)) void vm_unlock(void) { unlock(); }
 
-static u64 gdt[5] = { 0, 0x00AF9A000000FFFF, 0x00CF92000000FFFF };
-static struct { u32 pad; u64 rsp[3], pad2, ist[7]; u64 pad3; u16 pad4, io; } __attribute__((packed)) tss;
 static struct { u16 lo, seg; u8 ist, kind; u16 mid; u32 high, pad; } idt[64];
-static u8 fault_stack[8192] __attribute__((aligned(16)));
-
 
 static u32 xsave_size;
-static void cpu_init(void) {
+static void cpu_init(Cpu *c) {      /* by each, for itself; the first one also finds out what they all share */
+  int first = c == &first_cpu;
   u32 r[4];
-  gdt[3] = 0x67 | ((u64)&tss & 0xffffff) << 16 | 0x89ul << 40 | ((u64)&tss >> 24 & 255) << 56;
-  gdt[4] = (u64)&tss >> 32;
-  tss.io = sizeof tss;
-  tss.ist[1] = (u64)(fault_stack + sizeof fault_stack);
-  struct { u16 n; u64 at; } __attribute__((packed)) g = { sizeof gdt - 1, (u64)gdt }, i = { sizeof idt - 1, (u64)idt };
-  for (int n = 0; n < 64; n++) {
+  u64 tss = (u64)&c->tss;
+  c->self = c;
+  c->timer_at = ~0ul;
+  c->gdt[1] = 0x00AF9A000000FFFF; c->gdt[2] = 0x00CF92000000FFFF;
+  c->gdt[3] = 0x67 | (tss & 0xffffff) << 16 | 0x89ul << 40 | (tss >> 24 & 255) << 56;
+  c->gdt[4] = tss >> 32;
+  c->tss.io = sizeof c->tss;
+  c->tss.ist[1] = (u64)(c->fault_stack + sizeof c->fault_stack);
+  struct { u16 n; u64 at; } __attribute__((packed)) g = { sizeof c->gdt - 1, (u64)c->gdt }, i = { sizeof idt - 1, (u64)idt };
+  for (int n = 0; first && n < 64; n++) {
     u64 at = (u64)vm_traps + 16 * (u64)n;
     idt[n].lo = (u16)at; idt[n].seg = 8; idt[n].kind = 0x8e; idt[n].mid = (u16)(at >> 16); idt[n].high = (u32)(at >> 32);
     idt[n].ist = n < 32 ? 2 : 1;
   }
   __asm__ volatile("lgdt %0\n\tlidt %1\n\tltr %w2\n\tmov %w3, %%ss\n\tmov %w3, %%ds\n\tmov %w3, %%es\n\tmov %w4, %%fs\n\tmov %w4, %%gs\n\t"
                    "pushq $8\n\tleaq 1f(%%rip), %%rax\n\tpushq %%rax\n\tlretq\n1:" : : "m"(g), "m"(i), "r"(24), "r"(16), "r"(0) : "rax", "memory");
+  wrmsr(0xC0000101, (u64)c);                                               /* gs, from here on */
   wrmsr(0xC0000080, rdmsr(0xC0000080) | 1 | 1 << 11);                    /* syscall, no-execute */
   wrmsr(0xC0000081, 8ul << 32); wrmsr(0xC0000082, (u64)vm_syscall); wrmsr(0xC0000084, 0x40700);
   /* the vector registers, all this processor has */
@@ -633,13 +762,15 @@ static void cpu_init(void) {
   cpuid(13, 0, r);
   xsave_size = r[1];
   /* the old interrupt controller stays quiet, and each processor's own takes over */
-  outb(0x21, 255); outb(0xa1, 255);
+  if (first) { outb(0x21, 255); outb(0xa1, 255); }
   x2apic = c1 >> 21 & 1;
   has_deadline = c1 >> 24 & 1;
   wrmsr(0x1b, rdmsr(0x1b) | 0x800 | (x2apic ? 0x400 : 0));
   apic_w(0xf0, 0x100 | V_SPURIOUS);
   apic_w(0x80, 0);
-  clock_init();
+  c->apic = x2apic ? apic_r(0x20) : apic_r(0x20) >> 24;
+  if (first) clock_init();
+  else if (has_pv) wrmsr(0x4b564d01, (u64)&c->pv | 1);
   if (has_deadline) { apic_w(0x320, 2u << 17 | V_TIMER); __asm__ volatile("mfence"); }
   else {
     if (!apic_khz) {            /* (the clock was KVM's) 1 ms, a sixteenth of its speed */
@@ -655,19 +786,23 @@ static void cpu_init(void) {
     apic_w(0x380, 0);
   }
 }
-static u64 timer_at = ~0ul;        /* when it rings, by now() */
-static void timer_set(u64 at, u64 t) {
-  if (at >= timer_at) return;      /* one that rings early does no harm */
-  timer_at = at;
+static void timer_set(u64 at, u64 t) {      /* this processor's */
+  Cpu *c = me();
+  if (at >= c->timer_at) return;   /* one that rings early does no harm */
+  c->timer_at = at;
   u64 in = at > t ? at - t : 0;
-  if (in > 1000000000) { in = 1000000000; timer_at = t + in; }
+  if (in > 1000000000) { in = 1000000000; c->timer_at = t + in; }
   if (has_deadline) wrmsr(0x6e0, rdtsc() + in * khz / 1000000 + 1);
   else apic_w(0x380, (u32)(in * apic_khz / 1000000) + 1);
+}
+/* Some processor's rings by then: it looks at every thread, whoever's it was. */
+static void timer_by(u64 at, u64 t) {
+  for (int i = 0; i < ncpus; i++) if (cpus[i]->timer_at <= at) return;
+  timer_set(at, t);
 }
 
 /* ---------- threads ---------- */
 
-typedef struct Thread Thread;
 struct Thread {
   u64 sp;                    /* its kernel stack's, while another one runs */
   u64 top, low;              /* where that begins, and the end of its pages */
@@ -681,14 +816,15 @@ struct Thread {
   int polls;                 /* it waits for any descriptor to change */
   u32 *clear;                /* zeroed, and woken, when it ends */
   u64 alt, alt_size;
+  int idles;                 /* it is what a processor does with nothing to do */
 };
 static Thread *old_threads;  /* ended, kept for the next ones */
-static Thread *cur, *all_threads, *line, *line_end, *idle, *net;
-static Thread *dead;         /* ended, its stack still in use for the last switch */
+static Thread *all_threads, *line, *line_end, *net;
 static int threads_made;
 static u64 net_since;        /* since when the network's thread could run, 0 when it can't or does */
 #define SLICE 2000000ul      /* the turn a thread has while others wait for theirs */
-static u64 slice_end;
+#define IDLE_LOOKS 30        /* microseconds */
+#define NET_LOOKS 50
 
 #define KSTACK (5 * PAGE)
 static Thread *thread_new(void) {
@@ -719,7 +855,7 @@ static Frame *thread_frame(Thread *t) { return (Frame *)t->top - 1; }
 /* Has t, which is new, go on as its frame says. */
 static void thread_ready(Thread *t) {
   u64 *s = (u64 *)thread_frame(t);
-  *--s = (u64)vm_back;
+  *--s = (u64)vm_begins;
   s -= 6;
   memset(s, 0, 48);
   t->sp = (u64)s;
@@ -729,66 +865,110 @@ static void thread_free(Thread *t) {
   t->all = old_threads;
   old_threads = t;
 }
-static void runs(Thread *t) {      /* it can */
-  if (!t->waits) return;
-  t->waits = 0; t->until = ~0ul; t->futex = NULL; t->polls = 0;
-  if (t == net) { net_since = now() | 1; return; }
-  t->next = NULL;
-  if (line) line_end->next = t;
-  else {
-    line = t;
-    /* whoever runs had nobody waiting behind it, so its turn had no end */
-    if (cur != idle && !cur->waits) { u64 n = now(); slice_end = n + SLICE; timer_set(slice_end, n); }
+/* A processor that idles takes the thread that was just put in line, or the
+   network's. Whether there is one. */
+static int kick(void) {
+  Cpu *m = me();
+  if (m->now_on == m->idler && !m->kicked) { m->kicked = 1; return 1; }     /* (this one, when what it is at now is over) */
+  for (int i = 0; i < ncpus; i++) {
+    Cpu *c = cpus[i];
+    if (c == m || c->now_on != c->idler || c->kicked) continue;
+    __atomic_store_n(&c->kicked, 1, __ATOMIC_SEQ_CST);
+    if (!c->polling) ring(c, V_KICK);
+    return 1;
   }
+  return 0;
+}
+static int runs(Thread *t) {       /* it can. Whether one that idles takes it */
+  if (!t->waits) return 1;
+  t->waits = 0; t->until = ~0ul; t->futex = NULL; t->polls = 0;
+  if (t == net) {
+    net_since = now() | 1;
+    if (kick()) return 1;
+    if (cur != idle && !cur->waits) timer_set(net_since + SLICE, net_since);      /* a program that computes does not keep it waiting */
+    return 0;
+  }
+  t->next = NULL;
+  int first = !line;
+  if (line) line_end->next = t; else line = t;
   line_end = t;
+  if (kick()) return 1;
+  /* whoever runs had nobody waiting behind it, so its turn had no end */
+  if (first && cur != idle && !cur->waits) { u64 n = now(); me()->slice_end = n + SLICE; timer_set(n + SLICE, n); }
+  return 0;
 }
 /* Another thread's turn: the one now has said what it waits for, or stands in line. */
 static void turn(void) {
   Thread *t;
+  Cpu *c = me();
+  c->kicked = 0;
   if (net_since) { t = net; net_since = 0; }
   else if (line) { t = line; line = t->next; }
-  else t = idle;
-  if (line) { u64 n = now(); slice_end = n + SLICE; timer_set(slice_end, n); }
-  if (t == cur) return;
-  Thread *was = cur;
-  cur = t;
-  if (was != idle && was != dead) {
+  else t = c->idler;
+  if (line) { u64 n = now(); c->slice_end = n + SLICE; timer_set(c->slice_end, n); }
+  Thread *was = c->now_on;
+  if (t == was) return;
+  c->now_on = t;
+  if (was != c->idler && was != c->ended) {
     __asm__ volatile("xsave64 (%0)" : : "r"(was->vectors), "a"(~0u), "d"(~0u) : "memory");
     was->fs = rdmsr(0xC0000100);
   }
-  if (t != idle) {
+  if (t != c->idler) {
     __asm__ volatile("xrstor64 (%0)" : : "r"(t->vectors), "a"(~0u), "d"(~0u) : "memory");
     wrmsr(0xC0000100, t->fs);
   }
-  vm_kernel_sp = tss.ist[0] = t->top;
+  c->kernel_sp = c->tss.ist[0] = t->top;
   vm_switch(&was->sp, t->sp);
-  if (dead && dead != cur) { thread_free(dead); dead = NULL; }
+  c = me();
+  if (c->ended && c->ended != c->now_on) { thread_free(c->ended); c->ended = NULL; }
 }
 /* Waits for a wake, or until `until`. Whether it was the time. */
 static int wait_until(u64 until) {
-  cur->waits = 1; cur->late = 0; cur->until = until;
-  if (until != ~0ul) { u64 n = now(); if (n >= until) { cur->waits = 0; cur->until = ~0ul; return 1; } timer_set(until, n); }
+  Thread *t = cur;
+  t->waits = 1; t->late = 0; t->until = until;
+  if (until != ~0ul) { u64 n = now(); if (n >= until) { t->waits = 0; t->until = ~0ul; return 1; } timer_by(until, n); }
   turn();
-  return cur->late;
+  return t->late;
 }
 static void step_aside(void) {
-  if (cur == net || (!line && !net_since)) return;
-  cur->next = NULL;
-  if (line) line_end->next = cur; else line = cur;
-  line_end = cur;
+  Thread *t = cur;
+  if (t == net || (!line && !net_since)) return;
+  t->next = NULL;
+  if (line) line_end->next = t; else line = t;
+  line_end = t;
   turn();
 }
 static void timer_rang(void) {
-  timer_at = ~0ul;
+  Cpu *c = me();
+  c->timer_at = ~0ul;
   u64 n = now(), next = ~0ul;
-  int alone = !line;
+  int alone = !line, taken = 1;
   for (Thread *t = all_threads; t; t = t->all) {
     if (!t->waits || t->until == ~0ul) continue;
-    if (t->until <= n) { t->late = 1; runs(t); }
+    if (t->until <= n) { t->late = 1; taken &= runs(t); }
     else if (t->until < next) next = t->until;
   }
-  if (line) { if ((alone || slice_end <= n) && cur != idle) slice_end = 0; else if (slice_end < next) next = slice_end; }
-  if (next != ~0ul) timer_set(next, n);
+  if (line && c->now_on != c->idler) {
+    if ((alone && !taken) || c->slice_end <= n) c->slice_end = 0;
+    else timer_set(c->slice_end, n);
+  }
+  if (next != ~0ul) timer_by(next, n);
+}
+/* What a processor does with nothing to do. For a moment it looks for a
+   thread by itself, which is far quicker than an interrupt; then it sleeps. */
+static int work(void) { return *(Thread *volatile *)&line || *(volatile u64 *)&net_since; }
+NORETURN static void idles(void) {
+  Cpu *c = me();
+  for (;;) {
+    if (ncpus > 1) {
+      __atomic_store_n(&c->polling, 1, __ATOMIC_SEQ_CST);
+      for (u64 t = rdtsc() + khz / 1000 * IDLE_LOOKS; !work() && rdtsc() < t;) pause_();
+      __atomic_store_n(&c->polling, 0, __ATOMIC_SEQ_CST);
+    }
+    __asm__ volatile("cli");
+    if (work()) { lock(); turn(); unlock(); __asm__ volatile("sti"); }
+    else __asm__ volatile("sti\n\thlt");
+  }
 }
 
 /* ---------- signals: only the one for memory that is not there ---------- */
@@ -814,7 +994,7 @@ static int signal_send(Frame *f, int sig, u64 at) {
   return 1;
 }
 
-static void device_irq(int n);
+static void device_irq(void);
 NORETURN static void fault(Frame *f, u64 at) {
   say("panic: the processor stopped the program (exception "); say_hex(f->nr);
   say(", code "); say_hex(f->why);
@@ -826,18 +1006,24 @@ __attribute__((used)) void vm_trap(Frame *f) {
   if (f->nr >= 32) {
     if (f->nr == V_SPURIOUS) return;
     apic_w(0xb0, 0);
-    if (f->nr == V_TIMER) timer_rang(); else device_irq((int)f->nr - V_DEVICE);
-    if (cur == idle) { if (line || net_since) turn(); }
+    if (f->nr == V_FLUSH) { Cpu *c = me(); u64 k = map_changes; SET_CR(3, CR(3)); c->flushed = k; return; }
+    lock();
+    if (f->nr == V_TIMER) timer_rang(); else if (f->nr == V_DEVICE) device_irq();
+    if (cur == idle) { if (line || net_since) turn(); else me()->kicked = 0; }
     else if (net_since && cur != net) step_aside();
-    else if (line && !slice_end) step_aside();
+    else if (line && !me()->slice_end) step_aside();
+    unlock();
     return;
   }
   u64 at = CR(2);
-  if (f->nr == 14 && page_missing(at, f->why)) return;
+  int nested = me()->held;           /* a call of the program's, that touched its memory */
+  if (!nested) lock();
+  if (f->nr == 14 && page_missing(at, f->why)) { if (!nested) unlock(); return; }
   /* in this file it can only be a bad address the program gave a call */
   int here = f->rsp > 0x9000000000ul && f->rsp < 0xa000000000ul;
   int sig = f->nr == 14 || f->nr == 13 ? SIGSEGV : f->nr == 6 ? SIGILL : f->nr == 0 || f->nr == 16 || f->nr == 19 ? SIGFPE : SIGBUS;
   if (here || !signal_send(f, sig, at)) fault(f, at);
+  if (!nested) unlock();
 }
 
 /* ---------- waiting for a number in memory to change ---------- */
@@ -1407,7 +1593,10 @@ static long do_write(int fd, const u8 *p, u64 n) {
   File *f = file_at(fd);
   if (!f) return -EBADF;
   switch (f->kind) {
-  case F_CONSOLE: say_at(f == &console ? COM : (u16)stderr_port, (const char *)p, n); return (long)n;
+  case F_CONSOLE:
+    if (n > 256) n = 256;          /* a byte can take 16 us; the other processors have their turn between two calls */
+    say_at(f == &console ? COM : (u16)stderr_port, (const char *)p, n);
+    return (long)n;
   case F_NULL: return (long)n;
   case F_PIPE: {
     Pipe *q = (Pipe *)f;
@@ -1609,10 +1798,10 @@ static long start_thread(Frame *f) {
 NORETURN static void end_thread(int code) {
   if (cur->clear) { *cur->clear = 0; futex_wake(cur->clear, 1, ~0u); }
   int others = 0;
-  for (Thread *t = all_threads; t; t = t->all) others += t != cur && t != idle && t != net;
+  for (Thread *t = all_threads; t; t = t->all) others += t != cur && !t->idles && t != net;
   if (!others) vm_exit(code);
   if (dead) thread_free(dead);
-  dead = cur;
+  me()->ended = cur;
   cur->waits = 1;
   turn();
   __builtin_unreachable();
@@ -1666,7 +1855,8 @@ static long call(Frame *f, u64 a, u64 b, u64 c, u64 d, u64 e, u64 g) {
   case SYS_gettid: return cur->id;
   case SYS_getppid: case SYS_getuid: case SYS_geteuid: case SYS_getgid: case SYS_getegid: case SYS_umask: return 0;
   case SYS_arch_prctl: if (a != 0x1002) return -EINVAL; wrmsr(0xC0000100, b); return 0;
-  case SYS_prctl: case SYS_setrlimit: case SYS_membarrier: return 0;
+  case SYS_prctl: case SYS_setrlimit: return 0;
+  case SYS_membarrier: others_forget(); return 0;
   case SYS_rt_sigprocmask: if (c) memset((void *)c, 0, 8); return 0;
   case SYS_rt_sigaction:
     if (a < 1 || a > 64) return -EINVAL;
@@ -1678,6 +1868,7 @@ static long call(Frame *f, u64 a, u64 b, u64 c, u64 d, u64 e, u64 g) {
     return 0;
   case SYS_rt_sigreturn:
     *f = *(Frame *)f->rsp;             /* (the handler's return took the word below it) */
+    unlock();
     __asm__ volatile("mov %0, %%rsp\n\tjmp vm_back" : : "r"(f));
     __builtin_unreachable();
   case SYS_clock_gettime: case SYS_clock_getres: {
@@ -1694,7 +1885,7 @@ static long call(Frame *f, u64 a, u64 b, u64 c, u64 d, u64 e, u64 g) {
   case SYS_nanosleep: return nap(CLOCK_MONOTONIC, 0, (const struct timespec *)a);
   case SYS_clock_nanosleep: return nap((int)a, (int)b, (const struct timespec *)c);
   case SYS_getrandom: random_bytes((u8 *)a, b); return (long)b;
-  case SYS_sched_getaffinity: { u64 n = b < 128 ? b : 128; memset((void *)c, 0, n); *(u8 *)c = 1; return (long)n; }
+  case SYS_sched_getaffinity: { u64 n = b < 128 ? b : 128; memset((void *)c, 0, n); for (int i = 0; i < ncpus && (u64)i < 8 * n; i++) ((u8 *)c)[i / 8] |= (u8)(1 << i % 8); return (long)n; }
   case SYS_getrlimit: b = a; d = b ? (u64)f->rsi : 0; a = 0; /* fall through */
   case SYS_prlimit64: {
     struct rlimit *r = (struct rlimit *)d;
@@ -1767,14 +1958,16 @@ static long call(Frame *f, u64 a, u64 b, u64 c, u64 d, u64 e, u64 g) {
   return -ENOSYS;
 }
 __attribute__((used)) void vm_call(Frame *f) {
+  lock();
   f->rax = (u64)call(f, f->rdi, f->rsi, f->rdx, f->r10, f->r8, f->r9);
   /* the network has waited for a while: what was sent now goes out */
   if (net_since && cur != net && now() - net_since > 20000) step_aside();
+  unlock();
 }
 
 /* ---------- for src/std/vmnet.lmn ----------
    The functions the network's thread calls, as the program and not as this
-   file: they turn interrupts off. What a virtio device reads and writes is in
+   file: they take the lock. What a virtio device reads and writes is in
    one piece of memory (`dma`); addresses in it are counted from its start,
    and every access is checked to be inside. */
 
@@ -1783,7 +1976,13 @@ static int ndevices;
 static u64 dma;
 #define DMA_SIZE (268 * PAGE)
 #define DMA_CHECK(at, n) if ((u64)(at) > DMA_SIZE || (u64)(n) > DMA_SIZE - (u64)(at)) die("the network driver reached outside its memory")
-static void device_irq(int n) { (void)n; nic_rang = 1; if (net) runs(net); }
+static int nic;
+static void device_irq(void) {
+  volatile u32 *why = (volatile u32 *)(devices[nic].at + 0x60);
+  why[1] = *why;             /* heard */
+  nic_rang = 1;
+  if (net) runs(net);
+}
 
 i64 vm_device(i64 i) { return i >= ndevices || i < 0 ? -1 : 0; }
 i64 vm_reg_get(i64 i, i64 at) {
@@ -1797,13 +1996,14 @@ void vm_reg_put(i64 i, i64 at, i64 v) {
 }
 void vm_irq_on(i64 i) {
   if (i < 0 || i >= ndevices) return;
+  nic = (int)i;
   ioapic_w(0x10 + 2 * (u32)devices[i].irq + 1, 0);
   ioapic_w(0x10 + 2 * (u32)devices[i].irq, V_DEVICE);
 }
 i64 vm_dma(void) {
-  u64 f = irq_off();
+  u64 f = begin();
   if (!dma) dma = pages_take(DMA_SIZE / PAGE, PAGE);
-  irq_back(f);
+  end(f);
   return (i64)dma;
 }
 i64 vm_dma_get(i64 at, i64 width) {
@@ -1838,12 +2038,21 @@ void vm_net_wait(i64 until) {
   __asm__ volatile("syscall" : "=a"(r) : "a"((long)NET_WAIT), "D"(until) : "rcx", "r11", "memory");
 }
 i64 vm_now(void) { return (i64)now(); }
+i64 vm_net_look(i64 at, i64 seen) {
+  if (ncpus < 2) return 0;
+  DMA_CHECK(at, 2);
+  for (u64 t = rdtsc() + khz / 1000 * NET_LOOKS; rdtsc() < t; pause_()) {
+    if (*(volatile u16 *)(dma + (u64)at) != (u16)seen || *(Sock *volatile *)&telling) return 1;
+    if (*(Thread *volatile *)&line) return 0;       /* a thread needs the processor */
+  }
+  return 0;
+}
 i64 vm_random(void) { u64 v; random_bytes((u8 *)&v, 8); return (i64)(v >> 1); }
 
 /* The next socket the program did something with: its number, and in the low
    8 bits what (T_). -1: none. */
 i64 vm_net_event(void) {
-  u64 f = irq_off();
+  u64 f = begin();
   Sock *s = telling;
   i64 r = -1;
   if (s) {
@@ -1853,10 +2062,10 @@ i64 vm_net_event(void) {
     r = (i64)s->id << 8 | what;
     if (!s->known && !(s->f.kind == F_UDP && s->ngoing)) { sock_free(s); r = 0; }
   }
-  irq_back(f);
+  end(f);
   return r;
 }
-i64 vm_sock(i64 id, i64 what) {
+static i64 sock_says(i64 id, i64 what) {
   Sock *s = sock_at(id);
   if (!s) return -1;
   switch (what) {
@@ -1871,10 +2080,11 @@ i64 vm_sock(i64 id, i64 what) {
   }
   return -1;
 }
+i64 vm_sock(i64 id, i64 what) { u64 f = begin(); i64 r = sock_says(id, what); end(f); return r; }
 /* A connection begins, to a port the program listens on: its number, -1 when
    nobody listens there, or -2 when too many wait already. */
 i64 vm_born(i64 addr, i64 port, i64 peer, i64 peer_port) {
-  u64 f = irq_off();
+  u64 f = begin();
   i64 r = -1;
   for (int i = 0; i < nsocks; i++) {
     Sock *l = socks[i];
@@ -1888,11 +2098,11 @@ i64 vm_born(i64 addr, i64 port, i64 peer, i64 peer_port) {
     r = s->id;
     break;
   }
-  irq_back(f);
+  end(f);
   return r;
 }
 void vm_up(i64 id) {
-  u64 f = irq_off();
+  u64 f = begin();
   Sock *s = sock_at(id);
   if (s) {
     s->state = S_UP;
@@ -1905,56 +2115,56 @@ void vm_up(i64 id) {
       changed(&l->f, EPOLLIN | EPOLLRDNORM);
     } else changed(&s->f, EPOLLOUT | EPOLLWRNORM);
   }
-  irq_back(f);
+  end(f);
 }
 /* n bytes that came, `ahead` past those that are in order; and n of them in order now */
 void vm_in(i64 id, i64 ahead, i64 at, i64 n) {
   DMA_CHECK(at, n);
-  u64 f = irq_off();
+  u64 f = begin();
   Sock *s = sock_at(id);
   if (s && s->in && ahead >= 0 && (u64)s->in_n + (u64)ahead + (u64)n <= RING) {
     ring_put(s->in, s->in_at + s->in_n + (u32)ahead, (const u8 *)(dma + (u64)at), (u32)n);
-    if (ahead) s->ahead = 1;
+    s->ahead = 1;                  /* (also until vm_in_add: another processor may read what is there before) */
   }
-  irq_back(f);
+  end(f);
 }
 void vm_in_add(i64 id, i64 n, i64 more_ahead) {
-  u64 f = irq_off();
+  u64 f = begin();
   Sock *s = sock_at(id);
   if (s && s->in_n + (u64)n <= RING) {
     s->in_n += (u32)n;
     s->ahead = more_ahead != 0;
     changed(&s->f, EPOLLIN | EPOLLRDNORM);
   }
-  irq_back(f);
+  end(f);
 }
 void vm_in_over(i64 id) {
-  u64 f = irq_off();
+  u64 f = begin();
   Sock *s = sock_at(id);
   if (s) { s->in_over = 1; changed(&s->f, EPOLLIN | EPOLLRDNORM | EPOLLRDHUP); }
-  irq_back(f);
+  end(f);
 }
 /* n bytes of what the program sent, `from` past the first that is not acknowledged */
 void vm_out(i64 id, i64 from, i64 at, i64 n) {
   DMA_CHECK(at, n);
-  u64 f = irq_off();
+  u64 f = begin();
   Sock *s = sock_at(id);
   if (s && s->out && from >= 0 && (u64)from + (u64)n <= s->out_n) ring_get(s->out, s->out_at + (u32)from, (u8 *)(dma + (u64)at), (u32)n);
-  irq_back(f);
+  end(f);
 }
 void vm_out_done(i64 id, i64 n) {
-  u64 f = irq_off();
+  u64 f = begin();
   Sock *s = sock_at(id);
   if (s && n <= s->out_n) {
     s->out_n -= (u32)n;
     s->out_at = s->out_n ? s->out_at + (u32)n : 0;
     if (s->full && s->out_n <= RING / 3 * 2) { s->full = 0; changed(&s->f, EPOLLOUT | EPOLLWRNORM); }
   }
-  irq_back(f);
+  end(f);
 }
 /* The connection is over for the network, with an error or 0. */
 void vm_gone(i64 id, i64 error) {
-  u64 f = irq_off();
+  u64 f = begin();
   Sock *s = sock_at(id);
   if (s) {
     Sock *l = s->listener;
@@ -1971,24 +2181,24 @@ void vm_gone(i64 id, i64 error) {
     changed(&s->f, EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM | EPOLLRDHUP | EPOLLHUP | EPOLLERR);
     if (!s->tells) sock_free(s);
   }
-  irq_back(f);
+  end(f);
 }
 /* A datagram of a socket that speaks to one peer came to a port nobody listens on. */
 void vm_gram_refused(i64 port, i64 peer, i64 peer_port) {
-  u64 f = irq_off();
+  u64 f = begin();
   for (int i = 0; i < nsocks; i++) {
     Sock *s = socks[i];
     if (!s || s->f.kind != F_UDP || !s->owned || s->port != port || s->peer_port != peer_port || !peer_port || s->peer != (u32)peer) continue;
     s->error = ECONNREFUSED;
     changed(&s->f, EPOLLIN | EPOLLOUT | EPOLLERR);
   }
-  irq_back(f);
+  end(f);
 }
 /* Datagrams: one that came, and the next of a socket's that goes out (what:
    0 its address, 1 its port, 2 its length; -1 for none), put at `at`. */
 i64 vm_gram_in(i64 addr, i64 port, i64 peer, i64 peer_port, i64 at, i64 n) {
   DMA_CHECK(at, n);
-  u64 f = irq_off();
+  u64 f = begin();
   i64 r = 0;
   for (int i = 0; i < nsocks; i++) {
     Sock *s = socks[i];
@@ -2004,16 +2214,19 @@ i64 vm_gram_in(i64 addr, i64 port, i64 peer, i64 peer_port, i64 at, i64 n) {
     changed(&s->f, EPOLLIN | EPOLLRDNORM);
     break;
   }
-  irq_back(f);
+  end(f);
   return r;
 }
 i64 vm_gram(i64 id, i64 what) {
+  u64 f = begin();
   Sock *s = sock_at(id);
-  if (!s || !s->going) return -1;
-  return what == 0 ? s->going->addr : what == 1 ? s->going->port : s->going->n;
+  i64 r = -1;
+  if (s && s->going) r = what == 0 ? s->going->addr : what == 1 ? s->going->port : s->going->n;
+  end(f);
+  return r;
 }
 void vm_gram_out(i64 id, i64 at) {
-  u64 f = irq_off();
+  u64 f = begin();
   Sock *s = sock_at(id);
   Datagram *d = s ? s->going : NULL;
   if (d) {
@@ -2022,20 +2235,20 @@ void vm_gram_out(i64 id, i64 at) {
     give(d);
     if (!s->owned && !s->going && !s->tells) sock_free(s);
   }
-  irq_back(f);
+  end(f);
 }
 /* The network is up: the machine's address, and who to ask for names. */
 static int put_number(char *to, u32 v) { char t[10]; int n = 0, k = 0; do t[n++] = (char)('0' + v % 10); while (v /= 10); while (n) to[k++] = t[--n]; return k; }
 static int put_addr(char *to, u32 a) { int k = 0; for (int i = 24; i >= 0; i -= 8) { k += put_number(to + k, a >> i & 255); if (i) to[k++] = '.'; } return k; }
 void vm_net_up(i64 addr, i64 dns, i64 dns2) {
-  u64 f = irq_off();
+  u64 f = begin();
   own_addr = (u32)addr; net_up = 1;
-  if (!addr) { irq_back(f); return; }
+  if (!addr) { end(f); return; }
   int k = 0;
   i64 all[2] = { dns, dns2 };
   for (int i = 0; i < 2; i++) if (all[i]) { memcpy(resolv + k, "nameserver ", 11); k += 11 + put_addr(resolv + k + 11, (u32)all[i]); resolv[k++] = '\n'; }
   resolv[k] = 0;
-  irq_back(f);
+  end(f);
 }
 /* The program waits at its start for the network's address, for a while. */
 void vm_net_ready(void) {
@@ -2140,6 +2353,92 @@ static u64 program_stack(void) {
   return (u64)top;
 }
 
+/* How many processors there are, and their numbers. Firecracker says it in the
+   table Intel once described for this, others in ACPI's, and QEMU when asked. */
+static u32 apic_ids[MAX_CPUS]; static int napic;
+static void apic_add(u32 id) { if (napic < MAX_CPUS) apic_ids[napic++] = id; }
+static void find_cpus(u64 rsdp) {
+  static const u64 places[][2] = { { 0x9fc00, 0xa0000 }, { 0xf0000, 0x100000 } };
+  for (int i = 0; i < 2 && !napic; i++) for (u64 p = places[i][0]; p < places[i][1] && !napic; p += 16) {
+    if (*(const u32 *)p != 0x5f504d5f || *(const u32 *)(p + 4) >= 0x100000) continue;       /* "_MP_" */
+    const u8 *t = (const u8 *)(u64)*(const u32 *)(p + 4);
+    if (*(const u32 *)t != 0x504d4350) continue;                                           /* "PCMP" */
+    const u8 *e = t + 44;
+    for (int n = *(const u16 *)(t + 34); n > 0 && *e == 0; n--, e += 20) if (e[3] & 1) apic_add(e[1]);
+  }
+  if (!napic && rsdp && *(const u64 *)rsdp == 0x2052545020445352) {                         /* "RSD PTR " */
+    int wide = ((const u8 *)rsdp)[15] >= 2;
+    u64 root = 0;
+    memcpy(&root, (const u8 *)rsdp + (wide ? 24 : 16), wide ? 8 : 4);
+    for (u64 p = 36; root < 4ul << 30 && p < *(const u32 *)(root + 4); p += wide ? 8 : 4) {
+      u64 t = 0;
+      memcpy(&t, (const u8 *)root + p, wide ? 8 : 4);
+      if (t >= 4ul << 30 || *(const u32 *)t != 0x43495041) continue;                         /* "APIC" */
+      const u8 *e = (const u8 *)t + 44, *last = (const u8 *)t + *(const u32 *)(t + 4);
+      for (; e + 2 <= last && e[1]; e += e[1]) {
+        if (e[0] == 0 && e[4] & 1) apic_add(e[3]);
+        if (e[0] == 9 && e[8] & 1) apic_add(*(const u32 *)(e + 4));
+      }
+    }
+  }
+  if (!napic) {
+    static const char is[] = "QEMU";
+    int k = 0;
+    outw(0x510, 0);
+    while (k < 4 && inb(0x511) == (u8)is[k]) k++;
+    if (k == 4) { outw(0x510, 5); int n = inb(0x511); n |= inb(0x511) << 8; for (int i = 0; i < n; i++) apic_add((u32)i); }
+  }
+}
+#define AP_START 0x8000ul
+__attribute__((used)) u64 vm_others_map, *vm_others_stacks;
+__attribute__((used)) volatile u32 vm_others_came = 1, vm_others_most = 1;
+static volatile int others_up;
+static void cpu_new(Cpu *c) {
+  Thread *t = thread_new();
+  t->idles = 1;
+  c->idler = c->now_on = t;
+  *thread_frame(t) = (Frame){ .rip = (u64)idles, .cs = 8, .flags = 0x202, .rsp = (u64)(c->idle_stack + sizeof c->idle_stack) - 8, .ss = 16 };
+  thread_ready(t);
+  c->kernel_sp = c->tss.ist[0] = t->top;
+}
+/* where each of the others comes, on the stack it idles with */
+__attribute__((used)) NORETURN void vm_other(int i) {
+  Cpu *c = cpus[i];
+  cpu_init(c);
+  __atomic_add_fetch(&others_up, 1, __ATOMIC_SEQ_CST);
+  __asm__ volatile("sti");
+  idles();
+}
+static void start_others(u64 rsdp) {
+  find_cpus(rsdp);
+  if (napic < 2 || (u64)top_table >= 4ul << 30) return;
+  static u64 stacks[MAX_CPUS];
+  int n = 1;
+  for (int i = 0; i < napic; i++) if (apic_ids[i] != first_cpu.apic) {
+    Cpu *c = (Cpu *)pages_take(ROUND(sizeof(Cpu), PAGE) / PAGE, PAGE);
+    cpu_new(c);
+    cpus[n] = c;
+    c->apic = apic_ids[i];                       /* (which of them comes first is not known: each says its own) */
+    stacks[n++] = (u64)(c->idle_stack + sizeof c->idle_stack);
+  }
+  memcpy((void *)AP_START, vm_others, (size_t)(vm_others_end - vm_others));
+  vm_others_map = (u64)top_table; vm_others_stacks = stacks;
+  vm_others_most = (u32)n;
+  u64 t0 = now();
+  static Cpu to;
+  for (int go = 0; go < 3; go++) {               /* start again, and where: said twice, as Intel has it */
+    for (int i = 0; i < napic; i++) if (apic_ids[i] != first_cpu.apic) { to.apic = apic_ids[i]; ring(&to, go ? 0x4600 | AP_START >> 12 : 0x4500); }
+    u64 until = now() + (go ? 1000000 : 10000);
+    while (now() < until && others_up < n - 1) pause_();
+    if (others_up == n - 1) break;
+  }
+  while (others_up < n - 1 && now() - t0 < 200000000) pause_();
+  /* the ones that did not come stay out */
+  vm_others_most = vm_others_came < (u32)n ? vm_others_came : (u32)n;
+  while (others_up < (int)vm_others_most - 1) pause_();
+  ncpus = (int)vm_others_most;
+}
+
 extern char _start[];
 __attribute__((used)) NORETURN void vm_main(u64 pvh, u64 info) {
   if (pvh) {
@@ -2154,10 +2453,11 @@ __attribute__((used)) NORETURN void vm_main(u64 pvh, u64 info) {
     for (int i = 0; i < *(const u8 *)(info + 0x1e8); i++, m += 20) if (*(const u32 *)(m + 16) == 1) add_ram(*(const u64 *)m, *(const u64 *)(m + 8));
   }
   if (!nram) die("the machine does not say what memory it has");
-  u64 top = 0;
+  u64 rsdp = pvh ? *(const u64 *)(info + 32) : *(const u64 *)(info + 0x70), top = 0;
   for (int i = 0; i < nram; i++) { pages_all += (ram[i].end - ram[i].at) / PAGE; if (ram[i].end > top) top = ram[i].end; }
   pages_free = pages_all;
-  cpu_init();
+  cpu_init(&first_cpu);
+  first_cpu.held = the_lock = 1;     /* until the first thread's turn */
   map_all(top);
   zeros = page_zeros();
   for (const char *p = cmdline; *p;) {
@@ -2178,17 +2478,15 @@ __attribute__((used)) NORETURN void vm_main(u64 pvh, u64 info) {
     while (*p && *p != ' ') p++;
   }
   fd_new(&console, 0); fd_new(&console, 0); fd_new(&console_errors, 0);
-  static char idle_stack[1024] __attribute__((aligned(16)));
-  idle = thread_new();
-  *thread_frame(idle) = (Frame){ .rip = (u64)vm_idle, .cs = 8, .flags = 0x202, .rsp = (u64)(idle_stack + sizeof idle_stack), .ss = 16 };
-  thread_ready(idle);
+  cpu_new(&first_cpu);
+  start_others(rsdp);
   Thread *t = thread_new();
   *thread_frame(t) = (Frame){ .rip = (u64)_start, .cs = 8, .flags = 0x202, .rsp = program_stack(), .ss = 16 };
   thread_ready(t);
   static Thread boot;                /* what is given up here */
   static u8 room[4096] __attribute__((aligned(64)));
   boot.vectors = room;
-  cur = dead = &boot;
+  me()->now_on = &boot;
   t->waits = 1;
   runs(t);
   threads_made = t->id = 1;

@@ -16,6 +16,10 @@ cat "$dir/err.out" >&2 &
 { printf '        '; wc -c < "$dir/count"; } >&5 &
 { printf '\n\n\n\n\n\n\n\n\001'; exec tee "$dir/count" <&3; } >&4 2> /dev/null &
 typed=$!
+# as many processors as this machine has, but no more than 8
+cpus=$(getconf _NPROCESSORS_ONLN 2> /dev/null) || cpus=1
+[ "$cpus" -le 8 ] || cpus=8
+set -- "$@" -smp "$cpus"
 if [ -w /dev/kvm ]; then set -- "$@" -accel kvm; else set -- "$@" -accel tcg; fi
 "$@" <&4 &
 machine=$!

@@ -99,6 +99,13 @@ fn wait(until: Int) {
     let _ = limen_vm(16, until, 0, 0, 0, 0)
 }
 
+// Looks out, for a moment, for the number at `at` to be another than `seen`,
+// or for the program to do something with a socket: quicker than sleeping and
+// being woken. Only with a processor to spare. Whether it came.
+fn look(at: Int, seen: Int) -> Bool {
+    limen_vm(35, at, seen, 0, 0, 0) == 1
+}
+
 fn random() -> Int {
     limen_vm(17, 0, 0, 0, 0, 0)
 }
@@ -341,6 +348,7 @@ struct Held {
 
 struct Net {
     card: Int,
+    far: Bool,
     mac: Int,
     // this machine: 0 until it is known
     addr: Int,
@@ -414,29 +422,31 @@ fn is_loop(ip: Int) -> Bool {
 // Has the card named by its number work, if it can be made to: the steps of
 // "Device Initialization" in the virtio specification. Its Ethernet address,
 // or -1.
-fn begin(card: Int) -> Int {
+// (its address, and whether it has `far`)
+fn begin(card: Int) -> (Int, Bool) {
     set_register(card, 0x70, 0)
     set_register(card, 0x70, 1)
     set_register(card, 0x70, 3)
     if register(card, 4) != 2 {
-        return -1
+        return (-1, false)
     }
-    // of what it can do, its own address (5), and to be a modern one (32)
+    // of what it can do: its own address (5), each side saying how far the
+    // other can go before it has to be told (29), and to be a modern one (32)
     set_register(card, 0x14, 0)
     let has = register(card, 0x10)
     set_register(card, 0x24, 0)
-    set_register(card, 0x20, has & 32)
+    set_register(card, 0x20, has & (32 | far()))
     set_register(card, 0x24, 1)
     set_register(card, 0x20, 1)
     set_register(card, 0x70, 11)
     if register(card, 0x70) & 8 == 0 {
-        return -1
+        return (-1, false)
     }
     let start = memory()
     for q in 0..<2 {
         set_register(card, 0x30, q)
         if register(card, 0x34) < queue() {
-            return -1
+            return (-1, false)
         }
         set_register(card, 0x38, queue())
         for (r, at) in [(0x80, places(q)), (0x90, handed(q)), (0xa0, returned(q))] {
@@ -456,13 +466,13 @@ fn begin(card: Int) -> Int {
     listen_to(card)
     set_register(card, 0x70, 15)
     if has & 32 == 0 {
-        return 0x02_00_00_00_00_00 | random() & 0xff_ffff_ffff
+        return (0x02_00_00_00_00_00 | random() & 0xff_ffff_ffff, has & far() != 0)
     }
     let mut mac = 0
     for i in 0..<6 {
         mac = mac << 8 | register(card, 0x100 + (i / 4) * 4) >> (8 * (i % 4)) & 255
     }
-    mac
+    (mac, has & far() != 0)
 }
 
 // Hands slot `i` of queue `q` to the card, as the `given`th.
@@ -472,11 +482,32 @@ fn hand(q: Int, given: Int, i: Int) {
     put(handed(q) + 2, 2, (given + 1) & 0xffff)
 }
 
-fn tell(card: Int, q: Int) {
+// The card hears that the queue went from `old` to `new`, if it wants to.
+fn tell(n: Net, q: Int, old: Int, new: Int) {
     fence()
-    if get(returned(q), 2) & 1 == 0 {
-        set_register(card, 0x50, q)
+    let wants = if n.far {
+        (new - get(returned(q) + 4 + 8 * queue(), 2) - 1) & 0xffff < (new - old) & 0xffff
+    } else {
+        get(returned(q), 2) & 1 == 0
     }
+    if wants {
+        set_register(n.card, 0x50, q)
+    }
+}
+
+// Whether the card interrupts for the next frame. Not while frames are looked
+// for anyway: an interrupt costs a virtual machine more than a frame does.
+fn interrupts(n: Net, on: Bool) {
+    if !n.far {
+        put(handed(0), 2, if on { 0 } else { 1 })
+    } else if on {
+        put(handed(0) + 4 + 2 * queue(), 2, n.rx_seen)
+    }
+    fence()
+}
+
+fn far() -> Int {
+    1 << 29
 }
 
 // A slot to send from: None when all of them are on their way.
@@ -1628,6 +1659,7 @@ fn address(s: Str) -> Option[Int] {
 
 fn receive(mut n: Net) -> Bool {
     let done = get(returned(0) + 2, 2)
+    let given = n.rx_given
     let mut left = 64
     while n.rx_seen != done && left > 0 {
         let e = returned(0) + 4 + (n.rx_seen % queue()) * 8
@@ -1641,7 +1673,7 @@ fn receive(mut n: Net) -> Bool {
         left = left - 1
     }
     if left < 64 {
-        tell(n.card, 0)
+        tell(n, 0, given, n.rx_given)
     }
     n.rx_seen != done
 }
@@ -1691,9 +1723,10 @@ fn timers(mut n: Net) {
 pub fn run() {
     let mut card = 0
     let mut mac = -1
+    let mut far = false
     while has_device(card) {
         if register(card, 8) == 1 {
-            mac = begin(card)
+            (mac, far) = begin(card)
             break
         }
         card = card + 1
@@ -1702,14 +1735,14 @@ pub fn run() {
         card = -1
     }
     let off = Lease { step: Step.Off, id: 0, at: never(), tries: 0, offered: 0, server: 0, renew: 0, ends: 0 }
-    let mut n = Net { card, mac: mac.max(0), addr: 0, mask: 0, gateway: 0, rx_seen: 0, rx_given: 0, tx_seen: 0, tx_given: 0, tx_told: 0, free: queue()..<2 * queue(), looped: [], conns: [], by_key: map(), past: map(), stuck: [], near: map(), asked: map(), held: [], due: never(), time: now(), lease: off }
+    let mut n = Net { card, far, mac: mac.max(0), addr: 0, mask: 0, gateway: 0, rx_seen: 0, rx_given: 0, tx_seen: 0, tx_given: 0, tx_told: 0, free: queue()..<2 * queue(), looped: [], conns: [], by_key: map(), past: map(), stuck: [], near: map(), asked: map(), held: [], due: never(), time: now(), lease: off }
     let _ = memory()
     if card >= 0 {
         for i in 0..<queue() {
             hand(0, i, i)
         }
         n.rx_given = queue()
-        tell(card, 0)
+        tell(n, 0, 0, queue())
         configured(mut n)
     } else {
         network_up(0, 0, 0)
@@ -1718,10 +1751,6 @@ pub fn run() {
         n.time = now()
         let mut more = false
         if card >= 0 {
-            let why = register(card, 0x60)
-            if why != 0 {
-                set_register(card, 0x64, why)
-            }
             more = receive(mut n)
         }
         let mut e = next_event()
@@ -1742,8 +1771,8 @@ pub fn run() {
             timers(mut n)
         }
         if n.tx_told != n.tx_given {
+            tell(n, 1, n.tx_told, n.tx_given)
             n.tx_told = n.tx_given
-            tell(card, 1)
         }
         if !n.stuck.is_empty() {
             let stuck = n.stuck
@@ -1757,7 +1786,15 @@ pub fn run() {
             }
         }
         if !more && n.looped.is_empty() && n.tx_told == n.tx_given {
-            wait(n.due)
+            if card < 0 {
+                wait(n.due)
+            } else if !look(returned(0) + 2, n.rx_seen) {
+                interrupts(n, true)
+                if get(returned(0) + 2, 2) == n.rx_seen {
+                    wait(n.due)
+                }
+                interrupts(n, false)
+            }
         }
     }
 }

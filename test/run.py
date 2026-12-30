@@ -647,11 +647,10 @@ NOT_BOARD += """
 NOT_RISCV = ["output-order-many"]
 
 
-# A virtual machine has one processor, on which these ones' busy task may be the
-# only one that starts before the deadline, as with LIMEN_THREADS=1; it has no
-# files, so none that say which certificates to trust or what the time zones
-# are; and no IPv6 or datagrams in pieces.
-NOT_VM = ["cancel-checkpoints", "group-until", "tls-cut", "time-zones-system", "udp-dual", "udp-echo"]
+# A virtual machine has no files, so none that say which certificates to trust
+# or what the time zones are; no IPv6 or datagrams in pieces; and its console is
+# a serial port, on which output-order-limit's 5 MB can take two minutes.
+NOT_VM = ["output-order-limit", "tls-cut", "time-zones-system", "udp-dual", "udp-echo"]
 
 
 def for_board(path, target):
@@ -719,7 +718,9 @@ def main():
                     problems = ["runner: %r" % e]
                 if problems:
                     failed += 1
-                    print("FAIL %s: %s" % (n, "\n    ".join(problems)), flush=True)
+                    # (GitHub's log never gets over a line of megabytes, and the job with it)
+                    short = [p if len(p) <= 4000 else p[:4000] + "... (%d characters)" % len(p) for p in problems]
+                    print("FAIL %s: %s" % (n, "\n    ".join(short)), flush=True)
         print("%d cases, %d failed" % (len(names), failed) + (", %d left out (they need libraries or files it has not)" % runner.left_out if runner.left_out else ""))
         sys.exit(1 if failed else 0)
     finally:

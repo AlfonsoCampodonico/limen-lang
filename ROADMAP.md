@@ -62,7 +62,7 @@ For Kubernetes:
 - SQL checked against the database's schema when the program builds.
 - In the API gateway: HTTP/2 to clients, gRPC, and TLS to the services.
 - For programs that are a virtual machine's kernel (`--target vm-x86_64`):
-  arm64, more than one processor, and IPv6.
+  arm64 and IPv6.
 - Windows.
 - Contracts proven when the program builds.
 - Android, and builds for a real iPhone.
@@ -1025,10 +1025,11 @@ of it breaks code, so it can land in a 1.x.
   vm-x86_64` makes one that is a virtual machine's kernel, and `limen
   run` starts it in QEMU (SPEC 17, Virtual machines); Firecracker starts
   it too, and has its first answer in 13 ms (bench/unikernel). The runtime is
-  Linux's, on 2,100 lines of C that give it memory, threads, a clock and
+  Linux's, on 2,500 lines of C that give it memory, threads, a clock and
   sockets (src/runtime/limen_vm.c); the driver of the network card, IP
-  and TCP are Limen (src/std/vmnet.lmn). Next: arm64, more than one
-  processor, IPv6, and checksums and large segments left to the card.
+  and TCP are Limen (src/std/vmnet.lmn). It runs on all the machine's
+  processors. Next: arm64, IPv6, and checksums and large segments left
+  to the card.
 - Maybe: a data-oriented compiler, as Zig's is: the program held in
   flat arrays indexed by integers instead of a tree of nodes, so a pass
   reads memory in order and allocates little. The compiler written in

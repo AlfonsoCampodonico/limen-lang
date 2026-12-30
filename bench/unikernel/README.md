@@ -62,33 +62,53 @@ second should be better there; that has not been measured.
 ### Limen's own kernel
 
 2026-12-30, `hello` only (it has no files, so no SQLite), Firecracker 1.11.0,
-QEMU 8.2.2, `--conns 32 --boots 5 --rounds 3`. Each table is one runner, and
-the two are different machines, so compare within a table.
+QEMU 8.2.2, `--conns 32 --boots 3 --rounds 3`. Each table is one runner, and
+they are different machines, so compare within a table.
 
-One CPU for the server (AMD EPYC 9V45):
-
-| | first answer | memory, idle | requests/s | p99 |
-|---|---|---|---|---|
-| **Limen, Firecracker** | 13 ms | 5 MB | 112,000 | 0.42 ms |
-| **Limen, QEMU** | 25 ms | 41 MB | 121,600 | 0.54 ms |
-| container (Docker) | 137 ms | 12 MB | 126,300 | 0.40 ms |
-| Nanos, Firecracker | 45 ms | 10 MB | 23,600 | 3.69 ms |
-| Nanos, QEMU | 97 ms | 111 MB | 29,700 | 2.24 ms |
-| Linux 6.1, Firecracker | 159 ms | 46 MB | 93,100 | 1.10 ms |
-
-Two CPUs (AMD EPYC 7763), of which Limen's kernel uses one:
+One CPU for the server (Intel Xeon 6975P-C):
 
 | | first answer | memory, idle | requests/s | p99 |
 |---|---|---|---|---|
-| **Limen, Firecracker** | 18 ms | 5 MB | 49,700 | 1.18 ms |
-| **Limen, QEMU** | 34 ms | 41 MB | 47,400 | 1.15 ms |
-| container (Docker) | 164 ms | 12 MB | 133,400 | 0.29 ms |
-| Nanos, Firecracker | 70 ms | 12 MB | 55,300 | 0.78 ms |
-| Nanos, QEMU | 172 ms | 113 MB | 66,400 | 0.62 ms |
-| Linux 6.1, Firecracker | 225 ms | 46 MB | 38,300 | 1.69 ms |
+| **Limen, Firecracker** | 18 ms | 5 MB | 102,600 | 0.53 ms |
+| **Limen, QEMU** | 29 ms | 41 MB | 113,200 | 0.47 ms |
+| container (Docker) | 110 ms | 12 MB | 169,500 | 0.22 ms |
+| Nanos, Firecracker | 65 ms | 10 MB | 29,100 | 2.88 ms |
+| Nanos, QEMU | 152 ms | 111 MB | 37,600 | 1.64 ms |
+| Linux 6.1, Firecracker | 196 ms | 46 MB | 40,100 | 3.23 ms |
 
-It answered after each of 80 starts on both (Firecracker 13 to 17 ms), and
-needs a VM of 24 MB; Nanos 32 MB (`--min-mem`).
+Two CPUs (Intel Xeon 8573C):
+
+| | first answer | memory, idle | requests/s | p99 |
+|---|---|---|---|---|
+| **Limen, Firecracker** | 15 ms | 5 MB | 84,900 | 0.60 ms |
+| **Limen, QEMU** | 29 ms | 41 MB | 96,200 | 0.56 ms |
+| container (Docker) | 134 ms | 12 MB | 243,100 | 0.15 ms |
+| Nanos, Firecracker | 68 ms | 12 MB | 73,400 | 0.50 ms |
+| Nanos, QEMU | 161 ms | 111 MB | 97,800 | 0.63 ms |
+| Linux 6.1, Firecracker | 173 ms | 46 MB | 22,000 | 5.48 ms |
+
+**A second CPU does not help answers this small.** On one machine, with two of
+the host's CPUs for the virtual machine, a kernel with one processor gave
+150,000 requests/s and one with two gave 118,000. The host's half of the
+network card already keeps the second CPU busy, and each request then crosses
+between processors. A container has no such half and gains nearly all of it.
+
+It helps answers that take work. With a loop of 15,000 steps in each answer
+(about 70 µs), one CPU (AMD EPYC 9V74) and two (Intel Xeon 6975P-C):
+
+| | requests/s, one CPU | requests/s, two CPUs |
+|---|---|---|
+| **Limen, Firecracker** | 7,700 | 21,600 |
+| **Limen, QEMU** | 9,800 | 23,800 |
+| container (Docker) | 10,200 | 29,200 |
+| Nanos, Firecracker | 5,700 | 20,800 |
+| Nanos, QEMU | 7,000 | 24,400 |
+| Linux 6.1, Firecracker | 4,700 | 21,600 |
+
+The two columns are different machines too: compare down a column, not across.
+
+It answered after each of 80 starts on both, with two processors and with four
+(Firecracker 16 to 27 ms), and needs a VM of 24 MB; Nanos 32 MB (`--min-mem`).
 
 ## What to know before using one
 
