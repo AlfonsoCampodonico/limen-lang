@@ -38,8 +38,8 @@ jobs:
 
 It runs on Linux (x64 and arm64) and on macOS with Apple silicon, so on
 `ubuntu-22.04` and later, `ubuntu-24.04-arm` and `macos-14` and later. In a
-job with a `container`, the image needs glibc 2.35 or later, `curl` and a C
-compiler.
+job with a `container`, the image needs glibc 2.35 or later, `curl`,
+`tar` and a C compiler.
 
 `@main` is the newest version of this action. To keep one, name a commit in
 its place.
