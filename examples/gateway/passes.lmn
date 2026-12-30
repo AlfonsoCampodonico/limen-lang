@@ -1,0 +1,47 @@
+// Following the cluster. Routing depends on many objects at once, so what a
+// change starts is not work on one object, as in most operators, but a pass
+// over all of them, from the copies kept in memory. Changes that come together
+// start one pass.
+use kube
+
+// Runs `pass` after every change in `watches`, until `stop` closes, with a
+// client that reads what is watched from memory. A pass that fails is tried
+// again. Changes have `gather` to come together.
+pub fn follow(k: kube.Client, watches: List[kube.Watched], clock: Clock, rand: Rand, stop: Chan[()], log: fn(Str), gather: Int[ms], pass: fn(kube.Client) -> Result[(), dyn Error], lease: Option[kube.Lease] = None, leading: Option[fn(Bool)] = None) -> Result[(), IoError] {
+    let changed: Chan[kube.Client] = channel(1)
+    let over: Chan[()] = channel(0)
+    let ended: Shared[Result[(), IoError]] = shared(Ok(()))
+    let tell = |client: kube.Client| select {
+        changed.send(client) => (),
+        _ => (),
+    }
+    let _ = group g interleaved until over.recv() {
+        g.go(|| {
+            ended.set(k.operate(watches, clock, rand, stop, log, |client, _, _| {
+                tell(client)
+                Ok(kube.Synced)
+            }, lease: lease, leading: leading))
+            over.close()
+        })
+        g.go(|| {
+            while let Some(first) = changed.recv() {
+                clock.sleep(gather)
+                let client = select {
+                    c = changed.recv() => c ?? first,
+                    _ => first,
+                }
+                let r = match catch(|| pass(client)) {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(e)) => Some(e.message()),
+                    Err(why) => Some(why),
+                }
+                if let Some(why) = r {
+                    log("{why}; trying again")
+                    clock.sleep(1s)
+                    tell(client)
+                }
+            }
+        })
+    }
+    ended.get()
+}

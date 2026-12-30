@@ -1,0 +1,140 @@
+// The controller on a cluster in memory, with the rights of
+// deploy/install.yaml: what it makes for a Gateway, and what it says of it.
+use api
+use controller
+use json
+use k8s
+use kube
+use yaml
+
+// Adds these documents to the cluster.
+fn apply(k: kube.Client, text: Str) {
+    let mut k = k
+    for n in yaml.parse_all(text) ?? panic("not YAML") {
+        let v = yaml.to_json(n) ?? panic("no JSON")
+        let word = |key: Str| v.get(key)?.as_str() ?? ""
+        let of = |key: Str| v.get("metadata")?.get(key)?.as_str() ?? ""
+        let plural = match word("kind") {
+            "GatewayClass" => "gatewayclasses",
+            kind => "{kind.to_lower()}s",
+        }
+        let place = if of("namespace") == "" { "" } else { "/namespaces/{of("namespace")}" }
+        let api = if word("apiVersion").contains("/") { "apis" } else { "api" }
+        let (code, said) = k.apply("/{api}/{word("apiVersion")}{place}/{plural}/{of("name")}", "test", v) ?? panic("no answer")
+        if code >= 300 { panic("{word("kind")} {of("name")}: {code} {json.stringify(said)}") }
+    }
+}
+
+// The rights of the controller alone, without those of the proxies.
+fn role() -> Str {
+    embed("deploy/install.yaml").split("\n---\n").filter(|d| !d.contains("limen-gateway-proxy")).join("\n---\n")
+}
+
+fn objects() -> Str {
+    "
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: \{name: limen\}
+spec: \{controllerName: gateway.limen.dev/controller\}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: \{name: web, namespace: shop\}
+spec:
+  gatewayClassName: limen
+  listeners:
+  - \{name: http, port: 80, protocol: HTTP\}
+  - \{name: https, port: 443, protocol: HTTPS, tls: \{certificateRefs: [\{name: none\}]\}\}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: \{name: other, namespace: shop\}
+spec:
+  gatewayClassName: someone-elses
+  listeners: [\{name: http, port: 80, protocol: HTTP\}]
+---
+apiVersion: v1
+kind: Service
+metadata: \{name: shop, namespace: shop\}
+spec: \{ports: [\{port: 80\}]\}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: \{name: good, namespace: shop\}
+spec:
+  parentRefs: [\{name: web\}, \{name: other\}]
+  rules: [\{backendRefs: [\{name: shop, port: 80\}]\}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: \{name: bad, namespace: shop\}
+spec:
+  parentRefs: [\{name: web\}]
+  rules:
+  - filters: [\{type: ExtensionRef, extensionRef: \{group: gateway.limen.dev, kind: RateLimit, name: typo\}\}]
+    backendRefs: [\{name: shop, port: 80\}]
+"
+}
+
+fn says(all: Option[List[k8s.Condition]], type: Str) -> Str {
+    match (all ?? []).find(|c| c.type == type) {
+        Some(c) => "{c.status} {c.reason}",
+        None => "none",
+    }
+}
+
+test "a Gateway gets a proxy, and loses it" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    kube.fake(net, listen, |k, user| {
+        let mut user = user
+        apply(user, objects())
+        let stop: Chan[()] = channel(0)
+        let log: Shared[List[Str]] = shared([])
+        let s = controller.Settings { namespace: "limen-gateway", clock, rand, listen, log: |line| {
+            let _ = log.update(|l| l + [line])
+        }, image: "gateway:1", service_type: "LoadBalancer", replicas: 2 }
+        let failed = shared("")
+        let _ = group g {
+            g.go(|| {
+                if let Err(e) = controller.run(k, s, kube.lease("limen-gateway", "limen-gateway", "one"), stop, |_| ()) { failed.set(e.message()) }
+            })
+            let looked = catch(|| {
+                clock.sleep(5s)
+                let mut user = user
+                let web = user.read(api.gateways("shop"), "web") ?? panic("cannot read") ?? panic("no Gateway")
+                let name = controller.proxy_name(web)
+                let there = || {
+                    let mut k = user
+                    let ns = "limen-gateway"
+                    [
+                        (k.read(k8s.deployments(ns), name) ?? None).is_some(),
+                        (k.read(k8s.services(ns), name) ?? None).is_some(),
+                        (k.read(k8s.secrets(ns), name) ?? None).is_some(),
+                        (k.read(k8s.roles(ns), name) ?? None).is_some(),
+                        (k.read(k8s.poddisruptionbudgets(ns), name) ?? None).is_some(),
+                    ]
+                }
+                assert_eq(there(), [true, true, true, true, true])
+                assert_eq(says(web.status?.conditions, "Accepted"), "True ListenersNotValid")
+                let listeners = web.status?.listeners ?? []
+                assert_eq(listeners.map(|l| (l.name, l.attached_routes, says(Some(l.conditions), "ResolvedRefs"))), [("http", 2, "True ResolvedRefs"), ("https", 2, "False InvalidCertificateRef")])
+                // the Gateway of another class is not this controller's
+                let other = user.read(api.gateways("shop"), "other") ?? None ?? panic("no Gateway")
+                assert_eq(says(other.status?.conditions, "Accepted"), "none")
+                let route = |name: Str| {
+                    let mut k = user
+                    let r = k.read(api.httproutes("shop"), name) ?? None ?? panic("no route")
+                    (r.status?.parents ?? []).map(|p| (p.parent_ref.name, says(p.conditions, "Accepted"), says(p.conditions, "ResolvedRefs")))
+                }
+                assert_eq(route("good"), [("web", "True Accepted", "True ResolvedRefs")])
+                assert_eq(route("bad"), [("web", "True Accepted", "False FilterNotFound")])
+                let _ = user.remove(api.gateways("shop"), web) ?? panic("cannot remove")
+                clock.sleep(5s)
+                assert_eq(there(), [false, false, false, false, false])
+            })
+            if let Err(why) = looked { failed.set("{why}\nthe controller said:\n{log.get().join("\n")}") }
+            stop.close()
+        }
+        if failed.get() != "" { panic(failed.get()) }
+        Ok(())
+    }, role: role())
+}

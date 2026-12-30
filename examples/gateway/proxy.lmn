@@ -1,0 +1,775 @@
+// One request, answered: its rule is looked up, the rule's filters do their
+// work, and a server of the chosen backend gets the request. Bodies go through
+// in both directions as they come, so neither is ever held whole.
+use api
+use build
+use http
+use json
+use limit
+use list
+use table
+use time
+use url
+
+// ---------- backends ----------
+
+// One address of a service, with its open connections.
+pub struct Server {
+    pub up: http.Upstream,
+    // it could not be reached: leave it out for a while
+    pub fail: fn(),
+    pub failing: fn() -> Bool,
+}
+
+// A service's port, and the addresses that answer for it.
+pub struct Service {
+    pub name: Str,
+    pub servers: List[Server],
+    turn: fn() -> Int,
+}
+
+pub fn service(name: Str, servers: List[Server]) -> Service {
+    Service { name, servers, turn: counter() }
+}
+
+fn counter() -> fn() -> Int {
+    let n = atomic(0)
+    || n.add(1)
+}
+
+pub fn server(net: Net, addr: Str, clock: Clock) -> Result[Server, IoError] {
+    let up = http.upstream(net, "http://{addr}", idle: 256)?
+    let until = atomic(0)
+    Ok(Server {
+        up,
+        fail: || until.set((clock.now_ms() + 5s).value()),
+        failing: || until.get() != 0 && until.get() > clock.now_ms().value(),
+    })
+}
+
+// The next server in turn, without those that failed just now unless all did,
+// and not `last` when there is another.
+fn next(s: Service, last: Int) -> Int {
+    let n = s.servers.len()
+    let start = (s.turn)()
+    let mut i = 0
+    while i < n {
+        let k = (start + i) % n
+        if k != last && !(s.servers[k].failing)() { return k }
+        i = i + 1
+    }
+    start % n
+}
+
+// ---------- rules, ready to run ----------
+
+// What is done to a request on its way in and to its answer on the way back.
+struct Changes {
+    request: List[api.HeaderFilter],
+    response: List[api.HeaderFilter],
+    rewrite: Option[api.Rewrite],
+    mirrors: List[(Service, fn() -> Bool)],
+}
+
+enum Gate {
+    // the wait of who has asked too often, and whom a count is for
+    Rate(fn(Str) -> Option[Int[ms]], Str, Str),
+    // the claims of a token
+    Token(Checked, api.SignInSpec),
+}
+
+type Checked = fn(Str) -> Result[json.Value, Refusal]
+
+// Why a token is not taken.
+pub enum Refusal {
+    BadToken(Str),
+    NoKeys(Str),    // whether it is good cannot be told now
+}
+
+pub struct Plan {
+    pub route: Str,
+    changes: Changes,
+    gates: List[Gate],
+    redirect: Option[api.Redirect],
+    cors: Option[api.Cors],
+    wrong: Str,                       // "" or why the rule cannot answer
+    backends: List[(Int, Option[Service], Changes)],
+    weights: Int,
+    turn: fn() -> Int,
+    request_ms: Option[Int[ms]],
+    backend_ms: Option[Int[ms]],
+    retry: Option[build.Retries],
+    done: fn(Int, Int[ms]),           // counts an answer
+}
+
+// What a proxy works with.
+pub struct Proxy {
+    pub clock: Clock,
+    pub table: fn() -> table.Table[Plan],
+    // takes a request to send a copy of, unless too many wait
+    pub mirror: fn(Service, Copy),
+    pub log: fn(Str),
+}
+
+pub struct Copy {
+    method: Str,
+    path: Str,
+    headers: List[http.Header],
+    body: Str,
+}
+
+// Makes the plan of a rule. `limits` and `tokens` give the state behind a
+// RateLimit and a SignIn, which goes on when the routes change.
+pub fn plan(r: build.Rule[Service], limits: fn(Str, api.RateLimitSpec) -> fn(Str) -> Option[Int[ms]], tokens: fn(Str, api.SignInSpec) -> Checked, done: fn(Int, Int[ms])) -> Plan {
+    let mut gates: List[Gate] = []
+    let mut p = Plan { route: r.route, changes: changes(r.filters), gates, redirect: None, cors: None, wrong: "", backends: [], weights: r.weights, turn: counter(), request_ms: r.request_ms, backend_ms: r.backend_ms, retry: r.retry, done }
+    for f in r.filters {
+        match f {
+            build.RedirectTo(x) => { p.redirect = Some(x) },
+            build.Crossing(x) => { p.cors = Some(x) },
+            build.Limit(key, s) => gates.push(Rate(limits(key, s), s.by ?? "Address", s.name ?? "")),
+            build.NeedToken(key, s) => gates.push(Token(tokens(key, s), s)),
+            build.Wrong(why) => { p.wrong = why },
+            _ => (),
+        }
+    }
+    p.gates = gates
+    p.backends = r.backends.map(|b| match b.1 {
+        build.To(s, steps) => {
+            let wrong = steps.any(|x| match x {
+                build.Wrong(_) | build.RedirectTo(_) | build.Limit(_, _) | build.NeedToken(_, _) => true,
+                _ => false,
+            })
+            (b.0, if wrong { None } else { Some(s) }, changes(steps))
+        },
+        build.Broken(_) => (b.0, None, changes([])),
+    })
+    p
+}
+
+fn changes(steps: List[build.Step[Service]]) -> Changes {
+    let mut c = Changes { request: [], response: [], rewrite: None, mirrors: [] }
+    for f in steps {
+        match f {
+            build.ChangeRequest(h) => c.request.push(h),
+            build.ChangeResponse(h) => c.response.push(h),
+            build.RewriteTo(x) => { c.rewrite = Some(x) },
+            build.MirrorTo(s, n, of) => {
+                let turn = counter()
+                c.mirrors.push((s, || spread(turn(), of) < n))
+            },
+            _ => (),
+        }
+    }
+    c
+}
+
+// The `n`-th of a series of numbers below `of` in which every stretch has each
+// of them about equally often.
+fn spread(n: Int, of: Int) -> Int {
+    ((((n *% -7046029254386353131) >> 33) & 0x7FFFFFFF) * of) >> 31
+}
+
+// ---------- headers ----------
+
+fn line(name: Str, value: Str) -> http.Header {
+    http.Header { name, value }
+}
+
+fn is_name(a: Str, b: Str) -> Bool {
+    a.len() == b.len() && (a == b || a.to_lower() == b.to_lower())
+}
+
+// Whether a header is about the connection it came on, or how its body was
+// framed there, and not about the message.
+fn of_connection(name: Str) -> Bool {
+    match name.len() {
+        2 => is_name(name, "te"),
+        6 => is_name(name, "expect"),
+        7 => is_name(name, "upgrade") || is_name(name, "trailer"),
+        10 => is_name(name, "connection") || is_name(name, "keep-alive"),
+        14 => is_name(name, "content-length"),
+        16 => is_name(name, "proxy-connection"),
+        17 => is_name(name, "transfer-encoding"),
+        18 => is_name(name, "proxy-authenticate"),
+        19 => is_name(name, "proxy-authorization"),
+        _ => false,
+    }
+}
+
+// The headers that go on: not those above, nor those that `Connection` names.
+fn passed_on(headers: List[http.Header]) -> List[http.Header] {
+    let named = match http.find_header(headers, "connection") {
+        None => [],
+        Some(v) if is_name(v, "keep-alive") || is_name(v, "close") => [],
+        Some(_) => (table.header(headers, "connection") ?? "").split(",").map(|t| t.trim()),
+    }
+    headers.filter(|h| !of_connection(h.name) && !named.any(|n| is_name(n, h.name)))
+}
+
+fn put(mut headers: List[http.Header], name: Str, value: Str) {
+    let mut out: List[http.Header] = []
+    let mut there = false
+    for h in headers {
+        if !is_name(h.name, name) {
+            out.push(h)
+        } else if !there {
+            out.push(line(name, value))
+            there = true
+        }
+    }
+    if !there { out.push(line(name, value)) }
+    headers = out
+}
+
+fn change(mut headers: List[http.Header], filters: List[api.HeaderFilter]) {
+    for f in filters {
+        for name in f.remove ?? [] { headers = headers.filter(|h| !is_name(h.name, name)) }
+        // how long a body is, is not a route's to say
+        for x in f.set ?? [] {
+            if !of_connection(x.name) { put(mut headers, x.name, x.value) }
+        }
+        for x in f.add ?? [] {
+            if !of_connection(x.name) {
+                let value = match table.header(headers, x.name) {
+                    Some(v) => "{v},{x.value}",
+                    None => x.value,
+                }
+                put(mut headers, x.name, value)
+            }
+        }
+    }
+}
+
+// ---------- a request ----------
+
+fn plain(status: Int, text: Str) -> http.Response {
+    http.text(status, text + "\n")
+}
+
+fn also(r: http.Response, name: Str, value: Str) -> http.Response {
+    { r with headers: r.headers + [line(name, value)] }
+}
+
+// Answers a request that came in for the listeners of `port`.
+pub fn answer(p: Proxy, port: Int, tls: Bool, mut c: http.Call) -> Result[(), IoError] {
+    let start = p.clock.now_ms()
+    let r = c.request
+    let path = match table.read_path(r.path) {
+        Ok(x) => x,
+        Err(why) => { return c.respond(plain(400, why)) },
+    }
+    let host = r.header("Host") ?? ""
+    let ask = table.Ask { host: host_name(host), method: r.method, path, headers: r.headers }
+    let t = (p.table)()
+    let found = t.find(port, ask) ?? { return c.respond(plain(404, "no route for this")) }
+    let plan = found.rule
+    let mut seen = Seen { status: 0 }
+    let result = run(p, plan, found.path, path, host, port, tls, start, mut c, mut seen)
+    (plan.done)(if seen.status == 0 { 500 } else { seen.status }, p.clock.now_ms() - start)
+    result
+}
+
+// The status that was sent, for the counts.
+struct Seen {
+    status: Int,
+}
+
+// The name in a Host header, in lower case and without its port.
+fn host_name(host: Str) -> Str {
+    let end = match host.last_index_of(":") {
+        Some(i) if !host.ends_with("]") => i,
+        _ => host.len(),
+    }
+    let name = host.slice(0, end).to_lower()
+    // `shop.example.com.` is the same name
+    if name.ends_with(".") { name.slice(0, name.len() - 1) } else { name }
+}
+
+fn run(p: Proxy, plan: Plan, matched: table.PathTest, path: table.Path, host: Str, port: Int, tls: Bool, start: Int[ms], mut c: http.Call, mut seen: Seen) -> Result[(), IoError] {
+    let origin = if plan.cors.is_some() { c.request.header("Origin") } else { None }
+    let crossing: List[http.Header] = match (plan.cors, origin) {
+        (Some(x), Some(o)) => allowed(x, o),
+        _ => [],
+    }
+    let refuse = |mut c: http.Call, mut seen: Seen, x: http.Response| {
+        seen.status = x.status
+        let mut x = x
+        for h in crossing { x = also(x, h.name, h.value) }
+        c.respond(x)
+    }
+    if plan.wrong != "" {
+        (p.log)("{plan.route}: {plan.wrong}")
+        return refuse(mut c, mut seen, plain(500, "this route is not set up right"))
+    }
+    // a browser asks first, and sends no token with it
+    if let (Some(x), Some(_)) = (plan.cors, origin) {
+        if c.request.method == "OPTIONS" && c.request.header("Access-Control-Request-Method").is_some() {
+            return refuse(mut c, mut seen, preflight(x, c.request.headers, !crossing.is_empty()))
+        }
+    }
+
+    let mut headers = passed_on(c.request.headers)
+    let mut claims = json.Null
+    for g in plan.gates {
+        match g {
+            Token(check, s) => {
+                // only the claims say what is in these
+                for h in s.headers ?? [] { headers = headers.filter(|x| !is_name(x.name, h.name)) }
+                match token_of(c.request).map(check) {
+                    None => { return refuse(mut c, mut seen, also(plain(401, "sign in first"), "WWW-Authenticate", "Bearer")) },
+                    Some(Err(BadToken(why))) => { return refuse(mut c, mut seen, also(plain(401, why), "WWW-Authenticate", "Bearer error=\"invalid_token\"")) },
+                    Some(Err(NoKeys(why))) => {
+                        (p.log)("{plan.route}: {why}")
+                        return refuse(mut c, mut seen, plain(503, "sign-in cannot be checked now"))
+                    },
+                    Some(Ok(v)) => {
+                        if !(s.claims ?? []).all(|n| says(v, n)) {
+                            return refuse(mut c, mut seen, plain(403, "this token may not do that"))
+                        }
+                        for h in s.headers ?? [] {
+                            let text = clean(claim_text(v, h.claim))
+                            if text != "" { headers.push(line(h.name, text)) }
+                        }
+                        claims = v
+                    },
+                }
+            },
+            Rate(wait, by, name) => {
+                let who = match by {
+                    "Header" => c.request.header(name) ?? "",
+                    "Claim" => claim_text(claims, name),
+                    "Everyone" => "",
+                    _ => limit.address(c.client),
+                }
+                if let Some(t) = wait(who) {
+                    return refuse(mut c, mut seen, also(plain(429, "too many requests"), "Retry-After", "{(t.value() + 999) / 1000}"))
+                }
+            },
+        }
+    }
+
+    change(mut headers, plan.changes.request)
+    if let Some(x) = plan.redirect {
+        return refuse(mut c, mut seen, redirect(x, matched, path, host, port, tls))
+    }
+    if plan.weights == 0 {
+        return refuse(mut c, mut seen, plain(500, "this route has no backend"))
+    }
+    let mut at = spread((plan.turn)(), plan.weights)
+    let mut k = 0
+    while at >= plan.backends[k].0 {
+        at = at - plan.backends[k].0
+        k = k + 1
+    }
+    let (_, chosen, own) = plan.backends[k]
+    let to = chosen ?? { return refuse(mut c, mut seen, plain(500, "this route's backend is not set up right")) }
+    if to.servers.is_empty() {
+        return refuse(mut c, mut seen, plain(503, "no server is ready"))
+    }
+    change(mut headers, own.request)
+    let rewrite = if own.rewrite.is_some() { own.rewrite } else { plan.changes.rewrite }
+    let target = (match rewrite?.path {
+        Some(x) => changed_path(x, matched, path),
+        None => path.sent,
+    }) + path.query
+    if let Some(name) = rewrite?.hostname { put(mut headers, "Host", name) }
+    forwarded(mut headers, c.client, tls, host)
+
+    let upgrade = if is_upgrade(c.request) { c.request.header("Upgrade") } else { None }
+    if let Some(what) = upgrade {
+        headers.push(line("Connection", "Upgrade"))
+        headers.push(line("Upgrade", what))
+    }
+
+    // a body that is here already can be sent again, so it is read now
+    let mut whole = c.body.ended()
+    let mut first = ""
+    if !whole {
+        first = c.body.read() ?? { return refuse(mut c, mut seen, plain(400, "the body could not be read")) }
+        whole = c.body.ended()
+    }
+    if whole {
+        for (s, now) in plan.changes.mirrors + own.mirrors {
+            if now() { (p.mirror)(s, Copy { method: c.request.method, path: target, headers, body: first }) }
+        }
+    }
+    let job = Job { plan, to, method: c.request.method, target, headers, first, whole, had_body: whole && first != "" || !whole, length: c.body.length(), end: plan.request_ms.map(|t| start + t) }
+    let mut x = match reach(p, job) {
+        Ok(x) => x,
+        Err(TimedOut(why)) => {
+            (p.log)("{plan.route}: {to.name}: {why}")
+            return refuse(mut c, mut seen, plain(504, "the server took too long"))
+        },
+        Err(e) => {
+            (p.log)("{plan.route}: {to.name}: {e.message()}")
+            return refuse(mut c, mut seen, plain(502, "the server could not be reached"))
+        },
+    }
+    defer x.end()
+    let back = Back { filters: own.response + plan.changes.response, crossing, end: job.end }
+    if whole {
+        return pass_back(p, back, mut c, mut x, mut seen)
+    }
+
+    // the rest of the body goes out while the answer comes back
+    let body = c.body
+    let sending = x
+    let done: Chan[()] = channel(0)
+    let mut result = Ok(())
+    let read = group g until done.recv() {
+        g.go(|| {
+            let mut b = body
+            let mut out = sending
+            let mut piece = first
+            while piece != "" {
+                if out.send(piece).is_err() { return b }
+                piece = b.read() ?? { return b }
+            }
+            let _ = out.finish()
+            b
+        })
+        result = pass_back(p, back, mut c, mut x, mut seen)
+        // an answer that did not wait for all of the request
+        if !x.sent() { done.close() }
+    }
+    if let Some(b) = read[0] { c.body = b }
+    match result {
+        Err(e) if seen.status == 0 => {
+            (p.log)("{plan.route}: {to.name}: {e.message()}")
+            let late = match e {
+                TimedOut(_) => true,
+                _ => false,
+            }
+            refuse(mut c, mut seen, if late { plain(504, "the server took too long") } else { plain(502, "the server gave no answer") })
+        },
+        r => r,
+    }
+}
+
+// ---------- reaching a server ----------
+
+struct Job {
+    plan: Plan,
+    to: Service,
+    method: Str,
+    target: Str,
+    headers: List[http.Header],
+    first: Str,            // the body's first piece, all of it if `whole`
+    whole: Bool,
+    had_body: Bool,
+    length: Option[Int],   // of a body that is not whole yet
+    end: Option[Int[ms]],
+}
+
+fn is_late(e: IoError) -> Bool {
+    match e {
+        TimedOut(_) => true,
+        _ => false,
+    }
+}
+
+// Sends the request, or its head when the body is still coming, to a server
+// that takes it. With the whole request sent, the answer has begun when this
+// returns. A server that cannot be reached is no reason to fail while there
+// is another; what else is tried again is for the rule's `retry` to say.
+fn reach(p: Proxy, j: Job) -> Result[http.Exchange, IoError] {
+    let retry = j.plan.retry
+    let mut again = retry?.attempts ?? 0
+    let mut others = j.to.servers.len().min(3) - 1
+    let mut last = -1
+    let mut wait = retry?.backoff ?? 0ms
+    let safe = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"].contains(j.method)
+    while true {
+        let now = p.clock.now_ms()
+        let mut by = now + (j.plan.backend_ms ?? if j.end.is_some() { 24h } else { 60s })
+        if let Some(t) = j.end { by = by.min(t) }
+        let k = next(j.to, last)
+        last = k
+        let s = j.to.servers[k]
+        let bodied = j.had_body
+        let length = if j.whole {
+            if bodied { Some(j.first.len()) } else { None }
+        } else { j.length }
+        let opened = s.up.open(j.method, j.target, j.headers, length: length, chunked: !j.whole && j.length.is_none(), until: Some((p.clock, by.min(now + 5s))))
+        let mut x = match opened {
+            Ok(x) => x,
+            Err(e) => {
+                (s.fail)()
+                let spent = match j.end {
+                    Some(t) => p.clock.now_ms() >= t,
+                    None => false,
+                }
+                if spent || (others <= 0 && again <= 0) { return Err(e) }
+                if others > 0 {
+                    others = others - 1
+                } else {
+                    again = again - 1
+                    p.clock.sleep(wait)
+                    wait = (wait * 2).min(1s)
+                }
+                continue
+            },
+        }
+        // the body's other pieces have their own waits
+        if !j.whole {
+            x.until(j.end.map(|t| (p.clock, t)))
+            return Ok(x)
+        }
+        x.until(Some((p.clock, by)))
+        let got = if bodied {
+            match x.send(j.first) {
+                Ok(_) => match x.finish() {
+                    Ok(_) => x.head(),
+                    Err(e) => Err(e),
+                },
+                // it may have answered without reading the body
+                Err(e) => match x.head() {
+                    Ok(r) => Ok(r),
+                    Err(_) => Err(e),
+                },
+            }
+        } else {
+            x.head()
+        }
+        let good = match got {
+            Ok(r) => again <= 0 || !(retry?.codes ?? []).contains(r.status),
+            Err(e) => {
+                let spent = match j.end {
+                    Some(t) => p.clock.now_ms() >= t,
+                    None => false,
+                }
+                if again <= 0 || spent || (!safe && !is_late(e)) {
+                    x.end()
+                    return Err(e)
+                }
+                false
+            },
+        }
+        if good {
+            // an answer may go on for as long as it likes, unless a limit is set
+            x.until(j.end.map(|t| (p.clock, t)))
+            return Ok(x)
+        }
+        x.end()
+        again = again - 1
+        p.clock.sleep(wait)
+        wait = (wait * 2).min(1s)
+    }
+    Err(Failed("no try is left"))
+}
+
+// ---------- the way back ----------
+
+struct Back {
+    filters: List[api.HeaderFilter],
+    crossing: List[http.Header],
+    end: Option[Int[ms]],
+}
+
+fn pass_back(p: Proxy, b: Back, mut c: http.Call, mut x: http.Exchange, mut seen: Seen) -> Result[(), IoError] {
+    let r = x.head()?
+    let mut headers = passed_on(r.headers)
+    if !b.crossing.is_empty() {
+        // the route says who may read it, whatever the server thinks
+        headers = headers.filter(|h| !h.name.to_lower().starts_with("access-control-"))
+        for h in b.crossing {
+            if is_name(h.name, "Vary") && http.find_header(headers, "Vary").is_some() {
+                headers.push(h)
+            } else {
+                put(mut headers, h.name, h.value)
+            }
+        }
+    }
+    change(mut headers, b.filters)
+    if r.status == 101 {
+        if let Some(what) = r.header("Upgrade") { headers.push(line("Upgrade", what)) }
+        headers.push(line("Connection", "Upgrade"))
+        c.send_head(101, headers)?
+        seen.status = 101
+        let (theirs, said) = x.take()
+        let (ours, asked) = c.take() ?? {
+            theirs.close()
+            return Ok(())
+        }
+        both_ways(ours, asked, theirs, said)
+        return Ok(())
+    }
+    c.send_head(r.status, headers, r.header("Content-Length").flat_map(|n| n.parse_int()))?
+    seen.status = r.status
+    if !x.arrived() { c.flush()? }
+    while true {
+        let piece = x.read()?
+        if piece == "" {
+            return c.finish()
+        }
+        c.send(piece)?
+        if !x.arrived() { c.flush()? }
+    }
+    Ok(())
+}
+
+// After an upgrade: what each side says goes to the other until one is done.
+fn both_ways(ours: Conn, asked: Str, theirs: Conn, said: Str) {
+    let carry = |from: Conn, to: Conn, before: Str| {
+        let mut data = before
+        if data == "" { data = from.read() ?? "" }
+        while data != "" {
+            if to.write(data).is_err() { break }
+            data = from.read() ?? ""
+        }
+        from.close()
+        to.close()
+    }
+    let _ = group g {
+        g.go(|| carry(ours, theirs, asked))
+        g.go(|| carry(theirs, ours, said))
+    }
+}
+
+fn is_upgrade(r: http.Request) -> Bool {
+    let words = (table.header(r.headers, "Connection") ?? "").split(",")
+    r.version == "HTTP/1.1" && r.header("Upgrade").is_some() && words.any(|w| is_name(w.trim(), "upgrade"))
+}
+
+// What the server is told of the client, which it cannot see. The addresses
+// that came with the request are kept, before the client's own.
+fn forwarded(mut headers: List[http.Header], client: Str, tls: Bool, host: Str) {
+    let bare = client.slice(0, client.last_index_of(":") ?? client.len()).replace("[", "").replace("]", "")
+    let chain = match table.header(headers, "X-Forwarded-For") {
+        Some(before) => "{before}, {bare}",
+        None => bare,
+    }
+    put(mut headers, "X-Forwarded-For", chain)
+    put(mut headers, "X-Forwarded-Proto", if tls { "https" } else { "http" })
+    put(mut headers, "X-Forwarded-Host", host)
+}
+
+// ---------- redirects and rewrites ----------
+
+fn changed_path(x: api.PathChange, matched: table.PathTest, path: table.Path) -> Str {
+    if x.type == "ReplaceFullPath" {
+        let full = x.replace_full_path ?? "/"
+        return if full.starts_with("/") { full } else { "/{full}" }
+    }
+    let from = match matched {
+        table.Prefix(s) => s,
+        _ => "",
+    }
+    table.replace_prefix(path, from, x.replace_prefix_match ?? "/")
+}
+
+fn redirect(x: api.Redirect, matched: table.PathTest, path: table.Path, host: Str, port: Int, tls: Bool) -> http.Response {
+    let scheme = x.scheme ?? if tls { "https" } else { "http" }
+    let usual = if scheme == "https" { 443 } else { 80 }
+    let to = x.port ?? if x.scheme.is_some() { usual } else { port }
+    let name = x.hostname ?? host_name(host)
+    let target = match x.path {
+        Some(change) => changed_path(change, matched, path),
+        None => path.sent,
+    }
+    let place = "{scheme}://{name}{if to == usual { "" } else { ":{to}" }}{target}{path.query}"
+    also(http.text(x.status_code ?? 302, ""), "Location", place)
+}
+
+// ---------- other origins ----------
+
+// The headers that let `origin` read the answer, none when it may not.
+fn allowed(x: api.Cors, origin: Str) -> List[http.Header] {
+    let creds = x.allow_credentials ?? false
+    let ok = (x.allow_origins ?? []).any(|o| {
+        if o == "*" { return true }
+        match o.index_of("*") {
+            None => o.to_lower() == origin.to_lower(),
+            Some(i) => {
+                let (before, after) = (o.slice(0, i).to_lower(), o.slice(i + 1, o.len()).to_lower())
+                let it = origin.to_lower()
+                it.len() > before.len() + after.len() && it.starts_with(before) && it.ends_with(after)
+            },
+        }
+    })
+    if !ok { return [] }
+    let mut out = [line("Access-Control-Allow-Origin", origin), line("Vary", "Origin")]
+    if creds { out.push(line("Access-Control-Allow-Credentials", "true")) }
+    let shown = x.expose_headers ?? []
+    if !shown.is_empty() { out.push(line("Access-Control-Expose-Headers", shown.join(", "))) }
+    out
+}
+
+fn preflight(x: api.Cors, headers: List[http.Header], ok: Bool) -> http.Response {
+    let mut r = http.text(204, "")
+    if !ok { return r }
+    let creds = x.allow_credentials ?? false
+    // with credentials a browser takes `*` for a name, so what was asked for is allowed
+    let names = |list: List[Str], asked: Str| {
+        let wanted = http.find_header(headers, asked) ?? ""
+        if list.contains("*") {
+            if creds || wanted != "" { wanted } else { "*" }
+        } else { list.join(", ") }
+    }
+    let methods = names(x.allow_methods ?? ["GET", "HEAD", "POST"], "Access-Control-Request-Method")
+    if methods != "" { r = also(r, "Access-Control-Allow-Methods", methods) }
+    let allowed = names(x.allow_headers ?? [], "Access-Control-Request-Headers")
+    if allowed != "" { r = also(r, "Access-Control-Allow-Headers", allowed) }
+    also(r, "Access-Control-Max-Age", "{x.max_age ?? 5}")
+}
+
+// ---------- tokens ----------
+
+fn token_of(r: http.Request) -> Option[Str] {
+    let v = r.header("Authorization")?
+    if v.len() > 7 && v.slice(0, 7).to_lower() == "bearer " { Some(v.slice(7, v.len()).trim()) } else { None }
+}
+
+// Whether the claim holds one of the values, itself or in a list, or, like
+// `scope`, in words.
+fn says(v: json.Value, n: api.NeededClaim) -> Bool {
+    let held = match v.get(n.name) {
+        Some(json.Arr(xs)) => xs.map(text_of),
+        Some(json.Str(s)) => [s] + s.split(" "),
+        Some(x) => [text_of(x)],
+        None => [],
+    }
+    n.values.any(|want| held.contains(want))
+}
+
+fn claim_text(v: json.Value, name: Str) -> Str {
+    match v.get(name) {
+        Some(json.Arr(xs)) => xs.map(text_of).join(","),
+        Some(x) => text_of(x),
+        None => "",
+    }
+}
+
+fn text_of(v: json.Value) -> Str {
+    match v {
+        json.Str(s) => s,
+        json.Null => "",
+        x => json.stringify(x),
+    }
+}
+
+// A claim as a header's value, which has no control characters.
+fn clean(s: Str) -> Str {
+    if s.bytes().any(|b| b < 32 || b == 127) { "" } else { s }
+}
+
+// ---------- mirrors ----------
+
+// Sends a copy, and drops the answer.
+pub fn send_copy(p: Proxy, s: Service, c: Copy) {
+    if s.servers.is_empty() { return () }
+    let to = s.servers[next(s, -1)]
+    let by = Some((p.clock, p.clock.now_ms() + 10s))
+    let sized = if c.body == "" { None } else { Some(c.body.len()) }
+    if let Ok(x) = to.up.open(c.method, c.path, c.headers, length: sized, until: by) {
+        let mut x = x
+        defer x.end()
+        if c.body != "" {
+            if x.send(c.body).is_err() || x.finish().is_err() { return () }
+        }
+        while let Ok(piece) = x.read() {
+            if piece == "" { break }
+        }
+    }
+}

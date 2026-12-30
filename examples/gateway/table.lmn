@@ -1,0 +1,426 @@
+// The routing table: which rule answers a request. It knows nothing of the
+// network or the cluster; `build.lmn` makes it from the cluster's objects.
+//
+// The order is the Gateway API's. Of the listeners on the request's port, the
+// one with the most specific host name takes it. Of that listener's routes,
+// what decides first is the most specific host name, then an exact path, a
+// pattern, the longest prefix, then a method, the most headers, the most query
+// parameters, and between equals the older route, the first name in the
+// alphabet, the first rule.
+use http
+use regex
+use url
+
+// ---------- host names ----------
+
+// Things kept by host name: `shop.example.com`, `*.example.com` for any name
+// under it, or "" for every name.
+pub struct Hosts[T] {
+    exact: Map[Str, T],
+    under: Map[Str, T],   // by `.example.com`
+    every: Option[T],
+}
+
+pub fn hosts[T]() -> Hosts[T] {
+    Hosts { exact: map(), under: map(), every: None }
+}
+
+pub fn get[T](self: Hosts[T], pattern: Str) -> Option[T] {
+    if pattern == "" {
+        self.every
+    } else if pattern.starts_with("*.") {
+        self.under.get(pattern.slice(1, pattern.len()))
+    } else {
+        self.exact.get(pattern)
+    }
+}
+
+pub fn put[T](mut self: Hosts[T], pattern: Str, x: T) {
+    if pattern == "" {
+        self.every = Some(x)
+    } else if pattern.starts_with("*.") {
+        self.under[pattern.slice(1, pattern.len())] = x
+    } else {
+        self.exact[pattern] = x
+    }
+}
+
+// The first thing `f` finds something in, of those that `host`, in lower case,
+// falls under, the most specific first.
+pub fn search[T, U](self: Hosts[T], host: Str, f: fn(T) -> Option[U]) -> Option[U] {
+    if let Some(x) = self.exact.get(host) {
+        if let Some(found) = f(x) { return Some(found) }
+    }
+    if !self.under.is_empty() {
+        let bs = host.to_bytes()
+        // from the second byte: `*` stands for at least one
+        let mut i = 1
+        while i < bs.len() {
+            if bs[i] == 46 {
+                if let Some(x) = self.under.get(host.slice(i, host.len())) {
+                    if let Some(found) = f(x) { return Some(found) }
+                }
+            }
+            i = i + 1
+        }
+    }
+    if let Some(x) = self.every { f(x) } else { None }
+}
+
+// The names that both patterns take in, as a pattern, or None when there are
+// none.
+pub fn common(a: Str, b: Str) -> Option[Str] {
+    if a == b || b == "" { return Some(a) }
+    if a == "" { return Some(b) }
+    let (wide_a, wide_b) = (a.starts_with("*."), b.starts_with("*."))
+    if wide_a && b.ends_with(a.slice(1, a.len())) && b.len() >= a.len() { return Some(b) }
+    if wide_b && a.ends_with(b.slice(1, b.len())) && a.len() >= b.len() { return Some(a) }
+    None
+}
+
+// ---------- paths ----------
+
+// The path of a request, and its query. Routes are looked up by `seen`, in
+// which every way to write a path has become one: `%61` is `a`, `//` and `%2F`
+// are `/`, and `/a/../b` is `/b`. A route with a sign-in then cannot be gone
+// around by writing its path another way. What is passed on is `sent`, as the
+// client wrote it but for dot segments, which are resolved.
+pub struct Path {
+    pub seen: Str,
+    pub sent: Str,
+    pub query: Str,   // with its `?`, or ""
+}
+
+// Reads what stands in the request line.
+pub fn read_path(target: Str) -> Result[Path, Str] {
+    let bs = target.to_bytes()
+    if bs.len() == 0 || bs[0] != 47 {
+        return Err("the path does not start with `/`")
+    }
+    let mut end = bs.len()
+    let mut plain = true
+    let mut i = 0
+    while i < end {
+        let b = bs[i]
+        if b == 63 {
+            end = i
+        } else {
+            // after a `/`, another one or a dot
+            if b == 37 || b == 92 || (b == 47 && i + 1 < bs.len() && (bs[i + 1] == 47 || bs[i + 1] == 46)) { plain = false }
+            i = i + 1
+        }
+    }
+    let path = if end == bs.len() { target } else { target.slice(0, end) }
+    let query = if end == bs.len() { "" } else { target.slice(end, bs.len()) }
+    if plain {
+        return Ok(Path { seen: path, sent: path, query })
+    }
+    let mut seen: List[Str] = []
+    let mut sent: List[Str] = []
+    let mut dots = false
+    let segments = path.slice(1, path.len()).split("/")
+    for (n, raw) in segments.with_index() {
+        let text = url.decode(raw).map_error(|_| "a `%` in the path is not followed by two hex digits")?
+        if text.contains("\0") { return Err("the path has a NUL in it") }
+        let last = n == segments.len() - 1
+        if text == "." || text == ".." {
+            dots = true
+            if text == ".." {
+                let _ = seen.pop()
+                let _ = sent.pop()
+            }
+            if last {
+                seen.push("")
+                sent.push("")
+            }
+        } else if text.contains("/") || text.contains("\\") {
+            let parts = text.replace("\\", "/").split("/")
+            // a server that reads `%2F` as `/` would end up elsewhere
+            if parts.any(|p| p == "." || p == "..") { return Err("the path has an encoded `/` beside a `..`") }
+            seen.push(parts.filter(|p| p != "").join("/"))
+            sent.push(raw)
+        } else if text != "" || last {
+            seen.push(text)
+            sent.push(raw)
+        }
+    }
+    Ok(Path { seen: "/" + seen.join("/"), sent: if dots { "/" + sent.join("/") } else { path }, query })
+}
+
+// `path.sent` with what the prefix `prefix` took of it replaced by `by`.
+pub fn replace_prefix(path: Path, prefix: Str, by: Str) -> Str {
+    let from = trimmed(prefix)
+    let rest = if path.seen == path.sent {
+        path.sent.slice(from.len(), path.sent.len())
+    } else {
+        after(path, from.split("/").len() - 1) ?? url.encode_path(path.seen.slice(from.len(), path.seen.len()))
+    }
+    let whole = trimmed(by) + rest
+    if whole == "" { "/" } else { whole }
+}
+
+// What follows the first `n` segments, as the client wrote it. None when the
+// client encoded a `/` among those.
+fn after(path: Path, n: Int) -> Option[Str] {
+    let bs = path.sent.to_bytes()
+    let mut left = n
+    let mut i = 0
+    while left > 0 {
+        while i < bs.len() && bs[i] == 47 { i = i + 1 }
+        let start = i
+        while i < bs.len() && bs[i] != 47 { i = i + 1 }
+        let text = url.decode(path.sent.slice(start, i)) ?? "/"
+        if i == start || text.contains("/") || text.contains("\\") { return None }
+        left = left - 1
+    }
+    Some(path.sent.slice(i, bs.len()))
+}
+
+fn trimmed(prefix: Str) -> Str {
+    if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
+}
+
+// ---------- matches ----------
+
+pub enum PathTest {
+    Exact(Str),
+    Prefix(Str),         // whole segments, without a `/` at its end
+    Like(regex.Regex),   // the whole path
+}
+
+pub fn prefix(s: Str) -> PathTest {
+    Prefix(trimmed(s))
+}
+
+// A pattern for the whole of a value.
+pub fn whole(pattern: Str) -> Result[regex.Regex, Str] {
+    regex.compile("^(?:{pattern})$")
+}
+
+fn takes(t: PathTest, path: Str) -> Bool {
+    match t {
+        Exact(p) => p == path,
+        Prefix(p) => p == "" || (path.starts_with(p) && (path.len() == p.len() || path.slice(p.len(), p.len() + 1) == "/")),
+        Like(r) => r.matches(path),
+    }
+}
+
+// A header or a query parameter that must be there, with this value.
+pub struct ValueTest {
+    pub name: Str,
+    pub value: Str,
+    pub like: Option[regex.Regex],
+}
+
+fn fits(t: ValueTest, value: Option[Str]) -> Bool {
+    let v = value ?? { return false }
+    if let Some(r) = t.like { r.matches(v) } else { v == t.value }
+}
+
+// One way into a rule: a rule with three matches has three entries.
+pub struct Entry[R] {
+    pub path: PathTest,
+    pub method: Str,             // "" for any
+    pub headers: List[ValueTest],
+    pub query: List[ValueTest],
+    pub created: Str,            // of the route, in RFC 3339
+    pub route: Str,              // `namespace/name`
+    pub order: Int,              // of the rule in its route
+    pub rule: R,
+}
+
+type Rank = (Int, Int, Int, Int, Int, Str, Str, Int)
+
+fn rank[R](e: Entry[R]) -> Rank {
+    let (kind, len) = match e.path {
+        Exact(p) => (0, 0),
+        Like(_) => (1, 0),
+        Prefix(p) => (2, -p.len()),
+    }
+    (kind, len, if e.method == "" { 1 } else { 0 }, -e.headers.len(), -e.query.len(), e.created, e.route, e.order)
+}
+
+// What is asked for.
+pub struct Ask {
+    pub host: Str,     // in lower case, without a port
+    pub method: Str,
+    pub path: Path,
+    pub headers: List[http.Header],
+}
+
+// A header's value. Lines of the same name make one value, as HTTP has it.
+pub fn header(headers: List[http.Header], name: Str) -> Option[Str] {
+    let first = http.find_header(headers, name)
+    if first.is_none() || headers.count(|h| h.name.len() == name.len() && h.name.to_lower() == name.to_lower()) == 1 {
+        return first
+    }
+    Some(headers.filter(|h| h.name.to_lower() == name.to_lower()).map(|h| h.value).join(","))
+}
+
+fn answers[R](e: Entry[R], a: Ask) -> Bool {
+    takes(e.path, a.path.seen) && (e.method == "" || e.method == a.method) && e.headers.all(|t| fits(t, header(a.headers, t.name))) && (e.query.is_empty() || fits_query(e.query, a.path.query))
+}
+
+fn fits_query(tests: List[ValueTest], query: Str) -> Bool {
+    let pairs = url.parse_query(query.slice(1, query.len())) ?? { return false }
+    tests.all(|t| fits(t, url.param(pairs, t.name)))
+}
+
+// ---------- the table ----------
+
+pub struct Table[R] {
+    ports: Map[Int, Hosts[Hosts[List[Entry[R]]]]],
+}
+
+pub fn table[R]() -> Table[R] {
+    Table { ports: map() }
+}
+
+// A listener for the names `hostname` takes in. It answers them on `port`, even
+// with no routes.
+pub fn listener[R](mut self: Table[R], port: Int, hostname: Str) {
+    let mut on = self.ports.get(port) ?? hosts()
+    if on.get(hostname).is_none() { on.put(hostname, hosts()) }
+    self.ports[port] = on
+}
+
+// Adds an entry to that listener, for the names `host` takes in.
+pub fn add[R](mut self: Table[R], port: Int, hostname: Str, host: Str, e: Entry[R]) {
+    self.listener(port, hostname)
+    let mut on = self.ports[port]
+    let mut names = on.get(hostname) ?? hosts()
+    let list = names.get(host) ?? []
+    names.put(host, list + [e])
+    on.put(hostname, names)
+    self.ports[port] = on
+}
+
+// The entries in the order they are tried in. Call it once they are all there.
+pub fn sorted[R](self: Table[R]) -> Table[R] {
+    let mut out = self
+    for (port, on) in self.ports.entries() {
+        out.ports[port] = each(on, |names| each(names, |es| es.sort_by(rank)))
+    }
+    out
+}
+
+fn each[T](h: Hosts[T], f: fn(T) -> T) -> Hosts[T] {
+    let all = |m: Map[Str, T]| {
+        let mut out: Map[Str, T] = map()
+        for (k, v) in m.entries() { out[k] = f(v) }
+        out
+    }
+    Hosts { exact: all(h.exact), under: all(h.under), every: h.every.map(f) }
+}
+
+// The entry that answers.
+pub fn find[R](self: Table[R], port: Int, a: Ask) -> Option[Entry[R]] {
+    let on = self.ports.get(port)?
+    // the first listener is the only one, whether or not it has a route
+    let names = on.search(a.host, |l| Some(l))?
+    names.search(a.host, |es| es.find(|e| answers(e, a)))
+}
+
+// ---------- tests ----------
+
+fn entry(name: Str, path: PathTest, method: Str = "", headers: List[ValueTest] = [], query: List[ValueTest] = []) -> Entry[Str] {
+    Entry { path, method, headers, query, created: "2026-01-01T00:00:00Z", route: "shop/{name}", order: 0, rule: name }
+}
+
+fn ask(host: Str, target: Str, method: Str = "GET", headers: List[http.Header] = []) -> Ask {
+    Ask { host, method, path: read_path(target) ?? panic("no path"), headers }
+}
+
+test "host names" {
+    assert_eq(common("", "a.b"), Some("a.b"))
+    assert_eq(common("*.b.c", "a.b.c"), Some("a.b.c"))
+    assert_eq(common("a.b.c", "*.c"), Some("a.b.c"))
+    assert_eq(common("*.b.c", "*.c"), Some("*.b.c"))
+    assert_eq(common("*.b.c", "b.c"), None)
+    assert_eq(common("a.b", "a.c"), None)
+    let mut h: Hosts[Int] = hosts()
+    h.put("*.b.c", 1)
+    h.put("a.b.c", 2)
+    h.put("*.c", 3)
+    let seen = |host: Str| h.search(host, |n| Some(n))
+    assert_eq(["a.b.c", "x.b.c", "x.y.b.c", "b.c", "c"].map(seen), [Some(2), Some(1), Some(1), Some(3), None])
+}
+
+test "one path for every way to write it" {
+    let seen = |s: Str| match read_path(s) {
+        Ok(p) => "{p.seen} {p.sent} {p.query}",
+        Err(_) => "refused",
+    }
+    assert_eq(seen("/a/b?x=/../y"), "/a/b /a/b ?x=/../y")
+    assert_eq(seen("/"), "/ / ")
+    assert_eq(seen("/%61dmin/x"), "/admin/x /%61dmin/x ")
+    assert_eq(seen("//admin"), "/admin //admin ")
+    assert_eq(seen("/public/../admin"), "/admin /admin ")
+    assert_eq(seen("/public/%2e%2E/admin"), "/admin /admin ")
+    assert_eq(seen("/admin%2Fx"), "/admin/x /admin%2Fx ")
+    assert_eq(seen("/x/..%2Fadmin"), "refused")
+    assert_eq(seen("/a/.."), "/ / ")
+    assert_eq(seen("/../.."), "/ / ")
+    assert_eq(seen("/a/."), "/a/ /a/ ")
+    assert_eq(seen("/.well-known/x"), "/.well-known/x /.well-known/x ")
+    assert_eq(seen("/a%"), "refused")
+    assert_eq(seen("/a%00"), "refused")
+    assert_eq(seen("*"), "refused")
+}
+
+test "replacing a prefix" {
+    let to = |target: Str, from: Str, by: Str| replace_prefix(read_path(target) ?? panic("no path"), from, by)
+    assert_eq(to("/a/b/c", "/a", "/x"), "/x/b/c")
+    assert_eq(to("/a/b/c", "/a/", "/"), "/b/c")
+    assert_eq(to("/a", "/a", "/"), "/")
+    assert_eq(to("/a", "/a", ""), "/")
+    assert_eq(to("/a/", "/a", "/x/"), "/x/")
+    assert_eq(to("/a", "/", "/x"), "/x/a")
+    assert_eq(to("/git/group%2Fname/1", "/git", "/api"), "/api/group%2Fname/1")
+    assert_eq(to("/%67it//group%2Fname", "/git", "/api"), "/api//group%2Fname")
+}
+
+test "which entry answers" {
+    let is = |name: Str, value: Str| ValueTest { name, value, like: None }
+    let mut t: Table[Str] = table()
+    let all = [
+        entry("root", prefix("/")),
+        entry("api", prefix("/api")),
+        entry("v2", prefix("/api/v2/")),
+        entry("one", Exact("/api/v2")),
+        entry("post", prefix("/api"), method: "POST"),
+        entry("beta", prefix("/api"), headers: [is("x-beta", "yes")]),
+        entry("draft", prefix("/api"), query: [is("draft", "1")]),
+        entry("like", Like(whole("/item/[0-9]+") ?? panic("no pattern"))),
+    ]
+    for e in all { t.add(80, "", "", e) }
+    let t = t.sorted()
+    let got = |target: Str, method: Str, headers: List[http.Header]| t.find(80, ask("a.b", target, method, headers))?.rule ?? "nothing"
+    let beta = http.Header { name: "X-Beta", value: "yes" }
+    assert_eq(got("/", "GET", []), "root")
+    assert_eq(got("/apis", "GET", []), "root")
+    assert_eq(got("/api/x", "GET", []), "api")
+    assert_eq(got("/api/v2", "GET", []), "one")
+    assert_eq(got("/api/v2/", "GET", []), "v2")
+    assert_eq(got("/api/x", "POST", [beta]), "post")
+    assert_eq(got("/api/x", "GET", [beta]), "beta")
+    assert_eq(got("/api/x?a=2&draft=1", "GET", []), "draft")
+    assert_eq(got("/item/12", "GET", []), "like")
+    assert_eq(got("/item/12a", "GET", []), "root")
+}
+
+test "the most specific listener answers alone" {
+    let mut t: Table[Str] = table()
+    t.add(80, "", "", entry("every", prefix("/")))
+    t.add(80, "*.shop.com", "a.shop.com", entry("exact", prefix("/one")))
+    t.add(80, "*.shop.com", "*.shop.com", entry("wild", prefix("/two")))
+    t.listener(80, "closed.shop.com")
+    let t = t.sorted()
+    let got = |host: Str, target: Str| t.find(80, ask(host, target))?.rule ?? "nothing"
+    assert_eq(got("other.com", "/"), "every")
+    assert_eq(got("a.shop.com", "/one"), "exact")
+    assert_eq(got("a.shop.com", "/two"), "wild")
+    assert_eq(got("b.shop.com", "/one"), "nothing")
+    assert_eq(got("closed.shop.com", "/two"), "nothing")
+    assert_eq(t.find(81, ask("other.com", "/")).is_none(), true)
+}

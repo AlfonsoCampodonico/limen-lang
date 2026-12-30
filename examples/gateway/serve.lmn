@@ -1,0 +1,334 @@
+// A proxy: one Gateway's listeners, served. It follows the cluster by itself,
+// so it goes on, and learns of new pods, while the controller is away.
+use api
+use base64
+use build
+use http
+use json
+use k8s
+use kube
+use limit
+use metrics
+use passes
+use proxy
+use table
+use token
+
+pub struct Settings {
+    pub namespace: Str,   // of the Gateway
+    pub name: Str,
+    pub secret: Str,      // with its certificates, in this proxy's namespace
+    pub clock: Clock,
+    pub rand: Rand,
+    pub net: Net,
+    pub listen: Listen,
+    pub log: fn(Str),
+}
+
+// Where a listener's port is in the pod. A program without root rights may not
+// open those below 1024; nothing else uses the ones after 61000.
+pub fn pod_port(port: Int) -> Int {
+    if port < 1024 { 61000 + port } else { port }
+}
+
+// The port for metrics and health.
+pub fn admin_port() -> Int {
+    60999
+}
+
+// The world as kept in memory by `watches`.
+pub fn world(k: kube.Client) -> Result[build.World, kube.Error] {
+    let mut k = k
+    let mut namespaces: Map[Str, Map[Str, Str]] = map()
+    for n in k.all(kube.metadata(k8s.namespaces()))? { namespaces[n.name] = n.labels }
+    let one = k
+    let ok = |r: Result[Option[k8s.Service], kube.Error]| r ?? None
+    Ok(build.World {
+        routes: k.all(api.httproutes())?,
+        grants: k.all(api.referencegrants())?,
+        namespaces,
+        service: |ns, name| {
+            let mut k = one
+            ok(k.read(k8s.services(ns), name))
+        },
+        slices: |_, _| [],
+        limit: |ns, name| {
+            let mut k = one
+            k.read(api.ratelimits(ns), name) ?? None
+        },
+        signin: |ns, name| {
+            let mut k = one
+            k.read(api.signins(ns), name) ?? None
+        },
+    })
+}
+
+pub fn watches() -> List[kube.Watched] {
+    [
+        kube.watch(api.gateways()).cached(),
+        kube.watch(api.httproutes()).cached(),
+        kube.watch(api.referencegrants()).cached(),
+        kube.watch(kube.metadata(k8s.namespaces())).cached(),
+        kube.watch(k8s.services()).cached(),
+        kube.watch(api.ratelimits()).cached(),
+        kube.watch(api.signins()).cached(),
+    ]
+}
+
+fn by_service() -> kube.Index[k8s.EndpointSlice] {
+    kube.index(k8s.endpointslices(), "service", |s| match (s.metadata?.labels ?? map()).get("kubernetes.io/service-name") {
+        Some(name) => ["{api.namespace_of(s.metadata)}/{name}"],
+        None => [],
+    })
+}
+
+// A port that is open.
+struct Open {
+    tls: Bool,
+    close: fn(),
+    certify: fn(List[Str]),
+}
+
+pub fn run(k: kube.Client, s: Settings, reg: metrics.Registry, stop: Chan[()], ready: fn(Bool)) -> Result[(), IoError] {
+    let clock = s.clock
+    let current: Shared[table.Table[proxy.Plan]] = shared(table.table())
+    let copies: Chan[(proxy.Service, proxy.Copy)] = channel(256)
+    let p = proxy.Proxy {
+        clock,
+        table: || current.get(),
+        mirror: |to, copy| select {
+            copies.send((to, copy)) => (),
+            _ => (),
+        },
+        log: s.log,
+    }
+    let make = maker(s, reg)
+    // the ports the Gateway asks for, by whether they end TLS, and the
+    // certificates of each; `changed` when there is news of either
+    let wanted: Shared[Map[Int, Bool]] = shared(map())
+    let certificates: Shared[Map[Int, List[Str]]] = shared(map())
+    let changed: Chan[()] = channel(1)
+    let tell = || select {
+        changed.send(()) => (),
+        _ => (),
+    }
+    let answers = { http.server(clock) with conn_ms: 24h, body_ms: 5min, write_ms: 1min, idle_ms: 2min, stop_ms: 25s }
+    let closing: Chan[()] = channel(0)
+    let failed: Chan[()] = channel(0)
+    let ended: Shared[Result[(), IoError]] = shared(Ok(()))
+    let _ = group g interleaved {
+        g.go(|| {
+            select {
+                stop.recv() => {
+                    // it still gets connections until every node knows
+                    ready(false)
+                    clock.sleep(5s)
+                },
+                failed.recv() => (),
+            }
+            closing.close()
+        })
+        g.go(|| {
+            let _ = group w interleaved until closing.recv() {
+                w.go(|| {
+                    let mut k = k
+                    let mut c = kube.cursor("/api/v1/namespaces/{k.namespace()}/secrets?fieldSelector=metadata.name%3D{s.secret}")
+                    k.keep_following(mut c, clock, s.rand, s.log, |change| {
+                        match change {
+                            kube.Listed([v]) | kube.Added(v) | kube.Modified(v) => {
+                                certificates.set(bundles(v))
+                                tell()
+                            },
+                            // it is made again; until then the ones there do
+                            _ => (),
+                        }
+                        true
+                    })
+                })
+            }
+        })
+        for _ in [1, 2, 3, 4, 5, 6, 7, 8] {
+            g.go(|| {
+                while let Some((to, copy)) = copies.recv() { proxy.send_copy(p, to, copy) }
+            })
+        }
+        g.go(|| {
+            let all = watches() + [kube.watch(k8s.endpointslices()).indexed(by_service())]
+            ended.set(passes.follow(k, all, clock, s.rand, closing, s.log, 50ms, |k| {
+                let mut k = k
+                // when it is gone, this proxy soon is too
+                let g = k.read(api.gateways(s.namespace), s.name)? ?? { return Ok(()) }
+                let one = k
+                let slices = |ns: Str, name: Str| {
+                    let mut k = one
+                    k.all_by(by_service(), "{ns}/{name}") ?? []
+                }
+                current.set(build.routing({ world(k)? with slices: slices }, g, make.service, make.plan))
+                (make.sweep)()
+                let mut now: Map[Int, Bool] = map()
+                for l in build.served(g) { now[l.port] = l.protocol == "HTTPS" }
+                wanted.set(now)
+                tell()
+                Ok(())
+            }))
+            select {
+                closing.recv() => (),
+                _ => failed.close(),
+            }
+            changed.close()
+        })
+        let mut open: Map[Int, Open] = map()
+        while let Some(_) = changed.recv() {
+            let want = wanted.get()
+            let certs = certificates.get()
+            for (port, o) in open.entries() {
+                if want.get(port) != Some(o.tls) {
+                    (o.close)()
+                    open.remove(port)
+                    (s.log)("port {port}: closed")
+                }
+            }
+            let mut all = true
+            for (port, tls) in want.entries() {
+                let mine = certs.get(port) ?? []
+                if let Some(o) = open.get(port) {
+                    if tls && !mine.is_empty() { (o.certify)(mine) }
+                    continue
+                }
+                // without a certificate there is nothing to say to a client
+                if tls && mine.is_empty() { continue }
+                let l = match listen(s.listen, pod_port(port), if tls { Some(mine[0]) } else { None }) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        (s.log)("port {port}: {e.message()}")
+                        all = false
+                        continue
+                    },
+                }
+                let certify = |list: List[Str]| if let Err(e) = l.replace_certificates(list) { (s.log)("port {port}: {e.message()}") }
+                if tls { certify(mine) }
+                let shut: Chan[()] = channel(0)
+                open[port] = Open { tls, close: || shut.close(), certify }
+                (s.log)("port {port}: open{if tls { ", with TLS" } else { "" }}")
+                g.go(|| {
+                    if let Err(e) = answers.serve_calls_until(l, shut, |mut c: http.Call| proxy.answer(p, port, tls, mut c)) {
+                        (s.log)("port {port}: {e.message()}")
+                    }
+                })
+            }
+            ready(all && !want.is_empty() && !is_closed(stop))
+        }
+        for (_, o) in open.entries() { (o.close)() }
+        copies.close()
+    }
+    ended.get()
+}
+
+fn is_closed(c: Chan[()]) -> Bool {
+    select {
+        c.recv() => true,
+        _ => false,
+    }
+}
+
+fn listen(on: Listen, port: Int, certificate: Option[Str]) -> Result[Listener, IoError] {
+    let open = |addr: Str| match certificate {
+        Some(pem) => on.on_tls(addr, pem, pem),
+        None => on.on(addr),
+    }
+    // both kinds of address, or IPv4 alone where there is no IPv6
+    match open("[::]:{port}") {
+        Ok(l) => Ok(l),
+        Err(_) => open("0.0.0.0:{port}"),
+    }
+}
+
+// The certificates in the Secret, each with its key: `443-0.pem` is the first
+// one for port 443.
+fn bundles(secret: json.Value) -> Map[Int, List[Str]] {
+    let mut out: Map[Int, List[Str]] = map()
+    let data: k8s.Secret = json.from_value(secret) ?? { return out }
+    for (name, text) in (data.data ?? map()).entries().sort_by(|e| e.0) {
+        if let (Some(port), Ok(pem)) = (name.slice(0, name.index_of("-") ?? 0).parse_int(), base64.decode(text)) {
+            out[port] = (out.get(port) ?? []) + [pem.to_str()]
+        }
+    }
+    out
+}
+
+// ---------- what outlives a change of routes ----------
+
+struct Maker {
+    service: fn(Str, List[Str]) -> proxy.Service,
+    plan: fn(build.Rule[proxy.Service]) -> proxy.Plan,
+    // forgets the servers no route has used since the last time
+    sweep: fn(),
+}
+
+// Things by name, made again when what they are made from changes.
+fn keep[T]() -> fn(Str, Str, fn() -> T) -> T {
+    let all: Shared[Map[Str, (Str, T)]] = shared(map())
+    |name, from, make| {
+        if let Some((was, x)) = all.get().get(name) {
+            if was == from { return x }
+        }
+        let x = make()
+        let _ = all.update(|m| {
+            let mut m = m
+            m[name] = (from, x)
+            m
+        })
+        x
+    }
+}
+
+fn maker(s: Settings, reg: metrics.Registry) -> Maker {
+    let servers: Shared[Map[Str, proxy.Server]] = shared(map())
+    let used: Shared[Map[Str, proxy.Server]] = shared(map())
+    let limits: fn(Str, Str, fn() -> fn(Str) -> Option[Int[ms]]) -> fn(Str) -> Option[Int[ms]] = keep()
+    let tokens: fn(Str, Str, fn() -> fn(Str) -> Result[json.Value, proxy.Refusal]) -> fn(Str) -> Result[json.Value, proxy.Refusal] = keep()
+    let answers = reg.counter_vec("gateway_requests_total", "Requests answered, by route and status", ["route", "code"])
+    let seconds = reg.histogram_vec("gateway_request_seconds", "Time from a request's head to the end of its answer", ["route"], metrics.default_buckets())
+    Maker {
+        service: |name, addresses| {
+            let mut mine: List[proxy.Server] = []
+            for a in addresses {
+                if let Some(x) = used.get().get(a) {
+                    mine.push(x)
+                    continue
+                }
+                let one = match servers.get().get(a) {
+                    Some(x) => Ok(x),
+                    None => proxy.server(s.net, a, s.clock),
+                }
+                match one {
+                    Ok(x) => {
+                        mine.push(x)
+                        let _ = used.update(|m| {
+                            let mut m = m
+                            m[a] = x
+                            m
+                        })
+                    },
+                    Err(e) => (s.log)("{name}: {a}: {e.message()}"),
+                }
+            }
+            proxy.service(name, mine)
+        },
+        plan: |r| {
+            let time = seconds.labels([r.route])
+            proxy.plan(r, |key, spec| limits(key, "{spec}", || limit.limiter(spec, s.clock)), |key, spec| tokens(key, "{spec}", || token.checker(s.net, s.clock, spec)), |status, took| {
+                answers.labels([r.route, status.to_str()]).inc()
+                time.observe(took.value().to_float() / 1000.0)
+            })
+        },
+        sweep: || {
+            let now = used.get()
+            for (a, x) in servers.get().entries() {
+                if now.get(a).is_none() { x.up.close_idle() }
+            }
+            servers.set(now)
+            used.set(map())
+        },
+    }
+}
