@@ -595,6 +595,76 @@ put(rp("app4/limen.toml"), read(rp("app4/limen.toml")) + '\n[trust]\nforeign = [
 r = rcli("app4", ["check", "main.lmn"], **RI)
 ok("registry-add-foreign-trusted", r[0] == 0 and "ok" in r[1], show(r))
 
+# a package that is one directory of its repository: two of them in one, that
+# share tags, one asking for the other
+os.makedirs(at(rp("many/packages/shade")))
+MANY = "%s\", dir = \"packages/" % rurl("many")
+put(rp("many/README"), "not part of a package\n")
+put(rp("many/packages/shade/limen.toml"), '[package]\nname = "shade"\ndescription = "Shades"\n')
+put(rp("many/packages/shade/shade.lmn"), 'pub fn dark(out: Stdout) {\n    out.print("dark 1")\n}\n')
+put(rp("many/packages/tint/limen.toml"), '[package]\nname = "tint"\n\n[dependencies]\nshade = { git = "%sshade", tag = "v1.0.0" }\n' % MANY)
+put(rp("many/packages/tint/tint.lmn"), 'use shade\n\npub fn both(out: Stdout) {\n    shade.dark(out)\n}\n')
+os.symlink("packages/shade", at(rp("many/linked")))
+ok("dir-setup", git(rp("many"), "init", "-q") and git(rp("many"), "add", ".") and git(rp("many"), "commit", "-qm", "one") and git(rp("many"), "tag", "v1.0.0")
+   and git(rp("many"), "remote", "add", "origin", rurl("many")), "many")
+put(rp("many/README"), "a change outside the package does not matter\n")
+for p in ["shade", "tint"]:
+    r = rcli("many/packages/" + p, ["index", "entry"])
+    ok("dir-entry/" + p, r[0] == 0 and 'git = "%s"\ndir = "packages/%s"\ntag = "v1.0.0"\n' % (rurl("many"), p) in r[1] and 'caps = ["stdout"]\n' in r[1], show(r))
+    put(rp("index/%s.toml" % p), r[1])
+os.makedirs(at(rp("dir1")))
+put(rp("dir1/main.lmn"), "use tint\n\nfn main(root: Root) {\n    tint.both(root.stdout)\n}\n")
+r = rcli("dir1", ["add", "tint"], **RI)
+ok("dir-add", r[0] == 0 and "added tint v1.0.0" in r[1] and "  shade v1.0.0  stdout, written to [caps]" in r[1], show(r))
+t = read(rp("dir1/limen.toml"))
+ok("dir-add-toml", 'tint = { git = "%stint", tag = "v1.0.0", caps = ["stdout"] }\n' % MANY in t, t)
+lock = read(rp("dir1/limen.lock"))
+ok("dir-lock", re.search(r"(?m)^tint \S+ tag:v1\.0\.0 [0-9a-f]{40} blake2b:[0-9a-f]+ packages/tint$", lock) and re.search(r"(?m)^shade .* packages/shade$", lock), lock)
+r = rcli("dir1", ["run", "main.lmn"], **RI)
+ok("dir-run", r[0] == 0 and r[1] == "dark 1\n", show(r))
+kept = [d for d, _, fs in os.walk(at("registry/cache/git")) if "shade.lmn" in fs]
+ok("dir-cache", len(kept) == 1 and sorted(os.listdir(kept[0])) == ["limen.toml", "shade.lmn"], str(kept))
+# the lock is enough to fetch it again, and its hash is checked
+shutil.rmtree(at("registry/cache/git"))
+r = rcli("dir1", ["run", "main.lmn"], **RI)
+ok("dir-fetch-again", r[0] == 0 and r[1] == "dark 1\n", show(r))
+put(os.path.join(kept[0], "shade.lmn"), 'pub fn dark(out: Stdout) {\n    out.print("changed")\n}\n')
+r = rcli("dir1", ["run", "main.lmn"], **RI)
+ok("dir-hash", r[0] == 1 and "E0323" in r[2] and "`shade`" in r[2], show(r))
+shutil.rmtree(at("registry/cache/git"))
+# update finds the repository's tags, and gives a package others brought its directory
+put(rp("many/packages/shade/shade.lmn"), 'pub fn dark(out: Stdout) {\n    out.print("dark 2")\n}\n')
+ok("dir-second", git(rp("many"), "commit", "-qam", "two") and git(rp("many"), "tag", "v1.1.0"), "two")
+r = rcli("dir1", ["update", "shade@1.1.0"], **RI)
+t = read(rp("dir1/limen.toml"))
+ok("dir-update", r[0] == 0 and 'shade = { git = "%sshade", tag = "v1.1.0", caps = ["stdout"] }\n' % MANY in t, show(r) + t)
+r = rcli("dir1", ["update"], **RI)
+ok("dir-update-all", r[0] == 0 and 'dir = "packages/tint", tag = "v1.1.0"' in read(rp("dir1/limen.toml")), show(r))
+r = rcli("dir1", ["run", "main.lmn"], **RI)
+ok("dir-update-run", r[0] == 0 and r[1] == "dark 2\n", show(r))
+# another directory of the repository is another package
+put(rp("dir1/limen.toml"), t.replace('dir = "packages/shade"', 'dir = "packages/tint"'))
+r = rcli("dir1", ["check", "main.lmn"], **RI)
+ok("dir-other", r[0] == 1 and "E0325" in r[2] and "packages/shade of " in r[2], show(r))
+for i, (d, want) in enumerate([("packages/none", "has no directory `packages/none` at tag `v1.0.0`"), ("linked", "has no directory `linked`"), ("README", "has no directory `README`"),
+                               ("../x", "`dir` is the package's directory"), ("/x", "`dir` is the package's directory"), ("packages/shade/", "`dir` is the package's directory"),
+                               (".git/hooks", "`dir` is the package's directory"), ("", "`dir` is the package's directory")]):
+    put(rp("dir2/limen.toml"), '[dependencies]\nshade = { git = "%s", dir = "%s", tag = "v1.0.0" }\n' % (rurl("many"), d))
+    put(rp("dir2/main.lmn"), "fn main(root: Root) {\n}\n")
+    r = rcli("dir2", ["check", "main.lmn"])
+    ok("dir-bad/%d" % i, r[0] == 1 and want in r[2], show(r))
+put(rp("dir2/limen.toml"), '[dependencies]\nshade = { path = "x", dir = "y" }\n')
+r = rcli("dir2", ["check", "main.lmn"])
+ok("dir-with-path", r[0] == 1 and "`dir` goes with `git`" in r[2], show(r))
+# what a package needs from beside it, it has to ask for with git
+put(rp("many/packages/tint/limen.toml"), '[package]\nname = "tint"\n\n[dependencies]\nshade = { path = "../shade" }\n')
+ok("dir-third", git(rp("many"), "commit", "-qam", "three") and git(rp("many"), "tag", "v1.2.0"), "three")
+r = rcli("many/packages/tint", ["index", "entry"])
+ok("dir-entry-beside", r[0] == 1 and "outside the package's directory" in r[2], show(r))
+put(rp("dir2/limen.toml"), '[dependencies]\ntint = { git = "%stint", tag = "v1.2.0", caps = ["stdout"] }\n' % MANY)
+r = rcli("dir2", ["check", "main.lmn"])
+ok("dir-beside", r[0] == 1 and "is not a directory of its own, packages/tint" in r[2], show(r))
+
 # ---------- the standard library's manifest ----------
 # src/std/limen.toml declares each std module's capabilities, and the
 # compiler checks the standard library against it

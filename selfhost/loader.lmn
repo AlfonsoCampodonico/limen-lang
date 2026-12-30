@@ -1018,8 +1018,8 @@ fn brought(deps: List[package.Dep], name: Str) -> List[Str] {
             let line = match d.git {
                 None => "{name} = \{ path = \"{d.dir}\" \}",
                 Some(g) => match g.source() {
-                    Tag(t) => "{name} = \{ git = \"{g.url}\", tag = \"{t}\" \}",
-                    Commit(c) => "{name} = \{ git = \"{g.url}\", commit = \"{c}\" \}",
+                    Tag(t) => "{name} = \{ git = \"{g.url}\"{package.dir_field(g.dir)}, tag = \"{t}\" \}",
+                    Commit(c) => "{name} = \{ git = \"{g.url}\"{package.dir_field(g.dir)}, commit = \"{c}\" \}",
                 },
             }
             ["{d.by.map(|b| "`" + b + "`").join(" and ")} brings a package `{name}`, which only a file whose own limen.toml lists it can use; add to [dependencies]: {line}"]

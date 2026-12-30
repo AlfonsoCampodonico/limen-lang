@@ -27,12 +27,12 @@ pub struct Chosen {
 }
 
 // Who asks for a package: the asker's name ("" the program), its line, and
-// the repository the asker was fetched from with its directory, when it came
-// from git.
+// where the asker was fetched from with its directory on the disk, when it
+// came from git.
 struct Ask {
     who: Str,
     line: package.Dep,
-    home: Option[(Str, Str)],
+    home: Option[(package.Git, Str)],
 }
 
 // A package at the version being considered: where its files are, its line
@@ -85,7 +85,7 @@ fn same_dir(fs: Fs, place: disk.Place, a: Str, b: Str) -> Bool {
 fn same_source(fs: Fs, cx: Setup, a: Ask, b: Ask) -> Bool {
     match (a.line.git, b.line.git) {
         (None, None) => same_dir(fs, cx.place, a.line.dir, b.line.dir),
-        (Some(x), Some(y)) => x.url == y.url && x.rev == y.rev,
+        (Some(x), Some(y)) => x.url == y.url && x.dir == y.dir && x.rev == y.rev,
         _ => false,
     }
 }
@@ -94,10 +94,16 @@ fn commits_agree(a: Str, b: Str) -> Bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+// Whether two git dependencies are one package: the same directory of the
+// same repository.
+fn same_place(a: package.Git, b: package.Git) -> Bool {
+    versions.repository(a.url) == versions.repository(b.url) && a.dir == b.dir
+}
+
 // Whether what `got` names does for someone asking for what `want` names.
 fn fits(fs: Fs, cx: Setup, want: Ask, got: Ask) -> Bool {
     match (want.line.git, got.line.git) {
-        (Some(w), Some(g)) => versions.repository(w.url) == versions.repository(g.url) && match (w.source(), g.source()) {
+        (Some(w), Some(g)) => same_place(w, g) && match (w.source(), g.source()) {
             (Tag(a), Tag(b)) => versions.compatible(a, b),
             (Commit(a), Commit(b)) => commits_agree(a, b),
             _ => false,
@@ -154,11 +160,11 @@ fn locate(fs: Fs, cx: Setup, name: Str, a: Ask) -> Result[(Str, Option[gitdeps.L
         },
     }
     let place = cx.place
-    match cx.locked.find(|l| l.name == name && l.url == g.url && l.rev == g.rev) {
+    match cx.locked.find(|l| l.name == name && l.url == g.url && l.dir == g.dir && l.rev == g.rev) {
         Some(l) => {
-            let dir = git.commit_dir(g.url, l.commit)
+            let dir = git.commit_dir(g.url, g.dir, l.commit)
             if !fs.exists(place.locate(dir)) {
-                let c = git.fetch_for(fs, place, name, g.url, "commit:" + l.commit).map_error(|m| fetch_err(m))?
+                let c = git.fetch_for(fs, place, name, g.url, g.dir, "commit:" + l.commit).map_error(|m| fetch_err(m))?
                 if c != l.commit {
                     return Err(fetch_err("commit {l.commit} from limen.lock resolved to {c}"))
                 }
@@ -170,20 +176,20 @@ fn locate(fs: Fs, cx: Setup, name: Str, a: Ask) -> Result[(Str, Option[gitdeps.L
             Ok((dir, Some(l)))
         },
         None => {
-            let commit = git.fetch_for(fs, place, name, g.url, g.rev).map_error(|m| fetch_err(m))?
+            let commit = git.fetch_for(fs, place, name, g.url, g.dir, g.rev).map_error(|m| fetch_err(m))?
             if let Commit(c) = g.source() && !commit.starts_with(c) {
                 return Err(fetch_err("`{c}` resolved to {commit}"))
             }
-            let dir = git.commit_dir(g.url, commit)
+            let dir = git.commit_dir(g.url, g.dir, commit)
             let hash = gitdeps.content_hash(fs, place.locate(dir)).map_error(|m| fetch_err(m))?
-            Ok((dir, Some(gitdeps.Line { name, url: g.url, rev: g.rev, commit, hash })))
+            Ok((dir, Some(gitdeps.Line { name, url: g.url, rev: g.rev, commit, hash, dir: g.dir })))
         },
     }
 }
 
 // What the limen.toml of package `name`, in `dir`, lists: its dependencies,
 // and the modules it lets others use.
-fn read_asks(fs: Fs, cx: Setup, mut seen: Seen, name: Str, dir: Str, home: Option[(Str, Str)]) -> Result[(List[Ask], List[Str]), diag.Diag] {
+fn read_asks(fs: Fs, cx: Setup, mut seen: Seen, name: Str, dir: Str, home: Option[(package.Git, Str)]) -> Result[(List[Ask], List[Str]), diag.Diag] {
     let place = cx.place
     let toml = paths.concat(dir, "limen.toml")
     let there = fs.exists(place.locate(toml))
@@ -209,17 +215,17 @@ fn read_asks(fs: Fs, cx: Setup, mut seen: Seen, name: Str, dir: Str, home: Optio
     let lines = own.deps
     for line in lines {
         match (home, line.git) {
-            (Some((_, root)), None) => {
+            (Some((g, root)), None) => {
                 let inside = match (real(fs, place, root), real(fs, place, line.dir)) {
                     (Some(r), Some(d)) => (d + "/").starts_with(r + "/"),
                     _ => false,
                 }
                 if !inside {
-                    return Err(diag.error("E0321", line.span, "package `{name}` was fetched with git, and its dependency `{line.name}` is not a directory of its repository").note("`path` there names a directory on the disk of whoever wrote the package; give it as `git`, with a `tag`"))
+                    return Err(diag.error("E0321", line.span, "package `{name}` was fetched with git, and its dependency `{line.name}` is not a directory of {if g.dir == "" { "its repository" } else { "its own, " + g.dir }}").note("`path` there names a directory on the disk of whoever wrote the package; give it as `git`, with a `tag`"))
                 }
             },
-            (Some((url, _)), Some(g)) => {
-                if g.url.starts_with("file://") && !url.starts_with("file://") {
+            (Some((from, _)), Some(g)) => {
+                if g.url.starts_with("file://") && !from.url.starts_with("file://") {
                     return Err(diag.error("E0321", line.span, "package `{name}` was fetched from another host, and cannot ask for `{line.name}` at a file:// URL"))
                 }
             },
@@ -230,7 +236,7 @@ fn read_asks(fs: Fs, cx: Setup, mut seen: Seen, name: Str, dir: Str, home: Optio
 }
 
 fn node(fs: Fs, cx: Setup, mut seen: Seen, name: Str, a: Ask) -> Node {
-    let key = name + "\0" + a.line.dir + "\0" + (a.line.git.map(|g| g.url + " " + g.rev) ?? "")
+    let key = name + "\0" + a.line.dir + "\0" + (a.line.git.map(|g| g.url + " " + g.dir + " " + g.rev) ?? "")
     if let Some(n) = seen.nodes.get(key) {
         return n
     }
@@ -238,7 +244,7 @@ fn node(fs: Fs, cx: Setup, mut seen: Seen, name: Str, a: Ask) -> Node {
         Err(d) => Node { dir: "", lock: None, asks: [], modules: [], problem: Some(d) },
         Ok((dir, lock)) => {
             let home = match a.line.git {
-                Some(g) => Some((g.url, dir)),
+                Some(g) => Some((g, dir)),
                 None => a.home,
             }
             match read_asks(fs, cx, mut seen, name, dir, home) {
@@ -262,7 +268,7 @@ fn at_lock(fs: Fs, cx: Setup, name: Str, asks: List[Ask]) -> Option[Ask] {
     if !l.rev.contains(":") {
         return None
     }
-    let a = { best with line: { best.line with git: Some(package.Git { url: l.url, rev: l.rev }) } }
+    let a = { best with line: { best.line with git: Some(package.Git { url: l.url, dir: l.dir, rev: l.rev }) } }
     if fits(fs, cx, best, a) { Some(a) } else { None }
 }
 
@@ -349,13 +355,13 @@ fn conflict(fs: Fs, cx: Setup, mut seen: Seen, state: State, n: Str, asks: List[
         asks => named({ pick(fs, cx, asks).0.line with name }),
     }
     let one_source = asks.all(|a| match (a.line.git, best.line.git) {
-        (Some(x), Some(y)) => versions.repository(x.url) == versions.repository(y.url),
+        (Some(x), Some(y)) => same_place(x, y),
         (None, None) => same_source(fs, cx, a, best),
         _ => false,
     })
     let what = |a: Ask| {
         let from = match a.line.git {
-            Some(g) if !one_source => " from " + g.url,
+            Some(g) if !one_source => " from " + g.from(),
             _ => "",
         }
         match a.line.git {
@@ -384,7 +390,7 @@ fn conflict(fs: Fs, cx: Setup, mut seen: Seen, state: State, n: Str, asks: List[
     }
     let pin = match best.line.git {
         None => "{n} = \{ path = \"{best.line.dir}\" \}",
-        Some(g) => "{n} = \{ git = \"{g.url}\", commit = \"{node(fs, cx, mut seen, n, best).lock.map(|l| l.commit) ?? "..."}\" \}",
+        Some(g) => "{n} = \{ git = \"{g.url}\"{package.dir_field(g.dir)}, commit = \"{node(fs, cx, mut seen, n, best).lock.map(|l| l.commit) ?? "..."}\" \}",
     }
     let others = match tops {
         [t] => "another version of `{t}`",
@@ -519,9 +525,10 @@ pub fn resolve(git: Option[gitdeps.Git], fs: Fs, place: disk.Place, m: package.M
     // a package the program does not list keeps the repository it had
     for d in deps {
         if let Some(l) = in_file.find(|l| l.name == d.name) && !d.listed {
-            let now = d.git.map(|g| g.url) ?? d.dir
-            if d.git.is_none() || versions.repository(now) != versions.repository(l.url) {
-                let problem = diag.error("E0323", d.span, "package `{d.name}`, which {package.brought_by(d)}, now comes from {now}; limen.lock has it from {l.url}").note("what limen.toml lets `{d.name}` do would go to other code: look at it first").note("then delete the line `{d.name} ...` from limen.lock")
+            let was = package.Git { url: l.url, dir: l.dir, rev: l.rev }
+            if !(d.git.map(|g| same_place(g, was)) ?? false) {
+                let now = d.git.map(|g| g.from()) ?? d.dir
+                let problem = diag.error("E0323", d.span, "package `{d.name}`, which {package.brought_by(d)}, now comes from {now}; limen.lock has it from {was.from()}").note("what limen.toml lets `{d.name}` do would go to other code: look at it first").note("then delete the line `{d.name} ...` from limen.lock")
                 return Err((seen.files, problem))
             }
         }

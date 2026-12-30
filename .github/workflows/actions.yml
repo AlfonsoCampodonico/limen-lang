@@ -1,0 +1,40 @@
+# The actions other repositories use (actions/), run as they would run them:
+# on each kind of runner, with the released Limen.
+name: actions
+on:
+  push:
+    paths: ["actions/**", "test/actions/**", ".github/workflows/actions.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  setup:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./actions/setup
+        id: limen
+      - name: The latest release checks, tests and runs a program
+        env:
+          VERSION: ${{ steps.limen.outputs.version }}
+        run: |
+          [ "$(limen --version)" = "limen $VERSION" ]
+          limen check test/actions/main.lmn
+          limen test test/actions/main.lmn
+          [ "$(limen run test/actions/main.lmn)" = installed ]
+
+  caps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # a new branch has nothing to compare with
+    if: github.event.before && github.event.before != '0000000000000000000000000000000000000000'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./actions/caps
+        with:
+          files: test/actions/main.lmn

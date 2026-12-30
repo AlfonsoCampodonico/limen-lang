@@ -325,7 +325,7 @@ fn update_to(cx: registry.Ctx, specs: List[Str]) -> Result[Bool, Str] {
             let old = mine.map(|c| registry.remove_line(now.text, c.2)) ?? now.text
             let caps = mine.map(|c| c.1) ?? []
             let at = if caps.is_empty() { "" } else { ", caps = " + registry.list(caps) }
-            registry.insert_line("dependencies", old, "{name} = \{ git = {registry.quote(g.url)}, tag = {registry.quote(tag)}{at} \}")
+            registry.insert_line("dependencies", old, "{name} = \{ git = {registry.quote(g.url)}{package.dir_field(g.dir)}, tag = {registry.quote(tag)}{at} \}")
         }
         now = { now with text, own: parse(p.toml, text)? }
     }

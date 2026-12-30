@@ -1,0 +1,7 @@
+fn main(root: Root) {
+    root.stdout.print("installed")
+}
+
+test "the action's limen runs tests" {
+    assert(1 + 1 == 2)
+}

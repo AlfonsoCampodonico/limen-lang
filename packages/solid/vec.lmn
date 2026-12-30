@@ -1,0 +1,110 @@
+// Points, turns and the few functions of an angle that shapes need. They are
+// written here, so a model has the same bytes on every system.
+
+pub struct Vec {
+    pub x: Float,
+    pub y: Float,
+    pub z: Float,
+}
+
+pub fn vec(x: Float, y: Float, z: Float) -> Vec {
+    Vec { x, y, z }
+}
+
+pub fn add(self: Vec, o: Vec) -> Vec {
+    Vec { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }
+}
+
+pub fn sub(self: Vec, o: Vec) -> Vec {
+    Vec { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
+}
+
+pub fn mul(self: Vec, k: Float) -> Vec {
+    Vec { x: self.x * k, y: self.y * k, z: self.z * k }
+}
+
+pub fn neg(self: Vec) -> Vec {
+    Vec { x: -self.x, y: -self.y, z: -self.z }
+}
+
+pub fn dot(self: Vec, o: Vec) -> Float {
+    self.x * o.x + self.y * o.y + self.z * o.z
+}
+
+pub fn cross(self: Vec, o: Vec) -> Vec {
+    Vec {
+        x: self.y * o.z - self.z * o.y,
+        y: self.z * o.x - self.x * o.z,
+        z: self.x * o.y - self.y * o.x,
+    }
+}
+
+pub fn length(self: Vec) -> Float {
+    self.dot(self).sqrt()
+}
+
+// The same direction with length 1, or the zero vector as it is.
+pub fn unit(self: Vec) -> Vec {
+    let n = self.length()
+    if n > 0.0 { self * (1.0 / n) } else { self }
+}
+
+pub fn axis(self: Vec, i: Int) -> Float {
+    match i {
+        0 => self.x,
+        1 => self.y,
+        _ => self.z,
+    }
+}
+
+pub fn is_finite(self: Vec) -> Bool {
+    let n = self.x * 0.0 + self.y * 0.0 + self.z * 0.0
+    n == 0.0
+}
+
+// ---------- angles ----------
+
+// The cosine and sine of an angle in degrees. Quarter turns are exact, so a
+// circle touches the box it is drawn in, and the eighths mirror each other.
+pub fn turn(degrees: Float) -> (Float, Float) {
+    let mut d = degrees - 360.0 * (degrees / 360.0).to_int().to_float()
+    if d < 0.0 {
+        d = d + 360.0
+    }
+    let quarter = (d / 90.0).to_int()
+    let r = d - quarter.to_float() * 90.0
+    let (c, s) = if r <= 45.0 {
+        (series(r, 0.0), series(r, 1.0))
+    } else {
+        (series(90.0 - r, 1.0), series(90.0 - r, 0.0))
+    }
+    match quarter % 4 {
+        0 => (c, s),
+        1 => (-s, c),
+        2 => (-c, -s),
+        _ => (s, -c),
+    }
+}
+
+// The sine's series from 1.0, the cosine's from 0.0, for at most 45 degrees.
+fn series(degrees: Float, from: Float) -> Float {
+    let x = degrees * 0.017453292519943295
+    let mut term = if from == 0.0 { 1.0 } else { x }
+    let mut total = term
+    let mut k = from
+    while k < 20.0 {
+        term = -term * x * x / ((k + 1.0) * (k + 2.0))
+        total = total + term
+        k = k + 2.0
+    }
+    total
+}
+
+// The angle between two directions of length 1, in radians, to 4 places:
+// enough to weigh the faces around a corner.
+pub fn between(a: Vec, b: Vec) -> Float {
+    let c = a.dot(b)
+    let x = if c.abs() > 1.0 { 1.0 } else { c.abs() }
+    let r = (1.0 - x).sqrt() * (1.5707288 + x * (-0.2121144 + x * (0.074261 - x * 0.0187293)))
+    if c < 0.0 { 3.141592653589793 - r } else { r }
+}

@@ -39,9 +39,7 @@ runs:
         LIMEN_VERSION: ${{ inputs.version }}
       run: |
         if ! command -v limen > /dev/null; then
-          curl -fsSL https://limen-lang.org/install -o "$RUNNER_TEMP/install-limen"
-          sh "$RUNNER_TEMP/install-limen"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          sh "$GITHUB_ACTION_PATH/../setup/setup.sh"
         fi
 
     - name: Compare permissions

@@ -1,0 +1,645 @@
+// Joins two closed surfaces, or cuts one with the other, so that the result
+// is closed whatever the numbers are.
+//
+// The method is Julian Smith's ("Towards robust inexact geometric
+// computation", Cambridge, 2009), as Emmett Lalish's Manifold uses it. Each
+// question about how two edges, or an edge and a triangle, lie to each other
+// is made of smaller ones, down to comparing two coordinates. The answer to
+// each of those is used everywhere it is needed, so rounding can move a point
+// but can't make two parts of the program disagree. Two equal coordinates
+// count as if the first shape were a little larger (to join) or smaller (to
+// cut), so faces that lie on each other need no case of their own.
+use boxes
+use cut
+use mesh
+use vec
+
+pub enum How {
+    Union,
+    Difference,
+    Common,
+}
+
+struct Pair {
+    p: mesh.Mesh,
+    q: mesh.Mesh,
+    // which way the first shape grows at each of its points
+    grow: List[vec.Vec],
+}
+
+// Whether `p` is before `q`, where equal ones go by `way`.
+fn before(p: Float, q: Float, way: Float) -> Bool {
+    if p == q { way < 0.0 } else { p < q }
+}
+
+fn one(b: Bool) -> Int {
+    if b { 1 } else { 0 }
+}
+
+fn small(x: Float) -> Bool {
+    // neither infinite nor NaN
+    x - x == 0.0
+}
+
+// A point on a line at some x: its y and z.
+fn at_x(l: vec.Vec, r: vec.Vec, x: Float) -> (Float, Float) {
+    let dl = x - l.x
+    let dr = x - r.x
+    let left = dl.abs() < dr.abs()
+    let k = (if left { dl } else { dr }) / (r.x - l.x)
+    if !small(k) {
+        return (l.y, l.z)
+    }
+    let from = if left { l } else { r }
+    (k * (r.y - l.y) + from.y, k * (r.z - l.z) + from.z)
+}
+
+// Where two lines cross that run over the same x: the place, and the z that
+// each of the two has there.
+fn cross_at(pl: vec.Vec, pr: vec.Vec, ql: vec.Vec, qr: vec.Vec) -> (vec.Vec, Float) {
+    let dl = ql.y - pl.y
+    let dr = qr.y - pr.y
+    let left = dl.abs() < dr.abs()
+    let mut k = (if left { dl } else { dr }) / (dl - dr)
+    if !small(k) {
+        k = 0.0
+    }
+    let p = if left { pl } else { pr }
+    let q = if left { ql } else { qr }
+    let py = pr.y - pl.y
+    let qy = qr.y - ql.y
+    let y = if py.abs() < qy.abs() { k * py + p.y } else { k * qy + q.y }
+    (vec.vec(k * (pr.x - pl.x) + p.x, y, k * (pr.z - pl.z) + p.z), k * (qr.z - ql.z) + q.z)
+}
+
+// A point against an edge, both seen along z. `over` says that the edge runs
+// over the point's x; `sign`, which way it does, if it also passes on the
+// side that counts: above a point of the first shape, below one of the second.
+struct Pass {
+    over: Bool,
+    sign: Int,
+    y: Float,
+    z: Float,
+}
+
+fn no_pass() -> Pass {
+    Pass { over: false, sign: 0, y: 0.0, z: 0.0 }
+}
+
+// A point of the first shape and an edge of the second.
+fn pass_p(s: Pair, v: Int, e: Int) -> Pass {
+    let p = s.p.points[v]
+    let g = s.grow[v]
+    let a = s.q.points[s.q.from[e]]
+    let b = s.q.points[s.q.from[mesh.next(e)]]
+    let sign = one(before(p.x, b.x, g.x)) - one(before(p.x, a.x, g.x))
+    if sign == 0 {
+        return no_pass()
+    }
+    let (y, z) = at_x(a, b, p.x)
+    Pass { over: true, sign: if before(p.y, y, g.y) { sign } else { 0 }, y, z }
+}
+
+// A point of the second shape and an edge of the first.
+fn pass_q(s: Pair, v: Int, e: Int) -> Pass {
+    let q = s.q.points[v]
+    let i = s.p.from[e]
+    let j = s.p.from[mesh.next(e)]
+    let a = s.p.points[i]
+    let b = s.p.points[j]
+    let sign = one(before(a.x, q.x, s.grow[i].x)) - one(before(b.x, q.x, s.grow[j].x))
+    if sign == 0 {
+        return no_pass()
+    }
+    let (y, z) = at_x(a, b, q.x)
+    let near = if (q - a).dot(q - a) < (q - b).dot(q - b) { i } else { j }
+    Pass { over: true, sign: if before(y, q.y, s.grow[near].y) { sign } else { 0 }, y, z }
+}
+
+// Two edges seen along z: whether the first passes below the second.
+struct Cross {
+    meets: Bool,
+    sign: Int,
+    at: vec.Vec,
+    // the second edge's z there
+    z: Float,
+}
+
+fn edges_cross(s: Pair, e: Int, f: Int) -> Cross {
+    let mut sum = 0
+    // two places, one with a shadow and one without, between which they cross
+    let mut n = 0
+    let mut shadow = false
+    let none = vec.vec(0.0, 0.0, 0.0)
+    let mut p0 = none
+    let mut p1 = none
+    let mut q0 = none
+    let mut q1 = none
+    let ends_p = (s.p.from[e], s.p.from[mesh.next(e)])
+    let ends_q = (s.q.from[f], s.q.from[mesh.next(f)])
+    for i in 0..<4 {
+        let v = match i {
+            0 => ends_p.0,
+            1 => ends_p.1,
+            2 => ends_q.0,
+            _ => ends_q.1,
+        }
+        let r = if i < 2 { pass_p(s, v, f) } else { pass_q(s, v, e) }
+        if !r.over {
+            continue
+        }
+        sum = sum + (if i % 2 == 0 { -r.sign } else { r.sign })
+        if n < 2 && (n == 0 || (r.sign != 0) != shadow) {
+            shadow = r.sign != 0
+            let own = if i < 2 { s.p.points[v] } else { s.q.points[v] }
+            let other = vec.vec(own.x, r.y, r.z)
+            let (a, b) = if i < 2 { (own, other) } else { (other, own) }
+            if n == 0 {
+                p0 = a
+                q0 = b
+            } else {
+                p1 = a
+                q1 = b
+            }
+            n = n + 1
+        }
+    }
+    if sum == 0 {
+        return Cross { meets: false, sign: 0, at: none, z: 0.0 }
+    }
+    let (at, z) = cross_at(p0, p1, q0, q1)
+    let a = s.p.points[ends_p.0] - at
+    let b = s.p.points[ends_p.1] - at
+    let near = if a.dot(a) < b.dot(b) { ends_p.0 } else { ends_p.1 }
+    Cross { meets: true, sign: if before(at.z, z, s.grow[near].z) { sum } else { 0 }, at, z }
+}
+
+// A point against a triangle of the other shape: whether the triangle is
+// above it (a point of the first shape) or below it (one of the second),
+// seen along z, and where.
+struct Cover {
+    over: Bool,
+    sign: Int,
+    z: Float,
+}
+
+// An edge by the one of its two directions that goes to the higher point.
+fn upward(m: mesh.Mesh, e: Int) -> Int {
+    if m.from[e] < m.from[mesh.next(e)] { e } else { m.twin[e] }
+}
+
+fn covers(s: Pair, v: Int, t: Int, first: Bool) -> Cover {
+    let m = if first { s.q } else { s.p }
+    let p = if first { s.p.points[v] } else { s.q.points[v] }
+    let mut sum = 0
+    let mut n = 0
+    let mut shadow = false
+    let mut l = vec.vec(0.0, 0.0, 0.0)
+    let mut r = l
+    let mut near = -1
+    let mut least = 0.0
+    for i in 0..<3 {
+        let e = t * 3 + i
+        let up = upward(m, e)
+        if !first {
+            let c = m.from[up]
+            let d = p - m.points[c]
+            if near < 0 || d.dot(d) < least {
+                near = c
+                least = d.dot(d)
+            }
+        }
+        let k = if first { pass_p(s, v, up) } else { pass_q(s, v, up) }
+        if !k.over {
+            continue
+        }
+        sum = sum + (if first == (up == e) { -k.sign } else { k.sign })
+        if n < 2 && (n == 0 || (k.sign != 0) != shadow) {
+            shadow = k.sign != 0
+            if n == 0 {
+                l = vec.vec(k.y, k.z, k.z)
+            } else {
+                r = vec.vec(k.y, k.z, k.z)
+            }
+            n = n + 1
+        }
+    }
+    if sum == 0 {
+        return Cover { over: false, sign: 0, z: 0.0 }
+    }
+    let (z, _) = at_x(l, r, p.y)
+    let counts = if first { before(p.z, z, s.grow[v].z) } else { before(z, p.z, s.grow[near].z) }
+    Cover { over: true, sign: if counts { sum } else { 0 }, z }
+}
+
+// An edge of one shape through a triangle of the other: how often, and in
+// which way, it goes in.
+struct Hit {
+    edge: Int,
+    face: Int,
+    times: Int,
+    at: vec.Vec,
+}
+
+fn pierce(s: Pair, e: Int, t: Int, first: Bool) -> Hit {
+    let own = if first { s.p } else { s.q }
+    let other = if first { s.q } else { s.p }
+    let mut sum = 0
+    let mut n = 0
+    let mut shadow = false
+    let none = vec.vec(0.0, 0.0, 0.0)
+    // along x, z and y: the edge's own z, and the triangle's
+    let mut a0 = none
+    let mut b0 = none
+    let mut a1 = none
+    let mut b1 = none
+    for i in 0..<5 {
+        let mut z = 0.0
+        let mut at = none
+        let mut on = false
+        if i < 2 {
+            let v = if i == 0 { own.from[e] } else { own.from[mesh.next(e)] }
+            let k = covers(s, v, t, first)
+            if !k.over {
+                continue
+            }
+            sum = sum + (if (i == 0) == first { k.sign } else { -k.sign })
+            on = k.sign != 0
+            at = own.points[v]
+            z = k.z
+        } else {
+            let f = t * 3 + i - 2
+            let up = upward(other, f)
+            let k = if first { edges_cross(s, e, up) } else { edges_cross(s, up, e) }
+            if !k.meets {
+                continue
+            }
+            sum = sum - (if up == f { k.sign } else { -k.sign })
+            on = k.sign != 0
+            at = k.at
+            z = k.z
+            if !first {
+                at = vec.vec(k.at.x, k.at.y, k.z)
+                z = k.at.z
+            }
+        }
+        if n < 2 && (n == 0 || on != shadow) {
+            shadow = on
+            let a = vec.vec(at.x, at.z, at.y)
+            let b = vec.vec(at.x, z, at.y)
+            if n == 0 {
+                a0 = a
+                b0 = b
+            } else {
+                a1 = a
+                b1 = b
+            }
+            n = n + 1
+        }
+    }
+    if sum == 0 {
+        return Hit { edge: e, face: t, times: 0, at: none }
+    }
+    let (at, y) = cross_at(a0, a1, b0, b1)
+    Hit { edge: e, face: t, times: sum, at: vec.vec(at.x, y, at.y) }
+}
+
+fn hits(s: Pair, tree: boxes.Boxes, first: Bool) -> List[Hit] {
+    let m = if first { s.p } else { s.q }
+    let mut out: List[Hit] = []
+    let mut found: List[Int] = []
+    for e in 0..<m.from.len() {
+        if m.from[e] > m.from[mesh.next(e)] {
+            continue
+        }
+        let a = m.points[m.from[e]]
+        let b = m.points[m.from[mesh.next(e)]]
+        found.truncate(0)
+        tree.near(vec.vec(mesh.low(a.x, b.x), mesh.low(a.y, b.y), mesh.low(a.z, b.z)), vec.vec(mesh.high(a.x, b.x), mesh.high(a.y, b.y), mesh.high(a.z, b.z)), mut found)
+        for t in found {
+            let h = pierce(s, e, t, first)
+            if h.times != 0 {
+                out.push(h)
+            }
+        }
+    }
+    out
+}
+
+// For each point of one shape, how many times the other goes around it. The
+// points that edges join without a hit are all alike, so one of them is asked.
+fn inside(s: Pair, tree: boxes.Boxes, struck: List[Hit], first: Bool) -> List[Int] {
+    let m = if first { s.p } else { s.q }
+    let mut cut_edges = m.from.map(|_| false)
+    for h in struck {
+        cut_edges[h.edge] = true
+        cut_edges[m.twin[h.edge]] = true
+    }
+    let mut leaving = m.points.map(|_| -1)
+    for (e, v) in m.from.with_index() {
+        leaving[v] = e
+    }
+    let mut out = m.points.map(|_| 0)
+    let mut done = m.points.map(|_| false)
+    let far = 1.0e300
+    let mut found: List[Int] = []
+    for v in 0..<m.points.len() {
+        if done[v] {
+            continue
+        }
+        let p = m.points[v]
+        found.truncate(0)
+        tree.near(vec.vec(p.x, p.y, -far), vec.vec(p.x, p.y, far), mut found)
+        let mut n = 0
+        for t in found {
+            n = n + covers(s, v, t, first).sign
+        }
+        if !first {
+            n = -n
+        }
+        let mut stack = [v]
+        done[v] = true
+        while let Some(k) = stack.pop() {
+            out[k] = n
+            let start = leaving[k]
+            let mut e = start
+            while e >= 0 {
+                let w = m.from[mesh.next(e)]
+                if !cut_edges[e] && !done[w] {
+                    done[w] = true
+                    stack.push(w)
+                }
+                e = m.twin[mesh.prev(e)]
+                if e == start {
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------- putting the result together ----------
+
+// The result's edges by face, before the faces are cut into triangles.
+struct Work {
+    points: List[vec.Vec],
+    // for each edge: its ends, its twin, and its face, where those of the
+    // second shape come after those of the first
+    from: List[Int],
+    to: List[Int],
+    twin: List[Int],
+    face: List[Int],
+}
+
+fn edge(mut self: Work, a: Int, b: Int, left: Int, right: Int) {
+    let k = self.from.len()
+    self.from.push(a)
+    self.to.push(b)
+    self.twin.push(k + 1)
+    self.face.push(left)
+    self.from.push(b)
+    self.to.push(a)
+    self.twin.push(k)
+    self.face.push(right)
+}
+
+// Where an edge of the result starts or ends, along a line.
+struct Stop {
+    along: Float,
+    // in which order equal ones go
+    order: Int,
+    point: Int,
+    start: Bool,
+}
+
+// The pieces of a line between its starts and its ends.
+fn pieces(stops: List[Stop]) -> List[(Int, Int)] {
+    let (starts, ends) = stops.partition(|s| s.start)
+    if starts.len() != ends.len() {
+        panic("solid: a line of the result has {starts.len()} starts and {ends.len()} ends, a mistake in the package")
+    }
+    starts.sort().zip(ends.sort()).map(|p| (p.0.point, p.1.point))
+}
+
+// Copies the points of one shape that are in the result, as often as they
+// are, and gives the first copy of each.
+fn keep_points(mut w: Work, m: mesh.Mesh, times: List[Int]) -> List[Int] {
+    let mut at: List[Int] = []
+    for (v, n) in times.with_index() {
+        at.push(w.points.len())
+        for _ in 0..<n.abs() {
+            w.points.push(m.points[v])
+        }
+    }
+    at
+}
+
+fn keep_hits(mut w: Work, struck: List[Hit]) -> List[Int] {
+    let mut at: List[Int] = []
+    for h in struck {
+        at.push(w.points.len())
+        for _ in 0..<h.times.abs() {
+            w.points.push(h.at)
+        }
+    }
+    at
+}
+
+// The parts of one shape's own edges that are in the result.
+fn own_edges(mut w: Work, m: mesh.Mesh, struck: List[Hit], at: List[Int], sign: Int, times: List[Int], first_at: List[Int], faces: Int) {
+    let mut whole = m.from.map(|_| true)
+    let mut i = 0
+    // hits come edge by edge
+    while i < struck.len() {
+        let e = struck[i].edge
+        let (a, b) = (m.from[e], m.from[mesh.next(e)])
+        let way = m.points[b] - m.points[a]
+        whole[e] = false
+        whole[m.twin[e]] = false
+        let mut stops: List[Stop] = []
+        while i < struck.len() && struck[i].edge == e {
+            let n = struck[i].times * sign
+            for j in 0..<n.abs() {
+                stops.push(Stop { along: struck[i].at.dot(way), order: i, point: at[i] + j, start: n < 0 })
+            }
+            i = i + 1
+        }
+        for j in 0..<times[a].abs() {
+            stops.push(Stop { along: m.points[a].dot(way), order: -1, point: first_at[a] + j, start: times[a] > 0 })
+        }
+        for j in 0..<times[b].abs() {
+            stops.push(Stop { along: m.points[b].dot(way), order: struck.len(), point: first_at[b] + j, start: times[b] < 0 })
+        }
+        for (x, y) in pieces(stops) {
+            w.edge(x, y, faces + e / 3, faces + m.twin[e] / 3)
+        }
+    }
+    for e in 0..<m.from.len() {
+        let (a, b) = (m.from[e], m.from[mesh.next(e)])
+        if whole[e] && a < b {
+            for j in 0..<times[a].abs() {
+                if times[a] > 0 {
+                    w.edge(first_at[a] + j, first_at[b] + j, faces + e / 3, faces + m.twin[e] / 3)
+                } else {
+                    w.edge(first_at[b] + j, first_at[a] + j, faces + e / 3, faces + m.twin[e] / 3)
+                }
+            }
+        }
+    }
+}
+
+// The edges where a face of one shape meets a face of the other.
+fn new_edges(mut w: Work, s: Pair, struck_p: List[Hit], at_p: List[Int], struck_q: List[Hit], at_q: List[Int], sign: Int) {
+    let faces = s.p.count()
+    let mut lines: Map[(Int, Int), List[Stop]] = map()
+    for first in [true, false] {
+        let m = if first { s.p } else { s.q }
+        let struck = if first { struck_p } else { struck_q }
+        let at = if first { at_p } else { at_q }
+        for (i, h) in struck.with_index() {
+            let n = h.times * sign
+            for (own, start) in [(m.twin[h.edge] / 3, (n < 0) != !first), (h.edge / 3, (n < 0) != first)] {
+                let key = if first { (own, h.face) } else { (h.face, own) }
+                if !lines.contains(key) {
+                    lines[key] = []
+                }
+                for j in 0..<n.abs() {
+                    lines[key].push(Stop { along: 0.0, order: if first { i } else { struck_p.len() + i }, point: at[i] + j, start })
+                }
+            }
+        }
+    }
+    for ((p, q), stops) in lines.entries() {
+        // along the axis that the line runs on farthest
+        let mut lo = w.points[stops[0].point]
+        let mut hi = lo
+        for stop in stops {
+            let v = w.points[stop.point]
+            lo = vec.vec(mesh.low(lo.x, v.x), mesh.low(lo.y, v.y), mesh.low(lo.z, v.z))
+            hi = vec.vec(mesh.high(hi.x, v.x), mesh.high(hi.y, v.y), mesh.high(hi.z, v.z))
+        }
+        let d = hi - lo
+        let axis = if d.x > d.y && d.x > d.z { 0 } else if d.y > d.z { 1 } else { 2 }
+        for (a, b) in pieces(stops.map(|x| { x with along: w.points[x.point].axis(axis) })) {
+            w.edge(a, b, p, faces + q)
+        }
+    }
+}
+
+// Cuts every face of the result into triangles.
+fn finish(w: Work, s: Pair, turned: Bool, eps: Float) -> mesh.Mesh {
+    let first = s.p.count()
+    let total = first + s.q.count()
+    // the edges of each face, side by side
+    let mut start = (0..<total + 1).map(|_| 0)
+    for f in w.face {
+        start[f + 1] = start[f + 1] + 1
+    }
+    for f in 0..<total {
+        start[f + 1] = start[f + 1] + start[f]
+    }
+    let mut fill = start
+    let mut sorted = w.face.map(|_| 0)
+    for (k, f) in w.face.with_index() {
+        sorted[fill[f]] = k
+        fill[f] = fill[f] + 1
+    }
+    let mut out = cut.Pieces { corners: [], edges: [], twin: w.twin }
+    let mut normals: List[vec.Vec] = []
+    let mut paint: List[Int] = []
+    for f in 0..<total {
+        let n = start[f + 1] - start[f]
+        if n == 0 {
+            continue
+        }
+        let normal = if f < first { s.p.normals[f] } else if turned { -s.q.normals[f - first] } else { s.q.normals[f - first] }
+        cut_face(mut out, w, sorted, start[f], n, normal, eps)
+        let color = if f < first { s.p.paint[f] } else { s.q.paint[f - first] }
+        while normals.len() * 3 < out.corners.len() {
+            normals.push(normal)
+            paint.push(color)
+        }
+    }
+    let mut place = out.twin.map(|_| -1)
+    for (i, k) in out.edges.with_index() {
+        place[k] = i
+    }
+    let twin = out.edges.map(|k| place[out.twin[k]])
+    mesh.split(mesh.Mesh { points: w.points, from: out.corners, twin, normals, paint })
+}
+
+fn cut_face(mut out: cut.Pieces, w: Work, sorted: List[Int], start: Int, n: Int, normal: vec.Vec, eps: Float) {
+    let mut r = cut.rings()
+    // seen along the axis that the face looks at most, so nothing is rounded
+    let (x, y, z) = (normal.x.abs(), normal.y.abs(), normal.z.abs())
+    let axis = if z > x && z > y { 2 } else if y > x { 1 } else { 0 }
+    let (across, up) = if normal.axis(axis) > 0.0 { ((axis + 1) % 3, (axis + 2) % 3) } else { ((axis + 2) % 3, (axis + 1) % 3) }
+    for i in 0..<n {
+        let k = sorted[start + i]
+        let p = w.points[w.from[k]]
+        r.corner(p.axis(across), p.axis(up), w.from[k], k)
+    }
+    if n < 12 {
+        let mut used = 0
+        for i in 0..<n {
+            let to = w.to[sorted[start + i]]
+            for j in 0..<n {
+                if used >> j & 1 == 0 && w.from[sorted[start + j]] == to {
+                    used = used | 1 << j
+                    r.link(i, j)
+                    break
+                }
+            }
+        }
+    } else {
+        let mut leaving: Map[Int, List[Int]] = map()
+        for i in 0..<n {
+            let v = w.from[sorted[start + i]]
+            if leaving.contains(v) {
+                leaving[v].push(i)
+            } else {
+                leaving[v] = [i]
+            }
+        }
+        for i in 0..<n {
+            if let Some(j) = leaving[w.to[sorted[start + i]]].pop() {
+                r.link(i, j)
+            }
+        }
+    }
+    cut.face(mut out, r, eps)
+}
+
+pub fn join(p: mesh.Mesh, q: mesh.Mesh, how: How) -> mesh.Mesh {
+    let grow = p.point_normals()
+    let s = Pair { p, q, grow: match how {
+        Union => grow,
+        _ => grow.map(|n| -n),
+    } }
+    let (tree_p, tree_q) = (boxes.boxes(p), boxes.boxes(q))
+    let struck_p = hits(s, tree_q, true)
+    let struck_q = hits(s, tree_p, false)
+    let in_q = inside(s, tree_q, struck_p, true)
+    let in_p = inside(s, tree_p, struck_q, false)
+    let (base_p, base_q, sign) = match how {
+        Union => (1, 1, -1),
+        Difference => (1, 0, -1),
+        Common => (0, 0, 1),
+    }
+    let times_p = in_q.map(|n| base_p + sign * n)
+    let times_q = in_p.map(|n| base_q + sign * n)
+    let mut w = Work { points: [], from: [], to: [], twin: [], face: [] }
+    let first_p = keep_points(mut w, p, times_p)
+    let first_q = keep_points(mut w, q, times_q)
+    let at_p = keep_hits(mut w, struck_p)
+    let at_q = keep_hits(mut w, struck_q)
+    own_edges(mut w, p, struck_p, at_p, sign, times_p, first_p, 0)
+    own_edges(mut w, q, struck_q, at_q, sign, times_q, first_q, p.count())
+    new_edges(mut w, s, struck_p, at_p, struck_q, at_q, sign)
+    let turned = match how {
+        Difference => true,
+        _ => false,
+    }
+    finish(w, s, turned, 1.0e-12 * mesh.high(p.scale(), q.scale()))
+}

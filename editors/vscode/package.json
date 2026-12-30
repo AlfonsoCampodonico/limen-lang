@@ -1,20 +1,43 @@
 {
   "name": "limen",
   "displayName": "Limen",
-  "description": "Limen language support: syntax highlighting, and errors, hover, go to definition, rename and completion from `limen lsp`.",
-  "version": "0.1.0",
-  "publisher": "limen-local",
-  "private": true,
+  "description": "Limen language support: highlighting, errors as you type, hover, go to definition, rename, completion and debugging.",
+  "version": "0.2.0",
+  "publisher": "limen-lang",
+  "homepage": "https://limen-lang.org",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AlfonsoCampodonico/limen-lang.git",
+    "directory": "editors/vscode"
+  },
+  "bugs": {
+    "url": "https://github.com/AlfonsoCampodonico/limen-lang/issues"
+  },
+  "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#14233F",
+    "theme": "dark"
+  },
+  "keywords": [
+    "limen",
+    "lmn",
+    "capabilities",
+    "debugger",
+    "lldb"
+  ],
   "license": "MIT OR Apache-2.0",
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Debuggers",
+    "Linters"
   ],
   "main": "./extension.js",
   "activationEvents": [
-    "workspaceContains:**/limen.toml"
+    "workspaceContains:**/limen.toml",
+    "onDebugResolve:limen"
   ],
   "contributes": {
     "languages": [
@@ -60,6 +83,12 @@
           "type": "boolean",
           "default": true,
           "description": "Start `limen lsp` for errors, hover, go to definition, references, rename and completion."
+        },
+        "limen.debugger": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "markdownDescription": "Path to `lldb-dap`, set in your user settings (a workspace cannot set it). When empty, it is looked for on the PATH and where Xcode's command line tools and LLVM put it."
         }
       }
     },
@@ -68,6 +97,16 @@
         "command": "limen.restartLanguageServer",
         "title": "Restart Language Server",
         "category": "Limen"
+      },
+      {
+        "command": "limen.run",
+        "title": "Run Limen File",
+        "icon": "$(play)"
+      },
+      {
+        "command": "limen.debug",
+        "title": "Debug Limen File",
+        "icon": "$(debug-alt)"
       }
     ],
     "semanticTokenTypes": [
@@ -121,11 +160,115 @@
         "editor.insertSpaces": true,
         "editor.semanticHighlighting.enabled": true
       }
+    },
+    "breakpoints": [
+      {
+        "language": "limen"
+      }
+    ],
+    "debuggers": [
+      {
+        "type": "limen",
+        "label": "Limen",
+        "languages": [
+          "limen"
+        ],
+        "configurationAttributes": {
+          "launch": {
+            "required": [
+              "program"
+            ],
+            "properties": {
+              "program": {
+                "type": "string",
+                "description": "The .lmn file to debug.",
+                "default": "${file}"
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "The program's arguments, its `root.args()`.",
+                "default": []
+              },
+              "cwd": {
+                "type": "string",
+                "description": "The directory the program runs in.",
+                "default": "${workspaceFolder}"
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "description": "Environment variables, besides those of VS Code.",
+                "default": {}
+              },
+              "grants": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "markdownDescription": "What the program may reach, as `limen run --grant` takes it: `net=example.com`, `fs=data:ro`. They add to `limen.toml`'s.",
+                "default": []
+              }
+            }
+          }
+        },
+        "initialConfigurations": [
+          {
+            "type": "limen",
+            "request": "launch",
+            "name": "Debug Limen file",
+            "program": "${file}"
+          }
+        ],
+        "configurationSnippets": [
+          {
+            "label": "Limen: Debug",
+            "description": "Build a Limen program and debug it",
+            "body": {
+              "type": "limen",
+              "request": "launch",
+              "name": "${1:Debug main.lmn}",
+              "program": "^\"\\${workspaceFolder}/${2:main.lmn}\"",
+              "args": [],
+              "grants": []
+            }
+          }
+        ]
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "limen.run",
+          "when": "resourceLangId == limen && resourceScheme == file",
+          "group": "1_run@10"
+        },
+        {
+          "command": "limen.debug",
+          "when": "resourceLangId == limen && resourceScheme == file",
+          "group": "1_run@20"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "limen.run",
+          "when": "editorLangId == limen && resourceScheme == file"
+        },
+        {
+          "command": "limen.debug",
+          "when": "editorLangId == limen && resourceScheme == file"
+        }
+      ]
     }
   },
   "scripts": {
-    "package": "vsce package --allow-missing-repository -o limen.vsix",
-    "test": "node test/grammar.test.js"
+    "package": "vsce package --baseImagesUrl https://github.com/AlfonsoCampodonico/limen-lang/raw/HEAD/editors/vscode --baseContentUrl https://github.com/AlfonsoCampodonico/limen-lang/blob/HEAD/editors/vscode -o limen.vsix",
+    "test": "node test/grammar.test.js",
+    "test:debug": "node test/debug.test.js"
   },
   "dependencies": {
     "vscode-languageclient": "9.0.1"
@@ -140,7 +283,8 @@
       "supported": "limited",
       "description": "In a folder you have not trusted, the extension does not run the folder's own build of `limen`; highlighting and `limen` from your PATH or user settings still work.",
       "restrictedConfigurations": [
-        "limen.path"
+        "limen.path",
+        "limen.debugger"
       ]
     },
     "virtualWorkspaces": false

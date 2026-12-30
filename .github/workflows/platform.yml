@@ -123,7 +123,8 @@ jobs:
 
       # limen build --target with Zig, which PyPI has as a wheel: the target
       # and deploy cases, and a sixth of the program tests built static (musl)
-      # for this machine and run
+      # for this machine and run, another sixth as development builds, which
+      # go through C for a target as nowhere else here
       - name: Cross builds
         if: runner.os == 'Linux'
         timeout-minutes: 15
@@ -134,6 +135,7 @@ jobs:
           export PATH
           python3 test/run.py --limen _build/limen target deploy
           python3 test/run.py --limen _build/limen --dir test/run --target linux-${{ runner.arch == 'ARM64' && 'arm64' || 'x86_64' }} --no-eval --shard 1/6
+          python3 test/run.py --limen _build/limen --dir test/run --target linux-${{ runner.arch == 'ARM64' && 'arm64' || 'x86_64' }} --dev --no-eval --shard 2/6
 
       # limen build --target for a microcontroller: files for the Pico and the
       # Pico 2, whose start-up runs on a model of the chips, other boards, and
