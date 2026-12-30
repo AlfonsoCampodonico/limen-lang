@@ -1,6 +1,5 @@
 // A chart in a window, drawn by the program: what each month cost, with the
-// one clicked in the accent colour, and a line for the average. The `ui`
-// module is experimental.
+// one clicked in the accent colour, and a line for the average.
 //
 //   limen run examples/chart_app.lmn --grant ui=window
 //

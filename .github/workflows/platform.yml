@@ -256,7 +256,7 @@ jobs:
       # A real window, worked by a script. macOS's has to be drawn on a
       # screen, which the runners may not have: there it is only built.
       - name: Windows
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             sh test/ui.sh _build/limen

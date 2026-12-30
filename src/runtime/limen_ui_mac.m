@@ -49,7 +49,7 @@ static uint64_t ui_acked, ui_nth;   // when, and which window this is
 @property int ident;
 @property char kind;
 @property BOOL grow, off;
-@property BOOL fresh, telling;           // an editor's: it waits for another text, or to say what changed
+@property BOOL fresh, telling, bare;     // an editor's: it waits for another text, or to say what changed, or its colours again
 @property int texts;                     // how many it has had
 @property int64_t seq, typed;            // the last change, and an editor's last one of its text
 @property NSView *outer, *inner;
@@ -1264,7 +1264,10 @@ static void sketch_marks(const UiSketch *k) {
     NSTextView *t = (NSTextView *)u.inner;
     if (!u.telling) return;
     u.telling = NO;
-    if (!t.hasMarkedText) ui_wrote(u.ident, u.seq, u.texts, [t.string copy], t.selectedRange);
+    if (t.hasMarkedText) return;
+    ui_wrote(u.ident, u.seq, u.texts, [t.string copy], t.selectedRange);
+    if (u.bare) ui_event(-23, u.ident, 0, "");
+    u.bare = NO;
   });
 }
 @end
@@ -3169,7 +3172,9 @@ static BOOL ui_looks(NSDictionary *is, NSDictionary *want) {
 // undo.
 static void ui_tint(LimenUi *u, const char *s, BOOL late) {
   LimenEditor *t = (LimenEditor *)u.inner;
-  if (late || t.hasMarkedText) return;   // the next text brings its own
+  // once what is being written is done they are asked for again, or at once
+  if (t.hasMarkedText) { u.bare = YES; return; }
+  if (late) { ui_event(-23, u.ident, 0, ""); return; }
   NSTextStorage *all = t.textStorage;
   NSString *text = [all.string copy];
   NSUInteger len = text.length;
@@ -4837,7 +4842,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'b' || op == 'c' || op == 'd' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F' || op == 'g' || op == 'h' || op == 't') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'b' || op == 'c' || op == 'd' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F' || op == 'o' || op == 'h' || op == 't') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     if (op == 'W') {
       if (!w) { ui_win_new(f[1].intValue, f[2], 480, 360); return; }
@@ -4851,7 +4856,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'S') ui_side(w, f.count > 2 ? f[2].integerValue : -1, f.count > 2 ? [f subarrayWithRange:NSMakeRange(3, f.count - 3)] : nil);
     else if (op == 'Z') ui_marks(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 'O') ui_offers(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
-    else if (op == 'g') w.kinds = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
+    else if (op == 'o') w.kinds = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
     else if (op == 'h') ui_take_parts(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);
     else if (op == 't') { w.tabs = [f subarrayWithRange:NSMakeRange(2, f.count - 2)]; ui_strip(w); }
     else if (op == 'F') ui_place_menu(w, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]);

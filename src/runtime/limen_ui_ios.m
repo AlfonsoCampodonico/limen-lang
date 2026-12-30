@@ -61,7 +61,7 @@ static NSString *ui_string(const char *p, size_t len) {
 @property int ident;
 @property char kind;
 @property BOOL grow, off;
-@property BOOL fresh, telling;         // an editor's: it waits for another text, or to say what changed
+@property BOOL fresh, telling, bare;   // an editor's: it waits for another text, or to say what changed, or its colours again
 @property int texts;                   // how many it has had
 @property int64_t seq, typed;   // the last change, and an editor's last one of its text
 @property UIView *outer, *inner;
@@ -1222,7 +1222,10 @@ static void ui_film_shown(int64_t id) {
     UITextView *t = (UITextView *)u.inner;
     if (!u.telling) return;
     u.telling = NO;
-    if (!t.markedTextRange) ui_wrote(u.ident, u.seq, u.texts, [t.text copy], t.selectedRange);
+    if (t.markedTextRange) return;
+    ui_wrote(u.ident, u.seq, u.texts, [t.text copy], t.selectedRange);
+    if (u.bare) ui_event(-23, u.ident, 0, "");
+    u.bare = NO;
   });
 }
 @end
@@ -1283,7 +1286,9 @@ static void ui_capsule(UIButton *b) {
 // change of the text, so there is nothing to undo.
 static void ui_tint(LimenUi *u, const char *s, BOOL late) {
   UITextView *t = (UITextView *)u.inner;
-  if (late || t.markedTextRange) return;   // the next text brings its own
+  // once what is being written is done they are asked for again, or at once
+  if (t.markedTextRange) { u.bare = YES; return; }
+  if (late) { ui_event(-23, u.ident, 0, ""); return; }
   NSTextStorage *all = t.textStorage;
   NSString *text = all.string;
   NSUInteger i = 0, n = text.length;
@@ -2130,7 +2135,7 @@ static void ui_name(LimenWin *w, NSArray<NSString *> *f) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'w' || op == 'g' || op == 'h' || op == 't' || op == 'c' || op == 'b' || op == 'd') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'w' || op == 'o' || op == 'h' || op == 't' || op == 'c' || op == 'b' || op == 'd') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     NSArray<NSString *> *rest = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
     if (op == 'w') { if (!w) ui_win_new(f[1].intValue, f[2], f[3].intValue); return; }
@@ -2147,7 +2152,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'B') { w.tools = rest; ui_top(w); ui_search(w); }
     else if (op == 'M') { w.menus = rest; ui_top(w); }
     else if (op == 'Z') w.marks = rest;
-    else if (op == 'g') {}   // no files are dropped or pasted yet
+    else if (op == 'o') {}   // no files are dropped or pasted yet
     else if (op == 'O') {}   // nothing is offered at the caret yet
     else if (op == 'h' || op == 't' || op == 'c' || op == 'b' || op == 'd') {}   // nor are there grips or tabs, or what is over and under the sidebar's list
     else if (op == 'L') ui_name(w, rest);

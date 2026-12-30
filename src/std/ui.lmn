@@ -1,6 +1,7 @@
 // Windows on the desktop, made of the platform's own widgets: AppKit on
-// macOS, GTK 4 on Linux under Wayland. Experimental: it may change in any
-// release (SPEC.md section 20).
+// macOS, GTK 4 on Linux under Wayland. How the widgets look is the platform's
+// and may change; what this module offers is under the promise of SPEC.md's
+// section 20, except on iOS, which is experimental.
 //
 //   struct App { clicks: Int, name: Str }
 //   enum Msg { Clicked, Named(Str) }
@@ -1293,6 +1294,8 @@ struct Out {
     texts: Map[Int, Int],
     // the canvas whose menu was asked for
     asked: Option[Int],
+    // the editors that did not take their looks, for a text that had changed
+    bare: List[Int],
 }
 
 // An operation: how many fields, then each as its length and its bytes.
@@ -1380,7 +1383,7 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
         op(mut o, ["K", "{id}", "{seq}"] + (b.edit.map(|e| placed(e)) ?? []))
     }
     // what is typed has none yet, so each text gets them all again
-    if a.inks != b.inks || b.inks != "" && a.wrote != b.wrote {
+    if a.inks != b.inks || b.inks != "" && (a.wrote != b.wrote || holds(a) != holds(b) || o.bare.contains(id)) {
         op(mut o, ["J", "{id}", "{seq}", b.inks])
     }
     if a.off != b.off {
@@ -1399,6 +1402,9 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
         }
     }
 }
+
+// What stands in its field or editor.
+fn holds(f: Face) -> Option[Str] { f.edit.map(|e| e.text) }
 
 // A canvas's field as the backends know it.
 fn placed(e: Edit) -> List[Str] {
@@ -1460,7 +1466,7 @@ fn forget[M](s: Shown[M], mut o: Out) {
 fn change[M](s: Shown[M], n: Node[M], mut o: Out) -> Shown[M] {
     let f = face(n)
     let was = now(o, s.id, s.face)
-    if was != f {
+    if was != f || o.bare.contains(s.id) {
         dress(mut o, s.id, was, f)
     }
     let want = children(n)
@@ -1813,7 +1819,7 @@ fn pane[M](was: Option[Pane[M]], id: Int, key: Str, title: Str, sight: Str, n: N
     }
     let kinds = given(n).map(|g| g.0) ?? []
     if kinds != (was.map(|p| p.kinds) ?? []) {
-        op(mut o, ["g", "{id}"] + kinds)
+        op(mut o, ["o", "{id}"] + kinds)
     }
     let parts = to_take(n)
     if parts != (was.map(|p| p.parts) ?? []) {
@@ -2606,7 +2612,7 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
     // however this ends, a cancelled task included, the window goes
     defer limen_ui_close()
     let mut state = first
-    let mut o = Out { ops: [], next: 0, live: map(), heard: map(), texts: map(), asked: None }
+    let mut o = Out { ops: [], next: 0, live: map(), heard: map(), texts: map(), asked: None, bare: [] }
     let stacks = limen_ui_stacks() != 0
     let whole = view
     let view = |s: S| if stacks { whole(s) } else { flat(whole(s)) }
@@ -2619,6 +2625,7 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
         if dirty && ready {
             panes = draw(panes, title, whole(state), stacks, mut o)
             answer(panes, mut o)
+            o.bare = []
             dirty = false
             if !o.ops.is_empty() {
                 flush(mut o)
@@ -2742,6 +2749,10 @@ pub fn run[S, M](ui: Ui, title: Str, first: S, inbox: Chan[M], view: fn(S) -> No
                         let at = text.split("\u{1f}")
                         let row = (at.get(1) ?? "").parse_int() ?? -1
                         chosen(whole_of(panes, seq, view(state)).flat_map(|n| wanted(n, at[0], row, at.skip(3).join("\u{1f}"))), value, at.get(2) ?? "")
+                    } else if id == -23 {
+                        o.bare.push(seq)
+                        dirty = true
+                        None
                     } else if id == -6 {
                         // the view has the last word on where it is
                         panes = panes.map(|p| if p.id == seq { { p with side: ["", "{value}"] } } else { p })
@@ -2809,6 +2820,8 @@ pub fn no_photo(width: Float, height: Float) -> Photo { Photo { width: width, he
 pub fn forget_photo(p: Photo) { limen_ui_photo_forget(p.id) }
 
 // ---------- sound and film ----------
+
+// Experimental: this part may change in any release (SPEC.md section 20).
 
 // A photo so large whose picture is another from one moment to the next. A
 // `Shot` shows it as any other; `show` gives it its next picture, and the
@@ -2983,6 +2996,7 @@ pub struct Folder {
     pub path: Str,
     // the file in it that the user pointed at, where that is what they picked
     pub file: Option[Str],
+    ..
 }
 
 // Ask for a folder, or None when the user picks none. With `kinds`, endings as

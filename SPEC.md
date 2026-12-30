@@ -1391,7 +1391,7 @@ Memory is managed by reference counting, natively, with no garbage collector (`a
 | `root.listen` | `Listen` | only with `--grant listen=HOST[:PORT]` (repeatable), a range of addresses, or `*` for any address; with `/udp` after it, for UDP (section 10) |
 | `root.exec` | `Exec` | only with `--grant exec=PROGRAM` (repeatable), `--grant 'exec=PROGRAM ARGS\|ARGS...'` (that program with arguments starting with one of those, below) or `--grant exec=*` |
 | `root.foreign` | `Foreign` | only with `--grant foreign=LIB` (repeatable, or several at once: `foreign=z,sqlite3`) or `--grant foreign=*`: calls into C libraries |
-| `root.ui` | `Ui` | windows on the desktop, only with `--grant ui=window`, files and folders its user picks in a dialog, only with `--grant ui=files`, those folders again in a later run, only with `--grant ui=recent`, and the clipboard, only with `--grant ui=clipboard`: the `ui` module (section 19), experimental |
+| `root.ui` | `Ui` | windows on the desktop, only with `--grant ui=window`, files and folders its user picks in a dialog, only with `--grant ui=files`, those folders again in a later run, only with `--grant ui=recent`, and the clipboard, only with `--grant ui=clipboard`: the `ui` module (section 19) |
 | `root.chip` | the program's `chip` | on a microcontroller, always: its devices (section 4, Devices); elsewhere E0169 |
 
 `root.args()` is the `List[Str]` of command-line arguments after `--`: `limen run app.lmn -- a b`. A program with grants built in (section 17) has its whole command line there.
@@ -3117,7 +3117,7 @@ upat       = "_" | IDENT | tuplepat ;
   - **One processor.** Tasks take turns on one, whatever the machine has.
   - `limen test` does not take it.
 
-- **Apps for macOS.** `limen build --target macos-app todo.lmn` makes an app of a program that uses `ui`: `todo.app`, which the Finder opens and which goes in Applications as any other does. It is built on a Mac with Apple's command line tools, for Apple silicon, and runs on macOS 14 and later. This is experimental, as `ui` is.
+- **Apps for macOS.** `limen build --target macos-app todo.lmn` makes an app of a program that uses `ui`: `todo.app`, which the Finder opens and which goes in Applications as any other does. It is built on a Mac with Apple's command line tools, for Apple silicon, and runs on macOS 14 and later. The target and the lines of limen.toml below are under the promise of section 20. How the app is put together inside, and the oldest macOS that a later release's apps run on, are not.
 
   The `[app]` table of limen.toml says what the app is called, and has these lines, none of which it must have:
 
@@ -3146,7 +3146,7 @@ upat       = "_" | IDENT | tuplepat ;
   ```
 
   Any Mac then opens it. The Mac App Store takes no such app: it asks for its own sandbox, in which a program cannot start Limen's.
-- **Apps for iOS.** `limen build --target ios-simulator todo.lmn` makes `todo.app`, an app for the iPhone and iPad simulators, on a Mac with Xcode, whose compiler and SDK it takes. It runs on iOS 17 and later. This is experimental, as `ui` is, and a phone itself is not a target yet.
+- **Apps for iOS.** `limen build --target ios-simulator todo.lmn` makes `todo.app`, an app for the iPhone and iPad simulators, on a Mac with Xcode, whose compiler and SDK it takes. It runs on iOS 17 and later. This is **experimental**, as `ui` on iOS is: it is outside the promise of section 20 and may change in any release. A phone itself is not a target yet.
 
   The program is one that uses `ui`, with a `main` as everywhere; UIKit draws it. The `[app]` table of limen.toml says what the app is called, and has these lines, none of which it must have:
 
@@ -5849,7 +5849,7 @@ fn main(root: Root) -> Result[(), dyn Error] {
 
 ### ui
 
-Windows on the desktop, made of the platform's own widgets: AppKit on macOS, GTK 4 on Linux. **Experimental**: it is outside the promise of section 20 and may change in any release.
+Windows on the desktop, made of the platform's own widgets: AppKit on macOS, GTK 4 on Linux. On these two it is under the promise of section 20, which says what of a window may still change. On iOS it is **experimental**, outside the promise, and may change in any release.
 
 ```
 use ui
@@ -5979,11 +5979,11 @@ The window asks for a line's menu and its buttons as they are needed and waits a
 
 **What is offered at the caret.** `Offers` takes places, as a sidebar does, for what may be written where the caret is, as the notes a link can lead to: the view gives them from what the editor's message last said, and none when there is nothing to offer. The list stands under the caret's line, or over it where there is no room, with its first place marked. The editor keeps the keys, and while the list is there Up and Down move the mark, Enter and Tab, or a press on a place, send `chosen(i)`, and Escape sends `given_up`; the list then goes, until the view gives another. It is not shown on iOS yet.
 
-**Parts of a text.** `Parts(parts, moved, folded, content)` takes a list of `ui.part(from, to, folded)`, each from one byte of the text to another, in the order they start; one may be in another, as an item under an item. While the pointer is over a `Page`, the innermost part there has a grip in the margin. Drawn by it to another place, with a line that shows where it would go, it sends `moved(from, to)`: the first byte of the part and of the one it goes before, or `-1` for after them all; never one that is in it. The program changes the text, or not. A press on the grip selects the part. `folded` is `None` for a part that does not fold, and else whether it is folded: beside the grip is then an arrow, always there while it is folded, that sends `folded(from)`; what is not to be seen the program hides with the page's looks. So far this is for macOS: Linux and iOS show no grips.
+**Parts of a text.** `Parts(parts, moved, folded, content)` takes a list of `ui.part(from, to, folded)`, each from one byte of the text to another, in the order they start; one may be in another, as an item under an item. While the pointer is over a `Page`, the innermost part there has a grip in the margin. Drawn by it to another place, with a line that shows where it would go, it sends `moved(from, to)`: the first byte of the part and of the one it goes before, or `-1` for after them all; never one that is in it. The program changes the text, or not. A press on the grip selects the part. `folded` is `None` for a part that does not fold, and else whether it is folded: beside the grip is then an arrow, always there while it is folded, that sends `folded(from)`; what is not to be seen the program hides with the page's looks. On iOS there are no grips yet.
 
 **Tabs.** `Tabs(places, at, pick, close, content)` has a tab for each place over what the window shows, but not over its sidebar, and none for `[]`. A press on one sends `pick(i)`, and on the button in it, or with the middle button, `close(i)`; as elsewhere the tab that is seen is the one the state is at. The icons are not shown. The keys that go from one to another are the program's, in its menus. It is not shown on iOS yet.
 
-**What is given.** `Given(kinds, given, content)` sends `given(files)` when the user pastes files, or drops them, in an `Editor` or a `Page`, and all of them end as `kinds` says, as in `["png", "jpg"]`. They are `ui.File`s to read, like those of `open_file`, and it takes the same grant, `ui=files`: macOS itself lets the program into a file that comes from the Finder or another program it trusts to say so, and for any other the user is asked in a question that names the file, since a program could put any path on the clipboard itself. The program gets those files alone; up to 8 at a time. The caret is where they were dropped, and the editor's message says so first. A picture that is in no file, as a part of the screen that was copied, comes as one named `picture.png` when `kinds` has `png`, unless there is text with it. Anything else is pasted and dropped as ever. So far this is for macOS: on Linux and iOS the message is never sent.
+**What is given.** `Given(kinds, given, content)` sends `given(files)` when the user pastes files, or drops them, in an `Editor` or a `Page`, and all of them end as `kinds` says, as in `["png", "jpg"]`. They are `ui.File`s to read, like those of `open_file`, and it takes the same grant, `ui=files`: macOS itself lets the program into a file that comes from the Finder or another program it trusts to say so, and for any other the user is asked in a question that names the file, since a program could put any path on the clipboard itself. The program gets those files alone; up to 8 at a time. The caret is where they were dropped, and the editor's message says so first. A picture that is in no file, as a part of the screen that was copied, comes as one named `picture.png` when `kinds` has `png`, unless there is text with it. Anything else is pasted and dropped as ever. On Linux the user is asked about every file, dropped or pasted, since nothing there says where it comes from. On iOS the message is never sent yet.
 
 A `ui.Icon` is one of the platform's own small pictures, SF Symbols on macOS and the icon theme's on Linux, so the two differ in detail: `Plus`, `Minus`, `Trash`, `Pencil`, `Reload`, `Lens`, `Gear`, `Folder`, `Document`, `Import`, `Export`, `Copies`, `Back`, `Forward`, `Up`, `Down`, `Play`, `Pause`, `Stop`, `Done`, `Cross`, `Circle`, `Star`, `House`, `Person`, `Clock`, `Bell`, `Info`, `Warning`, `Bullets`, `Grid`, `Package`, `Server`, `Terminal`, `Lock`, `Bold`, `Italic`, `Strike`, `Marker` (a highlighter), `Code`, `Link`, `Quote`, `Numbers` (a list with numbers), `Ticks` (one with boxes to tick), `Letters(text)`, a letter or two such as `H1` where no picture says it, `AlignLeft`, `AlignMiddle`, `AlignRight`, `Undo`, `Redo`, `Sum`, `Table`, `Landscape` (a picture), `Percent`, `Money`, `Sheet` (a page with its words), `Book` (an open one), `Web` (dots with lines between them), `Branch` (a line that leaves another) and `Sparkles` (what is made or done by a language model). The icon themes have none for `Sum`, `Percent`, `Money`, `Marker`, `Code`, `Quote`, `Numbers`, `Ticks`, `Web`, `Branch` and `Sparkles`: a button on Linux shows the sign itself. `Icon` may gain variants. `Up` and `Down` are variants of `ui.Input` too, so where nothing says which is meant they are written `ui.Icon.Up` and `ui.Input.Up`.
 
@@ -6083,7 +6083,7 @@ The phone's keyboard is out while the board has an `edit`, and stays when the ne
 { ui.edit(40.0, 22.0, 96.0, 21.0, a.text, a.from, a.to) with takes: ["Enter", "Tab", "Done"], strip: ["Done", "Tab", "=", "("] }
 ```
 
-`examples/grid_app.lmn` is a grid that scrolls, selects and edits. Canvas is made for macOS first. On Linux it does all of the above but for this: scrolling with a trackpad stops with the fingers; an input method's unfinished text is not seen, and its choices are not placed, until the field is there; and the field is no smaller than GTK's least size for one. On macOS what is selected is always given with `from` before `to`, whichever way it was made.
+`examples/grid_app.lmn` is a grid that scrolls, selects and edits. On Linux Canvas does all of the above but for this: an input method's unfinished text is not seen, and its choices are not placed, until the field is there; and the field is no smaller than GTK's least size for one. On macOS what is selected is always given with `from` before `to`, whichever way it was made.
 
 **Editor.** `ui.draft(key, text, from, to)` makes the `ui.Draft` an `Editor` shows: its text, and what is selected in it, in bytes, `from` and `to` the same for a caret. The message has the same three after each change of the text or of what is selected, `from` before `to`. The view has the last word on all three, as for a `Field`, so `step` keeps them all. What `step` changes in the text goes in where it differs: the rest stays where it is on screen, and the user can undo it as what they typed.
 
@@ -6150,7 +6150,7 @@ fn add_from(desk: Ui, inbox: Chan[Msg]) -> Result[(), IoError] {
 
 **Photos.** `ui.photo(ui, data) -> Result[Photo, IoError]` reads a picture file, given as its bytes, and keeps it for the program's drawings: a `Shot` shows it, and a view that is made anew for each key holds only its number. `photo.width` and `photo.height` are its size in points, as the file says or else one to a pixel. PNG and JPEG work everywhere; macOS and iOS also read what the system does, as HEIC, WebP, GIF (its first picture) and TIFF. Reading a large one takes a while, so it belongs in a task, which sends the window a message. It needs `--grant ui=window`, and bytes that are no picture are `Err(Failed)`. `ui.forget_photo(photo)` gives its room back: a drawing that still has it shows nothing there. `ui.no_photo(width, height)` is one for tests, which shows nothing.
 
-**Film and sound.** The system decodes and plays; which pieces, and when each is shown, is the program's to say, so it can play a film from any file it can read or as it comes over the network. All of it needs `--grant ui=window` (`Err(Denied)` without it). Here macOS and iOS have it; on Linux making a speaker or a decoder is `Err(Failed)` for now.
+**Film and sound.** This part is **experimental**: it is outside the promise of section 20 and may change in any release. The system decodes and plays; which pieces, and when each is shown, is the program's to say, so it can play a film from any file it can read or as it comes over the network. All of it needs `--grant ui=window` (`Err(Denied)` without it). Here macOS and iOS have it; on Linux making a speaker or a decoder is `Err(Failed)` for now.
 
 - `ui.film_decoder(ui, codec, setup, width, height) -> Result[FilmDecoder, IoError]` is for one film: `codec` as web pages name it (`"avc1.64001f"`, `"hvc1.1"`, `"vp09.00.10"`, `"av01"`) and `setup` what an MP4 file has in its `avcC`, `hvcC`, `vpcC` or `av1C`. `d.picture_of(piece) -> Result[Option[Photo], IoError]` decodes the next piece, in the order of the file; its picture may be due after that of a later piece, which the file says.
 - `ui.film(ui, width, height) -> Result[Photo, IoError]` is a photo whose picture changes: a `Shot` shows it, and `ui.show(film, picture)` gives it another, which the window shows at once without a new view. The picture's own photo has nothing any more; one that is not shown is given back with `ui.forget_photo`, as is the film at its end.
@@ -6221,7 +6221,8 @@ Only the latest minor release gets patch releases, security fixes included. A fi
 - The environment variables that tune the runtime, such as `LIMEN_THREADS`, `LIMEN_BLOCKING_THREADS`, `LIMEN_STACK_KB`, `LIMEN_URING` and `LIMEN_LEAKCHECK`. A release may ignore one or give it another default; a program behaves the same without them.
 - `limen eval`, `limen repl` and the playground, which run a subset of the language and may change what they refuse, and what the REPL prints.
 - Which platforms releases are built for (section 21).
-- What is marked experimental: the `ui` module and its capability `Ui`, and the `quic` module (section 19).
+- What is marked experimental: the `ui` module on iOS and `--target ios-simulator`, film and sound in `ui`, and what is new there: `Dark`, `hovers`, `spoken` and `print`; and the `quic` module (section 19).
+- How a window of the `ui` module looks: the platform's widgets, their sizes, spaces, colours and pictures, and what a newer macOS or GTK makes of them. What a view shows, the messages it sends and when, and what each grant lets the program do are covered. Where section 19 says that a platform lacks something, a release may add it.
 - `limen build --quick` (section 17), experimental too: which programs it takes, and whether the flag stays.
 - Microcontrollers, which have run in emulators and not on a real board: `device`, `chip`, `Addr` and `root.chip` (section 4, Devices), the `mmio` module (section 19), and in sections 17 and 18 the `--target` names of chips, boards and QEMU, `[board.NAME]`, `limen flash` and `limen gen` from an SVD file.
 - Programs that are a virtual machine's kernel (section 17, Virtual machines): the `--target` name `vm-x86_64`, and what the kernel command line takes.
@@ -6288,7 +6289,7 @@ A change that needs any of these waits for 2.0.
 The core language is close to complete; what is missing is mostly around it.
 
 - Platforms: no Windows (fibers, the poller and the sandbox are macOS and Linux only); `limen build --target` makes programs for Linux and for macOS on Apple silicon, not for Intel Macs, and WebAssembly (section 17), without C libraries but SQLite, sockets or more than one thread; `limen test` and `limen run` are for this machine only.
-- Desktop windows (`ui`, section 19) are experimental, and on Linux there is no X11.
+- Desktop windows (`ui`, section 19) are experimental on iOS, and on Linux there is no X11.
 - Standard library: no compatibility normal forms (NFKC, NFKD) or locale-specific case rules in `unicode`; only gzip and round robin in `grpc`.
 - Tooling: `limen fmt --edition` waits for a second edition to move to.
 - Distribution: releases for macOS on Apple silicon (Homebrew) and Linux on x86-64 and arm64 (a signed apt repository, `.deb`s and tarballs).

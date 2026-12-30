@@ -15,7 +15,9 @@
    change is the window's number, value the line's, and its text. -5 is the
    same for the toolbar, and -6 for the sidebar, and -7, with the canvas's
    number, for its own menu, and -8 the text in the field over the sidebar,
-   change being the window's number, value 1 for the one in the toolbar. A
+   change being the window's number, value 1 for the one in the toolbar. -23
+   asks for the colours of editor `change` again, since those that came were
+   for a text that the user had changed by then. A
    canvas says more (limen_ui_board.h), and -18 and -19 are of the menus and
    buttons of a widget (limen_ui_ask.h).
 
@@ -82,6 +84,12 @@
                              the name and 0 without
      W win title (under)     a window beside the first, or its new title
      X win                   and its end
+     o win kind...           the endings of the files that its editors take when
+                             they are pasted or dropped: -15 has them, by number
+     h win (from to fold)... the parts of its editors' text that are taken by
+                             hand, in bytes, fold "1" when one is folded, "0"
+                             when it is not and "" when it can't be: -16 has
+                             the first byte of one that is moved or folded
      C win id                a window's content
      M win (kind text keys state)...
                              its menus, whole: a line each, of kind "<" for a
@@ -142,7 +150,7 @@ static gboolean ui_failed, ui_applying;
 /* a window: the bar, when there are menus, is over the middle in the page;
    there the sidebar, when there is one, is beside the content in its hold;
    and the window holds the menus' lines */
-typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *words, *deeds, *switcher, *foot, *seeker, *hold, *namer, *strip; GtkEventController *keys; GActionGroup *acts; char **marks, **offers; int marks_n, offers_n, offer, sought, wrote, seeks; } Win;
+typedef struct { int id; GtkWidget *window, *head, *page, *bar, *middle, *side, *search, *words, *deeds, *switcher, *foot, *seeker, *hold, *namer, *strip; GtkEventController *keys; GActionGroup *acts; char **marks, **offers, **kinds; GArray *parts; int marks_n, offers_n, offer, sought, wrote, seeks, at; } Win;
 static GtkWidget *ui_window;   /* the first, number 0 */
 static GHashTable *ui_all, *ui_wins;
 static GMainLoop *ui_loop;
@@ -706,9 +714,10 @@ typedef struct {
   char **takes;                             /* the keys the program wants of the field's */
   double x, y, width, height;               /* where the field is */
   double lastx, lasty, askx, asky;          /* the pointer, and where the menu goes */
-  gboolean seen, changed, composing, down;
-  guint telling, held;
-  gint64 moved, pressed;
+  gboolean seen, changed, composing, down, unmet;   /* unmet: to have the keys once it is in a window */
+  guint telling, held, glide;
+  double vx, vy;                            /* how fast it still goes */
+  gint64 moved, pressed, glided;
   int times;
   double over_x, over_y;   /* where the pointer is */
 } LimenCanvas;
@@ -738,6 +747,8 @@ static const char *ui_key(guint k) {
   return NULL;
 }
 static void canvas_focus(LimenCanvas *c) {
+  c->unmet = !gtk_widget_get_mapped(GTK_WIDGET(c));
+  if (c->unmet) return;
   if (c->text) gtk_text_grab_focus_without_selecting(GTK_TEXT(c->text)); else gtk_widget_grab_focus(GTK_WIDGET(c));
 }
 /* what the user did to the field, once: the text and the caret change one
@@ -790,6 +801,10 @@ static gboolean on_field_key(GtkEventControllerKey *k, guint key, guint code, Gd
 }
 static void on_composing(GtkText *t, const char *text, gpointer p) { (void)t; ((LimenCanvas *)p)->composing = *text != 0; }
 
+static void canvas_rest(LimenCanvas *c) {
+  if (c->glide) g_source_remove(c->glide);
+  c->glide = 0;
+}
 static void canvas_down(LimenCanvas *c, double x, double y, GdkModifierType s) {
   int within, apart;
   g_object_get(gtk_widget_get_settings(GTK_WIDGET(c)), "gtk-double-click-time", &within, "gtk-double-click-distance", &apart, NULL);
@@ -799,6 +814,7 @@ static void canvas_down(LimenCanvas *c, double x, double y, GdkModifierType s) {
   c->lastx = x;
   c->lasty = y;
   c->down = TRUE;
+  canvas_rest(c);
   canvas_focus(c);
   canvas_tell(c);
   ui_board_down(&c->board, x, y, c->times, ui_held(s));
@@ -869,16 +885,46 @@ static gboolean on_wheel(GtkEventControllerScroll *g, double dx, double dy, gpoi
 #endif
   if (gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(g)) & GDK_SHIFT_MASK && !dx) { dx = dy; dy = 0; }
   LimenCanvas *c = p;
+  canvas_rest(c);
   ui_board_over(&c->board, c->over_x, c->over_y);
   ui_board_wheel(&c->board, dx * by, dy * by);
   return TRUE;
+}
+/* A trackpad that was let go in passing: it goes on for a while, as GTK's own
+   lists do. The speeds are in points a second. */
+static gboolean canvas_glides(gpointer p) {
+  LimenCanvas *c = p;
+  gint64 now = g_get_monotonic_time();
+  double t = (double)(now - c->glided) / 1e6, left = exp(-4 * t);
+  c->glided = now;
+  ui_board_wheel(&c->board, c->vx * (1 - left) / 4, c->vy * (1 - left) / 4);
+  c->vx *= left;
+  c->vy *= left;
+  if (hypot(c->vx, c->vy) > 20) return G_SOURCE_CONTINUE;
+  c->glide = 0;
+  return G_SOURCE_REMOVE;
+}
+static void on_glide(GtkEventControllerScroll *g, double vx, double vy, gpointer p) {
+  (void)g;
+  LimenCanvas *c = p;
+  canvas_rest(c);
+  double by = 1;
+#if GTK_CHECK_VERSION(4, 8, 0)
+  if (g && gtk_event_controller_scroll_get_unit(g) == GDK_SCROLL_UNIT_SURFACE) by = 2.5;
+#endif
+  c->vx = vx * by;
+  c->vy = vy * by;
+  c->glided = g_get_monotonic_time();
+  if (hypot(c->vx, c->vy) > 20) c->glide = g_timeout_add(16, canvas_glides, c);
 }
 
 /* the field, as the operation K has it: n is how many there are of f */
 static void canvas_place(LimenCanvas *c, char **f, int n, gboolean late) {
   if (n < 9) {
     if (!c->text) return;
-    GtkWidget *t = c->text, *has = gtk_root_get_focus(gtk_widget_get_root(GTK_WIDGET(c)));
+    GtkWidget *t = c->text, *has = NULL;
+    GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(c));
+    if (root) has = gtk_root_get_focus(root);
     c->text = NULL;
     c->changed = c->composing = FALSE;
     if (!has || has == t) canvas_focus(c);
@@ -1066,6 +1112,10 @@ static void canvas_draw(GtkWidget *w, GtkSnapshot *snap) {
   for (guint i = 0; c->controls && i < c->controls->len; i++) gtk_widget_snapshot_child(w, ((Control *)c->controls->pdata[i])->w, snap);
   if (c->text) gtk_widget_snapshot_child(w, c->text, snap);
 }
+static void canvas_map(GtkWidget *w) {
+  GTK_WIDGET_CLASS(limen_canvas_parent_class)->map(w);
+  if (((LimenCanvas *)w)->unmet) canvas_focus((LimenCanvas *)w);
+}
 static void canvas_menu_gone(LimenCanvas *c) {
   if (c->menu) gtk_widget_unparent(c->menu);
   c->menu = NULL;
@@ -1075,6 +1125,7 @@ static void canvas_dispose(GObject *o) {
   if (c->telling) g_source_remove(c->telling);
   if (c->held) g_source_remove(c->held);
   c->telling = c->held = 0;
+  canvas_rest(c);
   canvas_menu_gone(c);
   g_clear_pointer(&c->text, gtk_widget_unparent);
   g_clear_pointer(&c->controls, g_ptr_array_unref);
@@ -1108,8 +1159,9 @@ static void limen_canvas_init(LimenCanvas *c) {
   gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), GDK_BUTTON_SECONDARY);
   g_signal_connect(g, "pressed", G_CALLBACK(on_aside), c);
   gtk_widget_add_controller(w, GTK_EVENT_CONTROLLER(g));
-  GtkEventController *s = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
+  GtkEventController *s = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES | GTK_EVENT_CONTROLLER_SCROLL_KINETIC);
   g_signal_connect(s, "scroll", G_CALLBACK(on_wheel), c);
+  g_signal_connect(s, "decelerate", G_CALLBACK(on_glide), c);
   gtk_widget_add_controller(w, s);
   s = gtk_event_controller_motion_new();
   g_signal_connect(s, "enter", G_CALLBACK(on_over), c);
@@ -1120,6 +1172,7 @@ static void limen_canvas_init(LimenCanvas *c) {
 static void limen_canvas_class_init(LimenCanvasClass *k) {
   GtkWidgetClass *w = GTK_WIDGET_CLASS(k);
   w->measure = canvas_measure;
+  w->map = canvas_map;
   w->size_allocate = canvas_allocate;
   w->snapshot = canvas_draw;
   G_OBJECT_CLASS(k)->dispose = canvas_dispose;
@@ -1161,6 +1214,7 @@ static gboolean write_tell(gpointer p) {
   g_free(text);
   return G_SOURCE_REMOVE;
 }
+static void text_changed(GtkWidget *t);
 static void write_changed(Ui *u) {
   if (ui_applying) return;
   u->seq++;
@@ -1168,6 +1222,7 @@ static void write_changed(Ui *u) {
 }
 static void on_wrote(GtkTextBuffer *b, gpointer u) {
   (void)b;
+  text_changed(((Ui *)u)->inner);
   write_changed(u);
   if (!ui_applying) ((Ui *)u)->typed = ((Ui *)u)->seq;
 }
@@ -1231,9 +1286,14 @@ static void write_place(Ui *u, char **f, gboolean late) {
    along some paragraphs, and its lines no wider than they should be. */
 typedef struct { int at; double w, h, drop, left; UiSketch *s; } LimenShown;   /* `left` is where its line starts, when it does so */
 typedef struct { int from, to; GdkRGBA color; } LimenSide;
-typedef struct { GtkTextView parent; Ui *of; GArray *shown, *sides; double measure, size; int margin; char *hint; } LimenText;
+typedef struct { GtkTextView parent; Ui *of; GArray *shown, *sides; double measure, size; int margin; char *hint;
+  GArray *spans; gboolean spanned;   /* where its parts are, in letters */
+  int grip, to, line_x, line_y, zone;   /* the part whose grip is there, or -1; and, while it is moved, what it goes before */
+  double at_x, at_y;   /* the pointer, in the view */
+  gboolean held, moved; guint pulls; } LimenText;
 typedef struct { GtkTextViewClass parent; } LimenTextClass;
 G_DEFINE_TYPE(LimenText, limen_text, GTK_TYPE_TEXT_VIEW)
+enum { UI_GRIPS = 46 };   /* the room beside the text for a grip and an arrow */
 /* the letters of a line, from its baseline up and down */
 static void text_tall(GtkWidget *w, double size, double *up, double *down, double *wide) {
   PangoLayout *l = gtk_widget_create_pango_layout(w, "x");
@@ -1249,6 +1309,11 @@ static void text_tall(GtkWidget *w, double size, double *up, double *down, doubl
   pango_font_description_free(f);
   g_object_unref(l);
 }
+static void grip_draw(LimenText *x, GtkSnapshot *snap);
+static void grip_new(LimenText *x);
+static void grip_away(LimenText *x);
+static void given_new(LimenText *x);
+static void given_paste(GtkTextView *t);
 static void text_layer(GtkTextView *t, GtkTextViewLayer layer, GtkSnapshot *snap) {
   LimenText *x = (LimenText *)t;
   GtkTextBuffer *b = gtk_text_view_get_buffer(t);
@@ -1305,9 +1370,12 @@ static void text_layer(GtkTextView *t, GtkTextViewLayer layer, GtkSnapshot *snap
     sketch_marks(GTK_WIDGET(t), e->s, c);
     cairo_destroy(c);
   }
+  grip_draw(x, snap);
 }
 static void text_margins(LimenText *x, int width) {
-  int m = x->measure > 0 ? MAX((int)((width - x->measure) / 2), UI_CARD_SIDE) : UI_CARD_SIDE;
+  Win *w = ui_win_of(GTK_WIDGET(x));
+  int least = w && w->parts && w->parts->len ? UI_GRIPS : UI_CARD_SIDE;
+  int m = x->measure > 0 ? MAX((int)((width - x->measure) / 2), least) : least;
   if (m == x->margin) return;
   x->margin = m;
   gtk_text_view_set_left_margin(GTK_TEXT_VIEW(x), m);
@@ -1327,6 +1395,8 @@ static void text_gone(GObject *o) {
   text_empty(x);
   g_array_unref(x->shown);
   g_array_unref(x->sides);
+  g_array_unref(x->spans);
+  if (x->pulls) g_source_remove(x->pulls);
   g_free(x->hint);
   G_OBJECT_CLASS(limen_text_parent_class)->finalize(o);
 }
@@ -1357,11 +1427,443 @@ static void limen_text_init(LimenText *x) {
   gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g), GTK_PHASE_CAPTURE);
   g_signal_connect(g, "pressed", G_CALLBACK(text_pressed), x);
   gtk_widget_add_controller(GTK_WIDGET(x), GTK_EVENT_CONTROLLER(g));
+  grip_new(x);
+  given_new(x);
 }
 static void limen_text_class_init(LimenTextClass *c) {
+  GTK_TEXT_VIEW_CLASS(c)->paste_clipboard = given_paste;
   GTK_TEXT_VIEW_CLASS(c)->snapshot_layer = text_layer;
   GTK_WIDGET_CLASS(c)->size_allocate = text_allocate;
   G_OBJECT_CLASS(c)->finalize = text_gone;
+}
+
+/* ---------- the parts of a text, by hand ---------- */
+
+/* Beside the part that the pointer is over, in the margin: a grip to take it
+   by, and an arrow for one that folds. One that is folded has its arrow
+   always. All of it is drawn with the text, at its left. */
+typedef struct { gint64 from, to; char fold; } Part;   /* fold: '+' for one that is open, '-' for one that is not */
+typedef struct { int a, z; } Span;
+static Part *part_of(LimenText *x, int i) {
+  Win *w = ui_win_of(GTK_WIDGET(x));
+  return w && w->parts && i >= 0 && i < (int)w->parts->len ? &g_array_index(w->parts, Part, i) : NULL;
+}
+/* The letters of part i, or FALSE when the text is another by now. All are
+   found at once, until the text or its parts change. */
+static gboolean part_span(LimenText *x, int i, Span *is) {
+  Win *w = ui_win_of(GTK_WIDGET(x));
+  if (!part_of(x, i)) return FALSE;
+  if (!x->spanned) {
+    GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(x));
+    GtkTextIter from, to;
+    gtk_text_buffer_get_bounds(b, &from, &to);
+    char *text = gtk_text_buffer_get_text(b, &from, &to, TRUE);
+    gint64 n = (gint64)strlen(text);
+    int *at = g_new(int, n + 1), k = 0;
+    for (gint64 j = 0; j <= n; j++) {
+      at[j] = k;
+      if (j < n && ((unsigned char)text[j + 1] & 0xc0) != 0x80) k++;
+    }
+    g_array_set_size(x->spans, 0);
+    for (guint j = 0; j < w->parts->len; j++) {
+      Part *p = &g_array_index(w->parts, Part, j);
+      Span s = { -1, -1 };
+      if (p->from >= 0 && p->to >= p->from && p->from <= n) s = (Span){ at[p->from], at[MIN(p->to, n)] };
+      g_array_append_val(x->spans, s);
+    }
+    g_free(at);
+    g_free(text);
+    x->spanned = TRUE;
+  }
+  *is = g_array_index(x->spans, Span, i);
+  return is->a >= 0;
+}
+/* Where it is: its top and bottom, the middle of its first line's letters, and
+   where they start. */
+static void part_box(LimenText *x, Span s, int *top, int *bottom, int *middle, int *left) {
+  GtkTextView *t = GTK_TEXT_VIEW(x);
+  GtkTextBuffer *b = gtk_text_view_get_buffer(t);
+  GtkTextTag *unseen = gtk_text_tag_table_lookup(gtk_text_buffer_get_tag_table(b), "unseen");
+  GtkTextIter i;
+  GdkRectangle r;
+  int y, h;
+  gtk_text_buffer_get_iter_at_offset(b, &i, s.a);
+  gtk_text_view_get_line_yrange(t, &i, &y, &h);
+  /* the letters that are seen first, past a sign that is not */
+  while (unseen && gtk_text_iter_get_offset(&i) < s.z && gtk_text_iter_has_tag(&i, unseen)) gtk_text_iter_forward_char(&i);
+  gtk_text_view_get_iter_location(t, &i, &r);
+  *middle = r.y + r.height / 2;
+  for (guint k = 0; k < x->shown->len; k++) {
+    LimenShown *e = &g_array_index(x->shown, LimenShown, k);
+    if (e->at == gtk_text_iter_get_offset(&i) && e->h - e->drop > 40) *middle = MAX(y + 14, r.y + r.height - (int)(e->h - e->drop) + 8);
+  }
+  *left = MAX(r.x, x->margin);
+  *top = MAX(y, *middle - 14);
+  gtk_text_buffer_get_iter_at_offset(b, &i, s.z);
+  gtk_text_view_get_line_yrange(t, &i, &y, &h);
+  *bottom = MAX(y + h, *top + 1);
+}
+/* the innermost part at that height, or -1 */
+static int part_at(LimenText *x, int by) {
+  int is = -1, top, bottom, middle, left;
+  Span s;
+  for (int i = 0; part_span(x, i, &s); i++) {
+    part_box(x, s, &top, &bottom, &middle, &left);
+    if (top > by) break;
+    if (by < bottom) is = i;
+  }
+  return is;
+}
+static void grip_chevron(cairo_t *c, double x, double y, gboolean down) {
+  if (down) { cairo_move_to(c, x - 3.5, y - 1.8); cairo_line_to(c, x, y + 1.8); cairo_line_to(c, x + 3.5, y - 1.8); }
+  else { cairo_move_to(c, x - 1.8, y - 3.5); cairo_line_to(c, x + 1.8, y); cairo_line_to(c, x - 1.8, y + 3.5); }
+  cairo_set_line_width(c, 1.5);
+  cairo_stroke(c);
+}
+static cairo_t *grip_ink(LimenText *x, GtkSnapshot *snap, int left, int middle, int wide) {
+  UiMark m = { 0 };
+  m.color = UI_FAINT;
+  m.much = 1;
+  GdkRGBA ink = sketch_color(GTK_WIDGET(x), &m);
+  cairo_t *c = gtk_snapshot_append_cairo(snap, &GRAPHENE_RECT_INIT((float)left, (float)middle - 11, (float)wide, 22));
+  gdk_cairo_set_source_rgba(c, &ink);
+  cairo_set_line_cap(c, CAIRO_LINE_CAP_ROUND);
+  cairo_set_line_join(c, CAIRO_LINE_JOIN_ROUND);
+  return c;
+}
+static void grip_draw(LimenText *x, GtkSnapshot *snap) {
+  GtkTextView *t = GTK_TEXT_VIEW(x);
+  Part *p;
+  Span s;
+  GdkRectangle seen;
+  int top, bottom, middle, left;
+  if (!part_of(x, 0)) return;
+  gtk_text_view_get_visible_rect(t, &seen);
+  for (int i = 0; (p = part_of(x, i)); i++) {
+    if (p->fold != '-' || !part_span(x, i, &s)) continue;
+    part_box(x, s, &top, &bottom, &middle, &left);
+    if (middle + 11 < seen.y) continue;
+    if (middle - 11 > seen.y + seen.height) break;
+    cairo_t *c = grip_ink(x, snap, x->margin - 20, middle, 18);
+    grip_chevron(c, x->margin - 12, middle, FALSE);
+    cairo_destroy(c);
+  }
+  if (!(p = part_of(x, x->grip)) || !part_span(x, x->grip, &s)) return;
+  part_box(x, s, &top, &bottom, &middle, &left);
+  if (x->moved) {
+    int bx, by, wide = gtk_widget_get_width(GTK_WIDGET(x)) - 2 * x->margin;
+    UiMark m = { 0 };
+    m.color = UI_PAPER;
+    m.much = 0.6;
+    GdkRGBA veil = sketch_color(GTK_WIDGET(x), &m);
+    m.color = UI_ACCENT;
+    m.much = 1;
+    GdkRGBA line = sketch_color(GTK_WIDGET(x), &m);
+    gtk_snapshot_append_color(snap, &veil, &GRAPHENE_RECT_INIT((float)x->margin, (float)top, (float)MAX(wide, 1), (float)(bottom - top)));
+    gtk_snapshot_append_color(snap, &line, &GRAPHENE_RECT_INIT((float)x->line_x, (float)x->line_y - 1.5f, (float)MAX(x->margin + wide - x->line_x, 20), 3));
+    gtk_text_view_window_to_buffer_coords(t, GTK_TEXT_WINDOW_WIDGET, (int)x->at_x, (int)x->at_y, &bx, &by);
+    middle = by;
+  }
+  cairo_t *c = grip_ink(x, snap, x->margin - 42, middle, 40);
+  for (int i = 0; i < 6; i++) { cairo_arc(c, x->margin - 32.8 + 5 * (i % 2), middle - 4.8 + 5 * (i / 2), 1.2, 0, 2 * G_PI); cairo_fill(c); }
+  if (p->fold == '+') grip_chevron(c, x->margin - 12, middle, TRUE);
+  cairo_destroy(c);
+}
+/* the pointer's shape: over the text, a grip and an arrow, and with one held */
+static void grip_shape(LimenText *x, int zone) {
+  static const char *const names[] = { "text", "grab", "default", "grabbing" };
+  if (zone == x->zone) return;
+  x->zone = zone;
+  gtk_widget_set_cursor_from_name(GTK_WIDGET(x), names[zone]);
+}
+static void grip_away(LimenText *x) {
+  if (x->pulls) g_source_remove(x->pulls);
+  x->pulls = 0;
+  x->held = x->moved = FALSE;
+  x->grip = -1;
+  grip_shape(x, 0);
+  gtk_widget_queue_draw(GTK_WIDGET(x));
+}
+static void text_changed(GtkWidget *t) {
+  LimenText *x = (LimenText *)t;
+  x->spanned = FALSE;
+  if (x->grip >= 0) grip_away(x);
+}
+static void grip_over(LimenText *x, double px, double py) {
+  x->at_x = px;
+  x->at_y = py;
+  if (x->held || !part_of(x, 0)) return;
+  int bx, by;
+  gtk_text_view_window_to_buffer_coords(GTK_TEXT_VIEW(x), GTK_TEXT_WINDOW_WIDGET, (int)px, (int)py, &bx, &by);
+  int is = part_at(x, by);
+  if (is != x->grip) gtk_widget_queue_draw(GTK_WIDGET(x));
+  x->grip = is;
+  grip_shape(x, is < 0 || bx < x->margin - 42 || bx >= x->margin - 2 ? 0 : bx < x->margin - 21 ? 1 : 2);
+}
+static void on_grip_over(GtkEventControllerMotion *g, double px, double py, gpointer x) { (void)g; grip_over(x, px, py); }
+static void on_grip_left(GtkEventControllerMotion *g, gpointer p) { (void)g; LimenText *x = p; if (!x->held && x->grip >= 0) grip_away(x); }
+/* where what is held would go: before each part but those in it, and after them all */
+static void grip_pull(LimenText *x) {
+  Span own, s;
+  int bx, by, near = G_MAXINT, end = 0, top, bottom, middle, left;
+  if (!part_span(x, x->grip, &own)) { grip_away(x); return; }
+  gtk_text_view_window_to_buffer_coords(GTK_TEXT_VIEW(x), GTK_TEXT_WINDOW_WIDGET, (int)x->at_x, (int)x->at_y, &bx, &by);
+  x->to = -1;
+  for (int i = 0; part_span(x, i, &s); i++) {
+    part_box(x, s, &top, &bottom, &middle, &left);
+    end = MAX(end, bottom);
+    if ((s.a > own.a && s.a < own.z) || ABS(top - by) >= near) continue;
+    near = ABS(top - by);
+    x->to = i;
+    x->line_y = top;
+    x->line_x = left;
+  }
+  if (ABS(end - by) < near || by > end) { x->to = -1; x->line_y = end; x->line_x = x->margin; }
+  gtk_widget_queue_draw(GTK_WIDGET(x));
+}
+/* held over an edge, the text comes along */
+static gboolean grip_pulls(gpointer p) {
+  LimenText *x = p;
+  if (!x->moved) return G_SOURCE_CONTINUE;
+  GtkAdjustment *a = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(x));
+  double high = gtk_widget_get_height(GTK_WIDGET(x)), over = x->at_y < 20 ? x->at_y - 20 : x->at_y > high - 20 ? x->at_y - high + 20 : 0;
+  if (over) {
+    gtk_adjustment_set_value(a, gtk_adjustment_get_value(a) + CLAMP(over, -30, 30));
+    grip_pull(x);
+  }
+  if (x->held) return G_SOURCE_CONTINUE;
+  x->pulls = 0;
+  return G_SOURCE_REMOVE;
+}
+static void on_grip_down(GtkGestureDrag *g, double px, double py, gpointer p) {
+  LimenText *x = p;
+  grip_over(x, px, py);
+  Part *is = part_of(x, x->grip);
+  if (!is || !x->zone || (x->zone == 2 && is->fold != '+' && is->fold != '-')) {
+    gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_DENIED);
+    return;
+  }
+  gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
+  if (x->zone == 2) { ui_event(-16, ui_win_of(GTK_WIDGET(x))->id, is->from, "fold"); return; }
+  x->held = TRUE;
+  x->moved = FALSE;
+  if (!x->pulls) x->pulls = g_timeout_add(40, grip_pulls, x);
+}
+static void on_grip_pulled(GtkGestureDrag *g, double dx, double dy, gpointer p) {
+  LimenText *x = p;
+  double px, py;
+  if (!x->held || !gtk_gesture_drag_get_start_point(g, &px, &py) || (!x->moved && hypot(dx, dy) < 4)) return;
+  x->at_x = px + dx;
+  x->at_y = py + dy;
+  x->moved = TRUE;
+  grip_shape(x, 3);
+  grip_pull(x);
+}
+static void on_grip_up(GtkGestureDrag *g, double dx, double dy, gpointer p) {
+  (void)g; (void)dx; (void)dy;
+  LimenText *x = p;
+  if (!x->held) return;
+  gboolean moved = x->moved;
+  Part *is = part_of(x, x->grip), *to = part_of(x, x->to);
+  Span own;
+  if (is && moved) {
+    char what[40];
+    snprintf(what, sizeof what, "move %lld", to ? (long long)to->from : -1LL);
+    if (!to || to->from != is->from) ui_event(-16, ui_win_of(GTK_WIDGET(x))->id, is->from, what);
+  } else if (is && part_span(x, x->grip, &own)) {   /* pressed alone it selects its part */
+    GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(x));
+    GtkTextIter a, z;
+    gtk_text_buffer_get_iter_at_offset(b, &a, own.a);
+    gtk_text_buffer_get_iter_at_offset(b, &z, own.z);
+    gtk_widget_grab_focus(GTK_WIDGET(x));
+    gtk_text_buffer_select_range(b, &z, &a);
+  }
+  grip_away(x);
+}
+static void on_grip_lost(GtkGesture *g, GdkEventSequence *q, gpointer p) { (void)g; (void)q; if (((LimenText *)p)->held) grip_away(p); }
+static void grip_new(LimenText *x) {
+  x->spans = g_array_new(FALSE, FALSE, sizeof(Span));
+  x->grip = -1;
+  GtkEventController *over = gtk_event_controller_motion_new();
+  g_signal_connect(over, "enter", G_CALLBACK(on_grip_over), x);
+  g_signal_connect(over, "motion", G_CALLBACK(on_grip_over), x);
+  g_signal_connect(over, "leave", G_CALLBACK(on_grip_left), x);
+  gtk_widget_add_controller(GTK_WIDGET(x), over);
+  GtkGesture *g = gtk_gesture_drag_new();
+  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g), GTK_PHASE_CAPTURE);
+  g_signal_connect(g, "drag-begin", G_CALLBACK(on_grip_down), x);
+  g_signal_connect(g, "drag-update", G_CALLBACK(on_grip_pulled), x);
+  g_signal_connect(g, "drag-end", G_CALLBACK(on_grip_up), x);
+  g_signal_connect(g, "cancel", G_CALLBACK(on_grip_lost), x);
+  gtk_widget_add_controller(GTK_WIDGET(x), GTK_EVENT_CONTROLLER(g));
+}
+static void ui_parts(Win *w, char **f, int n) {
+  if (!w->parts) w->parts = g_array_new(FALSE, FALSE, sizeof(Part));
+  g_array_set_size(w->parts, 0);
+  for (int i = 0; i < n; i++) {
+    Part p = { atoll(f[i * 3]), atoll(f[i * 3 + 1]), f[i * 3 + 2][0] };
+    g_array_append_val(w->parts, p);
+  }
+  GHashTableIter it;
+  gpointer v;
+  g_hash_table_iter_init(&it, ui_all);
+  while (g_hash_table_iter_next(&it, NULL, &v)) {
+    Ui *u = v;
+    if (u->kind != 'e' || ui_win_of(u->outer) != w) continue;
+    ((LimenText *)u->inner)->spanned = FALSE;
+    grip_away((LimenText *)u->inner);
+    text_margins((LimenText *)u->inner, gtk_widget_get_width(u->inner));
+  }
+}
+
+/* ---------- files that are dropped or pasted ---------- */
+
+static Win *given_win(gpointer x) {
+  Win *w = ui_win_of(GTK_WIDGET(x));
+  return w && w->kinds && gtk_text_view_get_editable(GTK_TEXT_VIEW(x)) ? w : NULL;
+}
+/* Whether there are files, all of which end as the program says. */
+static gboolean given_fits(Win *w, const GValue *v) {
+  if (!G_VALUE_HOLDS(v, GDK_TYPE_FILE_LIST)) return G_VALUE_HOLDS(v, GDK_TYPE_TEXTURE) && g_value_get_object(v);
+  GSList *all = g_value_get_boxed(v);
+  for (GSList *l = all; l; l = l->next) {
+    char *path = g_file_get_path(l->data), *end = path ? strrchr(path, '.') : NULL;
+    char *low = end && !strchr(end, '/') ? g_ascii_strdown(end + 1, -1) : NULL;
+    gboolean fits = low && g_strv_contains((const char *const *)w->kinds, low) && !strchr(path, '\n');
+    g_free(low);
+    g_free(path);
+    if (!fits) return FALSE;
+  }
+  return all != NULL;
+}
+typedef struct { int win; GString *ids, *out; } Give;
+static gboolean given_said(gpointer data) {
+  Give *g = data;
+  if (g->ids->len) ui_event(-15, g->win, 0, g->ids->str);
+  else if (ui_window) gtk_widget_error_bell(ui_window);
+  g_string_free(g->ids, TRUE);
+  g_string_free(g->out, TRUE);
+  g_free(g);
+  return G_SOURCE_REMOVE;
+}
+/* those outside the sandbox, which the helper asks the user about */
+static gpointer given_asks(gpointer data) {
+  Give *g = data;
+  for (const char *kind = "g";; kind = "h") {
+    int64_t id = limen_ui_pick(kind, "", g->out->str, "");
+    if (*limen_ui_file_kind(id) != 'f') break;
+    g_string_append_printf(g->ids, " %lld", (long long)id);
+  }
+  g_idle_add(given_said, g);
+  return NULL;
+}
+/* Says which they are, after what the text says of its caret. */
+static void given_take(Win *w, const GValue *v) {
+  Give *g = g_new0(Give, 1);
+  g->win = w->id;
+  g->ids = g_string_new("");
+  g->out = g_string_new("");
+  if (G_VALUE_HOLDS(v, GDK_TYPE_TEXTURE)) {
+    GBytes *b = gdk_texture_save_to_png_bytes(g_value_get_object(v));
+    gsize n;
+    const void *bytes = g_bytes_get_data(b, &n);
+    char *own = malloc(n);
+    if (!own) abort();
+    memcpy(own, bytes, n);
+    g_bytes_unref(b);
+    int id = ui_files_keep('f', -1, strdup("picture.png"));
+    pthread_mutex_lock(&uf_mu);
+    uf_files[id].data = own;
+    uf_files[id].size = (int64_t)n;
+    pthread_mutex_unlock(&uf_mu);
+    g_string_append_printf(g->ids, "%d", id);
+  } else for (GSList *l = g_value_get_boxed(v); l; l = l->next) {
+    char *path = g_file_get_path(l->data), *name = g_path_get_basename(path);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
+    struct stat st;
+    if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) { close(fd); fd = -1; }
+    if (fd < 0) g_string_append_printf(g->out, "%s%s", g->out->len ? "\n" : "", path);
+    else {
+      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+      g_string_append_printf(g->ids, " %d", ui_files_keep('f', fd, strdup(name)));
+    }
+    g_free(name);
+    g_free(path);
+  }
+  if (g->out->len) g_thread_unref(g_thread_new("limen-ui-given", given_asks, g));
+  else g_idle_add(given_said, g);
+}
+static gboolean given_has(Win *w, GdkContentFormats *f, gboolean *text) {
+  f = gdk_content_formats_union_deserialize_gtypes(gdk_content_formats_ref(f));
+  gboolean files = gdk_content_formats_contain_gtype(f, GDK_TYPE_FILE_LIST);
+  gboolean picture = !files && gdk_content_formats_contain_gtype(f, GDK_TYPE_TEXTURE) && g_strv_contains((const char *const *)w->kinds, "png");
+  *text = gdk_content_formats_contain_gtype(f, G_TYPE_STRING);
+  gdk_content_formats_unref(f);
+  return files || picture;
+}
+static gboolean on_given_near(GtkDropTarget *d, GdkDrop *drop, gpointer x) {
+  (void)d;
+  Win *w = given_win(x);
+  gboolean text;
+  return w && given_has(w, gdk_drop_get_formats(drop), &text) && (!text || gdk_content_formats_contain_gtype(gdk_drop_get_formats(drop), GDK_TYPE_FILE_LIST) || gdk_content_formats_contain_mime_type(gdk_drop_get_formats(drop), "text/uri-list"));
+}
+/* what it is comes while it is over the text, which then has it for itself */
+static void on_given_known(GtkDropTarget *d, GParamSpec *s, gpointer x) {
+  (void)s;
+  const GValue *v = gtk_drop_target_get_value(d);
+  Win *w = given_win(x);
+  if (v && (!w || !given_fits(w, v))) gtk_drop_target_reject(d);
+}
+static gboolean on_given(GtkDropTarget *d, const GValue *v, double px, double py, gpointer x) {
+  (void)d;
+  Win *w = given_win(x);
+  if (!w || !given_fits(w, v)) return FALSE;
+  int bx, by;
+  GtkTextIter i;
+  gtk_text_view_window_to_buffer_coords(x, GTK_TEXT_WINDOW_WIDGET, (int)px, (int)py, &bx, &by);
+  gtk_text_view_get_iter_at_location(x, &i, bx, by);
+  gtk_text_buffer_place_cursor(gtk_text_view_get_buffer(x), &i);
+  gtk_widget_grab_focus(x);
+  given_take(w, v);
+  return TRUE;
+}
+static void given_new(LimenText *x) {
+  GtkDropTarget *d = gtk_drop_target_new(G_TYPE_INVALID, GDK_ACTION_COPY);
+  gtk_drop_target_set_gtypes(d, (GType[]){ GDK_TYPE_FILE_LIST, GDK_TYPE_TEXTURE }, 2);
+  gtk_drop_target_set_preload(d, TRUE);
+  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(d), GTK_PHASE_CAPTURE);   /* before the text's own */
+  g_signal_connect(d, "accept", G_CALLBACK(on_given_near), x);
+  g_signal_connect(d, "notify::value", G_CALLBACK(on_given_known), x);
+  g_signal_connect(d, "drop", G_CALLBACK(on_given), x);
+  gtk_widget_add_controller(GTK_WIDGET(x), GTK_EVENT_CONTROLLER(d));
+}
+static void given_text(GtkTextView *t) { GTK_TEXT_VIEW_CLASS(limen_text_parent_class)->paste_clipboard(t); }
+static void given_pasted(GObject *o, GAsyncResult *r, gpointer x) {
+  const GValue *v = gdk_clipboard_read_value_finish(GDK_CLIPBOARD(o), r, NULL);
+  Win *w = given_win(x);
+  if (w && v && given_fits(w, v)) given_take(w, v); else if (w) given_text(x);
+  g_object_unref(x);
+}
+/* A picture with text beside it: a table copied from another program has both,
+   and a browser's picture only its address. */
+static void given_worded(GObject *o, GAsyncResult *r, gpointer x) {
+  char *s = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(o), r, NULL);
+  if (s) g_strstrip(s);
+  if (given_win(x) && (!s || !*s || ((g_str_has_prefix(s, "http://") || g_str_has_prefix(s, "https://")) && !strpbrk(s, " \t\n")))) gdk_clipboard_read_value_async(GDK_CLIPBOARD(o), GDK_TYPE_TEXTURE, G_PRIORITY_DEFAULT, NULL, given_pasted, g_object_ref(x));
+  else if (given_win(x)) given_text(x);
+  g_free(s);
+  g_object_unref(x);
+}
+static void given_paste(GtkTextView *t) {
+  Win *w = given_win(t);
+  GdkClipboard *b = gtk_widget_get_clipboard(GTK_WIDGET(t));
+  gboolean text = FALSE;
+  if (!w || !given_has(w, gdk_clipboard_get_formats(b), &text)) { given_text(t); return; }
+  GdkContentFormats *f = gdk_content_formats_union_deserialize_gtypes(gdk_content_formats_ref(gdk_clipboard_get_formats(b)));
+  gboolean files = gdk_content_formats_contain_gtype(f, GDK_TYPE_FILE_LIST);
+  gdk_content_formats_unref(f);
+  if (!files && text) gdk_clipboard_read_text_async(b, NULL, given_worded, g_object_ref(t));
+  else gdk_clipboard_read_value_async(b, files ? GDK_TYPE_FILE_LIST : GDK_TYPE_TEXTURE, G_PRIORITY_DEFAULT, NULL, given_pasted, g_object_ref(t));
 }
 
 /* A tag of that name, made when there is none yet. */
@@ -1372,7 +1874,7 @@ static GtkTextTag *write_tag(GtkTextBuffer *b, const char *name, gboolean *is_ne
 }
 /* How the text looks, by limen_ui_page.h. */
 static void write_tint(Ui *u, const char *s, gboolean late) {
-  if (late) return;   /* the next text brings its own */
+  if (late) { ui_event(-23, u->id, 0, ""); return; }
   LimenText *x = (LimenText *)u->inner;
   GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(u->inner));
   GtkTextIter from, to, next;
@@ -1462,7 +1964,7 @@ static void write_tint(Ui *u, const char *s, gboolean late) {
       char *name = g_strdup_printf("room %g %d", l->w, edge);
       GtkTextTag *tag = write_tag(b, name, &is_new);
       g_free(name);
-      g_object_set(tag, "foreground-rgba", &none, "letter-spacing", (int)((l->w - wide) * (edge ? 2 : 1) * PANGO_SCALE), NULL);
+      g_object_set(tag, "foreground-rgba", &none, "letter-spacing", (int)(MAX(l->w - wide, 0) * (edge ? 2 : 1) * PANGO_SCALE), NULL);
       next = from;
       gtk_text_iter_forward_char(&next);
       gtk_text_buffer_apply_tag(b, tag, &from, &next);
@@ -1935,8 +2437,13 @@ static GMenu *ui_menu(Win *w, int of, char **f, int n, int *i, GSimpleActionGrou
     g_strfreev(parts);
     if (e[0][0] == '<') {
       (*i)++;
+      /* GTK knows a menu's pages by their titles: one that is there already
+         has signs after it that are not seen */
+      GString *own = g_string_new(text);
+      for (int k = 0; k < *i - 1; k++) if (f[k * 4][0] == '<' && !strcmp(f[k * 4 + 1], e[1])) g_string_append(own, "\342\200\213");
       GMenu *sub = ui_menu(w, of, f, n, i, acts);
-      g_menu_append_submenu(part, text, G_MENU_MODEL(sub));
+      g_menu_append_submenu(part, own->str, G_MENU_MODEL(sub));
+      g_string_free(own, TRUE);
       g_object_unref(sub);
     } else {
       char name[32], full[40];
@@ -2014,9 +2521,10 @@ static void ui_pop(LimenCanvas *c, char **f, int n) {
 
 /* ---------- toolbar and sidebar ---------- */
 
+/* one that turns another off speaks for both; one alone also turns itself off */
 static void on_mode(GtkToggleButton *b, gpointer text) {
   Win *w = ui_win_of(GTK_WIDGET(b));
-  if (w && !ui_applying && gtk_toggle_button_get_active(b)) ui_event(-5, w->id, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "limen-line")), text);
+  if (w && !ui_applying && (gtk_toggle_button_get_active(b) || g_object_get_data(G_OBJECT(b), "limen-alone"))) ui_event(-5, w->id, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(b), "limen-line")), text);
 }
 static void on_tool(GtkButton *b, gpointer text) {
   Win *w = ui_win_of(GTK_WIDGET(b));
@@ -2117,6 +2625,7 @@ static void ui_tools(Win *w, char **f, int n) {
       else {
         b = mode ? gtk_toggle_button_new() : gtk_button_new();
         if (mode && first) gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(b), GTK_TOGGLE_BUTTON(first));
+        if (mode && !first && (i + 1 == n || f[i * 4 + 4][0] != 'm')) g_object_set_data(G_OBJECT(b), "limen-alone", b);
         if (mode) first = b;
         ui_pictured(GTK_BUTTON(b), f[i * 4 + 1]);
         ui_worded(b, f[i * 4 + 2]);
@@ -2146,7 +2655,8 @@ static void ui_tools(Win *w, char **f, int n) {
   }
   for (int i = 0; i < n; i++) {
     if (f[i * 4][0] == 'a') gtk_widget_set_sensitive(had->pdata[i], strchr(f[i * 4 + 3], 'u') != NULL);
-    if (f[i * 4][0] == 'm' && strchr(f[i * 4 + 3], 't')) gtk_toggle_button_set_active(had->pdata[i], TRUE);
+    /* also off again: a press turns it on, which the view may not have */
+    if (f[i * 4][0] == 'm') gtk_toggle_button_set_active(had->pdata[i], strchr(f[i * 4 + 3], 't') != NULL);
   }
 }
 /* The bar beside what is selected in an editor. It stands in the text, over
@@ -2755,6 +3265,12 @@ static void ui_name(Win *w, char **f, int n) {
   if (so && strcmp(so, f[1])) gtk_editable_set_position(GTK_EDITABLE(e), -1);
   g_free(so);
 }
+/* one that cannot be selected would leave a section that was pressed so, and
+   it could not be pressed again */
+static void side_choose(Win *w) {
+  GtkListBoxRow *chosen = w->at >= 0 ? gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), w->at) : NULL;
+  gtk_list_box_select_row(GTK_LIST_BOX(w->side), chosen && gtk_list_box_row_get_selectable(chosen) ? chosen : NULL);
+}
 static void ui_side(Win *w, int at, char **f, int n) {
   if (n < 0) {
     w->namer = NULL;
@@ -2828,10 +3344,8 @@ static void ui_side(Win *w, int at, char **f, int n) {
   /* what is written goes with its row, and the program says where it is */
   if (w->namer && gtk_list_box_row_get_index(GTK_LIST_BOX_ROW(gtk_widget_get_ancestor(w->namer, GTK_TYPE_LIST_BOX_ROW))) >= n) ui_unname(w);
   for (GtkListBoxRow *row; (row = gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), n));) gtk_list_box_remove(GTK_LIST_BOX(w->side), GTK_WIDGET(row));
-  /* one that cannot be selected would leave a section that was pressed so, and
-     it could not be pressed again */
-  GtkListBoxRow *chosen = at >= 0 ? gtk_list_box_get_row_at_index(GTK_LIST_BOX(w->side), at) : NULL;
-  gtk_list_box_select_row(GTK_LIST_BOX(w->side), chosen && gtk_list_box_row_get_selectable(chosen) ? chosen : NULL);
+  w->at = at;
+  side_choose(w);
 }
 
 /* ---------- windows ---------- */
@@ -2875,6 +3389,8 @@ static void ui_win_free(gpointer p) {
   gtk_window_destroy(GTK_WINDOW(w->window));
   g_strfreev(w->marks);
   g_strfreev(w->offers);
+  g_strfreev(w->kinds);
+  if (w->parts) g_array_unref(w->parts);
   g_clear_object(&w->seeker);
   g_free(w);
 }
@@ -2927,7 +3443,9 @@ static void ui_show(Win *w, Ui *u) {
   gtk_widget_set_margin_bottom(u->outer, room);
   gtk_widget_set_margin_start(u->outer, room);
   gtk_widget_set_margin_end(u->outer, room);
-  if (!gtk_widget_get_visible(w->window)) gtk_window_present(GTK_WINDOW(w->window));
+  if (gtk_widget_get_visible(w->window)) return;
+  gtk_window_present(GTK_WINDOW(w->window));
+  if (w->side) side_choose(w);   /* the keys go to the first row, which GTK then selects */
 }
 /* the button Enter presses in each, once it is there */
 static void ui_defaults(void) {
@@ -2952,11 +3470,12 @@ static void ui_defaults(void) {
 /* raw is the third field, as it came */
 static void ui_do(char **f, int n, const char *raw, size_t len) {
   if (f[0][0] == 'N') { ui_new(atoi(f[1]), f[2][0]); return; }
-  if (strchr("WXMCBSQqLZOFghtcbd", f[0][0])) {   /* a window's */
+  if (strchr("WXMCBSQqLZOFohtcbd", f[0][0])) {   /* a window's */
     Win *w = ui_win(atoi(f[1]));
     if (f[0][0] == 'W') { if (w) gtk_window_set_title(GTK_WINDOW(w->window), f[2]); else ui_win_new(atoi(f[1]), f[2], 480, 360); }
     else if (!w) return;
-    else if (f[0][0] == 'g' || f[0][0] == 'h') return;   /* no files are dropped or pasted here yet, nor parts moved */
+    else if (f[0][0] == 'o') { g_strfreev(w->kinds); w->kinds = n > 2 ? g_strdupv(f + 2) : NULL; }
+    else if (f[0][0] == 'h') ui_parts(w, f + 2, (n - 2) / 3);
     else if (f[0][0] == 't') ui_tabs(w, n > 2 ? atoi(f[2]) : -1, f + 3, n > 2 ? (n - 3) / 3 : 0);
     else if (f[0][0] == 'X') g_hash_table_remove(ui_wins, GINT_TO_POINTER(w->id));
     else if (f[0][0] == 'M') ui_menus(w, f + 2, (n - 2) / 4);
@@ -3379,6 +3898,44 @@ static void ui_files_print(const UiAsk *a) {
 #else
 static void ui_files_print(const UiAsk *a) { (void)a; ui_files_picked(NULL, "printing takes GTK 4.14"); }
 #endif
+/* Whether the program may have files that the user is said to have given it:
+   every one of them is named, and none with signs that turn its letters
+   around. */
+static void on_let(GtkDialog *d, int response, gpointer data) {
+  (void)data;
+  ui_files_picked(response == GTK_RESPONSE_YES ? "yes" : NULL, NULL);
+  gtk_window_destroy(GTK_WINDOW(d));
+}
+static char *ui_files_plain(const char *s) {
+  char *valid = g_utf8_make_valid(s, -1);
+  GString *out = g_string_new("");
+  for (const char *p = valid; *p; p = g_utf8_next_char(p)) {
+    gunichar c = g_utf8_get_char(p);
+    GUnicodeType t = g_unichar_type(c);
+    g_string_append_unichar(out, t == G_UNICODE_CONTROL || t == G_UNICODE_FORMAT || t == G_UNICODE_LINE_SEPARATOR || t == G_UNICODE_PARAGRAPH_SEPARATOR ? 0xfffd : c);
+  }
+  g_free(valid);
+  return g_string_free(out, FALSE);
+}
+static void ui_files_let(const char *paths) {
+  char **all = g_strsplit(paths, "\n", -1);
+  guint n = g_strv_length(all);
+  for (guint i = 0; i < n; i++) { char *was = all[i]; all[i] = ui_files_plain(was); g_free(was); }
+  char *at = g_strjoinv("\n", all), *name = g_path_get_basename(all[0]), *ask = n == 1 ? g_strdup_printf("Let %s read \342\200\234%s\342\200\235?", g_get_application_name(), name) : g_strdup_printf("Let %s read these %u files?", g_get_application_name(), n);
+  GtkWidget *d = gtk_message_dialog_new(NULL, 0, GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", ask);
+  gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d), "%s", at);
+  GtkWidget *no = gtk_dialog_add_button(GTK_DIALOG(d), "_Don\342\200\231t Allow", GTK_RESPONSE_NO);
+  gtk_dialog_add_button(GTK_DIALOG(d), "_Allow", GTK_RESPONSE_YES);
+  /* Enter may be on its way to the program */
+  gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_NO);
+  g_signal_connect(d, "response", G_CALLBACK(on_let), NULL);
+  gtk_window_present(GTK_WINDOW(d));
+  gtk_widget_grab_focus(no);
+  g_free(ask);
+  g_free(name);
+  g_free(at);
+  g_strfreev(all);
+}
 static gboolean ui_files_dialog(gpointer data) {
   const UiAsk *a = data;
   if (!ui_failed && a->kind == 'p') { ui_files_print(a); return G_SOURCE_REMOVE; }
@@ -3386,6 +3943,7 @@ static gboolean ui_files_dialog(gpointer data) {
     ui_files_picked(NULL, "no display: a dialog needs a Wayland session (WAYLAND_DISPLAY and XDG_RUNTIME_DIR)");
     return G_SOURCE_REMOVE;
   }
+  if (a->kind == 'g') { ui_files_let(a->name); return G_SOURCE_REMOVE; }
   char *title = g_utf8_make_valid(a->title, -1), *name = g_utf8_make_valid(a->name, -1);
   gboolean save = a->kind == 's';
   GtkFileChooserNative *d = gtk_file_chooser_native_new(title, NULL, save ? GTK_FILE_CHOOSER_ACTION_SAVE : a->kind == 'd' && !*a->kinds ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN, NULL, NULL);
