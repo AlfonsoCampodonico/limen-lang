@@ -11,11 +11,13 @@
      8 FROM TO TEXT      the field's text, and what is selected in bytes
      9 ID   a control was pressed           10 ID   a tab is to close
      11 X Y where the pointer is, before a 6 when that is another place
+     15     a screen reader looks for what is on it, for the first time
+     16 ID  a screen reader pressed one of its parts       17 ID   went to one
    The pointer and the wheel say more than a program can draw. So of 1, 3 and
    6 there is one on its way at a time, with its number as the event's change;
    what comes meanwhile is kept, the last place and the sum of the wheel's,
    until the program has drawn what came of that one (the operation Y). */
-enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED, UI_OVER };
+enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED, UI_OVER, UI_LISTENED = 15, UI_REACHED, UI_SOUGHT };
 enum { UI_SHIFT = 1, UI_ALT = 2, UI_COMMAND = 4 };
 typedef struct { int id; int64_t sent, heard; int sized, moved, over; double width, height, x, y, dx, dy, ox, oy; } UiBoard;
 
@@ -67,6 +69,10 @@ static void ui_board_control(UiBoard *b, int what, int which) {
    (p, m, q, t or f), text, icon, 1 when on, 2 when off and 4 for both text
    and icon, and hint. */
 #define UI_CONTROL 10
+/* What a screen reader finds on it: its id, x, y, width, height, what it is
+   (p text, h heading, l link, b button, t box to tick, f field, i picture),
+   text, and what it holds: a field's text, or 1 for a box that is ticked. */
+#define UI_SPOKEN 8
 /* numbers, a space, and a text */
 static void ui_board_text(UiBoard *b, int what, int64_t seq, long long one, long long two, const char *text) {
   size_t n = strlen(text) + 64;

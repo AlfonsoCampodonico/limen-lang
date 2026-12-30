@@ -1579,9 +1579,13 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 @property NSPoint last, aside;        // where the pointer was, and the menu goes
 @property NSTimer *held;              // while the button is down
 @property NSTimeInterval moved;
+@property NSMutableDictionary<NSNumber *, NSAccessibilityElement *> *spoken;   // what a screen reader finds on it, by id
+@property NSArray<NSAccessibilityElement *> *told;    // the same, in the program's order
+@property BOOL listened;              // the program knows that there is such a reader
 @property NSArray<NSString *> *takenBy;   // the box at its corner that moves the window: how wide and tall
 - (void)focus;
 - (void)shown;
+- (void)tell;
 - (void)pressed:(NSString *)key with:(NSEvent *)e;
 @end
 
@@ -1906,6 +1910,42 @@ static NSDictionary *ui_writing(LimenEditor *t);
 }
 @end
 
+// A part of the drawing as a screen reader finds it. It stays the same one
+// while its id does, so that the reader keeps its place.
+@interface LimenSpoken : NSAccessibilityElement
+@property (weak) LimenCanvas *canvas;
+@property int which;
+@property char what;
+@property NSRect at;
+@property BOOL here;                  // the reader is at it
+@end
+@implementation LimenSpoken
+- (id)accessibilityParent { return self.canvas; }
+- (NSRect)accessibilityFrame {
+  LimenCanvas *c = self.canvas;
+  return c.window ? [c.window convertRectToScreen:[c convertRect:self.at toView:nil]] : NSZeroRect;
+}
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)s {
+  if (s == @selector(accessibilityPerformPress)) return self.what != 'p' && self.what != 'h' && self.what != 'i' && !self.canvas.off;
+  return [super isAccessibilitySelectorAllowed:s];
+}
+- (BOOL)accessibilityPerformPress {
+  LimenCanvas *c = self.canvas;
+  if (!c || ![self isAccessibilitySelectorAllowed:_cmd]) return NO;
+  [c tell];
+  ui_board_control(&c->board, UI_REACHED, self.which);
+  return YES;
+}
+- (BOOL)isAccessibilityFocused { return self.here; }
+- (void)setAccessibilityFocused:(BOOL)on {
+  LimenCanvas *c = self.canvas;
+  if (!c || on == self.here) return;
+  for (LimenSpoken *s in c.told) s.here = NO;
+  self.here = on;
+  if (on) ui_board_control(&c->board, UI_SOUGHT, self.which);
+}
+@end
+
 @implementation LimenCanvas
 - (instancetype)init {
   if (!(self = [super initWithFrame:NSZeroRect])) return nil;
@@ -1927,6 +1967,63 @@ static NSDictionary *ui_writing(LimenEditor *t);
 }
 - (BOOL)isFlipped { return YES; }
 - (BOOL)isAccessibilityElement { return YES; }
+- (NSAccessibilityRole)accessibilityRole { return self.told.count || self.controls.count || self.edit ? NSAccessibilityGroupRole : [super accessibilityRole]; }
+// Its buttons and its field, and then the parts of the drawing. The program
+// hears that somebody asks, and gives those only then.
+- (NSArray *)accessibilityChildren {
+  if (!self.listened) {
+    self.listened = YES;
+    __weak LimenCanvas *me = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      LimenCanvas *c = me;
+      if (!c) return;
+      ui_board_flush(&c->board);
+      ui_event(c->board.id, 0, UI_LISTENED, "");
+    });
+  }
+  return [[super accessibilityChildren] ?: @[] arrayByAddingObjectsFromArray:self.told ?: @[]];
+}
+- (id)accessibilityHitTest:(NSPoint)at {
+  id over = [super accessibilityHitTest:at];
+  if (over && over != self) return over;
+  for (LimenSpoken *s in self.told.reverseObjectEnumerator) if (NSPointInRect(at, s.accessibilityFrame)) return s;
+  return over;
+}
+- (void)spoken:(NSArray<NSString *> *)f {
+  NSMutableDictionary<NSNumber *, NSAccessibilityElement *> *now = [NSMutableDictionary dictionary];
+  NSMutableArray<NSAccessibilityElement *> *all = [NSMutableArray array];
+  for (NSUInteger i = 0; i + UI_SPOKEN <= f.count; i += UI_SPOKEN) {
+    NSNumber *which = @(f[i].intValue);
+    if (now[which]) continue;
+    LimenSpoken *s = (LimenSpoken *)self.spoken[which];
+    if (!s) {
+      s = [[LimenSpoken alloc] init];
+      s.canvas = self;
+      s.which = which.intValue;
+    }
+    s.at = NSMakeRect(f[i + 1].doubleValue, f[i + 2].doubleValue, MAX(f[i + 3].doubleValue, 0), MAX(f[i + 4].doubleValue, 0));
+    s.what = (char)[f[i + 5] characterAtIndex:0];
+    NSString *text = f[i + 6], *holds = f[i + 7];
+    switch (s.what) {
+      case 'h': s.accessibilityRole = @"AXHeading"; break;
+      case 'l': s.accessibilityRole = NSAccessibilityLinkRole; break;
+      case 'b': s.accessibilityRole = NSAccessibilityButtonRole; break;
+      case 't': s.accessibilityRole = NSAccessibilityCheckBoxRole; break;
+      case 'f': s.accessibilityRole = NSAccessibilityTextFieldRole; break;
+      case 'i': s.accessibilityRole = NSAccessibilityImageRole; break;
+      default: s.accessibilityRole = NSAccessibilityStaticTextRole;
+    }
+    // a text is what it holds, and has no name beside that
+    s.accessibilityLabel = s.what == 'p' ? nil : text;
+    s.accessibilityValue = s.what == 'p' ? text : s.what == 't' ? @(holds.intValue) : s.what == 'f' ? holds : nil;
+    now[which] = s;
+    [all addObject:s];
+  }
+  BOOL other = ![self.told ?: @[] isEqual:all];
+  self.spoken = now;
+  self.told = all;
+  if (other) NSAccessibilityPostNotification(self, NSAccessibilityLayoutChangedNotification);
+}
 - (void)recolour:(NSNotification *)n { [self again]; }
 - (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self again]; self.paper.needsDisplay = YES; }
 - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self again]; }
@@ -2250,7 +2347,7 @@ static char ui_style, ui_made;   // of a control: its style, and when it came
       LimenTab *t = (LimenTab *)v;
       t.seen = (flags & 1) != 0;
       t.title.stringValue = text;
-      t.toolTip = text;
+      t.toolTip = text.length ? text : f[i + 9];   // one that the program draws has its name there
       t.needsDisplay = YES;
       t.frame = r;
       continue;
@@ -4535,8 +4632,9 @@ static void ui_win_end(LimenWin *w) {
 - (BOOL)isAccessibilityElement { return YES; }
 - (NSAccessibilityRole)accessibilityRole { return NSAccessibilityRadioButtonRole; }
 - (NSAccessibilitySubrole)accessibilitySubrole { return NSAccessibilityTabButtonSubrole; }
-- (NSString *)accessibilityLabel { return self.title.stringValue; }
+- (NSString *)accessibilityLabel { return self.title.stringValue.length ? self.title.stringValue : self.toolTip; }
 - (id)accessibilityValue { return @(self.seen); }
+- (NSArray<NSAccessibilityCustomAction *> *)accessibilityCustomActions { return @[[[NSAccessibilityCustomAction alloc] initWithName:@"Close Tab" handler:^BOOL { [self close:nil]; return YES; }]]; }
 - (BOOL)accessibilityPerformPress { [self go]; return YES; }
 @end
 @interface LimenStrip : NSView
@@ -4742,6 +4840,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       if (u.kind == 'e') { ui_write(u, [f subarrayWithRange:NSMakeRange(3, f.count - 3)], f[2].longLongValue < u.seq); break; }
       [(LimenCanvas *)u.inner place:[f subarrayWithRange:NSMakeRange(3, f.count - 3)] late:f[2].longLongValue < u.seq]; break;
     case 'x': [(LimenCanvas *)u.inner controls:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
+    case 'y': [(LimenCanvas *)u.inner spoken:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
     case 'l': ((LimenCanvas *)u.inner).takenBy = f.count > 3 ? [f subarrayWithRange:NSMakeRange(2, 2)] : nil; break;
     case 'J': ui_tint(u, f[3].UTF8String, f[2].longLongValue < u.typed); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
@@ -5010,7 +5109,67 @@ static BOOL ui_files_let(NSArray<NSString *> *paths) {
   [NSApp activateIgnoringOtherApps:YES];
   return [q runModal] == NSAlertFirstButtonReturn;
 }
+// The pages of a PDF, one under the other, each as large as the paper: what
+// the system prints. A page smaller than that stands in the middle.
+@interface LimenPages : NSView { @public CGPDFDocumentRef pdf; }
+@end
+@implementation LimenPages
+- (void)dealloc { CGPDFDocumentRelease(pdf); }
+- (BOOL)isFlipped { return YES; }
+- (NSSize)paper { NSPrintOperation *o = NSPrintOperation.currentOperation; return (o ? o.printInfo : NSPrintInfo.sharedPrintInfo).paperSize; }
+- (BOOL)knowsPageRange:(NSRangePointer)r {
+  *r = NSMakeRange(1, CGPDFDocumentGetNumberOfPages(pdf));
+  // the user can choose another paper meanwhile
+  NSSize z = [self paper];
+  [self setFrameSize:NSMakeSize(z.width, z.height * r->length)];
+  return YES;
+}
+- (NSRect)rectForPage:(NSInteger)n { NSSize z = [self paper]; return NSMakeRect(0, z.height * (n - 1), z.width, z.height); }
+- (NSPoint)locationOfPrintRect:(NSRect)r { return NSZeroPoint; }
+- (void)drawRect:(NSRect)dirty {
+  CGContextRef c = NSGraphicsContext.currentContext.CGContext;
+  size_t n = CGPDFDocumentGetNumberOfPages(pdf);
+  for (size_t i = 1; i <= n; i++) {
+    NSRect r = [self rectForPage:(NSInteger)i];
+    CGPDFPageRef p = NSIntersectsRect(r, dirty) ? CGPDFDocumentGetPage(pdf, i) : NULL;
+    if (!p) continue;
+    // smaller ones are made larger too, which CGPDFPageGetDrawingTransform does not do
+    CGRect box = CGPDFPageGetBoxRect(p, kCGPDFCropBox);
+    if (CGPDFPageGetRotationAngle(p) % 180) box.size = CGSizeMake(box.size.height, box.size.width);
+    if (box.size.width <= 0 || box.size.height <= 0) continue;
+    CGFloat by = MIN(NSWidth(r) / box.size.width, NSHeight(r) / box.size.height);
+    CGContextSaveGState(c);
+    CGContextClipToRect(c, r);
+    CGContextTranslateCTM(c, NSMidX(r) - box.size.width * by / 2, NSMidY(r) + box.size.height * by / 2);
+    CGContextScaleCTM(c, by, -by);
+    CGContextConcatCTM(c, CGPDFPageGetDrawingTransform(p, kCGPDFCropBox, CGRectMake(0, 0, box.size.width, box.size.height), 0, true));
+    CGContextDrawPDFPage(c, p);
+    CGContextRestoreGState(c);
+  }
+}
+@end
+static void ui_files_print(const UiAsk *a) {
+  NSData *d = [NSData dataWithBytes:a->data length:a->size];   // the pages are read as they are drawn
+  CGDataProviderRef from = CGDataProviderCreateWithCFData((__bridge CFDataRef)d);
+  LimenPages *v = [[LimenPages alloc] initWithFrame:NSMakeRect(0, 0, 100, 100)];
+  v->pdf = CGPDFDocumentCreateWithProvider(from);
+  CGDataProviderRelease(from);
+  if (!v->pdf || !CGPDFDocumentIsUnlocked(v->pdf) || !CGPDFDocumentGetNumberOfPages(v->pdf)) { ui_files_picked(NULL, "this is not a PDF that can be printed"); return; }
+  NSPrintInfo *i = [NSPrintInfo.sharedPrintInfo copy];
+  i.topMargin = i.bottomMargin = i.leftMargin = i.rightMargin = 0;
+  i.horizontallyCentered = i.verticallyCentered = NO;
+  CGPDFPageRef p = CGPDFDocumentGetPage(v->pdf, 1);
+  CGRect box = CGPDFPageGetBoxRect(p, kCGPDFCropBox);
+  BOOL side = CGPDFPageGetRotationAngle(p) % 180 != 0;
+  i.orientation = (box.size.width > box.size.height) != side ? NSPaperOrientationLandscape : NSPaperOrientationPortrait;
+  NSPrintOperation *o = [NSPrintOperation printOperationWithView:v printInfo:i];
+  o.jobTitle = ui_string(a->title, strlen(a->title));
+  o.printPanel.options |= NSPrintPanelShowsPaperSize | NSPrintPanelShowsOrientation | NSPrintPanelShowsPreview;
+  [NSApp activateIgnoringOtherApps:YES];
+  ui_files_picked([o runOperation] ? "printed" : NULL, NULL);
+}
 static void ui_files_dialog(const UiAsk *a) {
+  if (a->kind == 'p') { ui_files_print(a); return; }
   if (a->kind == 'g') {
     ui_files_picked(ui_files_let([ui_string(a->name, strlen(a->name)) componentsSeparatedByString:@"\n"]) ? "yes" : NULL, NULL);
     return;

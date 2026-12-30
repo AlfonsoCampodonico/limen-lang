@@ -3296,8 +3296,40 @@ static void on_picked(GtkNativeDialog *d, int response, gpointer data) {
   g_clear_object(&f);
   g_object_unref(d);
 }
+#if GTK_CHECK_VERSION(4, 14, 0)
+static void on_printed(GObject *d, GAsyncResult *r, gpointer data) {
+  GError *e = NULL;
+  gboolean done = gtk_print_dialog_print_file_finish(GTK_PRINT_DIALOG(d), r, &e), none = e && g_error_matches(e, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED);
+  ui_files_picked(done ? "printed" : NULL, done || none ? NULL : e ? e->message : "it was not printed");
+  g_clear_error(&e);
+  g_file_delete(data, NULL, NULL);
+  g_object_unref(data);
+}
+static void ui_files_print(const UiAsk *a) {
+  GError *e = NULL;
+  GFileIOStream *s = NULL;
+  GFile *f = g_file_new_tmp("limen-XXXXXX.pdf", &s, &e);
+  if (!f || !g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(s)), a->data, a->size, NULL, NULL, &e) || !g_io_stream_close(G_IO_STREAM(s), NULL, &e)) {
+    ui_files_picked(NULL, e->message);
+    g_error_free(e);
+    if (f) { g_file_delete(f, NULL, NULL); g_object_unref(f); }
+    g_clear_object(&s);
+    return;
+  }
+  g_object_unref(s);
+  char *title = g_utf8_make_valid(a->title, -1);
+  GtkPrintDialog *d = gtk_print_dialog_new();
+  gtk_print_dialog_set_title(d, title);
+  gtk_print_dialog_print_file(d, NULL, NULL, f, NULL, on_printed, f);
+  g_object_unref(d);
+  g_free(title);
+}
+#else
+static void ui_files_print(const UiAsk *a) { (void)a; ui_files_picked(NULL, "printing takes GTK 4.14"); }
+#endif
 static gboolean ui_files_dialog(gpointer data) {
   const UiAsk *a = data;
+  if (!ui_failed && a->kind == 'p') { ui_files_print(a); return G_SOURCE_REMOVE; }
   if (ui_failed) {
     ui_files_picked(NULL, "no display: a dialog needs a Wayland session (WAYLAND_DISPLAY and XDG_RUNTIME_DIR)");
     return G_SOURCE_REMOVE;

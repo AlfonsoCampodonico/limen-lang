@@ -35,7 +35,7 @@
      q the close button; pN and qN are for the Nth window, 0 the first
    A file dialog is worked by UI_PICK, "PATH;PATH;...", one for each in turn:
    the file to pick, or "" to cancel; on macOS also "yes" or "" for a
-   file that was dropped or pasted. A picture of it goes to UI_SHOT-pick.png. */
+   file that was dropped or pasted, and where what is printed goes as a PDF. A picture of it goes to UI_SHOT-pick.png. */
 #include "../../src/runtime/limen_ui_gtk.c"
 #include <fcntl.h>
 #include <stdio.h>
@@ -263,6 +263,13 @@ static gboolean pick(gpointer data) {
   for (guint i = 0; i < g_list_model_get_n_items(all); i++) {
     GtkWidget *w = g_list_model_get_item(all, i);
     g_object_unref(w);
+    /* no printer here: that dialog is given up, whatever UI_PICK says */
+    if (strcmp(G_OBJECT_TYPE_NAME(w), "GtkPrintUnixDialog") == 0 && gtk_widget_get_mapped(w)) {
+      char *end = strchr(picks, ';');
+      picks = end ? end + 1 : picks + strlen(picks);
+      gtk_dialog_response(GTK_DIALOG(w), GTK_RESPONSE_CANCEL);
+      return G_SOURCE_CONTINUE;
+    }
     if (!GTK_IS_FILE_CHOOSER(w) || !gtk_widget_get_mapped(w)) continue;
     char *end = strchr(picks, ';');
     if (!seen) seen = g_get_monotonic_time();

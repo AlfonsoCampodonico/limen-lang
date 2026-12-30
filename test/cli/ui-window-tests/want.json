@@ -50,6 +50,27 @@
       ]
     },
     {
+      "name": "ui-spoken",
+      "run": [
+        "limen",
+        "test",
+        "spoken.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    },
+    {
+      "name": "ui-print-check",
+      "run": [
+        "limen",
+        "check",
+        "print.lmn"
+      ],
+      "exit": 0
+    },
+    {
       "name": "ui-page",
       "run": [
         "limen",
