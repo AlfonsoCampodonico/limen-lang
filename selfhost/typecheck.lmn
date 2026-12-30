@@ -96,7 +96,8 @@ pub struct Later {
 // has a bound: the dependency uses the capability by calling the bound's
 // methods.
 pub struct Lent {
-    // the dependency, and its function
+    // the dependency, or `./` and the module of the program's own that
+    // limen.toml limits, and its function
     pub dep: Str,
     pub to: Str,
     // the type parameter and its bound, `W: Writes`
@@ -521,7 +522,15 @@ pub fn check(p: loader.Program, methods: Str, how: How) -> Checked {
         }
     }
     let infos = if brief { [] } else { reported.map(|f| fn_info(cx, st, f, cond.get(f.decl.name).map(|c| c.0) ?? [], libs.get(f.decl.name) ?? [], closures.get(f.decl.name) ?? [])) }
-    let lent = if brief { [] } else { lent_caps(cx, st, p.packages) }
+    // whose functions are held to limen.toml: a limited module's are those its
+    // file has, a method on another module's type too
+    let mut limited: Map[Str, Str] = map()
+    for f in if p.limited.is_empty() { [] } else { sigs } {
+        if let Some(l) = p.limited.find(|l| l.file == f.decl.span.file) {
+            limited[f.decl.name] = "./" + l.module
+        }
+    }
+    let lent = if brief { [] } else { lent_caps(cx, st, p.packages, limited) }
     let rw = st.rewrites
     // a check of one file rewrote only its bodies
     let rewrite = |i: ast.Item| match how.only {
@@ -966,6 +975,19 @@ pub fn lends(c: Checked) -> Bool {
     st.generic_uses.any(|u| u.3.any(|x| !st.authority_of([x.1]).is_empty() && !bounds_on(c.cx, st, u.2, x.0).is_empty()))
 }
 
+// Whether a closure in one of the files `in_files` takes a capability.
+pub fn closure_takes(c: Checked, in_files: Map[Int, Bool]) -> Bool {
+    c.state.closures.any(|x| in_files.contains(x.1.file) && !c.state.authority_of(x.2).is_empty())
+}
+
+// Whether a function in one of the files `in_files` takes a Foreign.
+pub fn takes_foreign(c: Checked, in_files: Map[Int, Bool]) -> Bool {
+    c.items.any(|i| match i {
+        IFn(d) if in_files.contains(d.span.file) => c.state.authority_of(c.cx.fns.get(d.name).map(|s| s.params) ?? []).any(|h| h.0 == "Foreign"),
+        _ => false,
+    })
+}
+
 // The bounds with methods that type parameter `p` of function `g` has.
 fn bounds_on(cx: env.Cx, st: env.State, g: Str, p: Str) -> List[env.Bound] {
     (cx.fn_cur_bounds.get(g) ?? []).filter(|b| b.param == p).flat_map(|b| b.bounds).filter(|b| !checker.iface_methods(st, cx, b).is_empty())
@@ -996,8 +1018,11 @@ fn receiver_gives(st: env.State, s: types.Ty, t: types.Ty) -> List[(Str, types.T
 // A type whose methods are the caller's own code is not counted, as a closure
 // the caller passes is not. One that has them from another package's struct,
 // which it embeds, is.
-fn lent_caps(cx: env.Cx, st: env.State, packages: List[(Str, Str)]) -> List[Lent] {
-    if packages.is_empty() {
+//
+// A module of the program's own that limen.toml limits is held to the same
+// (`limited`: its functions, each with the name `Lent.dep` gives it).
+fn lent_caps(cx: env.Cx, st: env.State, packages: List[(Str, Str)], limited: Map[Str, Str]) -> List[Lent] {
+    if packages.is_empty() && limited.is_empty() {
         return []
     }
     let mark = env.dispatch_mark()
@@ -1040,7 +1065,7 @@ fn lent_caps(cx: env.Cx, st: env.State, packages: List[(Str, Str)]) -> List[Lent
     // then those it is passed on to, until nothing changes
     let mut asked: Map[Str, List[(Str, Str, Str)]] = map()
     for g in cx.fn_cur_bounds.keys() {
-        let dep = package_of(packages, g)
+        let dep = limited.get(g) ?? package_of(packages, g)
         for bs in if dep == "" { [] } else { cx.fn_cur_bounds.get(g) ?? [] } {
             if let [b, ..] = bounds_on(cx, st, g, bs.param) {
                 asked[g + " " + bs.param] = [(dep, g, "{bs.param}: {st.show_bound(b)}")]

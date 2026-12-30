@@ -1,0 +1,23 @@
+// A listener keeps what arrives with the answer to LISTEN, and the half of a
+// message that had come when a wait for it was given up.
+use postgres
+use time
+
+fn main(root: Root) -> Result[(), IoError] {
+    let address = "postgres://app@127.0.0.1:{root.args()[0]}/app?sslmode=disable"
+    let l = postgres.listen(root.net, root.rand, address, ["a", "B \"c\""])?
+    let tell = |r: Result[postgres.Notification, IoError]| match r {
+        Ok(n) => root.stdout.print("{n.pid} {n.channel}: {n.payload}"),
+        Err(e) => root.stdout.print(e.message()),
+    }
+    tell(l.next())
+    tell(l.next())
+    tell(time.within(root.clock, 100ms, || l.next()))
+    let db = postgres.connect(root.net, root.rand, address)?
+    db.exec(postgres"go on")?
+    tell(l.next())
+    tell(l.next())
+    tell(l.next())
+    l.close()
+    Ok(())
+}

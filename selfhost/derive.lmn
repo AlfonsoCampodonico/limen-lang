@@ -53,6 +53,7 @@ use env
 use hash
 use ids
 use json
+use naming
 use typecheck
 use types
 use walk
@@ -164,7 +165,20 @@ fn var(g: Gen, n: Str) -> ast.Expr {
 }
 
 fn call(g: Gen, f: Str, args: List[ast.Expr]) -> ast.Expr {
-    ex(g, ECall(var(g, f), args))
+    // by the enum's name too: the module that this is written into may have
+    // an enum with an `Ok` of its own
+    let of = match f {
+        "Ok" | "Err" => "Result",
+        "Some" => "Option",
+        "Failed" => "IoError",
+        _ => { return ex(g, ECall(var(g, f), args)) },
+    }
+    ex(g, EMethod(var(g, of), f, g.sp, args))
+}
+
+// `None`, by its enum's name as in `call`.
+fn nothing(g: Gen) -> ast.Expr {
+    ex(g, EField(var(g, "Option"), "None", g.sp))
 }
 
 fn text(g: Gen, s: Str) -> ast.Expr {
@@ -673,8 +687,8 @@ fn kont(g: Gen, e: ast.Expr) -> ast.Expr {
 
 fn on_ok(g: Gen, r: ast.Expr, name: Str, body: ast.Expr) -> ast.Expr {
     let bind = if name == "_" { pat(g, PWild) } else { pat(g, PBind(name)) }
-    let good = ast.Arm { pat: pat(g, PVariant(None, "Ok", [bind])), guard: None, body }
-    let bad = ast.Arm { pat: pat(g, PVariant(None, "Err", [pat(g, PBind("e"))])), guard: None, body: kont(g, call(g, "Err", [var(g, "e")])) }
+    let good = ast.Arm { pat: pat(g, PVariant(Some("Result"), "Ok", [bind])), guard: None, body }
+    let bad = ast.Arm { pat: pat(g, PVariant(Some("Result"), "Err", [pat(g, PBind("e"))])), guard: None, body: kont(g, call(g, "Err", [var(g, "e")])) }
     ex(g, EMatch(r, [good, bad]))
 }
 
@@ -1045,7 +1059,7 @@ fn writer(g0: Gen, t: types.Ty) -> Result[(Str, Gen), Fail] {
         TNamed("Option", [a]) => {
             let (s, g2) = put_text(g, a, y)?
             g = g2
-            let some = ast.Arm { pat: pat(g, PVariant(None, "Some", [pat(g, PBind("y"))])), guard: None, body: ex(g, EBlock(ast.Block { stmts: [s], tail: None, span: g.sp })) }
+            let some = ast.Arm { pat: pat(g, PVariant(Some("Option"), "Some", [pat(g, PBind("y"))])), guard: None, body: ex(g, EBlock(ast.Block { stmts: [s], tail: None, span: g.sp })) }
             let none = ast.Arm { pat: pat(g, PWild), guard: None, body: ex(g, EBlock(ast.Block { stmts: put_known(g, "null"), tail: None, span: g.sp })) }
             ss.push(ast.Stmt { desc: SExpr(ex(g, EMatch(x, [some, none]))), span: g.sp })
         },
@@ -1088,7 +1102,7 @@ fn writer(g0: Gen, t: types.Ty) -> Result[(Str, Gen), Fail] {
                         let (s, g2) = put_text(g, a, y)?
                         g = g2
                         let before = if sure { put_known(g, "," + name) } else { [then_put(g, jf(g, "put_comma"), [])] + put_known(g, name) }
-                        let some = ast.Arm { pat: pat(g, PVariant(None, "Some", [pat(g, PBind("y"))])), guard: None, body: ex(g, EBlock(ast.Block { stmts: before + [s], tail: None, span: g.sp })) }
+                        let some = ast.Arm { pat: pat(g, PVariant(Some("Option"), "Some", [pat(g, PBind("y"))])), guard: None, body: ex(g, EBlock(ast.Block { stmts: before + [s], tail: None, span: g.sp })) }
                         let none = ast.Arm { pat: pat(g, PWild), guard: None, body: ex(g, EBlock(ast.Block { stmts: [], tail: None, span: g.sp })) }
                         ss.push(ast.Stmt { desc: SExpr(ex(g, EMatch(ex(g, EField(x, f.name, g.sp)), [some, none]))), span: g.sp })
                     },
@@ -1214,7 +1228,7 @@ fn braces(g: Gen, stmts: List[ast.Stmt], tail: Option[ast.Expr]) -> ast.Expr {
 // `match e { Some(y) => some, None => none }`
 fn if_some(g: Gen, e: ast.Expr, some: ast.Expr, none: ast.Expr) -> ast.Expr {
     ex(g, EMatch(e, [
-        ast.Arm { pat: pat(g, PVariant(None, "Some", [pat(g, PBind("y"))])), guard: None, body: some },
+        ast.Arm { pat: pat(g, PVariant(Some("Option"), "Some", [pat(g, PBind("y"))])), guard: None, body: some },
         ast.Arm { pat: pat(g, PWild), guard: None, body: none },
     ]))
 }
@@ -1238,7 +1252,7 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
     let r = reader_arg(g)
     let block = |stmts: List[ast.Stmt], tail: ast.Expr| ast.Block { stmts, tail: Some(tail), span: g0.sp }
     let y = var(g, "y")
-    let none = var(g, "None")
+    let none = nothing(g)
     let unit = ex(g, EBlock(ast.Block { stmts: [], tail: None, span: g.sp }))
     // a type that holds itself keeps count of how deep it is
     let round = cyclic(g, t)
@@ -1253,7 +1267,7 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
             }
             let (get, part, g) = getter(g, rep_at(c, args))?
             let lost = braces(g, [do_(g, call(g, jf(g, "lost"), [r]))], Some(none))
-            let ok_ = ast.Arm { pat: pat(g, PVariant(None, "Ok", [pat(g, PBind("x"))])), guard: None, body: call(g, "Some", [var(g, "x")]) }
+            let ok_ = ast.Arm { pat: pat(g, PVariant(Some("Result"), "Ok", [pat(g, PBind("x"))])), guard: None, body: call(g, "Some", [var(g, "x")]) }
             let err = ast.Arm { pat: pat(g, PWild), guard: None, body: lost }
             let through = |e: ast.Expr| ex(g, EMatch(call(g, f, [e]), [ok_, err]))
             if part {
@@ -1991,7 +2005,7 @@ fn proto_bodies(g0: Gen, t: types.Ty) -> ((ast.Block, ast.Block), Gen) {
                         for v in vs {
                             let (e, _, w) = kind_coders(g, v.kind, v.ty)
                             let held = pat(g, PVariant(Some(n), v.name, [pat(g, PBind("p"))]))
-                            let set = ast.Arm { pat: pat(g, PVariant(None, "Some", [held])), guard: None, body: call(g, jf(g, "always"), [num(g, v.num), num(g, w), call(g, e, [var(g, "p")])]) }
+                            let set = ast.Arm { pat: pat(g, PVariant(Some("Option"), "Some", [held])), guard: None, body: call(g, jf(g, "always"), [num(g, v.num), num(g, w), call(g, e, [var(g, "p")])]) }
                             let other = ast.Arm { pat: pat(g, PWild), guard: None, body: call(g, jf(g, "nothing"), []) }
                             puts.push((v.num, ex(g, EMatch(ex(g, EField(x, f, g.sp)), [set, other]))))
                         }
@@ -2049,7 +2063,7 @@ fn proto_latest(g: Gen, ft: types.Ty, fsv: ast.Expr, path: ast.Expr) -> ast.Expr
         let read = try_(g, call(g, jf(g, "one"), [fsv, num(g, v.num), path, var(g, d)]))
         ast.Arm { pat: pat(g, PInt(v.num)), guard: None, body: ok(g, call(g, "Some", [ex(g, EMethod(var(g, n), v.name, g.sp, [read]))])) }
     })
-    let none = ast.Arm { pat: pat(g, PWild), guard: None, body: ok(g, var(g, "None")) }
+    let none = ast.Arm { pat: pat(g, PWild), guard: None, body: ok(g, nothing(g)) }
     let last = call(g, jf(g, "latest"), [fsv, ex(g, EList(vs.map(|v| num(g, v.num))))])
     ex(g, EMatch(last, arms + [none]))
 }
@@ -2429,8 +2443,9 @@ fn put(x: Converted, e: ast.Expr, mut wrappers: Map[Str, Str], mut rewrites: Map
 // `json.encode` and `json.decode`, every `yaml.encode` and `yaml.decode`,
 // every `toml.encode` and `toml.decode`, every `sql.decode`,
 // `sql.values`, `db.all` and `db.one`, every gRPC `c.call` and
-// `c.call_within`, and every `send_message` and `recv_message` of a gRPC
-// stream or server call, pointed at its conversion; None
+// `c.call_within`, every `send_message` and `recv_message` of a gRPC
+// stream or server call, and every `protobuf.of()`, pointed at its
+// conversion; None
 // when it uses none of them. `json`, `yaml`, `toml` and `rows` are those
 // modules' names in the program, when loaded. The items
 // are the loaded ones, not the checker's rewritten ones, so checking the
@@ -2491,6 +2506,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     let proto_fns = named(proto, pg, ["encode", "decode"])
     let row_fns = rgs.map(|r| [jf(r, "decode"), jf(r, "values")])
     let shape_of = shape.map(|q| q + ".of")
+    let proto_of = proto.map(|q| q + ".of")
     let row_module = |n: Str| row_fns.with_index().find(|p| p.1.contains(n)).map(|p| p.0)
     let has_rows = !rgs.is_empty()
     // the functions `@derive(default)` wrote (deriving.lmn)
@@ -2505,7 +2521,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     // too, which comes after the value's receiver. Only the expressions
     // looked at below are kept, each with its place in the walk, since most
     // are neither a use nor a value
-    let fn_names = json_fns + yaml_fns + toml_fns + proto_fns + row_fns.flat_map(|ns| ns) + (shape_of.map(|n| [n]) ?? []) + ["default", "#default"]
+    let fn_names = json_fns + yaml_fns + toml_fns + proto_fns + row_fns.flat_map(|ns| ns) + (shape_of.map(|n| [n]) ?? []) + (proto_of.map(|n| [n]) ?? []) + ["default", "#default"]
     let mut raw: List[(Int, ast.Expr)] = []
     let mut at = 0
     // the dependencies' functions, whether something names each, and where
@@ -2654,6 +2670,10 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
             EVar(n) if proto_fns.contains(n) => {
                 found = true
                 pg = put(convert_proto(pg, n, e, c, wrappers), e, mut wrappers, mut rewrites, mut diags)
+            },
+            EVar(n) if proto_of == Some(n) => {
+                found = true
+                pg = put(convert_proto_of(pg, e, c, wrappers), e, mut wrappers, mut rewrites, mut diags)
             },
             EVar(n) if json_fns.contains(n) => {
                 found = true
@@ -2978,6 +2998,157 @@ fn proto_wrapper(g0: Gen, encode: Bool, what: Str, e: ast.Expr, t: types.Ty, wra
     g.out = g.out + [item]
     wrappers[key] = w
     Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
+}
+
+// A use `e` of `protobuf.of()`: the message expected there, both its
+// conversions and what it is made of, `protobuf.of$1`, written once.
+fn convert_proto_of(g0: Gen, e: ast.Expr, c: typecheck.Checked, wrappers: Map[Str, Str]) -> Converted {
+    let what = "protobuf.of"
+    let t = match known(g0, c, e, what, "say the type: `let p: protobuf.Of[Ping] = protobuf.of()`") {
+        Err(d) => { return Converted { g: { g0 with sp: e.span }, wrappers, rewrite: None, diag: Some(d) } },
+        Ok(t) => t,
+    }
+    let key = what + " " + show(g0, t)
+    if let Some(w) = wrappers.get(key) {
+        return Converted { g: g0, wrappers, rewrite: Some(EVar(w)), diag: None }
+    }
+    let x = proto_wrapper(g0, true, what, e, t, wrappers)
+    let Some(EVar(enc)) = x.rewrite else { return x }
+    let y = proto_wrapper(x.g, false, what, e, t, x.wrappers)
+    let Some(EVar(dec)) = y.rewrite else { return y }
+    let mut g = y.g
+    let mut done = y.wrappers
+    let w = jf(g, "of${tag(key)}")
+    let ret = te(g, TyName(jf(g, "Of"), [written(g, t) ?? te(g, TyUnit)]))
+    let body = only(g, call(g, jf(g, "made"), [text(g, proto_about(g, t)), var(g, enc), var(g, dec)]))
+    g.out = g.out + [fn_item(g, w, [], ret, body)]
+    done[key] = w
+    Converted { g, wrappers: done, rewrite: Some(EVar(w)), diag: None }
+}
+
+// What protobuf calls a number the helpers of protobuf.lmn write.
+fn proto_word(helper: Str) -> Str {
+    match helper {
+        "int" => "int64",
+        "int8" | "int16" => "int32",
+        "uint8" | "uint16" => "uint32",
+        "str" => "string",
+        "sint_int" => "sint64",
+        "sint_int32" => "sint32",
+        "fixed_uint32" => "fixed32",
+        "fixed_uint64" => "fixed64",
+        "sfixed_int" => "sfixed64",
+        "sfixed_int32" => "sfixed32",
+        _ => helper,
+    }
+}
+
+// The message `top` and every message and enum it reaches, as the text that
+// `protobuf.made` reads, a line for each part: `m Ping`, then `f NAME NUMBER
+// LABEL KIND TYPE ONEOF` for each of its fields, and `e Color`, then `v NAME
+// NUMBER` for each of its variants. A type and a oneof that are not there
+// are `-`. Two types of one name in two modules are `Item` and `Item2`.
+fn proto_about(g: Gen, top: types.Ty) -> Str {
+    let mut todo = [proto_rep(g, top)]
+    let mut names: Map[Str, Str] = map()
+    let mut taken: Map[Str, Bool] = map()
+    // the name of a message or an enum, which is then described too
+    let name_of = |t: types.Ty, mut todo: List[types.Ty], mut names: Map[Str, Str], mut taken: Map[Str, Bool]| {
+        let key = show(g, t)
+        match names.get(key) {
+            Some(n) => n,
+            None => {
+                let base = proto_name(g, t)
+                let mut n = base
+                let mut i = 2
+                while taken.contains(n) {
+                    n = "{base}{i}"
+                    i = i + 1
+                }
+                names[key] = n
+                taken[n] = true
+                todo.push(t)
+                n
+            },
+        }
+    }
+    names[show(g, todo[0])] = proto_name(g, todo[0])
+    taken[proto_name(g, todo[0])] = true
+    let mut out: List[Str] = []
+    let mut at = 0
+    while at < todo.len() {
+        let t = todo[at]
+        at = at + 1
+        let called = names.get(show(g, t)) ?? ""
+        match (proto_struct(g, t), proto_enum(g, t)) {
+            (Some((n, args)), _) => {
+                out.push("m {called}")
+                for (f, num, ft, kind) in proto_fields(g, n, args) {
+                    // `KIND TYPE` of an element
+                    let mut parts: List[(Str, Int, Str, types.Ty, Option[Str], Str)] = []
+                    match (proto_oneof(g, ft), ft) {
+                        (Some((_, vs)), _) => {
+                            for v in vs {
+                                parts.push((snake(v.name), v.num, "oneof", v.ty, v.kind, f))
+                            }
+                        },
+                        (_, TNamed("Option", [a])) => parts.push((f, num, "optional", a, kind, "-")),
+                        (_, TList(a)) => parts.push((f, num, "repeated", a, kind, "-")),
+                        (_, TMap(k, v)) => parts.push((f, num, "map:" + proto_word(proto_scalar(k).map(|x| x.0) ?? ""), v, kind, "-")),
+                        _ => parts.push((f, num, "one", ft, kind, "-")),
+                    }
+                    for (name, num, label, a, kind, one) in parts {
+                        let r = proto_rep(g, a)
+                        let said = match kind {
+                            Some(k) => proto_kind(a, k),
+                            None => proto_scalar(r),
+                        }
+                        let word = match said {
+                            Some((h, _)) => proto_word(h) + " -",
+                            None => (if proto_enum(g, r).is_some() { "enum " } else { "message " }) + name_of(r, mut todo, mut names, mut taken),
+                        }
+                        out.push("f {name} {num} {label} {word} {one}")
+                    }
+                }
+            },
+            (_, Some((n, _))) => {
+                out.push("e {called}")
+                for (v, num) in proto_variants(g, n) {
+                    out.push("v {v} {num}")
+                }
+            },
+            _ => {},
+        }
+    }
+    out.join("\n")
+}
+
+// A type's name as protobuf may have it: without its module, and
+// `Page[Item]` as `Page_Item`.
+fn proto_name(g: Gen, t: types.Ty) -> Str {
+    let bare = |n: Str| naming.without_module(n).split("/").last() ?? n
+    match t {
+        TNamed(n, []) => bare(n),
+        TNamed(n, args) => ([bare(n)] + args.map(|a| proto_name(g, a))).join("_"),
+        _ => {
+            let b = show(g, t).to_bytes().to_list().filter(|c| c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122)
+            bytes(b).to_str()
+        },
+    }
+}
+
+// `PhoneNumber` as `phone_number`.
+fn snake(n: Str) -> Str {
+    let mut out: List[Int] = []
+    for (i, c) in n.to_bytes().to_list().with_index() {
+        if c >= 65 && c <= 90 {
+            if i > 0 { out.push(95) }
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+    }
+    bytes(out).to_str()
 }
 
 // Whether `recv` is a client of the grpc module (`q`).

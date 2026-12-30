@@ -323,6 +323,18 @@ fn call(self: Reader, f: ir.Fn, name: Str, args: List[ir.Atom], at: Option[ast.S
         }
         return
     }
+    // those that go into a pod; "" is the program's own namespace
+    let part = match method {
+        "exec" | "start" => "pods/exec",
+        "connect" | "forward" => "pods/portforward",
+        _ => "",
+    }
+    if part != "" {
+        let r = rule("", part, ["get", "create"])
+        let spaces = args.get(if method == "forward" { 2 } else { 1 }).map(|x| self.texts(f, x, 0)) ?? []
+        if spaces == [""] { a.own.push(r) } else { a.rules.push(r) }
+        return
+    }
     // the calls with a path
     if ["get", "list", "list_all", "delete", "create", "apply", "replace", "patch", "patch_status", "watch", "lines"].contains(method) || name == "cursor" {
         for path in args.get(if method == "" { 0 } else { 1 }).map(|x| self.texts(f, x, 0)) ?? [] {

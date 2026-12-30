@@ -111,6 +111,15 @@ Three things follow from that:
     = note: to allow it, add "net" to its caps
   ```
 
+  Your own modules can have limits too, checked the same way:
+
+  ```toml
+  [modules]
+  pricing = []              # only computes
+  store = ["fs"]
+  "*" = []                  # any other module, new ones too
+  ```
+
 - **Grants narrow and stack.** `fs.under("data").read_only()`,
   `net.only("api.example.com")`, revocable handles, and an operating-system
   sandbox built from the same grants, so C code called through the foreign
@@ -175,7 +184,8 @@ library from its header.
 
 **From grants to a cluster.** `limen deploy` makes a program's image and the
 Kubernetes YAML that runs it, with a network policy that opens what its grants
-name and, for an operator, the role that its calls need.
+name and, for an operator, the role that its calls need. `--helm` makes a Helm
+chart of it, too.
 
 **Images without a build stage.** `limen build --target linux-arm64 app.lmn`
 makes a static Linux binary from a Mac or any Linux machine, ready to copy into

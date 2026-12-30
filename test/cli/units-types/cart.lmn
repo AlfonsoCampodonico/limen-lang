@@ -1,0 +1,15 @@
+use arena
+use item
+use list
+
+pub struct Cart {
+    pub items: List[item.Item],
+}
+
+pub fn make(n: Int) -> Cart {
+    Cart { items: arena.forever(list.twice(item.make(n))) }
+}
+
+pub fn total(c: Cart) -> Str {
+    "{c.items.map(|i| i.price).sum()} {list.last(c.items)}"
+}

@@ -1,0 +1,54 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "run: arguments, stdin to its end, and the exit status",
+      "when": "command -v zig && command -v qemu-system-x86_64",
+      "run": ["limen", "run", "--target", "vm-x86_64", "app.lmn", "--", "a", "b c", "d,e%"],
+      "stdin_cmd": "seq 5000",
+      "exit": 3,
+      "stdout": "[\"a\", \"b c\", \"d,e%\"] Linux\n23893 bytes of stdin, 5000 lines\n",
+      "stderr": "to stderr\n"
+    },
+    {
+      "name": "a panic is its status 1",
+      "when": "command -v zig && command -v qemu-system-x86_64",
+      "run": ["limen", "run", "--target", "vm-x86_64", "stops.lmn"],
+      "exit": 1,
+      "stdout": "",
+      "stderr": "panic: no\n  --> stops.lmn:2:5\n"
+    },
+    {
+      "name": "a server, asked over its network card",
+      "when": "command -v zig && command -v qemu-system-x86_64",
+      "run": ["python3", "call.py"],
+      "exit": 0,
+      "stdout": "listening\nGET / 0\nPOST /up 3000000\nGET /end 0\nexit 0\n"
+    },
+    {
+      "name": "a program with its grants in it, started by hand",
+      "when": "command -v zig && command -v qemu-system-x86_64",
+      "run": ["sh", "boot.sh"],
+      "stdout": "built in: env=GREETING\nSome(\"hello\") None [\"one\", \"two\"]\n"
+    },
+    {
+      "name": "there are no files",
+      "run": ["limen", "build", "--target", "vm-x86_64", "files.lmn"],
+      "exit": 1,
+      "stderr_has": ["error[E0169]: a program that is its own operating system has no `root.fs`"]
+    },
+    {
+      "name": "no QEMU: how to get it",
+      "run": ["limen", "run", "--target", "vm-x86_64", "app.lmn"],
+      "env": {"PATH": "/nonexistent"},
+      "exit": 2,
+      "stderr_has": ["limen: running a program for vm-x86_64 needs QEMU, and `qemu-system-x86_64` is not on the PATH"]
+    },
+    {
+      "name": "test does not take it",
+      "run": ["limen", "test", "--target", "vm-x86_64", "app.lmn"],
+      "exit": 2,
+      "stderr_has": ["limen: test --target takes a board that QEMU can play: qemu-m33"]
+    }
+  ]
+}

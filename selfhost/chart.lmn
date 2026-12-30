@@ -1,0 +1,183 @@
+// A program as a Helm chart (`limen deploy --helm`): the YAML of
+// manifests.lmn as templates, and around it what a chart has besides. What
+// differs from one installation to the next is in values.yaml: the image, how
+// many pods, what they may use, the variables and the disk. What the program
+// may do is not: its grants, its role and its network policy come from the
+// program, so nobody widens them by a value.
+//
+//     deploy/chart/Chart.yaml          its `version` is kept
+//     deploy/chart/values.yaml
+//     deploy/chart/templates/
+use cluster
+use diag
+use manifests
+
+pub struct Chart {
+    // by their name in deploy/chart
+    pub files: List[(Str, Str)],
+    pub notes: List[Str],
+}
+
+fn header() -> Str {
+    "# Written by `limen deploy` from the program and limen.toml. Do not edit it: what an\n# installation changes goes in its own values (`helm install -f`).\n"
+}
+
+// The version Chart.yaml `had`, which is the user's to raise.
+pub fn version(had: Str) -> Str {
+    had.split("\n").find(|l| l.starts_with("version: ")).map(|l| l.slice(9, l.len()).trim()) ?? "0.1.0"
+}
+
+// The chart of `p`, a plan for Helm: `included` are the files of [deploy]
+// include, `to` the image's place without a tag, `image` which one it is as
+// kustomization.yaml says it ("newTag: dev" or "digest: sha256:..."), and
+// `had` the Chart.yaml there.
+pub fn make(p: manifests.Plan, included: List[(Str, Str)], to: Str, image: Str, had: Str) -> Result[Chart, Str] {
+    let made = manifests.make(p)?
+    let mut notes: List[Str] = []
+    let mut files = [("Chart.yaml", about(p, image, had)), ("values.yaml", values(p, to, image, included.any(|f| f.1.split("\n").any(|l| is_line(l, "kind: CustomResourceDefinition"))))), ("templates/_helpers.tpl", helpers(p))]
+    for (name, text) in made.files {
+        files.push(("templates/" + name, text))
+    }
+    for (name, text) in included {
+        let (text, kept) = include(text, p.deploy.namespace)
+        if !kept {
+            notes.push("deploy/chart/templates/{name}: its CustomResourceDefinition has its `metadata` in a form that takes no annotation here, so `helm uninstall` deletes it, and with it every object of its kind")
+        }
+        files.push(("templates/" + name, text))
+    }
+    Ok(Chart { files, notes })
+}
+
+fn place(image: Str) -> (Str, Str) {
+    let k = image.index_of(": ") ?? 0
+    let v = image.slice(k + 2, image.len()).replace("\"", "")
+    if image.starts_with("digest: ") { ("", v) } else { (v, "") }
+}
+
+fn about(p: manifests.Plan, image: Str, had: Str) -> Str {
+    let (tag, digest) = place(image)
+    let app = if tag != "" { tag } else { "sha-" + digest.replace("sha256:", "").slice(0, 12) }
+    "# Written by `limen deploy`, all but the version, which is yours: raise it for each\n# chart you publish.\napiVersion: v2\nname: {p.name}\ndescription: {p.name}, with a policy and a role for what the program may do\ntype: application\nversion: {version(had)}\nappVersion: {diag.jstr(app)}\n"
+}
+
+fn values(p: manifests.Plan, to: Str, image: Str, crds: Bool) -> Str {
+    let d = p.deploy
+    let (tag, digest) = place(image)
+    let mut t = header() + "\nimage:\n  repository: {diag.jstr(to)}\n  tag: {diag.jstr(tag)}\n  # used in place of the tag, unless it is empty\n  digest: {diag.jstr(digest)}\nimagePullSecrets: []\n\n"
+    if d.storage == "" {
+        t = t + "replicas: {manifests.replicas(p)}\n"
+    }
+    t = t + "resources:\n" + manifests.resources(d, "  ")
+    if !d.env.is_empty() {
+        t = t + "\n# The variables. The program sees no other than these: it is granted them by name.\nenv:" + table(d.env.filter(|e| e.secret == "").map(|e| (e.name, diag.jstr(e.text)))) + "# Those that a Secret has: its name, and the key in it.\nsecrets:" + table(d.env.filter(|e| e.secret != "").map(|e| (e.name, "\{ name: {diag.jstr(e.secret)}, key: {diag.jstr(e.key)} \}")))
+    }
+    if d.storage != "" {
+        t = t + "\nstorage:\n  size: {d.storage}\n  # \"\" for the cluster's own\n  className: \"\"\n"
+    }
+    if p.grants.any(|g| g.0 == "listen") {
+        t = t + "\nservice:\n  type: ClusterIP\n  annotations: \{\}\n"
+    }
+    if p.in_cluster {
+        t = t + "\nserviceAccount:\n  # such as eks.amazonaws.com/role-arn\n  annotations: \{\}\n"
+    }
+    if crds {
+        t = t + "\ncrds:\n  # false where they are there already, from another release\n  enabled: true\n"
+    }
+    t = t + "\nnetworkPolicy:\n  enabled: true\n\npodAnnotations: \{\}\nnodeSelector: \{\}\ntolerations: []\naffinity: \{\}\n"
+    if p.webhooks { t } else { t + "\n# In place of the name that comes from the release's.\nfullnameOverride: \"\"\n" }
+}
+
+fn table(lines: List[(Str, Str)]) -> Str {
+    if lines.is_empty() { " \{\}\n" } else { "\n" + lines.map(|l| "  {l.0}: {l.1}\n").join("") }
+}
+
+// The names that templates share. A program whose webhooks the API server
+// asks has their Service's name in its text, so its objects have that name.
+fn helpers(p: manifests.Plan) -> Str {
+    let fill = manifests.fill
+    let name = if p.webhooks { p.name } else {
+        "{fill("- $name := .Values.fullnameOverride")}\n{fill("- if not $name")}\n{fill("- $name = ternary .Release.Name (printf \"%s-{p.name}\" .Release.Name) (contains \"{p.name}\" .Release.Name)")}\n{fill("- end")}\n{fill("- $name | trunc 57 | trimSuffix \"-\"")}"
+    }
+    let define = |what: Str, text: Str| "{fill("- define \"{p.name}.{what}\"")}\n{text}\n{fill("- end")}\n"
+    "\{\{/* Written by `limen deploy`. */\}\}\n" + define("name", if p.webhooks { fill("- \"" + name + "\"") } else { name }) + define("image", fill("- .Values.image.repository") + fill("if .Values.image.digest") + "@" + fill(".Values.image.digest") + fill("else") + ":" + fill(".Values.image.tag") + fill("end"))
+}
+
+// A file of the user's as a template: its own braces as they are, the
+// release's namespace for the one of limen.toml, and its
+// CustomResourceDefinitions left there when the release goes, since with one
+// go all objects of its kind, and left out when `crds.enabled` is false, for a
+// second release or one in another namespace, which Helm refuses to share them. False when it cannot say that of one.
+fn include(text: Str, namespace: Str) -> (Str, Bool) {
+    let space = if namespace == "" { "default" } else { namespace }
+    let mut out: List[Str] = []
+    let mut kept = true
+    for part in text.split("\n---") {
+        let mut lines = part.split("\n").map(|l| {
+            let l = manifests.plain(l)
+            let bare = l.trim()
+            let key = if bare.starts_with("- ") { bare.slice(2, bare.len()) } else { bare }
+            if key == "namespace: " + space || key == "namespace: " + diag.jstr(space) {
+                l.slice(0, l.index_of("namespace: ") ?? 0) + "namespace: " + manifests.fill(".Release.Namespace")
+            } else {
+                l.replace("namespace: {space} ", "namespace: {manifests.fill(".Release.Namespace")} ").replace("namespace: {space},", "namespace: {manifests.fill(".Release.Namespace")},")
+            }
+        })
+        if lines.any(|l| is_line(l, "kind: CustomResourceDefinition")) {
+            let keep = "helm.sh/resource-policy: keep"
+            let at = lines.take_while(|l| !is_line(l, "metadata:")).len()
+            let flow = lines.take_while(|l| !l.starts_with("metadata: \{")).len()
+            if flow < lines.len() && !lines[flow].contains("annotations:") {
+                lines[flow] = "metadata: \{ annotations: \{ {keep} \}," + lines[flow].slice(11, lines[flow].len())
+            } else if at == lines.len() {
+                kept = false
+            } else {
+                let rest = lines.skip(at + 1)
+                let inside = rest.take_while(|l| l.starts_with(" ") || l.trim() == "" || l.starts_with("#"))
+                let notes = inside.take_while(|l| !is_line(l, "  annotations:")).len()
+                let margin = inside.find(|l| l.starts_with(" ")).map(|l| l.slice(0, l.bytes().take_while(|c| c == 32).len())) ?? "  "
+                lines = if notes < inside.len() {
+                    let under = inside.get(notes + 1).map(|l| l.slice(0, l.bytes().take_while(|c| c == 32).len())) ?? "    "
+                    lines.take(at + 1) + inside.take(notes + 1) + [under + keep] + rest.skip(notes + 1)
+                } else if inside.any(|l| l.trim().starts_with("annotations:")) {
+                    kept = false
+                    lines
+                } else {
+                    lines.take(at + 1) + [margin + "annotations:", margin + "  " + keep] + rest
+                }
+            }
+            let first = if lines[0] == "" { 1 } else { 0 }
+            let last = if lines.last() == Some("") { 1 } else { 0 }
+            lines = lines.take(first) + [manifests.fill("- if .Values.crds.enabled")] + lines.take(lines.len() - last).skip(first) + [manifests.fill("- end")] + lines.skip(lines.len() - last)
+        }
+        out.push(lines.join("\n"))
+    }
+    (out.join("\n---"), kept)
+}
+
+// Whether `l` is `s` but for spaces at its end.
+fn is_line(l: Str, s: Str) -> Bool {
+    l.starts_with(s) && l.slice(s.len(), l.len()).trim() == ""
+}
+
+test "a CustomResourceDefinition stays when the release goes" {
+    let crd = "kind: CustomResourceDefinition\nmetadata:\n  name: sites.limen.dev\nspec: x"
+    let (text, kept) = include(crd, "")
+    assert(kept)
+    assert_eq(text, "\{\{- if .Values.crds.enabled \}\}\nkind: CustomResourceDefinition\nmetadata:\n  annotations:\n    helm.sh/resource-policy: keep\n  name: sites.limen.dev\nspec: x\n\{\{- end \}\}")
+    let (text, _) = include("a: 1\n---\nkind: CustomResourceDefinition\nmetadata:\n  name: x\n  annotations:\n      b: c\nspec: x", "")
+    assert(text.starts_with("a: 1\n---\n\{\{- if .Values.crds.enabled \}\}\nkind: "))
+    assert(text.contains("  annotations:\n      helm.sh/resource-policy: keep\n      b: c\n"))
+    assert_eq(include("kind: CustomResourceDefinition\nmetadata: \{ name: x \}\n", ""), ("\{\{- if .Values.crds.enabled \}\}\nkind: CustomResourceDefinition\nmetadata: \{ annotations: \{ helm.sh/resource-policy: keep \}, name: x \}\n\{\{- end \}\}\n", true))
+    let (_, kept) = include("kind: CustomResourceDefinition\nmetadata: \{ name: x, annotations: \{\} \}", "")
+    assert(!kept)
+}
+
+test "a file's own braces and namespace" {
+    let (text, _) = include("a: \"\{\{ x \}\}\"\nservice: \{ name: s, namespace: shop, path: /x \}\n    namespace: shop\n  namespace: shopping", "shop")
+    assert_eq(text, "a: \"\{\{ `\{\{` \}\} x \}\}\"\nservice: \{ name: s, namespace: \{\{ .Release.Namespace \}\}, path: /x \}\n    namespace: \{\{ .Release.Namespace \}\}\n  namespace: shopping")
+}
+
+test "the chart's version is kept" {
+    assert_eq(version("name: x\nversion: 1.2.3\nappVersion: \"4\"\n"), "1.2.3")
+    assert_eq(version(""), "0.1.0")
+}

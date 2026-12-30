@@ -1,0 +1,620 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\npricing = []\nstore = [\"fs\"]\n\"handlers/*\" = [\"net\"]\n"
+      }
+    },
+    {
+      "name": "refused",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "main.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320",
+        "E0320",
+        "E0320"
+      ],
+      "diags_say": [
+        "module `pricing` takes capability `Fs`, which limen.toml does not let it",
+        "`pricing.log` takes it through `store.Store.fs`, and ./limen.toml:5 lets `pricing` take nothing",
+        "add \"fs\" to that line",
+        "can never take Root",
+        "a closure `pricing.job` makes takes it",
+        "\"handlers/web\" = [\"net\", \"stdout\"]",
+        "so do `pricing.slot` and `pricing.save`",
+        "to allow it, give it a line of its own in [modules]: \"handlers/web\" = [\"net\", \"stdout\"]"
+      ]
+    },
+    {
+      "name": "a module by itself",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "pricing.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320",
+        "E0320"
+      ]
+    },
+    {
+      "name": "a module in a directory by itself",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "handlers/web.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\npricing = [\"fs\", \"net\"]\n\"*\" = [\"fs\", \"net\", \"stdout\"]\n"
+      }
+    },
+    {
+      "name": "still no Root",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "main.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "diags_say": [
+        "can never take Root"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\n\"*\" = []\n\"handlers/web\" = [\"net\", \"stdout\"]\n\"handlers/*\" = []\npricing = [\"fs\", \"net\"]\n"
+      }
+    },
+    {
+      "name": "the nearest line counts",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "main.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320"
+      ],
+      "diags_say": [
+        "module `store` takes",
+        "lets `*` take nothing"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nkept = [\"fs\"]\npure = []\n"
+      }
+    },
+    {
+      "name": "what the program wrote passes",
+      "run": [
+        "limen",
+        "run",
+        "own.lmn",
+        "--grant",
+        "fs=."
+      ],
+      "stdout": "false\n"
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\n\"*\" = []\npass = [\"fs\"]\n"
+      }
+    },
+    {
+      "name": "through a generic function",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "through.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "diags_say": [
+        "module `deflt` takes capability `Fs`"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\n\"*\" = []\n"
+      }
+    },
+    {
+      "name": "C",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "c.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "diags_say": [
+        "module `abs` reaches C library `c`",
+        "abs = [\"foreign=c\"]",
+        "so does `abs.of`"
+      ]
+    },
+    {
+      "name": "all at once",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "slot.lmn"
+      ],
+      "codes": [
+        "E0320",
+        "E0320"
+      ],
+      "diags_say": [
+        "`slot` returns `Shared[Option[Fs]]`, so it can be handed it",
+        "to allow all it takes, give it a line of its own in [modules]: slot = [\"fs\", \"net\"]"
+      ]
+    },
+    {
+      "name": "a device",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "uart.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "diags_say": [
+        "says which addresses are hardware",
+        "uart = [\"mmio\"]"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nabs = [\"foreign=z\"]\n"
+      }
+    },
+    {
+      "name": "another C library",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "c.lmn"
+      ],
+      "codes": [
+        "E0320"
+      ],
+      "diags_say": [
+        "module `abs` reaches C library `c`",
+        "lets `abs` take only foreign=z",
+        "add \"foreign=c\" to that line"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nabs = [\"foreign=c\"]\n"
+      }
+    },
+    {
+      "name": "C with foreign=c",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "c.lmn"
+      ],
+      "codes": []
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nabs = [\"foreign\"]\n"
+      }
+    },
+    {
+      "name": "C with foreign",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "c.lmn"
+      ],
+      "codes": []
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nprices = []\n"
+      }
+    },
+    {
+      "name": "no such module",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "diags_say": [
+        "`prices` in [modules] names no module"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\n\"handler/*\" = []\n"
+      }
+    },
+    {
+      "name": "no such directory",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "diags_say": [
+        "names no directory"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nstore = []\nstore = [\"fs\"]\n"
+      }
+    },
+    {
+      "name": "twice",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "diags_say": [
+        "is in [modules] twice"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nstore = \"fs\"\n"
+      }
+    },
+    {
+      "name": "not a list",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "diags_say": [
+        "write a line of [modules] as"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\n\"../x\" = []\n"
+      }
+    },
+    {
+      "name": "not a module",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "diags_say": [
+        "is not a module"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nstore = [\"files\"]\n"
+      }
+    },
+    {
+      "name": "not a capability",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "main.lmn"
+      ],
+      "codes": [
+        "E0321"
+      ],
+      "diags_say": [
+        "unknown capability `files`"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nhold = []\n"
+      }
+    },
+    {
+      "name": "built",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "two.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0
+    },
+    {
+      "write": {
+        "hold.lmn": "pub fn run[T](t: T) -> Int {\n    twice(1)\n}\n\npub fn twice(n: Int) -> Int {\n    n * 3\n}\n"
+      }
+    },
+    {
+      "name": "a body changed",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "two.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0
+    },
+    {
+      "run": [
+        "./p"
+      ],
+      "stdout": "3\n"
+    },
+    {
+      "write": {
+        "hold.lmn": "pub fn run[T](t: T) -> Int {\n    twice(1)\n}\n\npub fn twice(n: Int) -> Int {\n    let f = |fs: Fs| fs.exists(\"x\")\n    n * 4\n}\n"
+      }
+    },
+    {
+      "name": "a closure in a body",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "two.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "a closure `hold.twice` makes takes it"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nhold = [\"fs\"]\n"
+      }
+    },
+    {
+      "name": "allowed",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "two.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nhold = []\n"
+      }
+    },
+    {
+      "name": "and no more",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "two.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0320"
+      ]
+    },
+    {
+      "write": {
+        "hold.lmn": "pub fn run[T](t: T) -> Int {\n    twice(1)\n}\n\npub fn twice(n: Int) -> Int {\n    n\n}\n"
+      }
+    },
+    {
+      "name": "checked and kept",
+      "run": [
+        "limen",
+        "check",
+        "two.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0
+    },
+    {
+      "write": {
+        "held.lmn": "pub fn run[T](t: T) -> Int {\n    twice(1)\n}\n\npub fn twice(n: Int) -> Int {\n    n\n}\n",
+        "two.lmn": "use held\n\nfn main(root: Root) {\n    root.stdout.print(\"{held.twice(1)}\")\n}\n"
+      }
+    },
+    {
+      "name": "kept again",
+      "run": [
+        "limen",
+        "check",
+        "two.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 0
+    },
+    {
+      "remove": [
+        "hold.lmn"
+      ]
+    },
+    {
+      "name": "renamed",
+      "run": [
+        "limen",
+        "check",
+        "two.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "`hold` in [modules] names no module"
+      ]
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nheld = []\n\"handlers/*\" = [\"net\"]\n"
+      }
+    },
+    {
+      "name": "listed",
+      "run": [
+        "limen",
+        "caps",
+        "two.lmn"
+      ],
+      "stdout_has": [
+        "module held: no capabilities\nmodule handlers/*: net\n"
+      ]
+    },
+    {
+      "name": "listed in json",
+      "run": [
+        "limen",
+        "caps",
+        "--json",
+        "two.lmn"
+      ],
+      "json": [
+        [
+          "modules",
+          [
+            {
+              "name": "held",
+              "caps": []
+            },
+            {
+              "name": "handlers/*",
+              "caps": [
+                "net"
+              ]
+            }
+          ]
+        ]
+      ]
+    },
+    {
+      "name": "commit",
+      "run": [
+        "sh",
+        "-c",
+        "git init -q -b main . && git add -A && git -c user.name=t -c user.email=t@example.com commit -q -m one"
+      ],
+      "exit": 0
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nheld = [\"fs\"]\n"
+      }
+    },
+    {
+      "name": "more allowed",
+      "run": [
+        "limen",
+        "caps",
+        "two.lmn",
+        "--diff",
+        "main",
+        "--strict"
+      ],
+      "exit": 1,
+      "stdout": "This change lets modules `held` and `handlers/*` take more.\n  + module held: fs  (limen.toml:5)\n  + module handlers/*: anything, was net\n"
+    },
+    {
+      "write": {
+        "limen.toml": "[package]\nname = \"app\"\n\n[modules]\nheld = []\n\"handlers/*\" = []\n\"*\" = []\n"
+      }
+    },
+    {
+      "name": "less allowed",
+      "run": [
+        "limen",
+        "caps",
+        "two.lmn",
+        "--diff",
+        "main",
+        "--strict"
+      ],
+      "exit": 0,
+      "stdout": "This change takes permissions away from `two.lmn`.\n  - module handlers/*: net  (limen.toml:6)\n  - module *: anything\n"
+    }
+  ]
+}

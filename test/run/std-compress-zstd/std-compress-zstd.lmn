@@ -1,0 +1,69 @@
+use compress
+
+// what the reference zstd makes, at its level 19 and with a checksum, of:
+fn rows() -> Bytes {
+    let list = (0..<60).map(|i| "\{\"id\": {i}, \"name\": \"user{i * 7919 % 101}\", \"ok\": {i % 3 == 0}}")
+    "[{list.join(", ")}]".to_bytes()
+}
+
+fn reference() -> Bytes {
+    let hex = "28b52ffd64f008350800f20d2416804d07aa63700a03461f3330209bec263f347113ba0b03ffefba5e6b73e6e62b6edee15e5fdadaffab7b3b73e3b62b6b2e2e9f2a9afaa73a36321feeb99aa6d961fe5efa597a7fa7f7372fefedb66aa63e62ee9d21f65ffa7ddbf2efb33aa63bb6deb1313ffa7aabf2262b62a2e3a310c7e9296032220752c14a9aa580658ef1444b05cb58086629c054b00a64494278a8217c9ff6bf0370294e3306118c10200408816178487b03d3e7bfd6feebeb56a7276c0691db01f87d49509db369acd76cfc92efc6eaba989fb698206dbd57cb2d57c5bf2ffdfb2b52b7b74b83c564a5a9cf8d1d2c90e67e683ad43c9c37d74dfa872e6b4902a456fdb5b7b0e136c8026c15b46ec1bc"
+    let digits = hex.to_bytes()
+    let mut out = bytes([])
+    for i in 0..<hex.len() / 2 {
+        out.push(digit(digits[i * 2]) * 16 + digit(digits[i * 2 + 1]))
+    }
+    out
+}
+
+fn digit(b: Int) -> Int {
+    if b >= 97 { b - 87 } else { b - 48 }
+}
+
+fn flip(data: Bytes, at: Int) -> Bytes {
+    let mut d = data
+    d[at] = d[at] ^ 16
+    d
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let sent = reference()
+    out.print("{compress.unzstd(sent, 10_000) == Ok(rows())}")
+    // what it makes comes back, whatever the data is like
+    let mut noise = bytes([])
+    let mut x = 1
+    for _ in 0..<3000 {
+        x = x *% 1103515245 +% 12345 & 0x7fff_ffff
+        noise.push(x >> 16 & 255)
+    }
+    let mut mixed = rows()
+    mixed.push_all(noise)
+    mixed.push_all(rows())
+    let kinds = [("empty", bytes([])), ("one", bytes([7])), ("zeros", bytes((0..<5000).map(|_| 0))), ("rows", rows()), ("noise", noise), ("mixed", mixed)]
+    for (name, data) in kinds {
+        let mut sizes: List[Int] = []
+        let mut good = true
+        for level in [0, 1, 3, 9] {
+            let small = compress.zstd(data, compress.Level.from(level) ?? 1)
+            sizes.push(small.len())
+            good = good && compress.unzstd(small, data.len()) == Ok(data)
+        }
+        out.print("{name}: {data.len()} {good} {sizes.all(|n| n <= data.len() + 14)}")
+    }
+    // frames one after the other are one text, and one to skip is skipped
+    let two = compress.zstd("one ".to_bytes(), 3) + bytes([0x53, 0x2a, 0x4d, 0x18, 2, 0, 0, 0, 9, 9]) + compress.zstd("two".to_bytes(), 3)
+    out.print("{compress.unzstd(two, 100).map(|b| b.to_str())}")
+    // no more than was asked for, and nothing from what is damaged
+    let bomb = compress.zstd(bytes((0..<200_000).map(|_| 0)), 3)
+    out.print("{bomb.len() < 100} {compress.unzstd(bomb, 100_000)}")
+    out.print("{compress.unzstd("hello, this is no zstd".to_bytes(), 100)}")
+    out.print("{compress.unzstd(flip(sent, sent.len() - 1), 10_000)}")
+    let mut taken = 0
+    for k in 0..<sent.len() / 8 {
+        let n = k * 8 + k % 8
+        if compress.unzstd(sent.slice(0, n), 10_000).is_ok() && n > 0 { taken = taken + 1 }
+        if let Ok(b) = compress.unzstd(flip(sent, n), 10_000) && b != rows() { taken = taken + 1 }
+    }
+    out.print("{taken} damaged ones taken")
+}

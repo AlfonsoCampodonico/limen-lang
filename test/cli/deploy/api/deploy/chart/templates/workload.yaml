@@ -1,0 +1,103 @@
+# Written by `limen deploy` from the program and limen.toml. Do not edit it: what an
+# installation changes is in ../values.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "shop-orders.name" . }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector: { matchLabels: { app.kubernetes.io/name: shop-orders, app.kubernetes.io/instance: {{ .Release.Name | quote }} } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: shop-orders, app.kubernetes.io/instance: {{ .Release.Name | quote }} }
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: shop-orders
+          image: {{ include "shop-orders.image" . | quote }}
+          # what the program may do: nothing that is not here
+          args:
+            - --grant
+            - listen=0.0.0.0:8080
+            - --grant
+            - listen=0.0.0.0:9000/udp
+            - --grant
+            - net=postgres:5432
+            - --grant
+            - net=cache.infra.svc:6379
+            - --grant
+            - net=queue.infra.svc.cluster.local:4222
+            - --grant
+            - net=api.example.com:443
+            - --grant
+            - net=10.1.0.0/16:9100
+            - --grant
+            - "net=[fd00::1]:53/udp"
+            - --grant
+            - env=DATABASE_URL
+            - --grant
+            - env=LOG_LEVEL
+            - --grant
+            - env=TOKEN
+            - --grant
+            - env=POD_NAME
+          env:
+            {{- range $name, $value := .Values.env }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- range $name, $secret := .Values.secrets }}
+            - name: {{ $name }}
+              valueFrom: { secretKeyRef: { name: {{ $secret.name | quote }}, key: {{ $secret.key | quote }} } }
+            {{- end }}
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+          ports: [{ containerPort: 8080 }, { containerPort: 9000, protocol: UDP }]
+          readinessProbe: { httpGet: { path: /readyz, port: 8080 }, periodSeconds: 5, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8080 } }
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "shop-orders.name" . }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector: { app.kubernetes.io/name: shop-orders, app.kubernetes.io/instance: {{ .Release.Name | quote }} }
+  ports:
+    - { name: http, port: 80, targetPort: 8080 }
+    - { name: port-9000-udp, port: 9000, targetPort: 9000, protocol: UDP }

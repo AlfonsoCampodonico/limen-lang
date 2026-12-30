@@ -1,0 +1,130 @@
+// The page's tests, on SQLite in memory and virtual time.
+use http
+use lite
+use page
+use shape
+use sql
+use workflow
+
+struct App {
+    broken: Bool,
+}
+
+@derive(shape)
+struct Order {
+    note: Str,
+    items: List[Int],
+}
+
+fn run(self: Order, w: workflow.Run[App, sql.Db]) -> Result[Str, dyn Error] {
+    let charge = w.step("charge", shape.str(), |app, _| if app.broken { Err("card <b>declined</b>") } else { Ok("ch_1") })?
+    w.each("pack", self.items, shape.bool(), |w, _| w.step("box", shape.bool(), |_, _| Ok(true)))?
+    let place = w.wait("delivered", shape.str(), 1h.to(ms))?
+    if self.note == "bug" { panic("oh") }
+    Ok("{charge} {place ?? "lost"}")
+}
+
+fn get(show: fn(http.Request) -> http.Response, path: Str) -> http.Response {
+    show(http.new_request("GET", path))
+}
+
+fn post(show: fn(http.Request) -> http.Response, path: Str, what: Str, site: Str = "same-origin") -> http.Response {
+    show(http.new_request("POST", path, [http.Header { name: "Content-Type", value: "application/x-www-form-urlencoded" }, http.Header { name: "Sec-Fetch-Site", value: site }], "do={what}"))
+}
+
+test "the page" (clock: virtual Clock) {
+    let db = sql.memory() ?? panic("no database")
+    let store = lite.store(db, clock)
+    let order: workflow.Def[App, sql.Db, Order] = workflow.define("order", shape.of(), shape.str())
+    let other: workflow.Def[App, sql.Db, Order] = workflow.define("other & more", shape.of(), shape.str())
+    let show = page.handler(store, clock, "/admin/runs/")
+    let edit = page.handler(store, clock, "/admin/runs", change: true)
+    // a database without the tables
+    assert_eq(get(show, "/admin/runs").status, 500)
+    (store.setup)() ?? panic("no tables")
+    assert(get(show, "/admin/runs").body.contains("No runs here."))
+
+    let start = |def: workflow.Def[App, sql.Db, Order], id: Str, note: Str| {
+        assert_eq(workflow.start(store, def, id, Order { note, items: [1, 2] }), Ok(true))
+    }
+    let pass = |broken: Bool| {
+        let _ = workflow.run_due(store, clock, App { broken }, [order.kind, other.kind]) ?? panic("no store")
+    }
+    let odd = "a/b?c&d=\"<i>\" é"
+    start(order, odd, "<script>alert(1)</script>")
+    start(other, "bug", "bug")
+    pass(false)
+    start(order, "poor", "")
+    pass(true)
+
+    let r = get(show, "/admin/runs")
+    assert_eq((r.status, r.header("content-type"), r.header("cache-control")), (200, Some("text/html; charset=utf-8"), Some("no-store")))
+    assert((r.header("content-security-policy") ?? "").contains("default-src 'none'"))
+    let link = "/admin/runs/run?id=a%2Fb%3Fc%26d%3D%22%3Ci%3E%22%20%C3%A9"
+    assert(r.body.contains("<a href=\"{link}\">a/b?c&amp;d=&quot;&lt;i&gt;&quot; é</a>"))
+    assert(r.body.contains("charge: card &lt;b&gt;declined&lt;/b&gt;"))
+    assert(r.body.contains("other%20%26%20more\">other &amp; more <b>1</b>"))
+    assert(!get(show, "/admin/runs?state=retrying").body.contains("a%2Fb"))
+    assert(get(show, "/admin/runs?state=retrying").body.contains(">poor</a>"))
+    assert(!get(show, "/admin/runs?name=order").body.contains(">bug</a>"))
+    assert_eq(get(show, "/admin/runs?name=&state=nonsense&skip=-4").status, 200)
+
+    let one = get(show, link)
+    assert_eq(one.status, 200)
+    assert(one.body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+    assert(!one.body.contains("<script"))
+    assert(one.body.contains(">pack/1/box</td>"))
+    // it may only be looked at
+    assert(!one.body.contains("<button"))
+    assert_eq((post(show, link, "cancel").status, post(show, "/admin/runs", "cancel").status), (405, 405))
+    assert_eq((get(show, "/admin/runs/run?id=none").status, get(show, "/admin/runs/run").status, get(show, "/admin/runs/x").status), (404, 404, 404))
+
+    // or changed
+    assert(get(edit, link).body.contains("value=\"cancel\""))
+    assert_eq(post(edit, link, "cancel", site: "cross-site").status, 403)
+    assert_eq(post(edit, link, "drop").status, 400)
+    let done = post(edit, link, "cancel")
+    assert_eq((done.status, done.header("location")), (303, Some(link)))
+    let asked = get(edit, link).body
+    assert(asked.contains("asked to end"))
+    assert(!asked.contains("value=\"cancel\""))
+    pass(false)
+    assert_eq((workflow.status(store, odd) ?? None).map(|s| s.state), Some(workflow.State.Cancelled))
+    assert(!get(edit, link).body.contains("<button"))
+
+    // a stopped one goes on, once it is mended
+    let _ = workflow.send(store, "bug", "delivered", shape.str(), "porch")
+    pass(false)
+    let stopped = get(edit, "/admin/runs/run?id=bug").body
+    assert(stopped.contains("panic: oh"))
+    assert(stopped.contains("value=\"resume\""))
+    assert(stopped.contains("&quot;porch&quot;"))
+    assert_eq(post(edit, "/admin/runs/run?id=bug", "resume").status, 303)
+    assert_eq((workflow.status(store, "bug") ?? None).map(|s| s.state), Some(workflow.Ready))
+
+    // nobody works on them
+    clock.sleep(2h.to(ms))
+    assert(get(show, "/admin/runs").body.contains("Is a program working on them?"))
+}
+
+test "pages of runs" (clock: virtual Clock) {
+    let db = sql.memory() ?? panic("no database")
+    let store = lite.store(db, clock)
+    (store.setup)() ?? panic("no tables")
+    let order: workflow.Def[App, sql.Db, Order] = workflow.define("order", shape.of(), shape.str())
+    for i in 0..<101 {
+        assert_eq(workflow.start(store, order, "o{i}", Order { note: "", items: [] }), Ok(true))
+        clock.sleep(1s)
+    }
+    let show = page.handler(store, clock, "/w")
+    let rows = |path: Str| get(show, path).body.split("<td class=\"name\"><a").len() - 1
+    assert_eq((rows("/w"), rows("/w?skip=50"), rows("/w?skip=100"), rows("/w?skip=150")), (50, 50, 1, 0))
+    let first = get(show, "/w?name=order").body
+    assert(first.contains(">o100</a>"))
+    assert(first.contains("href=\"/w?name=order&amp;skip=50\">Older"))
+    assert(!first.contains(">Newer</a>"))
+    let last = get(show, "/w?skip=100").body
+    assert(last.contains(">o0</a>"))
+    assert(last.contains("href=\"/w?skip=50\">Newer"))
+    assert(!last.contains(">Older</a>"))
+}

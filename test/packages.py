@@ -676,7 +676,7 @@ with open(os.path.join(std, "limen.toml"), "rb") as f:
 deps = manifest.get("dependencies", {})
 modules = sorted(f[:-4] for f in os.listdir(std) if f.endswith(".lmn") and f != "methods.lmn")
 ok("std-manifest-complete", sorted(deps) == modules, "listed %s, modules %s" % (sorted(deps), modules))
-for name, caps, why in [("http", ["net", "listen", "clock"], "server time limits"),
+for name, caps, why in [("http", ["net", "listen", "clock", "fs"], "server time limits, files to serve"),
                         ("sql", ["fs", "foreign=sqlite3"], "trusted with C"),
                         ("time", ["clock", "fs"], "within, load_zone"),
                         ("log", ["stdout", "stderr", "clock", "fs"], "to_file"),
@@ -689,6 +689,7 @@ for name, caps, why in [("http", ["net", "listen", "clock"], "server time limits
                         ("crypto", ["rand"], "keys and nonces"),
                         ("password", ["rand"], "salts"),
                         ("session", ["rand", "clock"], "ids, when they end"),
+                        ("schedule", ["clock"], "when jobs are due"),
                         ("jwt", ["net", "clock"], "a provider's keys, when tokens end"),
                         ("api", [], ""),
                         ("redis", ["net"], ""),
@@ -704,8 +705,8 @@ for name, caps, why in [("http", ["net", "listen", "clock"], "server time limits
                         ("ui", ["ui", "foreign=limen_ui"], "windows, their backends")]:
     got = deps.get(name, {}).get("caps", [])
     ok("std-manifest-" + name, got == caps, "%s: %s, want %s (%s)" % (name, got, caps, why))
-ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "jwt"], repr(manifest.get("trust")))
-with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "mysql", "redis", "stream", "websocket", "crypto", "password", "session", "jwt", "kube", "http2", "quic", "http3", "grpc", "metrics", "trace", "otlp", "ui", "supervisor", "mmio"}
+ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "jwt", "vmnet", "grpc"], repr(manifest.get("trust")))
+with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "mysql", "redis", "stream", "websocket", "crypto", "password", "session", "schedule", "jwt", "kube", "http2", "quic", "http3", "grpc", "metrics", "trace", "otlp", "ui", "supervisor", "mmio"}
 ok("std-manifest-pure", all(n in with_caps or not d.get("caps") for n, d in deps.items()), "the others are pure")
 # the real standard library checks against it, with no limen.toml of the program's
 put("std/main.lmn", "use http\nuse json\n\nfn main(root: Root) {\n    root.stdout.print(http.reason(200))\n}\n")

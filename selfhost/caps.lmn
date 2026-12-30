@@ -1,4 +1,5 @@
-// What a package lets its dependencies do, checked after the types are: every
+// What a package lets its dependencies do, and the modules of its own that it
+// limits ([modules], `beyond_limits`), checked after the types are: every
 // function of a dependency may only take the capabilities limen.toml grants
 // that dependency (E0320), every function of a standard library module only
 // those src/std/limen.toml declares for it, and a dependency trusted with C
@@ -35,18 +36,18 @@ pub fn grant_of(c: Str) -> List[Str] {
 // only when the one before it found nothing), then the checker's warnings.
 // `std_file` is the number `files` gives src/std/limen.toml, which the
 // loader read with no number of its own.
-pub fn check(fs: Fs, place: disk.Place, files: List[diag.Source], std_file: Int, std_manifest: Option[package.Manifest], std_modules: List[(Str, Str)], manifest: Option[package.Manifest], packages: List[(Str, Str)], items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] {
+pub fn check(fs: Fs, place: disk.Place, files: List[diag.Source], std_file: Int, std_manifest: Option[package.Manifest], std_modules: List[(Str, Str)], manifest: Option[package.Manifest], packages: List[(Str, Str)], limited: List[loader.Limited], items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] {
     let warnings = c.diags.filter(|d| d.warning)
     let mut errors = c.diags.filter(|d| !d.warning)
     if errors.is_empty() {
-        let std = std_manifest ?? package.Manifest { name: "", path: "", modules: [], deps: [], grants: [], tests: [], trust: [], embed_roots: [], pkg_caps: [], app: package.no_app(), boards: [], deploy: cluster.none() }
+        let std = std_manifest ?? package.Manifest { name: "", path: "", modules: [], deps: [], grants: [], tests: [], trust: [], embed_roots: [], pkg_caps: [], limits: [], app: package.no_app(), boards: [], deploy: cluster.none() }
         let numbered = { std with deps: std.deps.map(|d| { d with span: { d.span with file: std_file } }) }
         errors = enforce(files, true, numbered, std_modules, c.infos)
     }
     if let Some(m) = manifest && errors.is_empty() {
         let taken = enforce(files, false, m, packages, c.infos)
         let given = lent(files, m, c.lent).filter(|d| !taken.any(|t| t.message == d.message))
-        errors = taken + given + placed_devices(files, m, packages, items)
+        errors = taken + given + placed_devices(files, m, packages, items) + beyond_limits(files, limited, items, c)
         if errors.is_empty() {
             errors = foreign_lock(fs, place, m, c_users(items, packages))
         }
@@ -165,7 +166,7 @@ pub fn enforce(files: List[diag.Source], std: Bool, pkg: package.Manifest, modul
 // E0320: a capability given to a dependency through the bound of a type
 // parameter is one the dependency is granted.
 fn lent(files: List[diag.Source], pkg: package.Manifest, given: List[typecheck.Lent]) -> List[diag.Diag] {
-    given.flat_map(|l| {
+    given.filter(|l| !l.dep.starts_with("./")).flat_map(|l| {
         let who = taker(false, pkg, l.dep)
         if who.may(l.cap) {
             return []
@@ -193,6 +194,129 @@ fn placed_devices(files: List[diag.Source], pkg: package.Manifest, module_pkg: L
         }
     }
     out
+}
+
+// ---------- the program's own modules ----------
+
+// Whether a module with this limit may take the capability `c`.
+fn allows(l: package.Limit, c: Str) -> Bool {
+    match c {
+        "Root" => false,
+        "Foreign" => l.caps.contains("foreign") || foreign_libs(l.caps).is_some(),
+        "Revoker" => true,
+        _ => grant_of(c).any(|g| l.caps.contains(g)),
+    }
+}
+
+// Something a limited module takes and may not: the capability or, for
+// `lib`, the C library, where, who (a function's name) and how.
+struct Over {
+    m: loader.Limited,
+    cap: Str,
+    lib: Bool,
+    span: ast.Span,
+    who: Str,
+    how: Str,
+}
+
+// The word for it in limen.toml.
+fn word(self: Over) -> Str {
+    if self.lib { "foreign=" + self.cap } else { grant_of(self.cap).first() ?? "" }
+}
+
+// E0320: each function of a module that [modules] in limen.toml limits takes
+// only capabilities its line has, as `enforce` holds a dependency's to its
+// caps. The error is where the module takes it, since that is the code being
+// written: one for each capability, at the first place, naming the others.
+// Its tests may ask for what they like: they are not in the program.
+fn beyond_limits(files: List[diag.Source], limited: List[loader.Limited], items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] {
+    if limited.is_empty() {
+        return []
+    }
+    let mut of: Map[Int, loader.Limited] = map()
+    for l in limited {
+        of[l.file] = l
+    }
+    let mut found: List[Over] = []
+    for i in c.infos {
+        let Some(m) = of.get(i.span.file) else {
+            continue
+        }
+        let who = named(i.name)
+        // the libraries say more than the Foreign that reaches them
+        let libs = if m.limit.caps.contains("foreign") { [] } else { i.libs.filter(|l| !(foreign_libs(m.limit.caps) ?? []).contains(l)) }
+        for l in libs {
+            found.push(Over { m, cap: l, lib: true, span: i.span, who, how: "`{who}` reaches it" })
+        }
+        let missing = i.caps.filter(|c| !allows(m.limit, c) && (c != "Foreign" || libs.is_empty()))
+        for cap in if missing.contains("Root") { ["Root"] } else { missing } {
+            let via = i.via.find(|v| v.0 == cap).map(|v| v.1)
+            found.push(Over { m, cap, lib: false, span: i.span, who, how: "`{who}` takes it{through(via)}" })
+        }
+        for l in i.later.filter(|l| !allows(m.limit, l.cap)) {
+            let how = match l.ret {
+                Some(t) => "`{who}` returns `{t}`, so it can be handed it{through(l.via)}",
+                None => "a closure `{who}` makes takes it{through(l.via)}",
+            }
+            found.push(Over { m, cap: l.cap, lib: false, span: l.span, who, how })
+        }
+    }
+    for l in c.lent {
+        if let Some(m) = limited.find(|m| "./" + m.module == l.dep) && !allows(m.limit, l.cap) {
+            let holds = if l.shown == l.cap { "" } else { ", which holds it{through(l.via)}" }
+            let who = named(l.to)
+            found.push(Over { m, cap: l.cap, lib: false, span: l.span, who, how: "`{who}` is given `{l.shown}` here as its `{l.param}`{holds}" })
+        }
+    }
+    for i in items {
+        if let IStruct(s) = i && s.device.is_some() {
+            if let Some(m) = of.get(s.span.file) && !m.limit.caps.contains("mmio") {
+                found.push(Over { m, cap: "Mmio", lib: false, span: s.span, who: s.name, how: "`{s.name}` says which addresses are hardware" })
+            }
+        }
+    }
+    let mut said: Map[Str, Bool] = map()
+    let mut out: List[diag.Diag] = []
+    for o in found {
+        let key = "{o.m.file} {o.lib} {o.cap}"
+        if said.contains(key) {
+            continue
+        }
+        said[key] = true
+        let mine = found.filter(|x| x.m.file == o.m.file)
+        let others = mine.filter(|x| x.cap == o.cap && x.lib == o.lib).map(|x| x.who).distinct().filter(|w| w != o.who).map(|w| "`{w}`")
+        let what = if o.lib { "reaches C library `{o.cap}`" } else { "takes capability `{o.cap}`" }
+        let d = diag.error("E0320", o.span, "module `{o.m.module}` {what}, which limen.toml does not let it").note("{o.how}, and {line_of(files, o.m.limit)}")
+        let d = match others {
+            [] => d,
+            [one] => d.note("so does {one}"),
+            [a, b] => d.note("so do {a} and {b}"),
+            [a, b, ..rest] => d.note("so do {a}, {b} and {rest.len()} more"),
+        }
+        out.push(d.note(if o.cap == "Root" { "a module with a limit can never take Root: pass it the narrower capability it needs" } else { fix(o.m, o, mine.filter(|x| x.cap != "Root")) }))
+    }
+    out
+}
+
+// How to let `m` have what `o` is about: a word more on its line, or a line
+// of its own, with `all` it takes, when the one it is under is for others too.
+fn fix(m: loader.Limited, o: Over, all: List[Over]) -> Str {
+    if m.limit.name == m.module {
+        return "to allow it, add \"{o.word()}\" to that line"
+    }
+    let key = if m.module.contains("/") { "\"{m.module}\"" } else { m.module }
+    let words = (m.limit.caps + all.map(|x| x.word())).distinct()
+    "to allow {if all.any(|x| x.word() != o.word()) { "all it takes" } else { "it" }}, give it a line of its own in [modules]: {key} = [{words.map(|w| "\"" + w + "\"").join(", ")}]"
+}
+
+// `limen.toml:8 lets `*` take nothing`.
+fn line_of(files: List[diag.Source], l: package.Limit) -> Str {
+    "{where(files, l.span)} lets `{l.name}` take {if l.caps.is_empty() { "nothing" } else { "only " + l.caps.join(", ") }}"
+}
+
+// A function's name as the source has it.
+fn named(name: Str) -> Str {
+    name.replace("::", ".").replace("$", ".")
 }
 
 // The C libraries a dependency's caps limit it to, `"foreign=z,sqlite3"`
@@ -364,7 +488,7 @@ fn std_codes(fs: Fs, extra: List[(Str, Str)], src: Str) -> List[Str] {
     }
     let c = typecheck.check(p, std.get("methods.lmn") ?? "", typecheck.everything())
     let files = p.files + [diag.Source { path: "<prelude>", text: "" }, diag.Source { path: "<builtin>", text: "" }, diag.Source { path: "<std>/limen.toml", text: "" }]
-    check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.items, c).map(|d| d.code)
+    check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.limited, p.items, c).map(|d| d.code)
 }
 
 test "a standard library module the manifest does not list may take nothing" (fs: Fs) {

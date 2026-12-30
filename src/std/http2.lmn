@@ -293,6 +293,36 @@ pub fn close(self: Client) {
     self.conn.close()
 }
 
+// Whether new requests can still be made on the connection. What the server
+// sent since the last request is read first, without waiting: that it is
+// going away (GOAWAY), or that it closed the connection. While another task
+// waits for its response, that one reads, and nothing is read here.
+pub fn usable(self: Client, clock: Clock) -> Bool {
+    // no stream has the number -1
+    let me = -1
+    let mut looking = true
+    while looking {
+        let st = (self.hub.with)(|mut s: St| {
+            let look = s.reader == 0 && s.error == ""
+            if look {
+                s.reader = me
+            }
+            let more = s.error == "" && s.goaway == "" && s.next_id < 2147483647
+            got(s, 0, if look { 2 } else if more { 1 } else { 0 })
+        })
+        if st.note < 2 {
+            return st.note == 1
+        }
+        // a part of a TLS record is something to read that gives nothing
+        looking = match self.read_some(me, Some((clock, clock.now_ms())), |_s, _i| true) {
+            Err(TimedOut(_)) => false,
+            _ => true,
+        }
+    }
+    let st = (self.hub.with)(|mut s: St| got(s, 0, if s.error == "" && s.goaway == "" { 1 } else { 0 }))
+    st.note == 1
+}
+
 // One step on a connection's state, which a cancellation must not leave
 // half changed for the others.
 fn on_state(mut s: St, f: fn(mut St) -> Got) -> Got {
@@ -548,6 +578,17 @@ pub fn trailers(self: Exchange) -> List[http.Header] {
     (self.client.hub.with)(|mut s: St| got(s, id, 0)).stream.map(|x| x.trailers) ?? []
 }
 
+// Whether `read` has something to say without waiting: a piece of the
+// body, its end, or an error.
+pub fn ready(self: Exchange) -> Bool {
+    let id = self.id
+    let st = (self.client.hub.with)(|mut s: St| got(s, id, 0))
+    match st.stream {
+        Some(x) => !x.data.is_empty() || x.ended || x.failed != "" || st.error != "",
+        None => true,
+    }
+}
+
 // Done with the exchange: forget its stream, and reset it (CANCEL) if the
 // server is still sending on it.
 pub fn end(self: Exchange) {
@@ -561,7 +602,7 @@ fn open_stream(self: Client, block: Bytes, last: Bool) -> Result[Int, IoError] {
     let st = (self.hub.with)(|mut s: St| {
         let id = s.next_id
         if s.error != "" || s.goaway != "" || id >= 2147483647 {
-            let why = if s.error != "" { s.error } else if s.goaway != "" { "the server is going away ({s.goaway}): no new requests" } else { "no stream numbers left on this connection" }
+            let why = if s.error != "" { s.error } else if s.goaway != "" { "the server is going away ({s.goaway}){no_new()}" } else { "no stream numbers left on this connection" }
             return { got(s, 0, 0) with error: why }
         }
         s.streams[id] = Stream { window: s.initial_window, has_head: false, status: 0, headers: [], data: [], size: 0, trailers: [], ended: false, failed: "" }
@@ -980,7 +1021,7 @@ fn on_frame(mut s: St, kind: Int, flags: Int, id: Int, p: Bytes) {
         s.goaway = error_name(code) + (if detail == "" { "" } else { ": {detail}" })
         for sid in s.streams.keys() {
             if sid > last && !s.streams[sid].ended && s.streams[sid].failed == "" {
-                s.streams[sid].failed = "the server is going away ({s.goaway}) and did not process the request"
+                s.streams[sid].failed = "the server is going away ({s.goaway}){not_processed()}"
             }
         }
         s.wakes = s.streams.keys()
@@ -1103,6 +1144,26 @@ fn fail(mut s: St, code: Int, why: Str) {
         s.out.push_all(frame(7, 0, 0, u32(0) + u32(code) + detail.to_bytes()))
     }
     s.wakes = s.streams.keys() + s.waiting
+}
+
+fn not_processed() -> Str {
+    " and did not process the request"
+}
+
+fn no_new() -> Str {
+    ": no new requests"
+}
+
+// Whether `e`, the error of a request, says that the server did nothing
+// with it, so that it may be made again, on another connection or to
+// another server, whatever it asks for: the server refused its stream
+// (REFUSED_STREAM), or was going away and named it among those it did not
+// process (GOAWAY).
+pub fn unprocessed(e: IoError) -> Bool {
+    match e {
+        Failed(m) => m.starts_with("http2: ") && (m.ends_with("({error_name(7)})") || m.ends_with(not_processed()) || m.ends_with(no_new())),
+        _ => false,
+    }
 }
 
 fn server_gone() -> Str {
@@ -1550,6 +1611,30 @@ pub fn trailers(self: Call) -> List[http.Header] {
     }
     let id = self.id
     (self.hub.with)(|mut s: Serving| { step(0) with trailers: s.streams.get(id).map(|x| x.trailers) ?? [] }).trailers
+}
+
+// Wait until the client is done with the call before its response is: it
+// reset the stream, or its connection ended. For a response that goes on for
+// as long as the client wants it, with little to send, run in a task beside
+// the one that sends, which it tells to stop. Not while another task reads
+// the request's body.
+pub fn wait_gone(self: Call) {
+    let id = self.id
+    let mut opened = false
+    while true {
+        let st = (self.hub.with)(|mut s: Serving| step(match s.streams.get(id) {
+            Some(x) if x.failed == "" && s.error == "" => 0,
+            _ => 1,
+        }))
+        if st.note == 1 {
+            return
+        }
+        if opened {
+            let _ = (self.hub.wait)(reads(id), None)
+        } else {
+            opened = (self.hub.open)(reads(id))
+        }
+    }
 }
 
 // Send the response's head. Once, before `send` and `finish`.

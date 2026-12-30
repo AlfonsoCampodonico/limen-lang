@@ -1,0 +1,36 @@
+use store
+
+pub interface Writes {
+    fn write(self, path: Str, text: Str) -> Result[(), IoError]
+}
+
+pub fn total(n: Int) -> Int {
+    n * 3
+}
+
+pub fn save[W: Writes](w: W) {
+    let _ = w.write("x", "y")
+}
+
+pub fn log(s: store.Store) {
+    s.put("a")
+}
+
+pub fn all(r: Root) {
+    r.stdout.print("x")
+}
+
+pub fn job() -> fn(Net) {
+    |n| {
+        let _ = n.get("http://x")
+    }
+}
+
+// what is handed over later counts, and so does what only a channel carries
+pub fn slot() -> Shared[Option[Fs]] {
+    shared(None)
+}
+
+test "a test asks for what it likes" (fs: Fs) {
+    assert(!fs.exists("nothing"))
+}

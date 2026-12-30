@@ -40,6 +40,7 @@ pub struct Request {
     pub version: Str,   // "HTTP/1.1" or "HTTP/1.0"
     pub headers: List[Header],
     pub body: Str,
+    pub client: Str,    // who asks, as `ip:port` or `[ipv6]:port`; "" when not known
     ..
 }
 
@@ -122,8 +123,8 @@ pub fn header(self: Response, name: Str) -> Option[Str] {
 
 // A request, as a server reads one: to call a handler with, in a test say.
 // `request` is what sends one.
-pub fn new_request(method: Str, path: Str, headers: List[Header] = [], body: Str = "") -> Request {
-    Request { method, path, version: "HTTP/1.1", headers, body }
+pub fn new_request(method: Str, path: Str, headers: List[Header] = [], body: Str = "", client: Str = "") -> Request {
+    Request { method, path, version: "HTTP/1.1", headers, body, client }
 }
 
 // ---------- forms, queries and cookies ----------
@@ -590,19 +591,32 @@ pub fn cors(handler: fn(Request) -> Response, allowed: List[Str], credentials: B
 // A page that shows a secret beside what the sender chose tells, by how well
 // it compresses, whether the two are alike (BREACH): leave such pages out.
 pub fn gzipped(handler: fn(Request) -> Response, min: Int = 1024) -> fn(Request) -> Response {
-    |r| {
-        let resp = handler(r)
-        if resp.body.len() < min || resp.status == 206 || resp.header("content-encoding").is_some() || !compresses(resp.header("content-type") ?? "") || has_token(resp.headers, "Cache-Control", "no-transform") {
-            return resp
-        }
-        let vary = Header { name: "Vary", value: "Accept-Encoding" }
-        if !takes_gzip(r.header("accept-encoding") ?? "") {
-            return { resp with headers: resp.headers + [vary] }
-        }
-        // a strong ETag names the exact bytes, which these are not
-        let hs = resp.headers.filter(|h| !same_name(h.name, "Content-Length")).map(|h| if same_name(h.name, "ETag") && !h.value.starts_with("W/") { { h with value: "W/" + h.value } } else { h })
-        { resp with headers: hs + [Header { name: "Content-Encoding", value: "gzip" }, vary], body: compress.gzip(resp.body.to_bytes(), 5).to_str() }
+    |r| encoded(handler(r), r, min, false)
+}
+
+// `gzipped`, but with zstd for the clients that take that, as browsers do
+// over HTTPS: it takes less time and gives fewer bytes. The others get gzip.
+pub fn compressed(handler: fn(Request) -> Response, min: Int = 1024) -> fn(Request) -> Response {
+    |r| encoded(handler(r), r, min, true)
+}
+
+fn encoded(resp: Response, r: Request, min: Int, zstd: Bool) -> Response {
+    if resp.body.len() < min || resp.status == 206 || resp.header("content-encoding").is_some() || !compresses(resp.header("content-type") ?? "") || has_token(resp.headers, "Cache-Control", "no-transform") {
+        return resp
     }
+    let vary = Header { name: "Vary", value: "Accept-Encoding" }
+    let accept = r.header("accept-encoding") ?? ""
+    let gzip = accepts(accept, "gzip")
+    // the better one, unless the client would rather have the other
+    let better = if zstd { accepts(accept, "zstd") } else { 0.0 }
+    if gzip == 0.0 && better == 0.0 {
+        return { resp with headers: resp.headers + [vary] }
+    }
+    let data = resp.body.to_bytes()
+    let (name, body) = if better > 0.0 && better >= gzip { ("zstd", compress.zstd(data, 3)) } else { ("gzip", compress.gzip(data, 5)) }
+    // a strong ETag names the exact bytes, which these are not
+    let hs = resp.headers.filter(|h| !same_name(h.name, "Content-Length")).map(|h| if same_name(h.name, "ETag") && !h.value.starts_with("W/") { { h with value: "W/" + h.value } } else { h })
+    { resp with headers: hs + [Header { name: "Content-Encoding", value: name }, vary], body: body.to_str() }
 }
 
 fn compresses(content_type: Str) -> Bool {
@@ -610,18 +624,23 @@ fn compresses(content_type: Str) -> Bool {
     t.starts_with("text/") && t != "text/event-stream" || t.ends_with("+json") || t.ends_with("+xml") || ["application/json", "application/javascript", "application/xml", "application/wasm"].contains(t)
 }
 
-// Whether an Accept-Encoding takes gzip: by name, or by `*` when it does not
-// name it. `q=0` refuses.
-fn takes_gzip(accept: Str) -> Bool {
-    let mut any = false
+// How much an Accept-Encoding wants `coding`, from 0.0, not at all, to 1.0:
+// by name, or for gzip, which every client reads, by `*` as well.
+fn accepts(accept: Str, coding: Str) -> Float {
+    let mut any = 0.0
     for part in accept.to_lower().split(",") {
         let words = part.split(";").map(|w| w.trim())
-        let refused = words.skip(1).any(|w| w.starts_with("q=") && w.slice(2, w.len()).parse_float() == Some(0.0))
-        if words[0] == "gzip" || words[0] == "x-gzip" {
-            return !refused
+        let mut q = 1.0
+        for w in words.skip(1) {
+            if w.starts_with("q=") {
+                q = w.slice(2, w.len()).parse_float() ?? 1.0
+            }
         }
-        if words[0] == "*" {
-            any = !refused
+        if words[0] == coding || words[0] == "x-gzip" && coding == "gzip" {
+            return q
+        }
+        if words[0] == "*" && coding == "gzip" {
+            any = q
         }
     }
     any
@@ -1404,7 +1423,7 @@ fn check_whole(headers: List[Header]) -> Result[(), IoError] {
 // A whole message: the start line, the headers, `last` (header lines too),
 // a Content-Length unless one is given, then the body unless `head_only`.
 // The headers have been through `check_whole`.
-fn message(first: Str, headers: List[Header], last: Str, body: Str, head_only: Bool) -> Str {
+fn message(first: Str, headers: List[Header], last: Str, body: Str, head_only: Bool, bare: Bool = false) -> Str {
     let mut size = first.len() + last.len() + 48
     for h in headers {
         size = size + h.name.len() + h.value.len() + 4
@@ -1413,7 +1432,7 @@ fn message(first: Str, headers: List[Header], last: Str, body: Str, head_only: B
     out.reserve(if head_only { size } else { size + body.len() })
     out.push_all(first.to_bytes())
     out.push_all("\r\n".to_bytes())
-    let mut sized = false
+    let mut sized = bare
     for h in headers {
         out.push_all(h.name.to_bytes())
         out.push_all(": ".to_bytes())
@@ -1652,7 +1671,7 @@ pub fn request_lines(net: Net, method: Str, url: Str, headers: List[Header], bod
 // Send a request and read the whole response. The connection is closed
 // afterwards. `net` must allow the URL's host. Unless `headers` has an
 // Accept-Encoding, the request says `Accept-Encoding: gzip`, and a body
-// that comes back with `Content-Encoding: gzip` (or `deflate`) is
+// that comes back with `Content-Encoding: gzip` (or `deflate` or `zstd`) is
 // decompressed, up to 64 MB, with that header and Content-Length left out
 // of the response, since they describe the bytes sent and not the body.
 pub fn request(net: Net, method: Str, url: Str, headers: List[Header] = [], body: Str = "") -> Result[Response, IoError] {
@@ -1778,11 +1797,11 @@ fn max_decoded() -> Int {
     67108864
 }
 
-// `r` with its body decompressed if it came with `Content-Encoding: gzip`
-// or `deflate` (zlib, or the raw deflate some servers send for it).
+// `r` with its body decompressed if it came with `Content-Encoding: gzip`,
+// `zstd` or `deflate` (zlib, or the raw deflate some servers send for it).
 fn decoded(r: Response) -> Result[Response, IoError] {
     let encoding = (find_header(r.headers, "Content-Encoding") ?? "").trim().to_lower()
-    if r.body == "" || (encoding != "gzip" && encoding != "x-gzip" && encoding != "deflate") {
+    if r.body == "" || !["gzip", "x-gzip", "deflate", "zstd"].contains(encoding) {
         return Ok(r)
     }
     let data = r.body.to_bytes()
@@ -1791,6 +1810,8 @@ fn decoded(r: Response) -> Result[Response, IoError] {
             Ok(b) => Ok(b),
             Err(e) => compress.inflate(data, max_decoded()).map_error(|_| e),
         }
+    } else if encoding == "zstd" {
+        compress.unzstd(data, max_decoded())
     } else {
         compress.gunzip(data, max_decoded())
     }
@@ -2274,10 +2295,13 @@ fn no_stamp() -> Stamp {
 // `Date: Sun, 06 Nov 1994 08:49:37 GMT`, without `time.format`'s pieces, as
 // every connection writes one.
 fn date_line(now: Int[ms]) -> Str {
+    "Date: {date_text(now)}\r\n"
+}
+
+fn date_text(now: Int[ms]) -> Str {
     let p = time.parts(now)
     let mut out = "".to_bytes()
-    out.reserve(40)
-    out.push_all("Date: ".to_bytes())
+    out.reserve(32)
     put_name(mut out, time.weekday_name(p.weekday))
     out.push_all(", ".to_bytes())
     put_two(mut out, p.day)
@@ -2292,7 +2316,7 @@ fn date_line(now: Int[ms]) -> Str {
     put_two(mut out, p.minute)
     out.push(58)
     put_two(mut out, p.second)
-    out.push_all(" GMT\r\n".to_bytes())
+    out.push_all(" GMT".to_bytes())
     out.to_str()
 }
 
@@ -2322,8 +2346,8 @@ fn line(mut self: Stamp, limits: Option[Server]) -> Str {
 // Read one request, the first bytes already in `buf`: the request and the
 // bytes after it (the start of the next one). None if the peer closed
 // before sending anything.
-fn read_message(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Result[Option[(Request, Str)], IoError] {
-    let (req, body) = read_front(c, buf, limits, head_by)? ?? { return Ok(None) }
+fn read_message(c: Conn, client: Str, buf: Str, limits: Option[Server], head_by: By) -> Result[Option[(Request, Str)], IoError] {
+    let (req, body) = read_front(c, client, buf, limits, head_by)? ?? { return Ok(None) }
     whole(c, req, body, limits).map(|x| Some(x))
 }
 
@@ -2369,7 +2393,7 @@ fn go_ahead(c: Conn, b: Coming, limits: Option[Server]) -> Result[(), IoError] {
 
 // Read one request's line and headers, the first bytes already in `buf`:
 // the request with an empty body, and the body to read.
-fn read_front(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Result[Option[(Request, Coming)], IoError] {
+fn read_front(c: Conn, client: Str, buf: Str, limits: Option[Server], head_by: By) -> Result[Option[(Request, Coming)], IoError] {
     let (text, end) = read_head(c, buf, head_by, true)? ?? { return Ok(None) }
     let h = parse_head(text, end)?
     let (sp, last, version) = request_line(text.to_bytes(), 0, h.line)?
@@ -2414,7 +2438,7 @@ fn read_front(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Result[
     let n = length ?? 0
     let method = text.slice(0, sp)
     let rest = after_head(text, end)
-    Ok(Some((Request { method, path, version, headers, body: "" }, Coming { rest, left: n, chunked, expects, to_end: false })))
+    Ok(Some((Request { method, path, version, headers, body: "", client }, Coming { rest, left: n, chunked, expects, to_end: false })))
 }
 
 // A request's body as it arrives, for a handler of a `Server`'s `uploads`.
@@ -2515,7 +2539,7 @@ fn read_chunks(c: Conn, rest: Str, method: Str, path: Str, limit: Int, by: By) -
 // sends more than 64 KiB of headers or 8 MiB of body. Chunked request
 // bodies are decoded.
 pub fn read_request(c: Conn) -> Result[Request, IoError] {
-    match read_message(c, "", None, None)? {
+    match read_message(c, c.address(), "", None, None)? {
         Some((r, _)) => Ok(r),
         None => Err(cut("connection closed before the request was complete")),
     }
@@ -2555,7 +2579,8 @@ fn response_text(r: Response, keep: Bool, head_only: Bool, date: Str) -> Str {
         "Connection: close\r\n"
     }
     let last = if date == "" || find_header(r.headers, "Date").is_some() { last } else { last + date }
-    message(first, r.headers, last, r.body, head_only)
+    // the length that a 304 gives is what a 200 would have: not 0
+    message(first, r.headers, last, r.body, head_only, r.status == 304)
 }
 
 fn write_by(c: Conn, out: Str, by: By) -> Result[(), IoError] {
@@ -2772,6 +2797,7 @@ fn uploaded(c: Conn, r: Request, b: Coming, limits: Option[Server], told: Told, 
 }
 
 fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -> Response, answered: Atomic) -> Int {
+    let client = c.address()
     let mut buf = ""
     let mut open = true
     let mut stamp = no_stamp()
@@ -2798,9 +2824,9 @@ fn conn_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request) -
         }
         // most requests have nothing to upload: their way is the short one
         let got = if buf.starts_with("GET ") {
-            read_message(c, buf, limits, head_by)
+            read_message(c, client, buf, limits, head_by)
         } else {
-            match read_front(c, buf, limits, head_by) {
+            match read_front(c, client, buf, limits, head_by) {
                 Ok(Some((req, body))) => {
                     if req.method != "GET" && req.method != "HEAD" && let Some(next) = uploaded(c, req, body, limits, told, stamp) {
                         let _ = answered.add(1)
@@ -2872,6 +2898,7 @@ pub fn serve_stream(c: Conn, handler: fn(Request, Conn) -> Result[(), IoError]) 
 }
 
 fn stream_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request, Conn) -> Result[(), IoError], handled: Atomic) -> Int {
+    let client = c.address()
     let mut buf = ""
     let mut open = true
     let mut stamp = no_stamp()
@@ -2896,7 +2923,7 @@ fn stream_loop(c: Conn, limits: Option[Server], told: Told, handler: fn(Request,
                 head_by = deadline(limits, |s| s.head_ms)
             }
         }
-        match read_message(c, buf, limits, head_by) {
+        match read_message(c, client, buf, limits, head_by) {
             Ok(Some((req, rest))) => {
                 let ok = match catch(|| handler(req, c)) {
                     Ok(Ok(_)) => true,
@@ -3341,9 +3368,46 @@ pub fn respond(mut self: Call, r: Response) -> Result[(), IoError] {
     self.body.skip_come()
     // the next request comes after a body, so not after one left unread
     self.keep = self.keep && self.body.ended
-    self.send_head(r.status, r.headers.filter(|h| !same_name(h.name, "content-length")), Some(r.body.len()))?
+    // a HEAD or a 304 may say what a GET's would be
+    let said = if r.body == "" && (self.request.method == "HEAD" || r.status == 304) { content_length(r.headers)? } else { None }
+    let length = if r.status == 304 { said } else { Some(said ?? r.body.len()) }
+    self.send_head(r.status, r.headers.filter(|h| !same_name(h.name, "content-length")), length)?
     self.send(r.body)?
     self.finish()
+}
+
+// The request with its body, read whole, for a handler that takes one: up to
+// `max_body`. When it cannot be read, or is larger, the client is told so (400,
+// 408 or 413) and this is an Err, for the handler to return.
+//
+//   let r = c.whole()?
+//   c.respond(http.route(r, routes))
+pub fn whole(mut self: Call) -> Result[Request, IoError] {
+    let got = self.read_whole()
+    if let Err(e) = got && !self.started {
+        let _ = self.respond(refused(e, self.limits))
+    }
+    got
+}
+
+fn read_whole(mut self: Call) -> Result[Request, IoError] {
+    let r = self.request
+    let most = body_limit(self.limits)
+    if let Some(n) = self.body.length() && n > most {
+        return Err(over(r.method, r.path, Some(n), most))
+    }
+    let mut body = ""
+    while true {
+        let piece = self.body.read()?
+        if piece == "" {
+            break
+        }
+        body = body + piece
+        if body.len() > most {
+            return Err(over(r.method, r.path, None, most))
+        }
+    }
+    Ok({ r with body })
 }
 
 // Whether the response has begun.
@@ -3395,7 +3459,7 @@ fn call_loop(c: Conn, s: Server, told: Told, handler: fn(mut Call) -> Result[(),
             }
             if !first { head_by = deadline(limits, |s| s.head_ms) }
         }
-        let (request, coming) = match read_front(c, buf, limits, head_by) {
+        let (request, coming) = match read_front(c, client, buf, limits, head_by) {
             Ok(Some(x)) => x,
             Ok(None) => { return answered.get() },
             Err(e) => {
@@ -4148,4 +4212,554 @@ pub fn route(r: Request, routes: List[Route]) -> Response {
     }
     let r405 = error_for(r, 405, "{r.path} does not answer {r.method}. It answers {allowed.join(", ")}.", "method not allowed\n")
     { r405 with headers: r405.headers + [Header { name: "Allow", value: allowed.join(", ") }] }
+}
+
+// ---------- files ----------
+
+// The files of a folder, for a server to give out:
+//
+//   let site = http.files(root.fs.under("public").read_only())
+//   http.server(root.clock).serve_until(l, stop, |r| site.answer(r))?
+//
+// A browser keeps what it got, and is told with a 304, which has no body,
+// when that is still the file (by ETag, or by Last-Modified). It may ask for a
+// part of one, to go on with a download or to jump in a video. A folder
+// answers with its `index.html`. Nothing outside the folder is reached, and
+// names that start with `.` are not found.
+//
+// Change the fields you want: `{ http.files(fs) with cache: "public, max-age=3600" }`.
+pub struct Files {
+    fs: Fs,
+    // What browsers and proxies may keep, as Cache-Control has it. `no-cache`
+    // lets them keep a file but ask each time whether it is still the same.
+    // For files whose names change when they do (`app.3f9a1c.js`):
+    // `public, max-age=31536000, immutable`.
+    pub cache: Str,
+    // The file a folder answers with; `""` for none.
+    pub index: Str,
+    // Whether names that start with `.` are given out. `.well-known` always is.
+    pub hidden: Bool,
+    // Whether `app.js.zst`, `app.js.br` or `app.js.gz` is sent for `app.js`,
+    // when it is there and the client takes it. Make them again when the file
+    // changes.
+    pub compressed: Bool,
+    // The most that `answer` holds in memory; `send` has no such limit.
+    pub max: Int[B],
+}
+
+// The files of `fs`, which are asked about again with each request, are given
+// without what starts with `.`, and are read whole up to 64 MiB. `fs.cached(n)`
+// keeps small ones in memory.
+pub fn files(fs: Fs) -> Files {
+    Files { fs, cache: "no-cache", index: "index.html", hidden: false, compressed: false, max: 64MiB }
+}
+
+// The answer to `r`, for the file at its path. The file, or the part asked
+// for, is read whole: this panics for more than `max`, which `send` is for.
+pub fn answer(self: Files, r: Request) -> Response {
+    match path_in(r.path) {
+        Some(path) => self.answer_file(r, path),
+        None => text(400, "bad request\n"),
+    }
+}
+
+// The answer to `r` with the file at `path`, whatever its own path is: for a
+// route, or once it is known that the visitor may have it.
+//
+//   http.on("GET /assets/*path", |r, p| assets.answer_file(r, p.get("path") ?? ""))
+pub fn answer_file(self: Files, r: Request, path: Str) -> Response {
+    // a file may change between a look at it and reading it
+    for _ in 0..<3 {
+        let mut f = self.find(r, path)
+        if f.length > self.max.value() {
+            panic("http.files: `{f.path}` is too large to answer from memory ({f.length} bytes, `max` is {self.max.value()}): use `send` for it, with `serve_calls_until`")
+        }
+        if r.method == "HEAD" || f.status == 304 {
+            return respond(f.status, f.headers + [Header { name: "Content-Length", value: "{f.length}" }], "")
+        }
+        if let Ok(body) = f.all() {
+            return respond(f.status, f.headers, body)
+        }
+    }
+    panic("http.files: `{path}` cannot be read")
+}
+
+// Answers a `Call` with the file at its path, of any size: it is read and sent
+// a piece at a time.
+//
+//   http.server(root.clock).serve_calls_until(l, stop, |mut c: http.Call| {
+//       if c.request.path.starts_with("/videos/") {
+//           return site.send(mut c)
+//       }
+//       let r = c.whole()?
+//       c.respond(http.route(r, routes))
+//   })?
+pub fn send(self: Files, mut c: Call) -> Result[(), IoError] {
+    match path_in(c.request.path) {
+        Some(path) => self.send_file(mut c, path),
+        None => c.respond(text(400, "bad request\n")),
+    }
+}
+
+// `send`, for the file at `path`.
+pub fn send_file(self: Files, mut c: Call, path: Str) -> Result[(), IoError] {
+    let mut f = self.find(c.request, path)
+    // the first piece before the head: a file that cannot be read is a 500
+    let mut piece = if c.request.method == "HEAD" || f.status == 304 { "" } else { f.read()? }
+    c.send_head(f.status, f.headers, Some(f.length))?
+    while piece != "" {
+        c.send(piece)?
+        piece = f.read()?
+    }
+    c.finish()
+}
+
+// The path that an address asks for, with a `/` at its end when that has one.
+fn path_in(address: Str) -> Option[Str] {
+    let names = segments(address)?
+    Some(names.join("/") + (if !names.is_empty() && address.split("?")[0].ends_with("/") { "/" } else { "" }))
+}
+
+// What `find` found: the answer's status and headers, and its body, to read in
+// pieces.
+pub struct Found {
+    pub status: Int,
+    pub headers: List[Header],
+    pub length: Int,    // of the body; for a HEAD or a 304, what a GET's would be
+    fs: Fs,
+    path: Str,
+    size: Int,
+    changed: Int[ms],
+    from: Int,
+    left: Int,
+    body: Str,          // when it is not a file's
+}
+
+// The answer to `r` with the file at `path`, for a server of another kind:
+// `answer_file` and `send_file` are made with it. With `http2`, whose requests
+// are of a type of their own:
+//
+//   let mut f = site.find(http.new_request(r.method, r.path, r.headers), path)
+pub fn find(self: Files, r: Request, path: Str) -> Found {
+    if r.method != "GET" && r.method != "HEAD" {
+        let no = error_for(r, 405, "{r.path} does not answer {r.method}. It answers GET, HEAD.", "method not allowed\n")
+        return self.other({ no with headers: no.headers + [Header { name: "Allow", value: "GET, HEAD" }] })
+    }
+    let missing = || self.other(error_for(r, 404, "Nothing is served at {r.path}.", "not found\n"))
+    let names = path.split("/").filter(|s| s != "")
+    let well_known = names.get(0) == Some(".well-known")
+    for (i, name) in names.with_index() {
+        if name == "." || name == ".." || name.contains("\0") || name.starts_with(".") && !self.hidden && !(i == 0 && well_known) {
+            return missing()
+        }
+    }
+    let folder = path.ends_with("/")
+    let mut path = names.join("/")
+    let mut info = self.fs.info(path) ?? { return missing() }
+    if info.is_dir {
+        if self.index == "" {
+            return missing()
+        }
+        path = if path == "" { self.index } else { path + "/" + self.index }
+        info = self.fs.info(path) ?? { return missing() }
+        let asked = r.path.split("?")[0]
+        if !asked.ends_with("/") {
+            // links in the page go from the folder. The address is relative,
+            // so it stays on this site, whatever was asked for
+            let last = asked.slice((asked.last_index_of("/") ?? -1) + 1, asked.len())
+            let query = r.path.slice(asked.len(), r.path.len())
+            return self.other(redirect("./{last}/{query}", 301))
+        }
+    } else if folder {
+        return missing()
+    }
+    if !info.is_file {
+        return missing()
+    }
+    let mut headers = [Header { name: "Content-Type", value: file_type(path) }]
+    if self.compressed {
+        headers.push(Header { name: "Vary", value: "Accept-Encoding" })
+        let accept = r.header("accept-encoding") ?? ""
+        for (coding, end) in [("zstd", ".zst"), ("br", ".br"), ("gzip", ".gz")] {
+            if accepts(accept, coding) > 0.0 && let Ok(small) = self.fs.info(path + end) && small.is_file {
+                headers.push(Header { name: "Content-Encoding", value: coding })
+                path = path + end
+                info = small
+                break
+            }
+        }
+    }
+    let size = info.size
+    let tag = "\"{format.hex(info.modified_ms.value())}-{format.hex(size)}\""
+    let since = info.modified_ms / 1s
+    headers = headers + [
+        Header { name: "ETag", value: tag },
+        Header { name: "Last-Modified", value: date_text(info.modified_ms) },
+        Header { name: "Accept-Ranges", value: "bytes" },
+        // browsers take the type as it is given, and do not guess another
+        Header { name: "X-Content-Type-Options", value: "nosniff" },
+    ]
+    if self.cache != "" {
+        headers.push(Header { name: "Cache-Control", value: self.cache })
+    }
+    let whole = Found { status: 200, headers, length: size, fs: self.fs, path, size, changed: info.modified_ms, from: 0, left: size, body: "" }
+    // what the client has already, in the order of RFC 9110 13.2.2
+    let stale = match r.header("if-match") {
+        Some(tags) => !names_tag(tags, tag, false),
+        None => match r.header("if-unmodified-since").flat_map(|d| parse_date(d)) {
+            Some(d) => since > d,
+            None => false,
+        },
+    }
+    if stale {
+        return self.other(text(412, "the file has changed\n"))
+    }
+    let same = match r.header("if-none-match") {
+        Some(tags) => names_tag(tags, tag, true),
+        None => match r.header("if-modified-since").flat_map(|d| parse_date(d)) {
+            Some(d) => since <= d,
+            None => false,
+        },
+    }
+    if same {
+        return { whole with status: 304, left: 0 }
+    }
+    // a part is only of use to a client that has the rest of the same file
+    let range = match r.header("if-range") {
+        Some(x) if x.contains("\"") => if names_tag(x, tag, false) { r.header("range") } else { None },
+        Some(x) => if parse_date(x) == Some(since) { r.header("range") } else { None },
+        None => r.header("range"),
+    }
+    if r.method != "GET" || range.is_none() {
+        return whole
+    }
+    match byte_range(range ?? "", size) {
+        Whole => whole,
+        Part(from, to) => { whole with status: 206, headers: headers + [Header { name: "Content-Range", value: "bytes {from}-{to - 1}/{size}" }], length: to - from, from, left: to - from },
+        Outside => {
+            let no = text(416, "the file has {size} bytes\n")
+            self.other({ no with headers: no.headers + [Header { name: "Content-Range", value: "bytes */{size}" }] })
+        },
+    }
+}
+
+// An answer that is not a file.
+fn other(self: Files, r: Response) -> Found {
+    Found { status: r.status, headers: r.headers, length: r.body.len(), fs: self.fs, path: "", size: 0, changed: 0ms, from: 0, left: r.body.len(), body: r.body }
+}
+
+// The next piece of the body, `""` at its end: up to 256 KB. An error when the
+// file changed since it was found, for the client would get parts of two.
+pub fn read(mut self: Found) -> Result[Str, IoError] {
+    if self.left == 0 {
+        return Ok("")
+    }
+    if self.path == "" {
+        self.left = 0
+        return Ok(self.body)
+    }
+    let n = self.left.min(262144)
+    let piece = if n == self.size {
+        // whole, from memory when the `Fs` is a `cached` one
+        self.fs.read(self.path)?
+    } else {
+        (self.fs.read_at(self.path, self.from, n)?).to_str()
+    }
+    let now = self.fs.info(self.path)?
+    if piece.len() != n || now.size != self.size || now.modified_ms != self.changed {
+        return Err(bad("the file `{self.path}` changed while it was read"))
+    }
+    self.from = self.from + n
+    self.left = self.left - n
+    Ok(piece)
+}
+
+fn all(mut self: Found) -> Result[Str, IoError] {
+    let mut body = self.read()?
+    while self.left > 0 {
+        body = body + self.read()?
+    }
+    Ok(body)
+}
+
+// Whether If-Match or If-None-Match names `tag`. A weak tag (`W/"x"`) says
+// that two files mean the same, not that their bytes are.
+fn names_tag(tags: Str, tag: Str, weak: Bool) -> Bool {
+    if tags.trim() == "*" {
+        return true
+    }
+    tags.split(",").any(|t| {
+        let t = t.trim()
+        t == tag || weak && t == "W/" + tag
+    })
+}
+
+enum Range {
+    Whole,
+    Part(Int, Int),    // from the first to before the second
+    Outside,
+}
+
+// The part of `size` bytes that a Range asks for. One that is not understood
+// is as good as none, and so are several at once: the file is sent whole.
+fn byte_range(range: Str, size: Int) -> Range {
+    let r = range.trim()
+    let digits = |s: Str| if s != "" && s.len() < 19 && s.bytes().all(|b| b >= 48 && b <= 57) { s.parse_int() } else { None }
+    let at = r.index_of("=") ?? { return Whole }
+    let what = r.slice(at + 1, r.len())
+    let dash = what.index_of("-") ?? { return Whole }
+    if !same_name(r.slice(0, at), "bytes") {
+        return Whole
+    }
+    let first = what.slice(0, dash).trim()
+    let last = what.slice(dash + 1, what.len()).trim()
+    if first == "" {
+        // the last so many
+        return match digits(last) {
+            Some(n) => if n == 0 || size == 0 { Outside } else { Part((size - n).max(0), size) },
+            None => Whole,
+        }
+    }
+    let from = digits(first) ?? { return Whole }
+    let to = if last == "" { size - 1 } else {
+        digits(last) ?? { return Whole }
+    }
+    if last != "" && to < from {
+        return Whole
+    }
+    if from >= size { Outside } else { Part(from, to.min(size - 1) + 1) }
+}
+
+// The seconds since 1970 of `Sun, 06 Nov 1994 08:49:37 GMT`; None for a date
+// written in another way.
+fn parse_date(s: Str) -> Option[Int] {
+    let w = s.trim().split(" ")
+    if w.len() != 6 || w[5] != "GMT" {
+        return None
+    }
+    let number = |t: Str, size: Int| if t.len() == size && t.bytes().all(|b| b >= 48 && b <= 57) { t.parse_int() } else { None }
+    let day = number(w[1], 2)?
+    let year = number(w[3], 4)?
+    let month = (1..<13).find(|m| time.month_name(m).slice(0, 3) == w[2])?
+    let clock = w[4].split(":")
+    if clock.len() != 3 || day < 1 || day > time.days_in_month(year, month) {
+        return None
+    }
+    let hour = number(clock[0], 2)?
+    let minute = number(clock[1], 2)?
+    let second = number(clock[2], 2)?
+    if hour > 23 || minute > 59 || second > 60 {
+        return None
+    }
+    Some(time.date(year, month, day) / 1s + hour * 3600 + minute * 60 + second)
+}
+
+// The Content-Type of a file, by the end of its name.
+pub fn file_type(name: Str) -> Str {
+    let file = name.slice((name.last_index_of("/") ?? -1) + 1, name.len())
+    let end = file.slice((file.last_index_of(".") ?? { return "application/octet-stream" }) + 1, file.len()).to_lower()
+    match end {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "md" => "text/markdown; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "application/yaml",
+        "wasm" => "application/wasm",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "zst" => "application/zstd",
+        "tar" => "application/x-tar",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        _ => "application/octet-stream",
+    }
+}
+
+// ---------- rate limits ----------
+
+// Counts requests: a client, whatever `Str` names it, may make `requests` of
+// them in each `per`, spread out, and up to `burst` at once (as many as
+// `requests` when it is 0). The function counts one more: None lets it
+// through, and Some is how long until the next one would be.
+//
+//   let limit = http.rate_limit(root.clock, 100, per: 1min)
+//   let app = http.limited(|r| http.route(r, routes), limit)
+//
+// One that is refused is not counted. `clients` is how many are kept at once,
+// in memory taken at the start (16 bytes or so each); past that, those who are
+// nearest to having all of their allowance back are forgotten. Each program
+// counts by itself, so with three of them behind a balancer a client may get
+// three times as much.
+pub fn rate_limit(clock: Clock, requests: Int, per: Int[ms] = 1s, burst: Int = 0, clients: Int = 16384) -> fn(Str) -> Option[Int[ms]] {
+    if requests < 1 || per < 1ms || burst < 0 || clients < 1 {
+        panic("http.rate_limit: `requests`, `per` and `clients` are more than 0, and `burst` is not less")
+    }
+    // What is kept of a client is when its allowance would be full again if it
+    // asked no more. That and a mark of who it is go in one number, which is
+    // changed in one step, with no lock: the time in the low bits, in
+    // microseconds, or in milliseconds when those are fine enough.
+    let coarse = per.value() / requests >= 100
+    let unit = if coarse { 1 } else { 1000 }
+    let bits = if coarse { 42 } else { 47 }
+    let mask = (1 << bits) - 1
+    // an allowance that takes years to have back is as good as one of those years
+    let most = mask / 2
+    let each = (per.value().min(most / unit) * unit + requests - 1) / requests
+    let burst = if burst == 0 { requests } else { burst }
+    let room = if burst > most / each { most } else { each * burst }
+    // a client has eight places it can be in
+    let mut sets = 1
+    while sets * 8 < clients {
+        sets = sets * 2
+    }
+    let places: List[Atomic] = (0..<sets * 8).map(|_| atomic(0))
+    let start = clock.now_ns().value()
+    |client| {
+        let now = ((clock.now_ns().value() - start) / (1_000_000 / unit)).max(0) + 1
+        // the start is in the hash, so that nobody can choose a name that
+        // shares another's place
+        let mut h = start
+        for b in client.bytes() {
+            h = (h ^ b) *% 1099511628211
+        }
+        h = (h ^ h.shift_right_unsigned(32)) *% -7046029288634856825
+        h = h ^ h.shift_right_unsigned(29)
+        let set = (h & (sets - 1)) * 8
+        let mark = h.shift_right_unsigned(bits + 1) << bits
+        let mut wait: Option[Int] = None
+        while true {
+            let mut at = -1
+            let mut old = 0
+            let mut soonest = -1
+            for i in set..<set + 8 {
+                let x = places[i].get()
+                if x & ~mask == mark && x != 0 {
+                    at = i
+                    old = x
+                    break
+                }
+                // one whose allowance is full is as good as empty
+                let t = (x & mask).max(now)
+                if soonest < 0 || t < soonest {
+                    soonest = t
+                    at = i
+                    old = x
+                }
+            }
+            let known = old != 0 && old & ~mask == mark
+            // more than there is room for is from before the clock was set back
+            let full = (if known { (old & mask).max(now).min(now + room) } else { now }) + each
+            if full - now > room {
+                wait = Some(full - now - room)
+                break
+            }
+            if places[at].compare_and_set(old, mark | full) {
+                break
+            }
+        }
+        wait.map(|w| ((w + unit - 1) / unit).with_unit(ms))
+    }
+}
+
+// `handler`, for as many requests of each client as `limit` lets through (see
+// `rate_limit`). The others are answered 429, with a Retry-After that says how
+// many seconds to wait.
+//
+// A client is an address, or all those of an IPv6 network of 64 bits, any of
+// which one visitor can take. Behind a balancer or an ingress every request
+// comes from its address: `proxies` says how many of them there are in front,
+// as for `client_address`.
+pub fn limited(handler: fn(Request) -> Response, limit: fn(Str) -> Option[Int[ms]], proxies: Int = 0) -> fn(Request) -> Response {
+    limited_by(handler, limit, |r| client_network(r, proxies))
+}
+
+// `limited`, with the clients named by `by`: by who signed in, say, which was
+// checked before. Those with the same name share their allowance, so a name
+// that anyone can make up, such as a key that is not checked, limits nobody.
+pub fn limited_by(handler: fn(Request) -> Response, limit: fn(Str) -> Option[Int[ms]], by: fn(Request) -> Str) -> fn(Request) -> Response {
+    |r| match limit(by(r)) {
+        None => handler(r),
+        Some(wait) => {
+            let s = (wait.value() + 999) / 1000
+            let no = error_for(r, 429, "There were too many requests. Try again in {s} {if s == 1 { "second" } else { "seconds" }}.", "too many requests\n")
+            { no with headers: no.headers + [Header { name: "Retry-After", value: "{s}" }] }
+        },
+    }
+}
+
+// The IP address of who sent `r`, without a port. Behind `proxies` proxies,
+// each of which adds the address it was asked from to X-Forwarded-For, it is
+// the one the first of them added. What comes before that is only what the
+// client says, so a number that is too high lets anyone take any address, and
+// 0, the default, is for a server that clients reach themselves.
+pub fn client_address(r: Request, proxies: Int = 0) -> Str {
+    if proxies > 0 {
+        let mut said: List[Str] = []
+        for h in r.headers {
+            if same_name(h.name, "x-forwarded-for") {
+                said = said + h.value.split(",").map(|a| a.trim())
+            }
+        }
+        if !said.is_empty() {
+            return without_port(said[(said.len() - proxies).max(0)])
+        }
+    }
+    without_port(r.client)
+}
+
+// `client_address`, or for IPv6 the 64 bits it starts with, as `limited` counts
+// them: `"2001:db8:0:7"`.
+pub fn client_network(r: Request, proxies: Int = 0) -> Str {
+    network(client_address(r, proxies))
+}
+
+fn without_port(address: Str) -> Str {
+    let ip = if address.starts_with("[") {
+        address.slice(1, address.index_of("]") ?? address.len())
+    } else if address.split(":").len() == 2 {
+        address.split(":")[0]
+    } else {
+        address
+    }
+    // an IPv4 address as a listener for both kinds shows it
+    if ip.to_lower().starts_with("::ffff:") && ip.contains(".") { ip.slice(7, ip.len()) } else { ip }
+}
+
+// The first 64 bits of an IPv6 address; another one as it is.
+fn network(ip: Str) -> Str {
+    if !ip.contains(":") {
+        return ip
+    }
+    let words = |s: Str| if s == "" { [] } else { s.split(":") }
+    let mut all = match ip.index_of("::") {
+        Some(i) => {
+            let before = words(ip.slice(0, i))
+            let after = words(ip.slice(i + 2, ip.len()))
+            before + (0..<(8 - before.len() - after.len()).max(0)).map(|_| "0") + after
+        },
+        None => words(ip),
+    }
+    all.take(4).join(":")
 }

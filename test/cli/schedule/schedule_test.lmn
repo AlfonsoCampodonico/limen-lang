@@ -1,0 +1,326 @@
+// The `schedule` module: the times of crontab lines, and copies of a program
+// that share jobs, on virtual time. The stores for Postgres and MySQL are in
+// test/integration/schedule.
+use schedule
+use sql
+use time
+
+// ---------- when ----------
+
+fn at(s: Str) -> Int[ms] {
+    time.parse_iso(s) ?? panic("no time `{s}`")
+}
+
+fn times(p: schedule.Plan, from: Str, n: Int, zone: time.Zone) -> List[Str] {
+    let mut t = at(from)
+    let mut all: List[Str] = []
+    for _ in 0..<n {
+        t = p.next(t)
+        all.push(time.format_in(t, zone, "%m-%d %H:%M %Z"))
+    }
+    all
+}
+
+fn line(s: Str, from: Str, n: Int = 3) -> List[Str] {
+    times(schedule.cron(s) ?? panic("not a line: `{s}`"), from, n, time.utc()).map(|t| t.replace(" UTC", ""))
+}
+
+test "crontab lines" {
+    // 2026-12-30 is a Wednesday
+    let now = "2026-12-30T14:41:30Z"
+    assert_eq(line("* * * * *", now), ["12-30 14:42", "12-30 14:43", "12-30 14:44"])
+    assert_eq(line("*/20 * * * *", now), ["12-30 15:00", "12-30 15:20", "12-30 15:40"])
+    assert_eq(line("5/25 * * * *", now), ["12-30 14:55", "12-30 15:05", "12-30 15:30"])
+    assert_eq(line("0 3 * * *", now), ["12-31 03:00", "01-01 03:00", "01-02 03:00"])
+    assert_eq(line("41 14 * * *", now, 1), ["12-31 14:41"])
+    assert_eq(line("30 9,17 * * mon-fri", now, 4), ["12-30 17:30", "12-31 09:30", "12-31 17:30", "01-01 09:30"])
+    assert_eq(line("0 0 1 * *", now), ["01-01 00:00", "02-01 00:00", "03-01 00:00"])
+    assert_eq(line("0 0 31 * *", now), ["12-31 00:00", "01-31 00:00", "03-31 00:00"])
+    assert_eq(line("0 8-18/5 * JAN,jul SUN", now), ["01-03 08:00", "01-03 13:00", "01-03 18:00"])
+    // both days given: either will do
+    assert_eq(line("0 12 1 * 0", now), ["01-01 12:00", "01-03 12:00", "01-10 12:00"])
+    assert_eq(line("0 12 * * 7", now, 1), ["01-03 12:00"])
+    assert_eq(line("0 12 * * 5-7", now), ["01-01 12:00", "01-02 12:00", "01-03 12:00"])
+    // 2028 is the next leap year
+    let leap = schedule.cron("0 0 29 2 *") ?? panic("no line")
+    assert_eq(time.iso(leap.next(at(now))), "2028-02-29T00:00:00.000Z")
+    assert_eq(time.iso(leap.next(at("2096-03-01T00:00:00Z"))), "2104-02-29T00:00:00.000Z")
+}
+
+test "lines that are none" {
+    let why = |s: Str| match schedule.cron(s) {
+        Ok(_) => "fine",
+        Err(e) => e,
+    }
+    assert_eq(why("0 3 * *"), "schedule: `0 3 * *` has 4 fields, not the 5 of a crontab line: minute, hour, day, month, weekday")
+    assert_eq(why("60 3 * * *"), "schedule: the minute of `60 3 * * *`: `60` is not one of 0 to 59")
+    assert_eq(why("0 -3 * * *"), "schedule: the hour of `0 -3 * * *`: `` is not one of 0 to 23")
+    assert_eq(why("0 3 0 * *"), "schedule: the day of `0 3 0 * *`: `0` is not one of 1 to 31")
+    assert_eq(why("0 3 * FEBR *"), "schedule: the month of `0 3 * FEBR *`: `FEBR` is not one of 1 to 12")
+    assert_eq(why("0 3 * * FRI-MON"), "schedule: the weekday of `0 3 * * FRI-MON`: the range `FRI-MON` goes backwards")
+    assert_eq(why("*/0 * * * *"), "schedule: the minute of `*/0 * * * *`: `0` is not a step")
+    assert_eq(why("1,,2 * * * *"), "schedule: the minute of `1,,2 * * * *`: `` is not one of 0 to 59")
+    assert_eq(why("0 0 30 2 *"), "schedule: `0 0 30 2 *` names a day that never comes")
+    assert_eq(why("0 0 30 2 MON"), "fine")
+    assert(catch(|| schedule.every(999ms)).is_err())
+}
+
+test "clocks that change" (clock: virtual Clock) {
+    let madrid = time.zone(clock, "Europe/Madrid") ?? panic("no zone")
+    let cron = |s: Str| schedule.cron(s, Some(madrid)) ?? panic("not a line: `{s}`")
+    // 02:00 to 03:00 on 28 March 2027 does not come
+    assert_eq(times(cron("30 2 * * *"), "2027-03-26T12:00:00Z", 3, madrid), ["03-27 02:30 CET", "03-28 03:00 CEST", "03-29 02:30 CEST"])
+    assert_eq(times(cron("0,30 2,3 * * *"), "2027-03-28T00:00:00Z", 3, madrid), ["03-28 03:00 CEST", "03-28 03:30 CEST", "03-29 02:00 CEST"])
+    assert_eq(times(cron("30 * * * *"), "2027-03-28T00:00:00Z", 3, madrid), ["03-28 01:30 CET", "03-28 03:30 CEST", "03-28 04:30 CEST"])
+    // on 31 October it comes twice
+    assert_eq(times(cron("30 2 * * *"), "2027-10-30T12:00:00Z", 2, madrid), ["10-31 02:30 CEST", "11-01 02:30 CET"])
+    assert_eq(times(cron("30 * * * *"), "2027-10-30T23:00:00Z", 4, madrid), ["10-31 01:30 CEST", "10-31 02:30 CEST", "10-31 02:30 CET", "10-31 03:30 CET"])
+}
+
+test "the next time is the first that a slow search finds" (clock: virtual Clock) for all (seed: Int, minute: Int, hour: Int) {
+    let zones = ["UTC", "Europe/Madrid", "America/Havana", "Australia/Lord_Howe", "Asia/Kolkata"]
+    let pick = |n: Int, of: Int| (n % of + of) % of
+    let zone = time.zone(clock, zones[pick(seed, 5)]) ?? panic("no zone")
+    let (m, h) = (pick(minute, 60), pick(hour, 24))
+    let plan = schedule.cron("{m} */{h + 1} * * *", Some(zone)) ?? panic("no line")
+    let from = at("2027-01-01T00:00:00Z") + pick(seed / 7, 525600) * 60000ms
+    let mut slow = from + 60000ms - from % 60000ms
+    while true {
+        let p = time.parts_in(slow, zone)
+        if p.minute == m && p.hour % (h + 1) == 0 {
+            break
+        }
+        slow = slow + 60000ms
+    }
+    assert_eq(plan.next(from), slow)
+}
+
+// ---------- copies ----------
+
+struct Bench {
+    clock: Clock,
+    // what was said and done, and by which copy, with the minutes and
+    // seconds since the start
+    said: fn() -> List[Str],
+    say: fn(Str),
+    from: Int[ms],
+}
+
+fn bench(clock: Clock) -> Bench {
+    // to the full hour
+    let now = clock.now_ms()
+    clock.sleep(1h.to(ms) - now % 1h.to(ms))
+    let from = clock.now_ms()
+    let said: Shared[List[Str]] = shared([])
+    Bench { clock, from, said: || said.get(), say: |s| {
+        let _ = said.update(|xs| xs + [s])
+    } }
+}
+
+fn stamp(b: Bench, t: Int[ms]) -> Str {
+    let s = (t - b.from).value() / 1000
+    "{s / 60}:{s % 60:02}"
+}
+
+// A copy that ends after `lives`.
+fn copy(b: Bench, name: Str, store: schedule.Store, jobs: List[schedule.Job], lives: Int[ms], dies: Bool = false, grace: Int[ms] = 20s) {
+    let stop: Chan[()] = channel(0)
+    let _ = group g until b.clock.after(if dies { lives } else { lives + 1h.to(ms) }) {
+        g.go(|| {
+            schedule.run(store, b.clock, jobs, stop, |e| (b.say)("{name} {stamp(b, b.clock.now_ms())} {e.line()}"), grace: grace)
+        })
+        g.go(|| {
+            b.clock.sleep(lives)
+            stop.close()
+        })
+    }
+}
+
+fn minutely(b: Bench, copy: Str, takes: Int[ms] = 0ms) -> List[schedule.Job] {
+    [schedule.job("tick", schedule.every(1min.to(ms)), |t| {
+        b.clock.sleep(takes)
+        (b.say)("{copy} did {stamp(b, t.due)} try {t.number}")
+        Ok(())
+    })]
+}
+
+fn did(b: Bench) -> List[Str] {
+    (b.said)().filter(|s| s.contains(" did ")).map(|s| s.split(" did ")[1])
+}
+
+test "one copy runs a job each time" (clock: virtual Clock) {
+    let b = bench(clock)
+    let store = schedule.in_memory()
+    let _ = group g {
+        for i in 0..<3 {
+            g.go(|| copy(b, "c{i}", store, minutely(b, "c{i}", 2s), 10min.to(ms) + 30s))
+        }
+    }
+    assert_eq(did(b), (1..<11).map(|i| "{i}:00 try 1"))
+    let (_, rows) = (store.read)() ?? panic("no store")
+    assert_eq(rows.map(|r| (r.name, stamp(b, r.due), r.until, r.tries, stamp(b, r.began), stamp(b, r.ended), r.why)), [("tick", "11:00", 0ms, 0, "10:00", "10:02", "")])
+}
+
+test "a job never runs beside itself" (clock: virtual Clock) {
+    let b = bench(clock)
+    let store = schedule.in_memory()
+    let _ = group g {
+        for i in 0..<2 {
+            g.go(|| copy(b, "c{i}", store, minutely(b, "c", 150s), 8min.to(ms), grace: 3min.to(ms)))
+        }
+    }
+    // 1:00 to 3:30, 3:30 to 6:00 for 2:00 and 3:00, 6:00 to 8:30
+    assert_eq(did(b), ["1:00 try 1", "2:00 try 1", "4:00 try 1"])
+}
+
+test "a job goes to another copy when its own dies" (clock: virtual Clock) {
+    let b = bench(clock)
+    let store = schedule.in_memory()
+    // it said so last at 1:05, and has the job for 15 seconds from then
+    copy(b, "a", store, minutely(b, "a", 40s), 70s, dies: true)
+    copy(b, "b", store, minutely(b, "b", 1s), 40s)
+    assert_eq((b.said)(), ["a 1:00 tick started", "b 1:20 tick started", "b did 1:00 try 2", "b 1:21 tick finished in 1000 ms"])
+}
+
+test "a job that kills every copy waits for its next time" (clock: virtual Clock) {
+    let b = bench(clock)
+    let store = schedule.in_memory()
+    let hourly = [schedule.job("bad", schedule.every(1h.to(ms)), |_| {
+        clock.sleep(1h.to(ms))
+        Ok(())
+    })]
+    copy(b, "a", store, hourly, 1h.to(ms) + 5s, dies: true)
+    for _ in 0..<4 {
+        copy(b, "a", store, hourly, 20s, dies: true)
+    }
+    copy(b, "a", store, hourly, 1min.to(ms))
+    let said = (b.said)()
+    assert_eq(said.filter(|s| s.ends_with("started")).len(), 5)
+    assert_eq(said.last().map(|s| s.split("bad ")[1]), Some("failed: 5 copies of the program died or lost the database while they had it"))
+    let (_, rows) = (store.read)() ?? panic("no store")
+    assert_eq(rows.map(|r| (stamp(b, r.due), r.tries)), [("120:00", 0)])
+}
+
+test "times that went by while nobody was there count as one" (clock: virtual Clock) {
+    let b = bench(clock)
+    let store = schedule.in_memory()
+    copy(b, "a", store, minutely(b, "a"), 90s)
+    clock.sleep(30min.to(ms))
+    copy(b, "b", store, minutely(b, "b"), 45s)
+    assert_eq(did(b), ["1:00 try 1", "2:00 try 1", "32:00 try 1"])
+}
+
+test "a job that fails has had its turn" (clock: virtual Clock) {
+    let b = bench(clock)
+    let store = schedule.in_memory()
+    let n = shared(0)
+    copy(b, "a", store, [schedule.job("odd", schedule.every(1min.to(ms)), |_| {
+        match n.update(|n| n + 1) {
+            1 => { return Err("no luck") },
+            2 => panic("oh"),
+            3 => { return Err("a\0b\u{e9}") },
+            _ => (),
+        }
+        Ok(())
+    })], 270s)
+    assert_eq((b.said)().filter(|s| !s.ends_with("started")), ["a 1:00 odd failed: no luck", "a 2:00 odd failed: panic: oh", "a 3:00 odd failed: abé", "a 4:00 odd finished in 0 ms"])
+}
+
+test "a copy that stops gives a job time, then puts it back" (clock: virtual Clock) {
+    let b = bench(clock)
+    let store = schedule.in_memory()
+    copy(b, "a", store, minutely(b, "a", 15s), 70s)
+    assert_eq((b.said)().last(), Some("a 1:15 tick finished in 15000 ms"))
+    copy(b, "b", store, minutely(b, "b", 40s), 50s)
+    // the try that was cut short does not count
+    copy(b, "c", store, minutely(b, "c"), 5s)
+    assert_eq((b.said)().skip(3), ["b 2:00 tick started", "b 2:25 tick did not end in time and was put back", "c 2:25 tick started", "c did 2:00 try 1", "c 2:25 tick finished in 0 ms"])
+}
+
+test "a newer version changes a plan" (clock: virtual Clock) {
+    let b = bench(clock)
+    let store = schedule.in_memory()
+    let new = |name: Str| [schedule.job("tick", schedule.every(5min.to(ms)), |t| {
+        (b.say)("{name} did {stamp(b, t.due)} try {t.number}")
+        Ok(())
+    })]
+    let _ = group g {
+        g.go(|| copy(b, "old", store, minutely(b, "old"), 12min.to(ms)))
+        g.go(|| {
+            clock.sleep(150s)
+            copy(b, "new", store, new("new"), 12min.to(ms))
+        })
+    }
+    assert_eq((b.said)().filter(|s| s.contains(" did ")), ["old did 1:00 try 1", "old did 2:00 try 1", "new did 5:00 try 1", "new did 10:00 try 1"])
+    let never: Chan[()] = channel(0)
+    assert(catch(|| schedule.run(store, clock, new("a") + new("b"), never, |_| ())).is_err())
+}
+
+test "a database that comes and goes" (clock: virtual Clock) {
+    let b = bench(clock)
+    let real = schedule.in_memory()
+    let n = shared(0)
+    // every other write is done and says that it was not, or is not done,
+    // and every seventh read fails
+    let store = { real with
+        write: |r| match n.update(|n| n + 1) % 6 {
+            1 => {
+                let _ = (real.write)(r)
+                Err(Failed("cut off"))
+            },
+            3 | 5 => Err(Failed("away")),
+            _ => (real.write)(r),
+        },
+        read: || if n.update(|n| n + 1) % 7 == 0 { Err(Failed("away")) } else { (real.read)() },
+    }
+    let _ = group g {
+        for i in 0..<2 {
+            g.go(|| copy(b, "c{i}", store, minutely(b, "c{i}", 11s), 30min.to(ms)))
+        }
+    }
+    // a claim that was cut off is taken again when its time is up, so a
+    // body may start late, but none is done twice
+    let all = did(b).map(|s| s.split(" ")[0])
+    assert_eq(all, all.distinct())
+    assert(all.len() >= 28)
+}
+
+test "a copy that can't say it lives loses its job" (clock: virtual Clock) {
+    let b = bench(clock)
+    let real = schedule.in_memory()
+    let cut = b.from + 65s
+    // from then on the database does not answer this copy
+    let store = { real with read: || {
+        if clock.now_ms() > cut {
+            clock.sleep(24h.to(ms))
+        }
+        (real.read)()
+    } }
+    let _ = group g {
+        g.go(|| copy(b, "a", store, minutely(b, "a", 50s), 80s, grace: 1min.to(ms)))
+        g.go(|| {
+            clock.sleep(61s)
+            copy(b, "b", real, minutely(b, "b", 1s), 40s)
+        })
+    }
+    assert_eq((b.said)().take(4), ["a 1:00 tick started", "a 1:20 tick was lost to another copy", "b 1:20 tick started", "b did 1:00 try 2"])
+}
+
+test "kept in SQLite" (clock: virtual Clock) {
+    let b = bench(clock)
+    let db = sql.memory() ?? panic("no database")
+    let store = sql.schedule(db)
+    assert((store.read)().is_err())
+    assert_eq(((store.setup)(), (store.setup)()), (Ok(()), Ok(())))
+    let row = schedule.Row { name: "o'é", plan: "p", due: 1ms, until: 2ms, tries: 3, began: 4ms, ended: 5ms, why: "w", epoch: 1 }
+    assert_eq(((store.write)(row), (store.write)(row), (store.write)({ row with epoch: 3 })), (Ok(true), Ok(false), Ok(false)))
+    let next = { row with plan: "q", due: 9007199254740993ms, until: 0ms, tries: 0, began: 7ms, ended: 8ms, why: "", epoch: 2 }
+    assert_eq((store.write)(next), Ok(true))
+    assert_eq((store.read)(), Ok((None, [next])))
+    let _ = group g {
+        for i in 0..<2 {
+            g.go(|| copy(b, "c{i}", store, minutely(b, "c{i}", 1s), 210s))
+        }
+    }
+    assert_eq(did(b), ["1:00 try 1", "2:00 try 1", "3:00 try 1"])
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "schedule", "run": ["limen", "test", "schedule_test.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["15 tests, 0 failed"]},
+    {"name": "schedule-fmt", "run": ["limen", "fmt", "--check", "schedule_test.lmn"], "exit": 0}
+  ]
+}

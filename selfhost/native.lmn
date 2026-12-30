@@ -294,11 +294,16 @@ fn sqlite(self: Builder) -> Result[Str, Str] {
 // setting, as glibc does: asking for them, mimalloc's default, makes a
 // small server take 20 MB instead of 2. -Os is as fast here as -O3, and
 // 65 KB smaller. Not with LIMEN_TARGET_CC, whose C
-// library we do not know.
+// library we do not know. In a virtual machine, the operating system comes
+// with it.
 fn allocator(self: Builder) -> Result[List[Str], Str] {
+    let kernel = if self.setting.target.map(|t| t.is_vm()) ?? false {
+        // no floating point or vector registers: a call from the program saves none
+        [self.object("vm", sources.vm(), ".c", ["-O2", "-w", "-mgeneral-regs-only", "-mno-red-zone", "-ffreestanding", "-fno-stack-protector"])?]
+    } else { [] }
     match self.setting.target {
-        Some(t) if t.is_static() => self.object("mimalloc", self.mimalloc, ".c", ["-Os", "-w", "-DNDEBUG", "-DMI_MALLOC_OVERRIDE", "-DMI_LIBC_MUSL", "-DMI_NO_THP", "-fvisibility=hidden", "-fno-builtin-malloc", "-ftls-model=local-exec"]).map(|o| [o]),
-        _ => Ok([]),
+        Some(t) if t.is_static() => self.object("mimalloc", self.mimalloc, ".c", ["-Os", "-w", "-DNDEBUG", "-DMI_MALLOC_OVERRIDE", "-DMI_LIBC_MUSL", "-DMI_NO_THP", "-fvisibility=hidden", "-fno-builtin-malloc", "-ftls-model=local-exec"]).map(|o| kernel + [o]),
+        _ => Ok(kernel),
     }
 }
 
@@ -481,7 +486,9 @@ pub fn key_vars() -> List[Str] {
 // the command line.
 fn context(self: Builder, argv: List[Str]) -> Str {
     let env = key_vars().map(|v| v + "=" + self.setting.var(v))
-    ([self.compiler_id()] + env + argv).join("\0")
+    // the kernel a program for a virtual machine is linked with
+    let kernel = if self.setting.target.map(|t| t.is_vm()) ?? false { [hash.md5_hex(sources.vm().to_bytes())] } else { [] }
+    ([self.compiler_id()] + env + argv + kernel).join("\0")
 }
 
 fn cache_key(self: Builder, c_text: Str, argv: List[Str]) -> Str {
@@ -864,6 +871,25 @@ fn name_of(s: Str) -> Str {
         i = i - 1
     }
     s.slice(i, p)
+}
+
+// `c` as one file, only the functions `keep` names for others to call; a
+// thunk, which another file may have too, weak (limen.weak_thunks).
+fn alone(c: Str, keep: List[Str]) -> Str {
+    let mut kept: Map[Str, Bool] = map()
+    for f in keep {
+        kept[f] = true
+    }
+    c.split("\n").map(|l| {
+        let name = if l.starts_with("static ") { name_of(l) } else { "" }
+        if !kept.contains(name) {
+            l
+        } else if name.starts_with("wth_") && l.ends_with(") \{") {
+            "__attribute__((weak)) " + unstatic(l)
+        } else {
+            unstatic(l)
+        }
+    }).join("\n")
 }
 
 fn digit(c: Int) -> Bool {
@@ -1738,6 +1764,8 @@ pub struct Unit {
 pub struct UnitC {
     // one C file, several or none; the shared part's is one, or none
     pub c: List[Str],
+    // in the shared part, the functions its C keeps when it is split
+    pub keep: List[Str],
     pub calls: List[Str],
     pub requests: List[Str],
     // the debug backend's objects for the unit's functions
@@ -1838,9 +1866,11 @@ fn inlined(c: Str) -> Str {
     c.split("\n").map(|l| if l.starts_with("static ") && l.ends_with(") \{") && !l.starts_with("static inline ") && !l.contains(" = ") { "static inline " + l.slice(7, l.len()) } else { l }).join("\n")
 }
 
-// A unit's C, or the part's split into pieces (keeping the functions its
-// `requests` name), ready to compile.
-fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, ctx: Str, dir: Str) -> Option[Got] {
+// A unit's C, or that of the group `part` of the shared part, ready to
+// compile. The group "" is split into pieces, which call each other's
+// functions, a type's too; another's is one file, since two groups may have
+// one type's.
+fn unit_got(self: Builder, made: UnitC, entry: Str, part: Option[Str], ctx: Str, dir: Str) -> Option[Got] {
     // a unit's C is the same with TLS or without: the runtime has it,
     // and the program links OpenSSL (prepare)
     let cs = made.c
@@ -1848,9 +1878,8 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, ctx: Str, dir: 
     if cs.is_empty() && !blobs.is_empty() {
         // the debug backend's objects alone
         let names = blobs.map(|x| x.1)
-        let requests = if split { [] } else { made.requests }
-        let line = unit_line(false, names, made.calls, requests, made.thunks.map(|f| f.fname))
-        return Some(Got { objs: names.map(|k| paths.concat(dir, k)), texts: [], blobs, tls: false, entry, line, calls: made.calls, requests, thunks: made.thunks.map(|f| f.fname), thunk_fns: made.thunks })
+        let line = unit_line(false, names, made.calls, made.requests, made.thunks.map(|f| f.fname))
+        return Some(Got { objs: names.map(|k| paths.concat(dir, k)), texts: [], blobs, tls: false, entry, line, calls: made.calls, requests: made.requests, thunks: made.thunks.map(|f| f.fname), thunk_fns: made.thunks })
     }
     let t = cs.any(|c| c.starts_with(tls_marker()))
     let cs = cs.map(|c| if c.starts_with(tls_marker()) { c.slice(tls_marker().len(), c.len()) } else { c })
@@ -1858,16 +1887,10 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, ctx: Str, dir: 
         return None
     }
     let cs = cs.map(|c| c.slice(self.runtime.len(), c.len()))
-    let pieces = if split {
-        let keep = made.requests
-        match split_program(cs[0], dev_piece_lines(), keep) {
-            Some((_, ps)) => ps,
-            None => {
-                return None
-            },
-        }
-    } else {
-        cs
+    let pieces = match part {
+        None => cs,
+        Some("") => (split_program(cs[0], dev_piece_lines(), made.keep)?).1,
+        Some(_) => cs.map(|c| alone(c, made.keep)),
     }
     let texts = pieces.map(|p| {
         // (a release build's static functions stay as they are: which to
@@ -1877,8 +1900,8 @@ fn unit_got(self: Builder, made: UnitC, entry: Str, split: Bool, ctx: Str, dir: 
     })
     let names = texts.map(|x| x.1) + blobs.map(|x| x.1)
     let objs = names.map(|k| paths.concat(dir, k))
-    let line = unit_line(t, names, made.calls, if split { [] } else { made.requests }, made.thunks.map(|f| f.fname))
-    Some(Got { objs, texts, blobs, tls: t, entry, line, calls: made.calls, requests: if split { [] } else { made.requests }, thunks: made.thunks.map(|f| f.fname), thunk_fns: made.thunks })
+    let line = unit_line(t, names, made.calls, made.requests, made.thunks.map(|f| f.fname))
+    Some(Got { objs, texts, blobs, tls: t, entry, line, calls: made.calls, requests: made.requests, thunks: made.thunks.map(|f| f.fname), thunk_fns: made.thunks })
 }
 
 // Put the objects the debug backend made for `g` in the cache.
@@ -1898,10 +1921,10 @@ fn keep_blobs(self: Builder, g: Got, dir: Str, tmp: Str) -> Bool {
 // library's unit (None: this program can't be built this way), and the
 // libraries TLS needs (OpenSSL's, when a unit may use it). The generic
 // instances and the prelude's functions are the shared part's, whose C
-// `part` gives from the units' requests, split into pieces; `thunks` gives
+// `shared` gives from the units' requests, split into pieces; `thunks` gives
 // the C of some of the debug backend's thunks. None when the
 // program builds as one instead.
-pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str, Option[List[Str]]) -> Option[UnitC], part: fn(List[Str]) -> Option[UnitC], thunks: fn(List[ir.Fn]) -> Str, tmp: Str, last: Option[Last] = None) -> Option[Objects] {
+pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str, Option[List[Str]]) -> Option[UnitC], shared: Shared, thunks: fn(List[ir.Fn]) -> Str, tmp: Str, last: Option[Last] = None) -> Option[Objects] {
     let (n, fs) = (self.setting, self.fs)
     let dir = self.usable_cache()?
     let udir = paths.concat(dir, "units")
@@ -1926,8 +1949,11 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         }
     }
     let mut round = users
-    let mut part_keys: List[Str] = []
-    let mut the_part: Option[Got] = None
+    // the shared part's groups, and what each was asked for
+    let mut parts: Map[Str, Got] = map()
+    let mut asked_of: Map[Str, List[Str]] = map()
+    let mut seeded = false
+    let mut before: Map[Str, List[Str]] = map()
     while true {
         if !round.is_empty() {
             // each unit of the round: from its entry, or lowered now on every core
@@ -1949,7 +1975,7 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             // the object the debug backend made goes into the cache here too,
             // so hashing and writing it happens on every core
             let gots = par.tasks(missing, |m| match make(m.0, m.1) {
-                Some(u) => match self.unit_got(u, m.2, false, ctx, dir) {
+                Some(u) => match self.unit_got(u, m.2, None, ctx, dir) {
                     Some(g) if self.keep_blobs(g, dir, tmp) => Some(g),
                     _ => None,
                 },
@@ -1988,6 +2014,10 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
                 }
             }
             if then.len() == now.len() && then.keys().all(|x| now.contains(x)) {
+                seeded = true
+                for (g, requests) in l.parts {
+                    before[g] = requests
+                }
                 for (v, roots) in l.roots {
                     wanted[v] = map()
                     for x in roots {
@@ -2009,69 +2039,122 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
             continue
         }
         round = []
-        // the part, by every request; its calls may want more of a library
-        let mut all: Map[Str, Bool] = map()
-        for name in done.keys() {
-            for r in done[name].requests {
-                all[r] = true
-            }
-        }
-        let requests = all.keys().sort()
-        let keys = requests.map(|r| r.slice(0, r.index_of("\t") ?? r.len()))
-        if keys.is_empty() {
-            the_part = None
-            break
-        }
-        if keys == part_keys {
-            break
-        }
-        let entry = paths.concat(udir, "part-" + hash.md5_hex(("part\0" + program + "\0" + keys.join("\0") + "\0" + ctx).to_bytes()))
-        let g = match self.unit_entry(dir, entry, ctx, ours) {
-            Some(g) => g,
-            None => {
-                // its requests are the names of the functions to keep
-                let g = self.unit_got(part(requests)?, entry, true, ctx, dir)?
-                if !self.keep_blobs(g, dir, tmp) {
-                    return None
+        // the part, by every request, each group with its own; what they call
+        // may want more of a library, and what they request more of a group
+        while true {
+            let mut all: Map[Str, Map[Str, Bool]] = map()
+            for g in done.values() + parts.values() {
+                for r in g.requests {
+                    let to = (shared.which)(r)
+                    if !all.contains(to) {
+                        all[to] = map()
+                    }
+                    all[to][r] = true
                 }
-                g
-            },
-        }
-        part_keys = keys
-        for call in g.calls {
-            let v = naming.module_of(call)
-            if (by_name.get(v)?).lib {
-                let mut t = wanted.get(v) ?? map()
-                t[call] = true
-                wanted[v] = t
+            }
+            for (g, requests) in before.entries() {
+                if !all.contains(g) {
+                    all[g] = map()
+                }
+                for r in requests {
+                    all[g][r] = true
+                }
+            }
+            let grown = all.keys().sort().filter(|g| asked_of.get(g) != Some(all[g].keys().sort()))
+            // (nothing of the standard library's own asks for the others)
+            let now = if grown.len() > 1 { grown.filter(|g| g != "") } else { grown }
+            if now.is_empty() {
+                break
+            }
+            let mut asks: List[(Str, List[Str], Str)] = []
+            for g in now {
+                let requests = all[g].keys().sort()
+                let keys = requests.map(|r| r.slice(0, r.index_of("\t") ?? r.len()))
+                asks.push((g, requests, paths.concat(udir, "part-" + hash.md5_hex(("part 2\0" + program + "\0" + g + "\0" + (shared.context)(g, requests) + "\0" + keys.join("\0") + "\0" + ctx).to_bytes()))))
+            }
+            let gots = par.tasks(asks, |x| match self.unit_entry(dir, x.2, ctx, ours) {
+                Some(g) => Some(g),
+                None => match (shared.make)(x.0, x.1) {
+                    Some(u) => match self.unit_got(u, x.2, Some(x.0), ctx, dir) {
+                        Some(g) if self.keep_blobs(g, dir, tmp) => Some(g),
+                        _ => None,
+                    },
+                    None => None,
+                },
+            })
+            for (k, x) in asks.with_index() {
+                parts[x.0] = gots[k]?
+                asked_of[x.0] = x.1
             }
         }
-        the_part = Some(g)
+        let mut more = false
+        for g in parts.values() {
+            for call in g.calls {
+                let v = naming.module_of(call)
+                if (by_name.get(v)?).lib {
+                    let mut t = wanted.get(v) ?? map()
+                    t[call] = true
+                    wanted[v] = t
+                }
+            }
+        }
+        for v in wanted.keys() {
+            if !done.contains(v) || done_roots[v] != wanted[v].keys().sort() {
+                more = true
+            }
+        }
+        if !more {
+            break
+        }
     }
-    let mut plan: List[Got] = done.keys().sort().map(|k| done[k])
-    if let Some(g) = the_part { plan.push(g) }
+    let mut plan: List[Got] = done.keys().sort().map(|k| done[k]) + parts.keys().sort().map(|k| parts[k])
+    // (what the last build had may be more than this one's parts ask for)
+    if seeded {
+        let mut asks: Map[Str, Bool] = map()
+        for g in plan {
+            for c in g.calls + g.requests {
+                asks[c] = true
+            }
+        }
+        if (wanted.values().map(|rs| rs.keys()) + asked_of.values()).any(|xs| xs.any(|x| !asks.contains(x))) {
+            return None
+        }
+    }
     let (thunk_got, indexed) = self.thunk_objects(plan, thunks, dir, ctx, ours)?
     plan.push(thunk_got)
     let (objs, tls_libs, _) = self.compiled(dir, plan, indexed, tmp)?
-    Some(Objects { objs, tls_libs, roots: wanted.keys().sort().map(|v| (v, wanted[v].keys().sort())) })
+    Some(Objects { objs, tls_libs, roots: wanted.keys().sort().map(|v| (v, wanted[v].keys().sort())), parts: asked_of.entries().sort_by(|p| p.0) })
 }
 
-// What `unit_objects` made: the objects, the libraries TLS needs, and the
-// roots of each library's unit.
+// What `unit_objects` made: the objects, the libraries TLS needs, the
+// roots of each library's unit, and what each group of the shared part was
+// asked for.
 pub struct Objects {
     pub objs: List[Str],
     pub tls_libs: List[Str],
     pub roots: List[(Str, List[Str])],
+    pub parts: List[(Str, List[Str])],
+}
+
+// How `unit_objects` makes the shared part: the group a request is of
+// (lower.group_of), what a group's instances are made from besides those
+// requests, a digest, and its C (None: this build cannot make it).
+pub struct Shared {
+    pub which: fn(Str) -> Str,
+    pub context: fn(Str, List[Str]) -> Str,
+    pub make: fn(Str, List[Str]) -> Option[UnitC],
 }
 
 // What an earlier build of the program had, some of whose own units have
 // changed since: those units' keys then, and the roots (`Objects.roots`). The
 // roots are found in rounds, whose units with fewer roots nothing keeps;
 // what a library's units come to depends only on what all the program's own
-// ask, so when they ask the same the last build's roots are this one's.
+// ask, so when they ask the same the last build's roots are this one's. So it
+// is with what the groups of the shared part were asked for (`parts`).
 pub struct Last {
     pub keys: Map[Str, Str],
     pub roots: List[(Str, List[Str])],
+    pub parts: List[(Str, List[Str])],
 }
 
 // What a unit asks of the libraries' units and of the shared part.
@@ -2655,7 +2738,7 @@ pub fn release_objects(self: Builder, units: List[Unit], make: fn(Str, Option[Li
                 },
             },
         }
-        match self.unit_got((l.c)(known), entry, false, ctx, dir) {
+        match self.unit_got((l.c)(known), entry, None, ctx, dir) {
             Some(g) if self.keep_blobs(g, dir, tmp) => Some((name, Some(g))),
             _ => None,
         }

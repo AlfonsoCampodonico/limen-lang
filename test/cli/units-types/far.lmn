@@ -1,0 +1,12 @@
+use arena
+use list
+
+pub struct Tag {
+    pub of: Str,
+}
+
+// (what is made to live forever is made by the C compiler, in the group of
+// the type it is of)
+pub fn names() -> Str {
+    arena.forever(list.twice(Tag { of: "far" }))[0].of
+}

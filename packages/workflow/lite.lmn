@@ -87,7 +87,7 @@ pub fn store(db: sql.Db, clock: Clock, turns: Option[Chan[()]] = None) -> workfl
                 pokes: int(r, "pokes"),
                 cancel: int(r, "cancel") == 1,
                 crashes: int(r, "crashes"),
-                steps: steps.map(|s| workflow.Saved { name: text(s, "name"), outcome: text(s, "outcome"), data: text(s, "data"), tries: int(s, "tries") }),
+                steps: steps.map(saved),
                 events: map(events.map(|e| (text(e, "name"), text(e, "data")))),
             }))
         }),
@@ -187,6 +187,20 @@ pub fn store(db: sql.Db, clock: Clock, turns: Option[Chan[()]] = None) -> workfl
                 ended: r.int("ended"),
             }))
         }),
+        details: |id| in_turn(turn, || {
+            let row = db.query_one(sql"SELECT version, input, result, cancel FROM limen_workflows WHERE id = {id}")?
+            let Some(r) = row else { return Ok(None) }
+            let steps = db.query(sql"SELECT name, outcome, data, tries FROM limen_workflow_steps WHERE run = {id} ORDER BY rowid")?
+            let events = db.query(sql"SELECT name, data FROM limen_workflow_events WHERE run = {id} ORDER BY name")?
+            Ok(Some(workflow.Details {
+                version: int(r, "version"),
+                input: text(r, "input"),
+                result: text(r, "result"),
+                cancel: int(r, "cancel") == 1,
+                steps: steps.map(saved),
+                events: events.map(|e| (text(e, "name"), text(e, "data"))),
+            }))
+        }),
         count: || in_turn(turn, || {
             let rows = db.query(sql"SELECT name, state, count(*) AS n FROM limen_workflows GROUP BY name, state ORDER BY name, state")?
             let late = db.query_one(sql"SELECT MAX({now()} - min(due), 0) AS late FROM limen_workflows WHERE due IS NOT NULL")?
@@ -241,6 +255,10 @@ fn poke(db: sql.Db, now: Int, id: Str, event: Option[(Str, Str)]) -> Result[Bool
         let _ = db.exec(sql"INSERT INTO limen_workflow_events (run, name, data) VALUES ({id}, {name}, {data}) ON CONFLICT (run, name) DO NOTHING")?
     }
     Ok(true)
+}
+
+fn saved(r: sql.Row) -> workflow.Saved {
+    workflow.Saved { name: text(r, "name"), outcome: text(r, "outcome"), data: text(r, "data"), tries: int(r, "tries") }
 }
 
 fn text(r: sql.Row, name: Str) -> Str {

@@ -1,0 +1,5 @@
+use abs
+
+fn main(root: Root) {
+    root.stdout.print("{abs.of(root.foreign, -3)}")
+}
