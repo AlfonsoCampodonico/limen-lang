@@ -606,6 +606,10 @@ of it breaks code, so it can land in a 1.x.
   deploy, with sleeps of days, events, cancelling and steps side by side,
   kept in the program's own Postgres or SQLite. Left for later: a page to
   look at runs, and MySQL.
+- Pictures, done: the package `image` (`packages/image`) reads and writes
+  PNG and JPEG, resizes, crops and converts, in Limen alone, with limits for
+  files that strangers send. Left for later: WebP, GIF, and writing
+  progressive JPEGs.
 - MCP servers, done: the package `mcp` (`packages/mcp`) makes tools for AI
   agents of functions and of `api`'s routes, over HTTP or standard input and
   output, with resources, prompts and questions to the person. It passes the

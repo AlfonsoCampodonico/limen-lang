@@ -1,0 +1,1819 @@
+// JPEG files (ITU-T T.81): baseline, extended and progressive Huffman-coded
+// pictures of 8 bits, gray, YCbCr, RGB, CMYK and YCCK, read at full size or
+// at a half, a quarter or an eighth of it. Written as baseline files with
+// Huffman codes made for the picture.
+use raw
+
+pub fn is_jpeg(data: Bytes) -> Bool {
+    data.len() >= 3 && data[0] == 255 && data[1] == 216 && data[2] == 255
+}
+
+fn damaged(what: Str) -> raw.Problem {
+    raw.Damaged(what)
+}
+
+fn cut() -> raw.Problem {
+    damaged("the file is cut off")
+}
+
+// Where each coefficient of a block goes, in the order the file has them. A
+// run past the end of a damaged block lands on the last one.
+@const
+fn zigzag() -> List[Int] {
+    [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5] + [12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28] + [35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51] + [58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63] + [63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63]
+}
+
+// What the fast transforms leave to the numbers they are multiplied by, for
+// each row and column.
+fn aan() -> List[Float] {
+    [1.0, 1.387039845, 1.306562965, 1.175875602, 1.0, 0.785694958, 0.541196100, 0.275899379]
+}
+
+// ---------- the head of a file ----------
+
+struct Component {
+    id: Int,
+    // how many blocks of it an MCU has, across and down
+    h: Int,
+    v: Int,
+    // which quantization table
+    table: Int,
+    // its size in samples, and in blocks up to the end of the last MCU
+    width: Int,
+    height: Int,
+    across: Int,
+    down: Int,
+}
+
+struct Frame {
+    width: Int,
+    height: Int,
+    progressive: Bool,
+    parts: List[Component],
+    // the most of `h` and `v`, and the MCUs across and down
+    h: Int,
+    v: Int,
+    mcus_across: Int,
+    mcus_down: Int,
+}
+
+pub struct Head {
+    pub width: Int,
+    pub height: Int,
+    pub orientation: Int,
+}
+
+// The size and orientation, which stand before the picture's data.
+pub fn head(data: Bytes) -> Result[Head, raw.Problem] {
+    let mut at = 2
+    let mut orientation = 0
+    while true {
+        let (marker, from, end) = segment(data, at)?
+        if marker == 0xe1 && orientation == 0 {
+            orientation = exif_orientation(data.slice(from, end))
+        }
+        if is_frame(marker) {
+            let f = frame(data.slice(from, end), marker)?
+            return Ok(Head { width: f.width, height: f.height, orientation: orientation.max(1) })
+        }
+        if marker == 0xd9 || marker == 0xda {
+            return Err(damaged("it does not say its size"))
+        }
+        at = end
+    }
+    Err(cut())
+}
+
+// The next marker from `at` and where what belongs to it starts and ends.
+fn segment(data: Bytes, at: Int) -> Result[(Int, Int, Int), raw.Problem] {
+    let mut p = at
+    let n = data.len()
+    while true {
+        // anything before a marker is passed over, as other readers do
+        while p < n && data[p] != 255 {
+            p = p + 1
+        }
+        while p < n && data[p] == 255 {
+            p = p + 1
+        }
+        if p >= n {
+            return Err(cut())
+        }
+        let marker = data[p]
+        p = p + 1
+        if marker == 0xd9 {
+            return Ok((marker, p, p))
+        }
+        if marker != 0 && marker != 1 && (marker < 0xd0 || marker > 0xd8) {
+            if p + 2 > n {
+                return Err(cut())
+            }
+            let len = data.u16_be(p).to_int()
+            if len < 2 {
+                return Err(damaged("a segment of {len} bytes"))
+            }
+            if p + len > n {
+                return Err(cut())
+            }
+            return Ok((marker, p + 2, p + len))
+        }
+    }
+    Err(cut())
+}
+
+// Whether a marker starts a frame (SOF0 to SOF15).
+fn is_frame(marker: Int) -> Bool {
+    marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc
+}
+
+fn frame(b: Bytes, marker: Int) -> Result[Frame, raw.Problem] {
+    if marker > 0xc2 {
+        return Err(raw.Unsupported("a JPEG that is {if marker & 3 == 3 { "lossless" } else if marker > 0xc8 { "arithmetic-coded" } else { "hierarchical" }}"))
+    }
+    if b.len() < 6 || b.len() < 6 + b[5] * 3 {
+        return Err(damaged("its frame header is too short"))
+    }
+    if b[0] != 8 {
+        return Err(raw.Unsupported("a JPEG with {b[0]} bits"))
+    }
+    let height = b.u16_be(1).to_int()
+    let width = b.u16_be(3).to_int()
+    let count = b[5]
+    if width == 0 {
+        return Err(damaged("a width of 0"))
+    }
+    if height == 0 {
+        return Err(raw.Unsupported("a JPEG that says its height at the end"))
+    }
+    if count != 1 && count != 3 && count != 4 {
+        return Err(raw.Unsupported("a JPEG with {count} color components"))
+    }
+    let mut hs = 1
+    let mut vs = 1
+    let mut blocks = 0
+    for i in 0..<count {
+        let h = b[7 + i * 3] >> 4
+        let v = b[7 + i * 3] & 15
+        if h < 1 || h > 4 || v < 1 || v > 4 || b[8 + i * 3] > 3 {
+            return Err(damaged("its frame header makes no sense"))
+        }
+        for j in 0..<i {
+            if b[6 + i * 3] == b[6 + j * 3] {
+                return Err(damaged("two components with one name"))
+            }
+        }
+        hs = hs.max(h)
+        vs = vs.max(v)
+        blocks = blocks + h * v
+    }
+    if count > 1 && blocks > 10 {
+        return Err(damaged("{blocks} blocks to a unit"))
+    }
+    // a lone component has one block to a unit, whatever it says
+    let alone = count == 1
+    if alone {
+        hs = 1
+        vs = 1
+    }
+    let mcus_across = (width + hs * 8 - 1) / (hs * 8)
+    let mcus_down = (height + vs * 8 - 1) / (vs * 8)
+    let mut parts: List[Component] = []
+    for i in 0..<count {
+        let h = if alone { 1 } else { b[7 + i * 3] >> 4 }
+        let v = if alone { 1 } else { b[7 + i * 3] & 15 }
+        parts.push(Component {
+            id: b[6 + i * 3],
+            h,
+            v,
+            table: b[8 + i * 3],
+            width: (width * h + hs - 1) / hs,
+            height: (height * v + vs - 1) / vs,
+            across: mcus_across * h,
+            down: mcus_down * v,
+        })
+    }
+    Ok(Frame { width, height, progressive: marker == 0xc2, parts, h: hs, v: vs, mcus_across, mcus_down })
+}
+
+// The orientation in an Exif segment, or 0.
+fn exif_orientation(b: Bytes) -> Int {
+    if b.len() < 14 || b.slice(0, 6) != bytes([69, 120, 105, 102, 0, 0]) {
+        return 0
+    }
+    let t = b.slice(6, b.len())
+    let little = t[0] == 73
+    let u16 = |at: Int| if little { t.u16_le(at).to_int() } else { t.u16_be(at).to_int() }
+    let start = if little { t.u32_le(4).to_int() } else { t.u32_be(4).to_int() }
+    if start + 2 > t.len() {
+        return 0
+    }
+    for i in 0..<u16(start) {
+        let at = start + 2 + i * 12
+        if at + 12 > t.len() {
+            return 0
+        }
+        if u16(at) == 0x0112 {
+            let v = u16(at + 8)
+            return if v >= 1 && v <= 8 { v } else { 0 }
+        }
+    }
+    0
+}
+
+// ---------- Huffman codes ----------
+
+struct Codes {
+    // for the next 10 bits: the symbol's length times 256 plus the symbol,
+    // or 0 for a code that is longer
+    look: List[Int32],
+    // for the next 10 bits, when they hold a coefficient's code and its
+    // value: value << 16 | zeros before it << 8 | bits, or 0
+    whole: List[Int32],
+    // for each length, one more than its largest code, moved up to 16 bits,
+    // and what to add to a code to find its symbol
+    limit: List[Int],
+    delta: List[Int],
+    symbols: Bytes,
+}
+
+fn codes(counts: Bytes, symbols: Bytes) -> Result[Codes, raw.Problem] {
+    let mut look = zeros32(1024)
+    let mut whole = zeros32(1024)
+    let mut limit = [0]
+    let mut delta = [0]
+    let mut code = 0
+    let mut k = 0
+    for len in 1..<17 {
+        delta.push(k - code)
+        for _ in 0..<counts[len - 1] {
+            if len <= 10 && code < 1 << len {
+                let first = code << (10 - len)
+                for j in first..<first + (1 << (10 - len)) {
+                    look[j] = (len << 8 | symbols[k]).to_int32()
+                }
+            }
+            code = code + 1
+            k = k + 1
+        }
+        if code > 1 << len {
+            return Err(damaged("a Huffman table with too many codes"))
+        }
+        limit.push(code << (16 - len))
+        code = code << 1
+    }
+    for i in 0..<1024 {
+        let e = look[i].to_int()
+        let len = e >> 8
+        let zeros = e >> 4 & 15
+        let size = e & 15
+        if e != 0 && size > 0 && len + size <= 10 {
+            let v = extend(i >> (10 - len - size) & ((1 << size) - 1), size)
+            whole[i] = (v << 16 | zeros << 8 | (len + size)).to_int32()
+        }
+    }
+    Ok(Codes { look, whole, limit, delta, symbols })
+}
+
+fn no_codes() -> Codes {
+    Codes { look: [], whole: [], limit: [], delta: [], symbols: bytes([]) }
+}
+
+fn zeros32(n: Int) -> List[Int32] {
+    let mut xs: List[Int32] = []
+    for _ in 0..<n {
+        xs.push(0)
+    }
+    xs
+}
+
+// The value that `size` bits stand for: the lower half of them is negative.
+fn extend(v: Int, size: Int) -> Int {
+    if v < 1 << (size - 1) { v - (1 << size) + 1 } else { v }
+}
+
+// ---------- the bits of a scan ----------
+
+// A scan's data without the zeros after each 255, and where the pieces
+// between restart markers start and end.
+struct Pieces {
+    data: Bytes,
+    starts: List[Int],
+    ends: List[Int],
+    next: Int,
+}
+
+fn pieces(data: Bytes, from: Int) -> Pieces {
+    let n = data.len()
+    let mut out = bytes([])
+    let mut starts = [0]
+    let mut ends: List[Int] = []
+    let mut at = from
+    let full: Simd[UInt8, 16] = splat(255)
+    // how long the data is, so that memory is set aside once
+    let mut end = from
+    while end < n {
+        if end + 16 <= n {
+            let v: Simd[UInt8, 16] = simd(data, end)
+            if !v.eq(full).any() {
+                end = end + 16
+                continue
+            }
+        }
+        if data[end] == 255 && end + 1 < n && data[end + 1] != 0 && data[end + 1] != 255 && (data[end + 1] < 0xd0 || data[end + 1] > 0xd7) {
+            break
+        }
+        end = end + 1
+    }
+    out = bytes_of(0, end - from + 32)
+    let mut to = 0
+    while at < end {
+        if at + 16 <= end {
+            let v: Simd[UInt8, 16] = simd(data, at)
+            if !v.eq(full).any() {
+                out.put_simd(to, v)
+                at = at + 16
+                to = to + 16
+                continue
+            }
+        }
+        let x = data[at]
+        at = at + 1
+        if x != 255 {
+            out[to] = x
+            to = to + 1
+        } else {
+            while at < end && data[at] == 255 {
+                at = at + 1
+            }
+            if at < end && data[at] == 0 {
+                out[to] = 255
+                to = to + 1
+                at = at + 1
+            } else if at < end {
+                ends.push(to)
+                starts.push(to)
+                at = at + 1
+            }
+        }
+    }
+    ends.push(to)
+    Pieces { data: out, starts, ends, next: end }
+}
+
+struct Reader {
+    data: Bytes,
+    pos: Int,
+    // the last `have` bits of `acc` are the next ones
+    acc: Int,
+    have: Int,
+}
+
+// At least 32 bits at hand. Past the end they are zeros; `past` tells.
+fn fill(mut self: Reader) {
+    if self.have < 32 {
+        let next = if self.pos + 4 <= self.data.len() { self.data.u32_be(self.pos).to_int() } else { 0 }
+        self.acc = self.acc << 32 | next
+        self.pos = self.pos + 4
+        self.have = self.have + 32
+    }
+}
+
+// Whether more bits were taken than there are up to `end`.
+fn past(self: Reader, end: Int) -> Bool {
+    self.pos * 8 - self.have > end * 8
+}
+
+fn bits(mut self: Reader, n: Int) -> Int {
+    self.have = self.have - n
+    self.acc >> self.have & ((1 << n) - 1)
+}
+
+// The next symbol, at most 16 bits. A code that is not in the table is taken
+// as 16 bits of the symbol 0.
+fn symbol(mut self: Reader, c: Codes) -> Int {
+    let e = c.look[self.acc >> (self.have - 10) & 1023].to_int()
+    if e != 0 {
+        self.have = self.have - (e >> 8)
+        return e & 255
+    }
+    let next = self.acc >> (self.have - 16) & 65535
+    for len in 11..<17 {
+        if next < c.limit[len] {
+            self.have = self.have - len
+            return c.symbols.get((next >> (16 - len)) + c.delta[len]) ?? 0
+        }
+    }
+    self.have = self.have - 16
+    0
+}
+
+// ---------- reading ----------
+
+// What a file has said so far.
+struct State {
+    frame: Frame,
+    quant: List[List[Float32]],
+    dc: List[Codes],
+    ac: List[Codes],
+    restart: Int,
+    // for each component, how many pixels across and down a block becomes:
+    // 8 for full size, or 4, 2 or 1
+    sizes: List[Int],
+    // the samples of each component, and its coefficients when they come
+    // in several scans
+    planes: List[Bytes],
+    coefs: List[List[Int16]],
+    // for each component's coefficients, the bits still to come, or -1
+    // before the first scan of them
+    left: List[List[Int]],
+}
+
+// The picture in a file and its Exif orientation. `whole` says how large
+// a block of 8 by 8 pixels becomes: 8, 4, 2 or 1.
+pub fn read(data: Bytes, max_pixels: Int, whole: Int) -> Result[(raw.Raw, Int), raw.Problem] {
+    let mut at = 2
+    let mut orientation = 0
+    let mut adobe = -1
+    let mut jfif = false
+    let mut icc: Map[Int, Bytes] = map()
+    let mut icc_size = 0
+    let mut scans = 0
+    let mut found = false
+    let mut s = State {
+        frame: Frame { width: 0, height: 0, progressive: false, parts: [], h: 1, v: 1, mcus_across: 0, mcus_down: 0 },
+        quant: [[], [], [], []],
+        dc: [no_codes(), no_codes(), no_codes(), no_codes()],
+        ac: [no_codes(), no_codes(), no_codes(), no_codes()],
+        restart: 0,
+        sizes: [],
+        planes: [],
+        coefs: [],
+        left: [],
+    }
+    while true {
+        let next = segment(data, at)
+        // a file may lack its end marker, but not a part of its picture
+        let (marker, from, end) = match next {
+            Ok(x) => x,
+            Err(e) => if s.is_whole() { (0xd9, at, at) } else {
+                return Err(e)
+            },
+        }
+        at = end
+        let body = data.slice(from, end)
+        if marker == 0xd9 {
+            break
+        } else if marker == 0xe0 {
+            jfif = jfif || body.slice(0, 4).to_str() == "JFIF"
+        } else if marker == 0xe1 {
+            if orientation == 0 {
+                orientation = exif_orientation(body)
+            }
+        } else if marker == 0xe2 {
+            if body.len() > 14 && body.slice(0, 12).to_str() == "ICC_PROFILE\0" && icc_size + body.len() < 1_048_576 {
+                icc[body[12]] = body.slice(14, body.len())
+                icc_size = icc_size + body.len()
+            }
+        } else if marker == 0xee {
+            if body.len() >= 12 && body.slice(0, 5).to_str() == "Adobe" {
+                adobe = body[11]
+            }
+        } else if marker == 0xdb {
+            s.read_quant(body)?
+        } else if marker == 0xc4 {
+            s.read_codes(body)?
+        } else if marker == 0xdd {
+            if body.len() < 2 {
+                return Err(damaged("a restart interval without a number"))
+            }
+            s.restart = body.u16_be(0).to_int()
+        } else if marker == 0xcc {
+            return Err(raw.Unsupported("a JPEG that is arithmetic-coded"))
+        } else if is_frame(marker) {
+            if found {
+                return Err(damaged("a second frame"))
+            }
+            found = true
+            s.frame = frame(body, marker)?
+            let f = s.frame
+            if f.width * f.height > max_pixels {
+                return Err(raw.TooLarge(f.width, f.height))
+            }
+            // every block takes at least a bit, and two unless progressive
+            let blocks = f.parts.sum_by(|p| p.across * p.down)
+            if (data.len() - at) * 8 < blocks * (if f.progressive { 1 } else { 2 }) {
+                return Err(cut())
+            }
+            for p in f.parts {
+                // a component stored at half size, one way or both, needs no
+                // enlarging when the picture is made smaller
+                let half = p.h * 2 == f.h && (p.v == f.v || p.v * 2 == f.v) || p.v * 2 == f.v && p.h == f.h
+                let n = if whole < 8 && half { whole * 2 } else { whole }
+                s.sizes.push(n)
+                s.planes.push(bytes([]))
+                s.coefs.push([])
+                s.left.push((0..<64).map(|_| -1))
+            }
+        } else if marker == 0xda {
+            if !found {
+                return Err(damaged("a scan before the frame"))
+            }
+            scans = scans + 1
+            if scans > 100 {
+                return Err(damaged("more than 100 scans"))
+            }
+            let p = pieces(data, at)
+            at = p.next
+            s.scan(body, p)?
+        }
+    }
+    if !s.is_whole() {
+        return Err(damaged(if found { "a part of its colors is missing" } else { "it has no picture" }))
+    }
+    if s.frame.progressive {
+        for c in 0..<s.frame.parts.len() {
+            s.finish(c)?
+        }
+    }
+    let img = s.picture(adobe, jfif)
+    let gray = img.parts == 1
+    let mut profile = bytes([])
+    for i in 1..<icc.len() + 1 {
+        profile.push_all(icc.get(i) ?? bytes([]))
+    }
+    let space = profile.slice(16, 20).to_str()
+    let fits = if gray { space == "GRAY" } else { space == "RGB " && s.frame.parts.len() == 3 }
+    Ok((if fits { { img with profile } } else { img }, orientation.max(1)))
+}
+
+// Whether every component has come, at least roughly.
+fn is_whole(self: State) -> Bool {
+    !self.left.is_empty() && self.left.all(|l| l[0] >= 0)
+}
+
+fn read_quant(mut self: State, b: Bytes) -> Result[(), raw.Problem] {
+    let order = zigzag()
+    let scale = aan()
+    let mut at = 0
+    while at < b.len() {
+        let wide = b[at] >> 4 != 0
+        let id = b[at] & 15
+        let len = if wide { 128 } else { 64 }
+        if id > 3 || at + 1 + len > b.len() {
+            return Err(damaged("a quantization table that makes no sense"))
+        }
+        let mut t: List[Float32] = []
+        for _ in 0..<64 {
+            t.push(0.0)
+        }
+        for k in 0..<64 {
+            let q = if wide { b.u16_be(at + 1 + k * 2).to_int() } else { b[at + 1 + k] }
+            let to = order[k]
+            t[to] = (q.to_float() * scale[to / 8] * scale[to % 8] / 8.0).to_float32()
+        }
+        self.quant[id] = t
+        at = at + 1 + len
+    }
+    Ok(())
+}
+
+fn read_codes(mut self: State, b: Bytes) -> Result[(), raw.Problem] {
+    let mut at = 0
+    while at < b.len() {
+        let kind = b[at] >> 4
+        let id = b[at] & 15
+        if kind > 1 || id > 3 || at + 17 > b.len() {
+            return Err(damaged("a Huffman table that makes no sense"))
+        }
+        let counts = b.slice(at + 1, at + 17)
+        let n = counts.to_list().sum()
+        if n > 256 || at + 17 + n > b.len() {
+            return Err(damaged("a Huffman table with {n} codes"))
+        }
+        let c = codes(counts, b.slice(at + 17, at + 17 + n))?
+        if kind == 0 {
+            self.dc[id] = c
+        } else {
+            self.ac[id] = c
+        }
+        at = at + 17 + n
+    }
+    Ok(())
+}
+
+// One component's part in a scan.
+struct Part {
+    c: Int,
+    dc: Int,
+    ac: Int,
+}
+
+fn scan(mut self: State, b: Bytes, p: Pieces) -> Result[(), raw.Problem] {
+    let f = self.frame
+    let count = b.get(0) ?? 0
+    if count < 1 || count > 4 || b.len() < 4 + count * 2 {
+        return Err(damaged("a scan header that makes no sense"))
+    }
+    let mut parts: List[Part] = []
+    for i in 0..<count {
+        let id = b[1 + i * 2]
+        let tables = b[2 + i * 2]
+        let mut c = -1
+        for j in 0..<f.parts.len() {
+            if f.parts[j].id == id {
+                c = j
+            }
+        }
+        if c < 0 || parts.any(|x| x.c == c) || tables >> 4 > 3 || tables & 15 > 3 {
+            return Err(damaged("a scan header that makes no sense"))
+        }
+        parts.push(Part { c, dc: tables >> 4, ac: tables & 15 })
+    }
+    let first = b[1 + count * 2]
+    let last = b[2 + count * 2]
+    let high = b[3 + count * 2] >> 4
+    let low = b[3 + count * 2] & 15
+    if !f.progressive {
+        for x in parts {
+            if self.left[x.c][0] >= 0 {
+                return Err(damaged("a component that comes twice"))
+            }
+            if self.dc[x.dc].look.is_empty() || self.ac[x.ac].look.is_empty() {
+                return Err(damaged("a Huffman table is missing"))
+            }
+            if self.quant[f.parts[x.c].table].is_empty() {
+                return Err(damaged("a quantization table is missing"))
+            }
+            self.left[x.c][0] = 0
+            let q = f.parts[x.c]
+            let size = self.sizes[x.c]
+            self.planes[x.c] = bytes_of(0, q.across * q.down * size * size)
+        }
+        return self.sequential(parts, p)
+    }
+    if first > last || last > 63 || first == 0 && last != 0 || first > 0 && count != 1 || low > 13 || high != 0 && high != low + 1 {
+        return Err(damaged("a scan header that makes no sense"))
+    }
+    for x in parts {
+        // each scan has to add to what is there, which also bounds the work
+        // that a small file can ask for
+        for k in first..<last + 1 {
+            if self.left[x.c][k] != (if high == 0 { -1 } else { high }) {
+                return Err(damaged("scans in the wrong order"))
+            }
+            self.left[x.c][k] = low
+        }
+        if first > 0 && self.left[x.c][0] < 0 {
+            return Err(damaged("scans in the wrong order"))
+        }
+        if first == 0 && high == 0 {
+            if self.dc[x.dc].look.is_empty() {
+                return Err(damaged("a Huffman table is missing"))
+            }
+            let q = f.parts[x.c]
+            self.coefs[x.c] = zeros16(q.across * q.down * 64)
+        }
+        if first > 0 && self.ac[x.ac].look.is_empty() {
+            return Err(damaged("a Huffman table is missing"))
+        }
+    }
+    if first == 0 {
+        self.progressive_dc(parts, p, high, low)
+    } else {
+        let x = parts[0]
+        progressive_ac(f, f.parts[x.c], self.ac[x.ac], self.restart, p, first, last, high, low, mut self.coefs[x.c])
+    }
+}
+
+fn zeros16(n: Int) -> List[Int16] {
+    let mut xs: List[Int16] = []
+    let zero: List[Int16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    while xs.len() * 2 <= n && xs.len() > 0 || xs.is_empty() && n > 0 {
+        xs = if xs.is_empty() { zero } else { xs + xs }
+    }
+    if xs.len() < n {
+        xs = xs + xs.take(n - xs.len())
+    }
+    xs.take(n)
+}
+
+// The blocks across and down that a scan of one component has: only those
+// with a part of the picture in them.
+fn own_blocks(q: Component) -> (Int, Int) {
+    ((q.width + 7) / 8, (q.height + 7) / 8)
+}
+
+// A reader at the start of piece `i`.
+fn piece(p: Pieces, i: Int) -> Result[Reader, raw.Problem] {
+    if i >= p.starts.len() {
+        return Err(cut())
+    }
+    Ok(Reader { data: p.data, pos: p.starts[i], acc: 0, have: 0 })
+}
+
+// A baseline or extended scan: each block is whole, so it becomes samples at
+// once.
+fn sequential(mut self: State, parts: List[Part], p: Pieces) -> Result[(), raw.Problem] {
+    let f = self.frame
+    let alone = parts.len() == 1
+    let (across, down) = if alone { own_blocks(f.parts[parts[0].c]) } else { (f.mcus_across, f.mcus_down) }
+    let mut r = piece(p, 0)?
+    let mut at = 0
+    let mut left = if self.restart > 0 { self.restart } else { across * down }
+    let mut before = [0, 0, 0, 0]
+    let mut block = zeros16(64)
+    for y in 0..<down {
+        for x in 0..<across {
+            if left == 0 {
+                if r.past(p.ends[at]) {
+                    return Err(cut())
+                }
+                at = at + 1
+                r = piece(p, at)?
+                left = self.restart
+                before = [0, 0, 0, 0]
+            }
+            left = left - 1
+            for i in 0..<parts.len() {
+                let part = parts[i]
+                let q = f.parts[part.c]
+                let size = self.sizes[part.c]
+                let stride = q.across * size
+                let blocks = if alone { 1 } else { q.h * q.v }
+                for b in 0..<blocks {
+                    let bx = if alone { x } else { x * q.h + b % q.h }
+                    let by = if alone { y } else { y * q.v + b / q.h }
+                    let (dc, reach) = r.block(self.dc[part.dc], self.ac[part.ac], before[i], mut block)
+                    before[i] = dc
+                    samples(block, reach, self.quant[q.table], size, mut self.planes[part.c], by * size * stride + bx * size, stride)
+                }
+            }
+        }
+        if r.past(p.ends[at]) {
+            return Err(cut())
+        }
+    }
+    Ok(())
+}
+
+// Reads a whole block into `out`: the new DC value, and how far its
+// coefficients reach in the file's order.
+fn block(mut self: Reader, dc: Codes, ac: Codes, before: Int, mut out: List[Int16]) -> (Int, Int) {
+    let zero: Simd[Int16, 32] = splat(0)
+    out.put_simd(0, zero)
+    out.put_simd(32, zero)
+    self.fill()
+    let size = self.symbol(dc) & 15
+    let v = if size == 0 { before } else { before + extend(self.bits(size), size) }
+    out[0] = v.to_int16()
+    let order = zigzag()
+    let mut k = 1
+    let mut reach = 0
+    while k < 64 {
+        self.fill()
+        let e = ac.whole[self.acc >> (self.have - 10) & 1023].to_int()
+        if e != 0 {
+            // the code and its value at once
+            k = k + (e >> 8 & 15)
+            self.have = self.have - (e & 15)
+            out[order[k]] = (e >> 16).to_int16()
+            reach = k
+            k = k + 1
+        } else {
+            let s = self.symbol(ac)
+            let n = s & 15
+            if n != 0 {
+                k = k + (s >> 4)
+                out[order[k]] = extend(self.bits(n), n).to_int16()
+                reach = k
+                k = k + 1
+            } else if s == 240 {
+                k = k + 16
+            } else {
+                k = 64
+            }
+        }
+    }
+    (v, reach)
+}
+
+// ---------- progressive scans ----------
+
+fn progressive_dc(mut self: State, parts: List[Part], p: Pieces, high: Int, low: Int) -> Result[(), raw.Problem] {
+    let f = self.frame
+    let alone = parts.len() == 1
+    let (across, down) = if alone { own_blocks(f.parts[parts[0].c]) } else { (f.mcus_across, f.mcus_down) }
+    let mut r = piece(p, 0)?
+    let mut at = 0
+    let mut left = if self.restart > 0 { self.restart } else { across * down }
+    let mut before = [0, 0, 0, 0]
+    for y in 0..<down {
+        for x in 0..<across {
+            if left == 0 {
+                if r.past(p.ends[at]) {
+                    return Err(cut())
+                }
+                at = at + 1
+                r = piece(p, at)?
+                left = self.restart
+                before = [0, 0, 0, 0]
+            }
+            left = left - 1
+            for i in 0..<parts.len() {
+                let c = parts[i].c
+                let q = f.parts[c]
+                let blocks = if alone { 1 } else { q.h * q.v }
+                for b in 0..<blocks {
+                    let bx = if alone { x } else { x * q.h + b % q.h }
+                    let by = if alone { y } else { y * q.v + b / q.h }
+                    let to = (by * q.across + bx) * 64
+                    r.fill()
+                    if high == 0 {
+                        let size = r.symbol(self.dc[parts[i].dc]) & 15
+                        if size > 0 {
+                            before[i] = before[i] + extend(r.bits(size), size)
+                        }
+                        self.coefs[c][to] = (before[i] << low).to_int16()
+                    } else if r.bits(1) == 1 {
+                        self.coefs[c][to] = self.coefs[c][to] | (1 << low).to_int16()
+                    }
+                }
+            }
+        }
+        if r.past(p.ends[at]) {
+            return Err(cut())
+        }
+    }
+    Ok(())
+}
+
+fn progressive_ac(f: Frame, q: Component, ac: Codes, restart: Int, p: Pieces, first: Int, last: Int, high: Int, low: Int, mut coefs: List[Int16]) -> Result[(), raw.Problem] {
+    let (across, down) = own_blocks(q)
+    let mut r = piece(p, 0)?
+    let mut at = 0
+    let mut left = if restart > 0 { restart } else { across * down }
+    // blocks still to come that have nothing new in this scan
+    let mut run = 0
+    for y in 0..<down {
+        for x in 0..<across {
+            if left == 0 {
+                if r.past(p.ends[at]) {
+                    return Err(cut())
+                }
+                at = at + 1
+                r = piece(p, at)?
+                left = restart
+                run = 0
+            }
+            left = left - 1
+            let to = (y * q.across + x) * 64
+            if high == 0 {
+                if run > 0 {
+                    run = run - 1
+                } else {
+                    run = r.first_ac(ac, first, last, low, mut coefs, to)
+                }
+            } else {
+                run = r.more_ac(ac, first, last, low, run, mut coefs, to)
+            }
+        }
+        if r.past(p.ends[at]) {
+            return Err(cut())
+        }
+    }
+    Ok(())
+}
+
+// A block's coefficients `first` to `last` for the first time. Gives how many
+// blocks after it have none.
+fn first_ac(mut self: Reader, ac: Codes, first: Int, last: Int, low: Int, mut coefs: List[Int16], to: Int) -> Int {
+    let order = zigzag()
+    let mut k = first
+    while k <= last {
+        self.fill()
+        let s = self.symbol(ac)
+        let zeros = s >> 4
+        let size = s & 15
+        if size != 0 {
+            k = k + zeros
+            coefs[to + order[k]] = (extend(self.bits(size), size) << low).to_int16()
+            k = k + 1
+        } else if zeros == 15 {
+            k = k + 16
+        } else {
+            return (1 << zeros) - 1 + (if zeros > 0 { self.bits(zeros) } else { 0 })
+        }
+    }
+    0
+}
+
+// One more bit for a block's coefficients. `run` is how many blocks from
+// this one on have no new ones; gives how many are left of it.
+fn more_ac(mut self: Reader, ac: Codes, first: Int, last: Int, low: Int, run: Int, mut coefs: List[Int16], to: Int) -> Int {
+    let order = zigzag()
+    let mut k = first
+    let mut rest = run
+    if rest == 0 {
+        while k <= last {
+            self.fill()
+            let s = self.symbol(ac)
+            let mut zeros = s >> 4
+            let size = s & 15
+            let mut v = 0
+            if size != 0 {
+                v = if self.bits(1) == 1 { 1 << low } else { -1 << low }
+            } else if zeros != 15 {
+                rest = (1 << zeros) + (if zeros > 0 { self.bits(zeros) } else { 0 })
+                break
+            }
+            // past `zeros` coefficients that are still zero, with a bit for
+            // each of the others on the way
+            while k <= last {
+                let i = to + order[k]
+                k = k + 1
+                if coefs[i] != 0 {
+                    self.fill()
+                    if self.bits(1) == 1 {
+                        coefs[i] = refined(coefs[i], low)
+                    }
+                } else {
+                    if zeros == 0 {
+                        coefs[i] = v.to_int16()
+                        break
+                    }
+                    zeros = zeros - 1
+                }
+            }
+        }
+    }
+    if rest > 0 {
+        while k <= last {
+            let i = to + order[k]
+            k = k + 1
+            if coefs[i] != 0 {
+                self.fill()
+                if self.bits(1) == 1 {
+                    coefs[i] = refined(coefs[i], low)
+                }
+            }
+        }
+        rest = rest - 1
+    }
+    rest
+}
+
+fn refined(v: Int16, low: Int) -> Int16 {
+    let n = v.to_int()
+    if n > 0 { n + (1 << low) } else { n - (1 << low) }.to_int16()
+}
+
+// The samples of a component whose scans have all come.
+fn finish(mut self: State, c: Int) -> Result[(), raw.Problem] {
+    let q = self.frame.parts[c]
+    let table = self.quant[q.table]
+    if table.is_empty() {
+        return Err(damaged("a quantization table is missing"))
+    }
+    let size = self.sizes[c]
+    let stride = q.across * size
+    let mut plane = bytes_of(0, stride * q.down * size)
+    let coefs = self.coefs[c]
+    let mut block = zeros16(64)
+    for y in 0..<q.down {
+        for x in 0..<q.across {
+            let from = (y * q.across + x) * 64
+            let a: Simd[Int16, 32] = simd(coefs, from)
+            let b: Simd[Int16, 32] = simd(coefs, from + 32)
+            block.put_simd(0, a)
+            block.put_simd(32, b)
+            samples(block, 63, table, size, mut plane, y * size * stride + x * size, stride)
+        }
+    }
+    self.planes[c] = plane
+    self.coefs[c] = []
+    Ok(())
+}
+
+// ---------- from coefficients to samples ----------
+
+type Row = Simd[Float32, 8]
+
+// Writes a block's samples to `out` from `at`, whose rows are `stride` apart.
+fn samples(block: List[Int16], reach: Int, table: List[Float32], size: Int, mut out: Bytes, at: Int, stride: Int) {
+    if reach == 0 || size == 1 {
+        // one value for the whole block
+        let v = (block[0].to_float32() * table[0] + 128.5).to_int().max(0).min(255)
+        if size == 8 {
+            let row: Simd[UInt8, 8] = splat(v.to_uint8())
+            for y in 0..<8 {
+                out.put_simd(at + y * stride, row)
+            }
+        } else {
+            for y in 0..<size {
+                for x in 0..<size {
+                    out[at + y * stride + x] = v
+                }
+            }
+        }
+    } else if size == 8 {
+        whole_block(block, table, mut out, at, stride)
+    } else {
+        small_block(block, table, size, mut out, at, stride)
+    }
+}
+
+fn load(block: List[Int16], table: List[Float32], row: Int) -> Row {
+    let v: Simd[Int16, 8] = simd(block, row * 8)
+    let q: Row = simd(table, row * 8)
+    v.to_float32() * q
+}
+
+fn whole_block(block: List[Int16], table: List[Float32], mut out: Bytes, at: Int, stride: Int) {
+    let a = inverse([load(block, table, 0), load(block, table, 1), load(block, table, 2), load(block, table, 3), load(block, table, 4), load(block, table, 5), load(block, table, 6), load(block, table, 7)])
+    let b = transpose(inverse(transpose(a)))
+    let low: Row = splat(0.0)
+    let high: Row = splat(255.0)
+    for y in 0..<8 {
+        out.put_simd(at + y * stride, (b[y] + 128.5).max(low).min(high).to_int32().to_uint8())
+    }
+}
+
+// The inverse cosine transform of eight columns side by side (Arai, Agui and
+// Nakajima's, in floating point as in libjpeg's jidctflt.c).
+fn inverse(x: Array[Row, 8]) -> Array[Row, 8] {
+    let t10 = x[0] + x[4]
+    let t11 = x[0] - x[4]
+    let t13 = x[2] + x[6]
+    let t12 = (x[2] - x[6]) * 1.414213562 - t13
+    let e0 = t10 + t13
+    let e3 = t10 - t13
+    let e1 = t11 + t12
+    let e2 = t11 - t12
+    let z13 = x[5] + x[3]
+    let z10 = x[5] - x[3]
+    let z11 = x[1] + x[7]
+    let z12 = x[1] - x[7]
+    let o7 = z11 + z13
+    let z5 = (z10 + z12) * 1.847759065
+    let o6 = z5 - z10 * 2.613125930 - o7
+    let o5 = (z11 - z13) * 1.414213562 - o6
+    let o4 = z5 - z12 * 1.082392200 - o5
+    let y: Array[Row, 8] = [e0 + o7, e1 + o6, e2 + o5, e3 + o4, e3 - o4, e2 - o5, e1 - o6, e0 - o7]
+    y
+}
+
+fn transpose(m: Array[Row, 8]) -> Array[Row, 8] {
+    let a0 = m[0].shuffle_with(m[1], [0, 8, 1, 9, 4, 12, 5, 13])
+    let a1 = m[0].shuffle_with(m[1], [2, 10, 3, 11, 6, 14, 7, 15])
+    let a2 = m[2].shuffle_with(m[3], [0, 8, 1, 9, 4, 12, 5, 13])
+    let a3 = m[2].shuffle_with(m[3], [2, 10, 3, 11, 6, 14, 7, 15])
+    let a4 = m[4].shuffle_with(m[5], [0, 8, 1, 9, 4, 12, 5, 13])
+    let a5 = m[4].shuffle_with(m[5], [2, 10, 3, 11, 6, 14, 7, 15])
+    let a6 = m[6].shuffle_with(m[7], [0, 8, 1, 9, 4, 12, 5, 13])
+    let a7 = m[6].shuffle_with(m[7], [2, 10, 3, 11, 6, 14, 7, 15])
+    let b0 = a0.shuffle_with(a2, [0, 1, 8, 9, 4, 5, 12, 13])
+    let b1 = a0.shuffle_with(a2, [2, 3, 10, 11, 6, 7, 14, 15])
+    let b2 = a1.shuffle_with(a3, [0, 1, 8, 9, 4, 5, 12, 13])
+    let b3 = a1.shuffle_with(a3, [2, 3, 10, 11, 6, 7, 14, 15])
+    let b4 = a4.shuffle_with(a6, [0, 1, 8, 9, 4, 5, 12, 13])
+    let b5 = a4.shuffle_with(a6, [2, 3, 10, 11, 6, 7, 14, 15])
+    let b6 = a5.shuffle_with(a7, [0, 1, 8, 9, 4, 5, 12, 13])
+    let b7 = a5.shuffle_with(a7, [2, 3, 10, 11, 6, 7, 14, 15])
+    let y: Array[Row, 8] = [
+        b0.shuffle_with(b4, [0, 1, 2, 3, 8, 9, 10, 11]),
+        b1.shuffle_with(b5, [0, 1, 2, 3, 8, 9, 10, 11]),
+        b2.shuffle_with(b6, [0, 1, 2, 3, 8, 9, 10, 11]),
+        b3.shuffle_with(b7, [0, 1, 2, 3, 8, 9, 10, 11]),
+        b0.shuffle_with(b4, [4, 5, 6, 7, 12, 13, 14, 15]),
+        b1.shuffle_with(b5, [4, 5, 6, 7, 12, 13, 14, 15]),
+        b2.shuffle_with(b6, [4, 5, 6, 7, 12, 13, 14, 15]),
+        b3.shuffle_with(b7, [4, 5, 6, 7, 12, 13, 14, 15]),
+    ]
+    y
+}
+
+// A block at a half or a quarter of its size, from its slowest waves alone.
+// The table is made for the full transform, so its factors are taken out.
+fn small_block(block: List[Int16], table: List[Float32], size: Int, mut out: Bytes, at: Int, stride: Int) {
+    // 1 / aan(k), and aan's own share of an eighth is spread over both ways
+    let undo: Array[Float32, 4] = [1.0, 0.720959822, 0.765366865, 0.850430095]
+    let get = |y: Int, x: Int| block[y * 8 + x].to_float32() * table[y * 8 + x] * undo[y] * undo[x]
+    if size == 2 {
+        let a = get(0, 0) + 128.5
+        let b = get(0, 1)
+        let c = get(1, 0)
+        let d = get(1, 1)
+        out[at] = byte(a + b + c + d)
+        out[at + 1] = byte(a - b + c - d)
+        out[at + stride] = byte(a + b - c - d)
+        out[at + stride + 1] = byte(a - b - c + d)
+        return ()
+    }
+    let row = |y: Int| {
+        let v: Simd[Float32, 4] = [get(y, 0), get(y, 1), get(y, 2), get(y, 3)]
+        v
+    }
+    let (r0, r1, r2, r3) = quarter(row(0), row(1), row(2), row(3))
+    let col = |x: Int| {
+        let v: Simd[Float32, 4] = [r0[x], r1[x], r2[x], r3[x]]
+        v
+    }
+    let (c0, c1, c2, c3) = quarter(col(0), col(1), col(2), col(3))
+    for y in 0..<4 {
+        let to = at + y * stride
+        out[to] = byte(c0[y] + 128.5)
+        out[to + 1] = byte(c1[y] + 128.5)
+        out[to + 2] = byte(c2[y] + 128.5)
+        out[to + 3] = byte(c3[y] + 128.5)
+    }
+}
+
+fn byte(v: Float32) -> Int {
+    v.to_int().max(0).min(255)
+}
+
+type Four = Simd[Float32, 4]
+
+// The inverse cosine transform for four samples.
+fn quarter(a: Four, b: Four, c: Four, d: Four) -> (Four, Four, Four, Four) {
+    let e0 = a + c
+    let e1 = a - c
+    let o0 = b * 1.306562965 + d * 0.541196100
+    let o1 = b * 0.541196100 - d * 1.306562965
+    (e0 + o0, e1 + o1, e1 - o1, e0 - o0)
+}
+
+// ---------- from samples to pixels ----------
+
+fn picture(self: State, adobe: Int, jfif: Bool) -> raw.Raw {
+    let f = self.frame
+    // the size of a block at the picture's own resolution
+    let whole = self.sizes.with_index().filter(|p| f.parts[p.0].h == f.h && f.parts[p.0].v == f.v).map(|p| p.1).first() ?? self.sizes[0]
+    let width = (f.width * whole + 7) / 8
+    let height = (f.height * whole + 7) / 8
+    let count = f.parts.len()
+    if count == 1 {
+        let stride = f.parts[0].across * whole
+        let plane = self.planes[0]
+        let mut out = bytes([])
+        out.reserve(width * height)
+        for y in 0..<height {
+            out.push_all(plane.slice(y * stride, y * stride + width))
+        }
+        return raw.Raw { width, height, parts: 1, pixels: out, profile: bytes([]) }
+    }
+    // three components are RGB when the file says so, or names them so
+    let named = f.parts[0].id == 82 && f.parts[1].id == 71 && f.parts[2].id == 66
+    let direct = if adobe >= 0 { adobe == 0 } else { count == 4 || named && !jfif }
+    let mut out = bytes_of(0, width * height * 3 + 8)
+    let mut rows = f.parts.map(|_| bytes_of(0, width + 32))
+    let mut scratch = zeros16(width + 32)
+    for y in 0..<height {
+        for c in 0..<count {
+            let q = f.parts[c]
+            let size = self.sizes[c]
+            // how many of the picture's pixels a sample covers
+            let sx = f.h * whole / (q.h * size)
+            let sy = f.v * whole / (q.v * size)
+            let even = f.h * whole % (q.h * size) == 0 && f.v * whole % (q.v * size) == 0
+            let sw = (q.width * size + 7) / 8
+            let sh = (q.height * size + 7) / 8
+            let stride = q.across * size
+            // or, for one at half size only one way, how many samples a pixel
+            // has the other way
+            let dx = q.h * size / (f.h * whole)
+            let dy = q.v * size / (f.v * whole)
+            if dx == 2 || dy == 2 {
+                squeeze(self.planes[c], stride, sw, sh, dx, dy, y, width, mut rows[c])
+            } else if even && sx <= 2 && sy <= 2 && (sx == 1 || sw > 2) {
+                stretch(self.planes[c], stride, sw, sh, sx, sy, y, width, mut rows[c], mut scratch)
+            } else {
+                // a rare layout, or a tiny picture: the nearest sample
+                let from = (y * q.v * size / (f.v * whole)).min(sh - 1) * stride
+                for x in 0..<width {
+                    rows[c][x] = self.planes[c][from + (x * q.h * size / (f.h * whole)).min(sw - 1)]
+                }
+            }
+        }
+        let at = y * width * 3
+        if count == 4 {
+            // Adobe's programs store the inks upside down
+            inks(rows, width, direct, adobe >= 0, mut out, at)
+        } else if direct {
+            for x in 0..<width {
+                out[at + x * 3] = rows[0][x]
+                out[at + x * 3 + 1] = rows[1][x]
+                out[at + x * 3 + 2] = rows[2][x]
+            }
+        } else {
+            colors(rows[0], rows[1], rows[2], width, mut out, at)
+        }
+    }
+    out.truncate(width * height * 3)
+    raw.Raw { width, height, parts: 3, pixels: out, profile: bytes([]) }
+}
+
+// Row `y` of the picture from a component with `dx` by `dy` samples for each
+// pixel, one or two each way.
+fn squeeze(plane: Bytes, stride: Int, sw: Int, sh: Int, dx: Int, dy: Int, y: Int, width: Int, mut row: Bytes) {
+    let first = (y * dy).min(sh - 1) * stride
+    let last = (y * dy + dy - 1).min(sh - 1) * stride
+    for x in 0..<width {
+        let a = (x * dx).min(sw - 1)
+        let b = (x * dx + dx - 1).min(sw - 1)
+        row[x] = (plane[first + a] + plane[first + b] + plane[last + a] + plane[last + b] + 2) >> 2
+    }
+}
+
+// Row `y` of the picture from a component stored at full or half size, each
+// way. What lies between samples leans three to one to the nearer one.
+fn stretch(plane: Bytes, stride: Int, sw: Int, sh: Int, sx: Int, sy: Int, y: Int, width: Int, mut row: Bytes, mut near: List[Int16]) {
+    let from = y / sy * stride
+    if sx == 1 && sy == 1 {
+        copy(plane, from, mut row, width)
+        return ()
+    }
+    let other = if sy == 1 { y } else if y % 2 == 0 { (y / 2 - 1).max(0) } else { (y / 2 + 1).min(sh - 1) }
+    // the row between two rows, times four
+    let mut i = 0
+    while i < sw {
+        if from.max(other * stride) + i + 8 <= plane.len() {
+            let a: Simd[UInt8, 8] = simd(plane, from + i)
+            let b: Simd[UInt8, 8] = simd(plane, other * stride + i)
+            near.put_simd(i, a.to_int16() * 3 + b.to_int16())
+            i = i + 8
+        } else {
+            near[i] = (plane[from + i] * 3 + plane[other * stride + i]).to_int16()
+            i = i + 1
+        }
+    }
+    if sx == 1 {
+        let round = 1 + y % 2
+        for x in 0..<width {
+            row[x] = (near[x].to_int() + round) >> 2
+        }
+        return ()
+    }
+    // the first and last pixel have a neighbor on one side only
+    row[0] = (near[0].to_int() * 4 + 8) >> 4
+    let last = sw * 2 - 1
+    if last < width {
+        row[last] = (near[sw - 1].to_int() * 4 + 7) >> 4
+    }
+    // halves go up and down in turn, as libjpeg has them
+    let (up, down) = if sy == 1 { (8, 7) } else { (7, 8) }
+    let mut k = 0
+    while k + 1 < sw {
+        // pixels 2k + 1 and 2k + 2 lie between samples k and k + 1
+        if k + 9 <= near.len() && k * 2 + 17 <= row.len() && k + 9 <= sw {
+            let a: Simd[Int16, 8] = simd(near, k)
+            let b: Simd[Int16, 8] = simd(near, k + 1)
+            let left = ((a * 3 + b + up.to_int16()) >> 4).to_uint8()
+            let right = ((b * 3 + a + down.to_int16()) >> 4).to_uint8()
+            row.put_simd(k * 2 + 1, left.shuffle_with(right, [0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15]))
+            k = k + 8
+        } else {
+            let a = near[k].to_int()
+            let b = near[k + 1].to_int()
+            row[k * 2 + 1] = (a * 3 + b + up) >> 4
+            row[k * 2 + 2] = (b * 3 + a + down) >> 4
+            k = k + 1
+        }
+    }
+}
+
+fn copy(src: Bytes, at: Int, mut out: Bytes, n: Int) {
+    let mut i = 0
+    while i + 16 <= n {
+        let v: Simd[UInt8, 16] = simd(src, at + i)
+        out.put_simd(i, v)
+        i = i + 16
+    }
+    while i < n {
+        out[i] = src[at + i]
+        i = i + 1
+    }
+}
+
+type Lanes = Simd[Int16, 8]
+
+// A row of YCbCr as RGB. It writes a byte past the last pixel, and reads up
+// to 7 bytes past the end of each row.
+fn colors(ys: Bytes, cbs: Bytes, crs: Bytes, width: Int, mut out: Bytes, at: Int) {
+    let low: Lanes = splat(0)
+    let high: Lanes = splat(255)
+    let mut x = 0
+    while x < width {
+        let y8: Simd[UInt8, 8] = simd(ys, x)
+        let b8: Simd[UInt8, 8] = simd(cbs, x)
+        let r8: Simd[UInt8, 8] = simd(crs, x)
+        let y = y8.to_int16()
+        let cb = b8.to_int16() - 128
+        let cr = r8.to_int16() - 128
+        // 1.402, 0.34414 and 0.71414, and 1.772, as whole numbers and 256ths
+        let r = (y + cr + ((cr * 103 + 128) >> 8)).max(low).min(high)
+        let g = (y - cr + ((cr * 73 - cb * 88 + 128) >> 8)).max(low).min(high)
+        let b = (y + cb + cb - ((cb * 58 + 128) >> 8)).max(low).min(high)
+        let px = (r.to_uint32() | g.to_uint32() << 8 | b.to_uint32() << 16).to_array()
+        for k in 0..<8.min(width - x) {
+            out.put_u32_le(at + (x + k) * 3, px[k])
+        }
+        x = x + 8
+    }
+}
+
+// A row of CMYK or YCCK as RGB.
+fn inks(rows: List[Bytes], width: Int, direct: Bool, inverted: Bool, mut out: Bytes, at: Int) {
+    let mut line = bytes_of(0, width * 3 + 8)
+    if direct {
+        for x in 0..<width {
+            line[x * 3] = rows[0][x]
+            line[x * 3 + 1] = rows[1][x]
+            line[x * 3 + 2] = rows[2][x]
+        }
+    } else {
+        // YCCK's first three are the inks' opposites, as RGB
+        colors(rows[0], rows[1], rows[2], width, mut line, 0)
+        for i in 0..<width * 3 {
+            line[i] = 255 - line[i]
+        }
+    }
+    for x in 0..<width {
+        let k = if inverted { rows[3][x] } else { 255 - rows[3][x] }
+        for i in x * 3..<x * 3 + 3 {
+            let v = if inverted { line[i] } else { 255 - line[i] }
+            out[at + i] = (v * k + 128) * 257 >> 16
+        }
+    }
+}
+
+// ---------- writing ----------
+
+// The tables of T.81's annex K, which nearly every writer starts from, in
+// rows: for brightness and for color.
+fn base_table(color: Bool) -> List[Int] {
+    if color {
+        [17, 18, 24, 47, 99, 99, 99, 99] + [18, 21, 26, 66, 99, 99, 99, 99] + [24, 26, 56, 99, 99, 99, 99, 99] + [47, 66, 99, 99, 99, 99, 99, 99] + [99, 99, 99, 99, 99, 99, 99, 99] + [99, 99, 99, 99, 99, 99, 99, 99] + [99, 99, 99, 99, 99, 99, 99, 99] + [99, 99, 99, 99, 99, 99, 99, 99]
+    } else {
+        [16, 11, 10, 16, 24, 40, 51, 61] + [12, 12, 14, 19, 26, 58, 60, 55] + [14, 13, 16, 24, 40, 57, 69, 56] + [14, 17, 22, 29, 51, 87, 80, 62] + [18, 22, 37, 56, 68, 109, 103, 77] + [24, 35, 55, 64, 81, 104, 113, 92] + [49, 64, 78, 87, 103, 121, 120, 101] + [72, 92, 95, 98, 112, 100, 103, 99]
+    }
+}
+
+// The table for a quality, by the rule of libjpeg, so that a quality means
+// here what it means elsewhere.
+fn table_for(color: Bool, quality: Int) -> List[Int] {
+    let percent = if quality < 50 { 5000 / quality } else { 200 - quality * 2 }
+    base_table(color).map(|x| ((x * percent + 50) / 100).max(1).min(255))
+}
+
+// A component on its way to a file: its samples up to whole MCUs.
+struct Plane {
+    data: Bytes,
+    // in blocks
+    across: Int,
+    down: Int,
+    // blocks to an MCU, each way
+    side: Int,
+}
+
+pub fn write(img: raw.Raw, quality: Int) -> Bytes {
+    let gray = img.parts == 1
+    // colors at half their resolution, which the eye does not miss in photos
+    let half = !gray && quality < 90
+    let unit = if half { 16 } else { 8 }
+    let mw = (img.width + unit - 1) / unit
+    let mh = (img.height + unit - 1) / unit
+    let planes = if gray { [gray_plane(img, mw, mh)] } else { color_planes(img, mw, mh, half) }
+    let tables = if gray { [table_for(false, quality)] } else { [table_for(false, quality), table_for(true, quality)] }
+    let blocks = planes.with_index().map(|p| transform(p.1, tables[p.0.min(1)]))
+
+    // the codes are made for what this picture has
+    let mut dc = tables.map(|_| ints(257))
+    let mut ac = tables.map(|_| ints(257))
+    for c in 0..<planes.len() {
+        count_symbols(planes[c], mw, mh, blocks[c], mut dc[c.min(1)], mut ac[c.min(1)])
+    }
+    let dc_codes = dc.map(|f| best_codes(f))
+    let ac_codes = ac.map(|f| best_codes(f))
+
+    let mut out = bytes([255, 0xd8])
+    put_segment(mut out, 0xe0, bytes([74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0]))
+    let profile = img.profile
+    let most = 65519
+    let count = (profile.len() + most - 1) / most
+    if count < 256 {
+        for i in 0..<count {
+            put_segment(mut out, 0xe2, "ICC_PROFILE\0".to_bytes() + bytes([i + 1, count]) + profile.slice(i * most, (i + 1) * most))
+        }
+    }
+    let order = zigzag()
+    for i in 0..<tables.len() {
+        put_segment(mut out, 0xdb, bytes([i] + (0..<64).map(|k| tables[i][order[k]])))
+    }
+    let mut sof = bytes([8, img.height >> 8, img.height & 255, img.width >> 8, img.width & 255, planes.len()])
+    let mut sos = bytes([planes.len()])
+    for c in 0..<planes.len() {
+        let side = planes[c].side
+        sof.push_all(bytes([c + 1, side << 4 | side, c.min(1)]))
+        sos.push_all(bytes([c + 1, c.min(1) * 17]))
+    }
+    put_segment(mut out, 0xc0, sof)
+    for i in 0..<tables.len() {
+        put_segment(mut out, 0xc4, bytes([i] + dc_codes[i].counts + dc_codes[i].symbols))
+        put_segment(mut out, 0xc4, bytes([16 + i] + ac_codes[i].counts + ac_codes[i].symbols))
+    }
+    put_segment(mut out, 0xda, sos + bytes([0, 63, 0]))
+    let mut w = Writer { out, acc: 0, have: 0 }
+    let mut before = [0, 0, 0]
+    for my in 0..<mh {
+        for mx in 0..<mw {
+            for c in 0..<planes.len() {
+                let side = planes[c].side
+                for b in 0..<side * side {
+                    let at = ((my * side + b / side) * planes[c].across + mx * side + b % side) * 64
+                    before[c] = w.put_block(blocks[c], at, before[c], dc_codes[c.min(1)], ac_codes[c.min(1)])
+                }
+            }
+        }
+    }
+    w.put(127, 7)
+    out = w.out
+    out.push(255)
+    out.push(0xd9)
+    out
+}
+
+fn ints(n: Int) -> List[Int] {
+    (0..<n).map(|_| 0)
+}
+
+fn put_segment(mut out: Bytes, marker: Int, body: Bytes) {
+    out.push(255)
+    out.push(marker)
+    out.push((body.len() + 2) >> 8)
+    out.push((body.len() + 2) & 255)
+    out.push_all(body)
+}
+
+fn gray_plane(img: raw.Raw, mw: Int, mh: Int) -> Plane {
+    let stride = mw * 8
+    let mut out = bytes_of(0, stride * mh * 8)
+    for y in 0..<mh * 8 {
+        let from = y.min(img.height - 1) * img.width
+        for x in 0..<stride {
+            out[y * stride + x] = img.pixels[from + x.min(img.width - 1)]
+        }
+    }
+    Plane { data: out, across: mw, down: mh, side: 1 }
+}
+
+// The picture as Y, Cb and Cr. The last row and column go on to the end of
+// the last MCU.
+fn color_planes(img: raw.Raw, mw: Int, mh: Int, half: Bool) -> List[Plane] {
+    let unit = if half { 16 } else { 8 }
+    let stride = mw * unit
+    let rows = mh * unit
+    let w = img.width
+    let mut ys = bytes_of(0, stride * rows)
+    // color at full size is needed for two rows at a time only
+    let mut cbs = bytes_of(0, if half { stride * 2 } else { stride * rows })
+    let mut crs = cbs
+    let mut cb_half = bytes_of(0, if half { stride * rows / 4 } else { 0 })
+    let mut cr_half = cb_half
+    for y in 0..<rows {
+        let from = y.min(img.height - 1) * w * 3
+        let to = y * stride
+        let color = if half { y % 2 * stride } else { to }
+        split(img.pixels, from, w, mut ys, to, mut cbs, mut crs, color)
+        for x in w..<stride {
+            ys[to + x] = ys[to + w - 1]
+            cbs[color + x] = cbs[color + w - 1]
+            crs[color + x] = crs[color + w - 1]
+        }
+        if half && y % 2 == 1 {
+            halve(cbs, stride, mut cb_half, y / 2 * (stride / 2))
+            halve(crs, stride, mut cr_half, y / 2 * (stride / 2))
+        }
+    }
+    let side = if half { 2 } else { 1 }
+    [
+        Plane { data: ys, across: mw * side, down: mh * side, side },
+        Plane { data: if half { cb_half } else { cbs }, across: mw, down: mh, side: 1 },
+        Plane { data: if half { cr_half } else { crs }, across: mw, down: mh, side: 1 },
+    ]
+}
+
+fn split(src: Bytes, from: Int, w: Int, mut ys: Bytes, to: Int, mut cbs: Bytes, mut crs: Bytes, color: Int) {
+    let mut x = 0
+    // each load takes a byte of the next pixel
+    while x + 8 <= w && from + x * 3 + 25 <= src.len() {
+        let at = from + x * 3
+        let px: Simd[UInt32, 8] = [src.u32_le(at), src.u32_le(at + 3), src.u32_le(at + 6), src.u32_le(at + 9), src.u32_le(at + 12), src.u32_le(at + 15), src.u32_le(at + 18), src.u32_le(at + 21)]
+        let r = (px & 255).to_int32().to_float32()
+        let g = ((px >> 8) & 255).to_int32().to_float32()
+        let b = ((px >> 16) & 255).to_int32().to_float32()
+        ys.put_simd(to + x, (r * 0.299 + g * 0.587 + b * 0.114 + 0.5).to_int32().to_uint8())
+        cbs.put_simd(color + x, (b * 0.5 - r * 0.168736 - g * 0.331264 + 128.498).to_int32().to_uint8())
+        crs.put_simd(color + x, (r * 0.5 - g * 0.418688 - b * 0.081312 + 128.498).to_int32().to_uint8())
+        x = x + 8
+    }
+    for i in x..<w {
+        let r = src[from + i * 3]
+        let g = src[from + i * 3 + 1]
+        let b = src[from + i * 3 + 2]
+        ys[to + i] = (r * 19595 + g * 38470 + b * 7471 + 32768) >> 16
+        cbs[color + i] = (b * 32768 - r * 11059 - g * 21709 + 8421375) >> 16
+        crs[color + i] = (r * 32768 - g * 27439 - b * 5329 + 8421375) >> 16
+    }
+}
+
+// Writes each two by two samples of the two rows in `src` as one, their
+// average, rounded up and down in turn so that nothing drifts. A row is a
+// whole number of 16 samples.
+fn halve(src: Bytes, stride: Int, mut out: Bytes, to: Int) {
+    let round: Simd[UInt16, 8] = [1, 2, 1, 2, 1, 2, 1, 2]
+    let mut x = 0
+    while x < stride {
+        let a: Simd[UInt16, 8] = simd(src, x)
+        let b: Simd[UInt16, 8] = simd(src, stride + x)
+        let sum = (a & 255) + (a >> 8) + (b & 255) + (b >> 8) + round
+        out.put_simd(to + x / 2, (sum >> 2).to_uint8())
+        x = x + 16
+    }
+}
+
+// Every block's coefficients, divided by the table and rounded, in the order
+// that a file has them.
+fn transform(p: Plane, table: List[Int]) -> List[Int16] {
+    let scale = aan()
+    let mut factors: List[Float32] = []
+    for i in 0..<64 {
+        factors.push((1.0 / (table[i].to_float() * scale[i / 8] * scale[i % 8] * 8.0)).to_float32())
+    }
+    let order = zigzag()
+    let mut out = zeros16(p.across * p.down * 64)
+    let mut block = zeros16(64)
+    let stride = p.across * 8
+    for y in 0..<p.down {
+        for x in 0..<p.across {
+            let at = y * 8 * stride + x * 8
+            let m = forward([sample_row(p.data, at), sample_row(p.data, at + stride), sample_row(p.data, at + stride * 2), sample_row(p.data, at + stride * 3), sample_row(p.data, at + stride * 4), sample_row(p.data, at + stride * 5), sample_row(p.data, at + stride * 6), sample_row(p.data, at + stride * 7)])
+            let t = transpose(forward(transpose(m)))
+            let to = (y * p.across + x) * 64
+            for i in 0..<8 {
+                let f: Row = simd(factors, i * 8)
+                // moved above zero, where cutting off is rounding down
+                block.put_simd(i * 8, ((t[i] * f + 16384.5).to_int32() - 16384).to_int16())
+            }
+            for k in 0..<64 {
+                out[to + k] = block[order[k]]
+            }
+        }
+    }
+    out
+}
+
+fn sample_row(data: Bytes, at: Int) -> Row {
+    let v: Simd[UInt8, 8] = simd(data, at)
+    v.to_float32() - 128.0
+}
+
+// The cosine transform of eight columns side by side (as in libjpeg's
+// jfdctflt.c).
+fn forward(x: Array[Row, 8]) -> Array[Row, 8] {
+    let s0 = x[0] + x[7]
+    let d0 = x[0] - x[7]
+    let s1 = x[1] + x[6]
+    let d1 = x[1] - x[6]
+    let s2 = x[2] + x[5]
+    let d2 = x[2] - x[5]
+    let s3 = x[3] + x[4]
+    let d3 = x[3] - x[4]
+    let a = s0 + s3
+    let b = s0 - s3
+    let c = s1 + s2
+    let d = s1 - s2
+    let z1 = (d + b) * 0.707106781
+    let e = d3 + d2
+    let f = d2 + d1
+    let g = d1 + d0
+    let z5 = (e - g) * 0.382683433
+    let z2 = e * 0.541196100 + z5
+    let z4 = g * 1.306562965 + z5
+    let z3 = f * 0.707106781
+    let z11 = d0 + z3
+    let z13 = d0 - z3
+    let y: Array[Row, 8] = [a + c, z11 + z4, b + z1, z13 - z2, a - c, z13 + z2, b - z1, z11 - z4]
+    y
+}
+
+// How many bits a coefficient takes after its code.
+fn bit_size(v: Int) -> Int {
+    let n = v.abs()
+    let mut size = 0
+    while n >> size > 0 {
+        size = size + 1
+    }
+    size
+}
+
+// Where to stop looking for coefficients: most blocks end in many zeros.
+fn stop(blocks: List[Int16], at: Int) -> Int {
+    let none: Simd[Int16, 16] = splat(0)
+    let mut end = 64
+    while end > 0 {
+        let v: Simd[Int16, 16] = simd(blocks, at + end - 16)
+        if v != none {
+            return end
+        }
+        end = end - 16
+    }
+    0
+}
+
+fn count_symbols(p: Plane, mw: Int, mh: Int, blocks: List[Int16], mut dc: List[Int], mut ac: List[Int]) {
+    let side = p.side
+    let mut before = 0
+    for my in 0..<mh {
+        for mx in 0..<mw {
+            for b in 0..<side * side {
+                let at = ((my * side + b / side) * p.across + mx * side + b % side) * 64
+                let mean = blocks[at].to_int()
+                let size = bit_size(mean - before)
+                before = mean
+                dc[size] = dc[size] + 1
+                let mut zeros = 0
+                let end = stop(blocks, at)
+                for k in 1..<end {
+                    let v = blocks[at + k].to_int()
+                    if v == 0 {
+                        zeros = zeros + 1
+                    } else {
+                        while zeros > 15 {
+                            ac[240] = ac[240] + 1
+                            zeros = zeros - 16
+                        }
+                        let s = zeros << 4 | bit_size(v)
+                        ac[s] = ac[s] + 1
+                        zeros = 0
+                    }
+                }
+                if zeros > 0 || end < 64 {
+                    ac[0] = ac[0] + 1
+                }
+            }
+        }
+    }
+}
+
+// The code of each symbol and its length, and the table that a file has.
+struct Book {
+    code: List[Int],
+    size: List[Int],
+    counts: List[Int],
+    symbols: List[Int],
+}
+
+// The shortest codes of at most 16 bits for symbols that come as often as
+// `freq` says (T.81, annex K.2). An extra symbol keeps the code of all ones
+// unused, as the format asks.
+fn best_codes(counted: List[Int]) -> Book {
+    let mut freq = counted
+    freq[256] = 1
+    let mut size = ints(257)
+    let mut next = (0..<257).map(|_| -1)
+    while true {
+        let mut a = -1
+        let mut b = -1
+        for i in 0..<257 {
+            if freq[i] > 0 {
+                if a < 0 || freq[i] <= freq[a] {
+                    b = a
+                    a = i
+                } else if b < 0 || freq[i] <= freq[b] {
+                    b = i
+                }
+            }
+        }
+        if b < 0 {
+            break
+        }
+        freq[a] = freq[a] + freq[b]
+        freq[b] = 0
+        size[a] = size[a] + 1
+        while next[a] >= 0 {
+            a = next[a]
+            size[a] = size[a] + 1
+        }
+        next[a] = b
+        size[b] = size[b] + 1
+        while next[b] >= 0 {
+            b = next[b]
+            size[b] = size[b] + 1
+        }
+    }
+    let mut lengths = ints(258)
+    for s in size {
+        if s > 0 {
+            lengths[s] = lengths[s] + 1
+        }
+    }
+    let mut i = 257
+    while i > 16 {
+        while lengths[i] > 0 {
+            let mut j = i - 2
+            while lengths[j] == 0 {
+                j = j - 1
+            }
+            lengths[i] = lengths[i] - 2
+            lengths[i - 1] = lengths[i - 1] + 1
+            lengths[j + 1] = lengths[j + 1] + 2
+            lengths[j] = lengths[j] - 1
+        }
+        i = i - 1
+    }
+    while lengths[i] == 0 {
+        i = i - 1
+    }
+    lengths[i] = lengths[i] - 1
+    let mut symbols: List[Int] = []
+    for s in 1..<258 {
+        for k in 0..<256 {
+            if size[k] == s {
+                symbols.push(k)
+            }
+        }
+    }
+    let counts = lengths.slice_16()
+    let mut code = ints(256)
+    let mut bits = ints(256)
+    let mut c = 0
+    let mut k = 0
+    for len in 1..<17 {
+        for _ in 0..<counts[len - 1] {
+            code[symbols[k]] = c
+            bits[symbols[k]] = len
+            c = c + 1
+            k = k + 1
+        }
+        c = c << 1
+    }
+    Book { code, size: bits, counts, symbols }
+}
+
+// The counts of codes with 1 to 16 bits.
+fn slice_16(self: List[Int]) -> List[Int] {
+    self.skip(1).take(16)
+}
+
+struct Writer {
+    out: Bytes,
+    acc: Int,
+    have: Int,
+}
+
+fn put(mut self: Writer, code: Int, size: Int) {
+    self.acc = self.acc << size | code
+    self.have = self.have + size
+    while self.have >= 8 {
+        self.have = self.have - 8
+        let b = self.acc >> self.have & 255
+        self.out.push(b)
+        if b == 255 {
+            self.out.push(0)
+        }
+    }
+}
+
+// A coefficient's bits: a negative one is stored one lower.
+fn tail(v: Int, size: Int) -> Int {
+    (if v < 0 { v - 1 } else { v }) & ((1 << size) - 1)
+}
+
+fn put_block(mut self: Writer, blocks: List[Int16], at: Int, before: Int, dc: Book, ac: Book) -> Int {
+    let v = blocks[at].to_int()
+    let d = v - before
+    let size = bit_size(d)
+    self.put(dc.code[size] << size | tail(d, size), dc.size[size] + size)
+    let mut zeros = 0
+    let end = stop(blocks, at)
+    for k in 1..<end {
+        let x = blocks[at + k].to_int()
+        if x == 0 {
+            zeros = zeros + 1
+        } else {
+            while zeros > 15 {
+                self.put(ac.code[240], ac.size[240])
+                zeros = zeros - 16
+            }
+            let n = bit_size(x)
+            let s = zeros << 4 | n
+            self.put(ac.code[s] << n | tail(x, n), ac.size[s] + n)
+            zeros = 0
+        }
+    }
+    if zeros > 0 || end < 64 {
+        self.put(ac.code[0], ac.size[0])
+    }
+    v
+}

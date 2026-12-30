@@ -1,0 +1,17 @@
+// What the readers, the writers and `scale` hand each other. `image` turns it
+// into the types that a program sees.
+
+// Pixels of 1 (gray), 3 (RGB) or 4 (RGBA) parts of 8 bits.
+pub struct Raw {
+    pub width: Int,
+    pub height: Int,
+    pub parts: Int,
+    pub pixels: Bytes,
+    pub profile: Bytes,
+}
+
+pub enum Problem {
+    TooLarge(Int, Int),
+    Unsupported(Str),
+    Damaged(Str),
+}

@@ -1,0 +1,525 @@
+// Pictures for web servers: read and write PNG and JPEG, resize, crop and
+// convert. All of it is Limen, with no C library and no capability: a
+// damaged or hostile upload is an error value, and code that reads one has
+// nothing to reach the disk or the network with.
+//
+//     let small = image.thumbnail(upload, 400, 400)?
+//     let page = small.jpeg(quality: 80)
+//
+// What a file is comes from its bytes, never from its name. A picture is
+// refused by the size it says it has before memory is set aside for it. A
+// photo that a phone stored on its side is turned upright, and what else a
+// file says about itself (where it was taken, by what) is left behind.
+use jpeg
+use png
+use raw
+use scale
+
+// ---------- pictures ----------
+
+// What each pixel holds, 8 bits for each part. The alpha of `Rgba` is 0 for
+// clear and 255 for solid, and the colors are not multiplied by it.
+pub enum Colors {
+    Gray,
+    Rgb,
+    Rgba,
+}
+
+// How many bytes a pixel takes: 1, 3 or 4.
+pub fn channels(self: Colors) -> Int {
+    match self {
+        Gray => 1,
+        Rgb => 3,
+        Rgba => 4,
+    }
+}
+
+// A picture in memory. `pixels` holds the rows from the top down, each from
+// the left, with nothing between them: `width * height * colors.channels()`
+// bytes.
+pub struct Image {
+    pub width: Int,
+    pub height: Int,
+    pub colors: Colors,
+    pub pixels: Bytes,
+    // the ICC profile, which says what the colors mean; empty for sRGB
+    profile: Bytes,
+}
+
+// A picture from its pixels, laid out as `Image.pixels` is.
+pub fn from_pixels(width: Int, height: Int, colors: Colors, pixels: Bytes) -> Image {
+    if width < 1 || height < 1 || pixels.len() / height / width != colors.channels() || pixels.len() != width * height * colors.channels() {
+        panic("image: {pixels.len()} bytes are not the pixels of a {width} by {height} {colors} picture")
+    }
+    Image { width, height, colors, pixels, profile: bytes([]) }
+}
+
+// The parts of the pixel at `x`, `y`: one, three or four numbers from 0 to
+// 255, as `colors` says.
+pub fn pixel(self: Image, x: Int, y: Int) -> List[Int] {
+    if x < 0 || x >= self.width || y < 0 || y >= self.height {
+        panic("image: no pixel {x}, {y} in a {self.width} by {self.height} picture")
+    }
+    let n = self.colors.channels()
+    let at = (y * self.width + x) * n
+    self.pixels.slice(at, at + n).to_list()
+}
+
+// The picture's ICC color profile, empty when it has none (it is sRGB then).
+// Reading keeps it, and writing puts it in the file.
+pub fn color_profile(self: Image) -> Bytes {
+    self.profile
+}
+
+// The picture with another color profile. The pixels stay as they are.
+pub fn with_profile(self: Image, profile: Bytes) -> Image {
+    { self with profile }
+}
+
+// ---------- reading ----------
+
+// The kinds of file that `read` knows.
+pub enum Format {
+    Png,
+    Jpeg,
+    ..
+}
+
+// Why a file could not be read. For a server: `NotAnImage` and `Unsupported`
+// are a 415, `TooLarge` a 413 and `Damaged` a 400.
+pub enum ReadError {
+    // neither PNG nor JPEG, going by its first bytes
+    NotAnImage,
+    // more pixels than allowed: its width and height
+    TooLarge(Int, Int),
+    // a valid file that uses something this package does not read
+    Unsupported(Str),
+    // a broken or cut-off file
+    Damaged(Str),
+    ..
+}
+
+pub fn message(self: ReadError) -> Str {
+    match self {
+        NotAnImage => "not a PNG or JPEG picture",
+        TooLarge(w, h) => "the picture is too large: {w} by {h} pixels",
+        Unsupported(what) => "the picture can't be read: {what}",
+        Damaged(what) => "the picture is damaged: {what}",
+    }
+}
+
+// What a file says about its picture.
+pub struct Info {
+    pub format: Format,
+    // as `read` gives them, so with a photo on its side turned upright
+    pub width: Int,
+    pub height: Int,
+    // how the file's picture is turned, 1 to 8 as Exif numbers it: 1 is
+    // upright. `read` has already undone it.
+    pub orientation: Int,
+    ..
+}
+
+// The format and size of a picture, from the head of its file. It takes a
+// few microseconds and does not look at the pixels, so what comes after may
+// still be damaged.
+pub fn info(data: Bytes) -> Result[Info, ReadError] {
+    match format_of(data)? {
+        Png => {
+            let (width, height) = png.size(data).map_error(told)?
+            Ok(Info { format: Png, width, height, orientation: 1 })
+        },
+        Jpeg => {
+            let head = jpeg.head(data).map_error(told)?
+            let (width, height) = upright_size(head.width, head.height, head.orientation)
+            Ok(Info { format: Jpeg, width, height, orientation: head.orientation })
+        },
+    }
+}
+
+// The picture in a PNG or JPEG file. One of more than `max_pixels` pixels
+// (width times height) is `TooLarge`, before memory is set aside for it: 50
+// million covers what phones take, and needs up to 200 MB while it is read,
+// or 450 MB for a progressive JPEG. Lower it where many uploads are read at
+// once.
+pub fn read(data: Bytes, max_pixels: Int = 50_000_000) -> Result[Image, ReadError] {
+    match format_of(data)? {
+        Png => png.read(data, max_pixels).map(of_raw).map_error(told),
+        Jpeg => {
+            let (img, orientation) = jpeg.read(data, max_pixels, 8).map_error(told)?
+            Ok(of_raw(img).upright(orientation))
+        },
+    }
+}
+
+// The picture in a file made small enough for a `width` by `height` box,
+// keeping its shape: `read` and then `fit`, but several times faster for a
+// large JPEG, which is read at a fraction of its size.
+pub fn thumbnail(data: Bytes, width: Int, height: Int, max_pixels: Int = 50_000_000) -> Result[Image, ReadError] {
+    check_size(width, height)
+    small(data, max_pixels, |w, h| fit_plan(w, h, width, height))
+}
+
+// The picture in a file as exactly `width` by `height`, cut to that shape
+// around its middle: `read` and then `fill`, as fast as `thumbnail`.
+pub fn cover(data: Bytes, width: Int, height: Int, max_pixels: Int = 50_000_000) -> Result[Image, ReadError] {
+    check_size(width, height)
+    small(data, max_pixels, |w, h| fill_plan(w, h, width, height))
+}
+
+// What a picture becomes: the size of the part around its middle that is
+// kept, and the size that this part gets.
+struct Plan {
+    w: Float,
+    h: Float,
+    width: Int,
+    height: Int,
+}
+
+fn small(data: Bytes, max_pixels: Int, plan: fn(Int, Int) -> Plan) -> Result[Image, ReadError] {
+    let Jpeg = format_of(data)? else {
+        return read(data, max_pixels).map(|img| img.by_plan(plan(img.width, img.height)))
+    }
+    let head = jpeg.head(data).map_error(told)?
+    // a photo stored on its side is turned at the end, when it is small
+    let p = if head.orientation >= 5 {
+        let q = plan(head.height, head.width)
+        Plan { w: q.h, h: q.w, width: q.height, height: q.width }
+    } else {
+        plan(head.width, head.height)
+    }
+    // the smallest size to read it at that leaves the filter twice the pixels
+    let mut size = 8
+    while size > 1 && p.w * size.to_float() >= (p.width * 32).to_float() && p.h * size.to_float() >= (p.height * 32).to_float() {
+        size = size / 2
+    }
+    let (img, orientation) = jpeg.read(data, max_pixels, size).map_error(told)?
+    let by = size.to_float() / 8.0
+    let x = (head.width.to_float() - p.w) / 2.0 * by
+    let y = (head.height.to_float() - p.h) / 2.0 * by
+    let whole = size == 8 && p.width == head.width && p.height == head.height
+    let img = if whole { img } else { scale.resize(img, p.width, p.height, x, y, p.w * by, p.h * by) }
+    Ok(of_raw(img).upright(orientation))
+}
+
+fn by_plan(self: Image, p: Plan) -> Image {
+    if p.width == self.width && p.height == self.height {
+        return self
+    }
+    let w = self.width.to_float()
+    let h = self.height.to_float()
+    of_raw(scale.resize(raw_of(self), p.width, p.height, (w - p.w) / 2.0, (h - p.h) / 2.0, p.w, p.h))
+}
+
+fn told(p: raw.Problem) -> ReadError {
+    match p {
+        raw.TooLarge(w, h) => TooLarge(w, h),
+        raw.Unsupported(what) => Unsupported(what),
+        raw.Damaged(what) => Damaged(what),
+    }
+}
+
+fn of_raw(r: raw.Raw) -> Image {
+    let colors = match r.parts {
+        1 => Gray,
+        3 => Rgb,
+        _ => Rgba,
+    }
+    Image { width: r.width, height: r.height, colors, pixels: r.pixels, profile: r.profile }
+}
+
+fn raw_of(img: Image) -> raw.Raw {
+    raw.Raw { width: img.width, height: img.height, parts: img.colors.channels(), pixels: img.pixels, profile: img.profile }
+}
+
+fn format_of(data: Bytes) -> Result[Format, ReadError] {
+    if png.is_png(data) {
+        return Ok(Png)
+    }
+    if jpeg.is_jpeg(data) {
+        return Ok(Jpeg)
+    }
+    Err(NotAnImage)
+}
+
+fn check_size(width: Int, height: Int) {
+    if width < 1 || height < 1 {
+        panic("image: a picture can't be {width} by {height}")
+    }
+}
+
+// ---------- writing ----------
+
+// The picture as a PNG file. `level` goes from 0 (large and fast) to 9
+// (small and slow). A picture whose alpha is all solid is written without it.
+pub fn png(self: Image, level: Int = 6) -> Bytes {
+    if level < 0 || level > 9 {
+        panic("image: PNG level {level} is not from 0 to 9")
+    }
+    png.write(raw_of(if self.is_solid() { self.rgb() } else { self }), level)
+}
+
+// The picture as a JPEG file, for photos. `quality` goes from 1 to 100: 75
+// to 85 suits web pages. From 90 up the colors keep their full resolution,
+// which sharp red text needs. JPEG has no alpha: what is clear becomes white
+// (use `over` for another color).
+pub fn jpeg(self: Image, quality: Int = 82) -> Bytes {
+    if quality < 1 || quality > 100 {
+        panic("image: JPEG quality {quality} is not from 1 to 100")
+    }
+    if self.width > 65535 || self.height > 65535 {
+        panic("image: a {self.width} by {self.height} picture is too large for JPEG, which ends at 65535")
+    }
+    jpeg.write(raw_of(if self.colors == Rgba { self.over(255, 255, 255) } else { self }), quality)
+}
+
+// The picture as a file of the format given: a PNG at level 6, or a JPEG at
+// quality 82.
+pub fn write(self: Image, format: Format) -> Bytes {
+    match format {
+        Png => self.png(),
+        Jpeg => self.jpeg(),
+    }
+}
+
+// The type a server sends the format as: `image/png` or `image/jpeg`.
+pub fn mime(self: Format) -> Str {
+    match self {
+        Png => "image/png",
+        Jpeg => "image/jpeg",
+    }
+}
+
+// ---------- sizes ----------
+
+// The picture at exactly `width` by `height`, stretched if its shape is
+// another. Made with a Lanczos filter, so a smaller one stays sharp and
+// shows no patterns that were not there.
+pub fn resize(self: Image, width: Int, height: Int) -> Image {
+    check_size(width, height)
+    self.by_plan(Plan { w: self.width.to_float(), h: self.height.to_float(), width, height })
+}
+
+// The picture made small enough for a `width` by `height` box, keeping its
+// shape. One that already fits stays as it is.
+pub fn fit(self: Image, width: Int, height: Int) -> Image {
+    check_size(width, height)
+    self.by_plan(fit_plan(self.width, self.height, width, height))
+}
+
+// The picture as exactly `width` by `height`, cut to that shape around its
+// middle: for avatars and cards. A smaller picture is enlarged.
+pub fn fill(self: Image, width: Int, height: Int) -> Image {
+    check_size(width, height)
+    self.by_plan(fill_plan(self.width, self.height, width, height))
+}
+
+fn fit_plan(w: Int, h: Int, width: Int, height: Int) -> Plan {
+    let (to_w, to_h) = if w <= width && h <= height {
+        (w, h)
+    } else if w * height > h * width {
+        (width, div_round(h * width, w).max(1))
+    } else {
+        (div_round(w * height, h).max(1), height)
+    }
+    Plan { w: w.to_float(), h: h.to_float(), width: to_w, height: to_h }
+}
+
+fn fill_plan(w: Int, h: Int, width: Int, height: Int) -> Plan {
+    // the largest part of the picture with the shape asked for
+    if w * height > h * width {
+        Plan { w: (h * width).to_float() / height.to_float(), h: h.to_float(), width, height }
+    } else {
+        Plan { w: w.to_float(), h: (w * height).to_float() / width.to_float(), width, height }
+    }
+}
+
+fn div_round(a: Int, b: Int) -> Int {
+    (a + b / 2) / b
+}
+
+// The part of the picture `width` by `height` large whose top left corner is
+// at `x`, `y`. It must lie inside the picture.
+pub fn crop(self: Image, x: Int, y: Int, width: Int, height: Int) -> Image {
+    check_size(width, height)
+    if x < 0 || y < 0 || width > self.width - x || height > self.height - y {
+        panic("image: a {width} by {height} part at {x}, {y} is not inside a {self.width} by {self.height} picture")
+    }
+    if width == self.width && height == self.height {
+        return self
+    }
+    let n = self.colors.channels()
+    let mut out = bytes([])
+    out.reserve(width * height * n)
+    for row in y..<y + height {
+        let at = (row * self.width + x) * n
+        out.push_all(self.pixels.slice(at, at + width * n))
+    }
+    { self with width, height, pixels: out }
+}
+
+// ---------- turning ----------
+
+// The picture turned a quarter to the right.
+pub fn turn_right(self: Image) -> Image {
+    self.upright(6)
+}
+
+// The picture turned a quarter to the left.
+pub fn turn_left(self: Image) -> Image {
+    self.upright(8)
+}
+
+// The picture upside down (turned by half, not mirrored).
+pub fn turn_around(self: Image) -> Image {
+    self.upright(3)
+}
+
+// The picture as a mirror shows it, left for right.
+pub fn mirror(self: Image) -> Image {
+    self.upright(2)
+}
+
+fn upright_size(w: Int, h: Int, orientation: Int) -> (Int, Int) {
+    if orientation >= 5 { (h, w) } else { (w, h) }
+}
+
+// The picture as it is meant to be seen, from one stored with the Exif
+// orientation given.
+fn upright(self: Image, orientation: Int) -> Image {
+    if orientation <= 1 || orientation > 8 {
+        return self
+    }
+    let w = self.width
+    let h = self.height
+    let n = self.colors.channels()
+    // the stored pixel for the first one of the result, and the way to the
+    // next one to the right and the next one down
+    let (first, right, down) = match orientation {
+        2 => (w - 1, -1, w),
+        3 => (w * h - 1, -1, -w),
+        4 => (w * (h - 1), 1, -w),
+        5 => (0, w, 1),
+        6 => (w * (h - 1), -w, 1),
+        7 => (w * h - 1, -w, -1),
+        _ => (w - 1, w, -1),
+    }
+    let (width, height) = upright_size(w, h, orientation)
+    let src = self.pixels
+    let mut out = bytes_of(0, src.len())
+    let mut to = 0
+    for y in 0..<height {
+        let mut at = (first + y * down) * n
+        let step = right * n
+        for _ in 0..<width {
+            out[to] = src[at]
+            if n > 1 {
+                out[to + 1] = src[at + 1]
+                out[to + 2] = src[at + 2]
+                if n > 3 {
+                    out[to + 3] = src[at + 3]
+                }
+            }
+            to = to + n
+            at = at + step
+        }
+    }
+    { self with width, height, pixels: out }
+}
+
+// ---------- colors ----------
+
+// The picture as `Rgba`, with a solid alpha where it had none.
+pub fn rgba(self: Image) -> Image {
+    if self.colors == Rgba {
+        return self
+    }
+    let n = self.colors.channels()
+    let src = self.pixels
+    let count = self.width * self.height
+    let mut out = bytes_of(255, count * 4)
+    let mut at = 0
+    for i in 0..<count {
+        out[i * 4] = src[at]
+        out[i * 4 + 1] = src[at + n / 2]
+        out[i * 4 + 2] = src[at + n - 1]
+        at = at + n
+    }
+    { self with colors: Rgba, pixels: out, profile: if self.colors == Gray { bytes([]) } else { self.profile } }
+}
+
+// The picture as `Rgb`. An alpha is dropped, not applied: `over` puts a
+// color behind the picture instead.
+pub fn rgb(self: Image) -> Image {
+    if self.colors == Rgb {
+        return self
+    }
+    let n = self.colors.channels()
+    let src = self.pixels
+    let count = self.width * self.height
+    let mut out = bytes_of(0, count * 3)
+    let g = if n == 1 { 0 } else { 1 }
+    for i in 0..<count {
+        out[i * 3] = src[i * n]
+        out[i * 3 + 1] = src[i * n + g]
+        out[i * 3 + 2] = src[i * n + g * 2]
+    }
+    { self with colors: Rgb, pixels: out, profile: if self.colors == Gray { bytes([]) } else { self.profile } }
+}
+
+// The picture in shades of gray, as bright as the eye sees its colors. An
+// alpha is dropped.
+pub fn gray(self: Image) -> Image {
+    if self.colors == Gray {
+        return self
+    }
+    let n = self.colors.channels()
+    let src = self.pixels
+    let count = self.width * self.height
+    let mut out = bytes_of(0, count)
+    for i in 0..<count {
+        out[i] = (src[i * n] * 19595 + src[i * n + 1] * 38470 + src[i * n + 2] * 7471 + 32768) >> 16
+    }
+    { self with colors: Gray, pixels: out, profile: bytes([]) }
+}
+
+// The picture as `Rgb`, on a background of the color given where it is
+// clear: `img.over(255, 255, 255)` puts it on white.
+pub fn over(self: Image, red: Int, green: Int, blue: Int) -> Image {
+    if red.min(green).min(blue) < 0 || red.max(green).max(blue) > 255 {
+        panic("image: the color {red}, {green}, {blue} is not from 0 to 255")
+    }
+    if self.colors != Rgba {
+        return self.rgb()
+    }
+    let src = self.pixels
+    let count = self.width * self.height
+    let mut out = bytes_of(0, count * 3)
+    for i in 0..<count {
+        let a = src[i * 4 + 3]
+        let b = 255 - a
+        out[i * 3] = by_255(src[i * 4] * a + red * b)
+        out[i * 3 + 1] = by_255(src[i * 4 + 1] * a + green * b)
+        out[i * 3 + 2] = by_255(src[i * 4 + 2] * a + blue * b)
+    }
+    { self with colors: Rgb, pixels: out }
+}
+
+// `x / 255`, rounded, for `x` up to 65025.
+fn by_255(x: Int) -> Int {
+    (x + 128) * 257 >> 16
+}
+
+fn is_solid(self: Image) -> Bool {
+    if self.colors != Rgba {
+        return false
+    }
+    let mut i = 3
+    while i < self.pixels.len() {
+        if self.pixels[i] != 255 {
+            return false
+        }
+        i = i + 4
+    }
+    true
+}

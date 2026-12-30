@@ -1,0 +1,256 @@
+// Resizing with a Lanczos filter, which for a smaller picture takes in every
+// pixel it covers. Down by four times or more it first averages whole blocks
+// of pixels, which leaves the filter at least twice the final size to work
+// on: the result looks the same, much sooner.
+use raw
+
+// The part of a picture `w` by `h` large from `x`, `y`, which need not lie on
+// whole pixels, as a picture of `width` by `height`.
+pub fn resize(img: raw.Raw, width: Int, height: Int, x: Float, y: Float, w: Float, h: Float) -> raw.Raw {
+    let n = img.parts
+    // a clear pixel's color must not leak into its neighbors
+    let mut src = if n == 4 { multiplied(img.pixels) } else { img.pixels }
+    let bx = (w / width.to_float() / 2.0).to_int().max(1)
+    let by = (h / height.to_float() / 2.0).to_int().max(1)
+    if bx > 1 || by > 1 {
+        src = reduce(src, img.width, img.height, n, bx, by)
+    }
+    let small_w = (img.width + bx - 1) / bx
+    let small_h = (img.height + by - 1) / by
+    let across = weights(x / bx.to_float(), w / bx.to_float(), small_w, width)
+    let down = weights(y / by.to_float(), h / by.to_float(), small_h, height)
+    let len = small_w * n
+    let mut line: List[Float32] = floats(len + 16)
+    let mut out = bytes_of(0, width * height * n)
+    for row in 0..<height {
+        blend(src, len, down, row, mut line)
+        let at = row * width * n
+        if n == 1 {
+            across_gray(line, across, width, mut out, at)
+        } else {
+            across_color(line, across, width, n, mut out, at)
+        }
+    }
+    { img with width, height, pixels: out }
+}
+
+fn floats(n: Int) -> List[Float32] {
+    let mut xs: List[Float32] = []
+    for _ in 0..<n {
+        xs.push(0.0)
+    }
+    xs
+}
+
+// For each of `to` places, `taps` weights for as many pixels from `from` on.
+struct Weights {
+    taps: Int,
+    from: List[Int],
+    of: List[Float32],
+}
+
+// How `length` of `size` pixels, from `start` on, become `to`.
+fn weights(start: Float, length: Float, size: Int, to: Int) -> Weights {
+    if start == 0.0 && size == to && length == size.to_float() {
+        return Weights { taps: 1, from: 0..<to, of: (0..<to).map(|_| 1.to_float32()) }
+    }
+    let ratio = length / to.to_float()
+    let wide = if ratio > 1.0 { ratio } else { 1.0 }
+    let reach = wide * 3.0
+    let taps = (reach.to_int() * 2 + 3).min(size)
+    let mut from: List[Int] = []
+    let mut of: List[Float32] = []
+    for i in 0..<to {
+        let center = start + (i.to_float() + 0.5) * ratio
+        let first = (center - reach + 0.5).to_int().max(0).min(size - taps)
+        let mut row: List[Float] = []
+        let mut total = 0.0
+        for t in 0..<taps {
+            let k = lanczos(((first + t).to_float() + 0.5 - center) / wide)
+            row.push(k)
+            total = total + k
+        }
+        from.push(first)
+        for k in row {
+            of.push((k / total).to_float32())
+        }
+    }
+    Weights { taps, from, of }
+}
+
+fn lanczos(x: Float) -> Float {
+    if x <= -3.0 || x >= 3.0 {
+        return 0.0
+    }
+    sinc(x) * sinc(x / 3.0)
+}
+
+fn sinc(x: Float) -> Float {
+    if x == 0.0 {
+        return 1.0
+    }
+    let a = x * 3.141592653589793
+    sin(a) / a
+}
+
+// The sine for the few turns that the filter needs.
+fn sin(a: Float) -> Float {
+    let turn = 6.283185307179586
+    let mut x = a - turn * (a / turn).to_int().to_float()
+    if x > 3.141592653589793 {
+        x = x - turn
+    }
+    if x < -3.141592653589793 {
+        x = x + turn
+    }
+    // the series, to the end of a Float's precision
+    let mut term = x
+    let mut total = x
+    let mut k = 1.0
+    while k < 14.0 {
+        term = -term * x * x / (2.0 * k * (2.0 * k + 1.0))
+        total = total + term
+        k = k + 1.0
+    }
+    total
+}
+
+// One row of the result's height and the source's width.
+fn blend(src: Bytes, len: Int, down: Weights, y: Int, mut line: List[Float32]) {
+    let first = down.from[y] * len
+    let taps = down.taps
+    let mut i = 0
+    while i + 16 <= len {
+        let mut a: Simd[Float32, 16] = splat(0.0)
+        for t in 0..<taps {
+            let v: Simd[UInt8, 16] = simd(src, first + t * len + i)
+            a = a + v.to_float32() * down.of[y * taps + t]
+        }
+        line.put_simd(i, a)
+        i = i + 16
+    }
+    while i < len {
+        let mut a: Float32 = 0.0
+        for t in 0..<taps {
+            a = a + src[first + t * len + i].to_float32() * down.of[y * taps + t]
+        }
+        line[i] = a
+        i = i + 1
+    }
+}
+
+fn across_gray(line: List[Float32], across: Weights, width: Int, mut out: Bytes, at: Int) {
+    let taps = across.taps
+    for x in 0..<width {
+        let first = across.from[x]
+        let mut a: Float32 = 0.5
+        for t in 0..<taps {
+            a = a + line[first + t] * across.of[x * taps + t]
+        }
+        out[at + x] = a.to_int().max(0).min(255)
+    }
+}
+
+fn across_color(line: List[Float32], across: Weights, width: Int, n: Int, mut out: Bytes, at: Int) {
+    let taps = across.taps
+    let zero: Simd[Float32, 4] = splat(0.0)
+    let full: Simd[Float32, 4] = splat(255.0)
+    for x in 0..<width {
+        let first = across.from[x] * n
+        let mut a: Simd[Float32, 4] = splat(0.5)
+        for t in 0..<taps {
+            let v: Simd[Float32, 4] = simd(line, first + t * n)
+            a = a + v * across.of[x * taps + t]
+        }
+        let c = a.max(zero).min(full).to_int32()
+        let to = at + x * n
+        if n == 3 {
+            out[to] = c[0].to_int()
+            out[to + 1] = c[1].to_int()
+            out[to + 2] = c[2].to_int()
+        } else {
+            let alpha = c[3].to_int()
+            out[to] = divided(c[0].to_int(), alpha)
+            out[to + 1] = divided(c[1].to_int(), alpha)
+            out[to + 2] = divided(c[2].to_int(), alpha)
+            out[to + 3] = alpha
+        }
+    }
+}
+
+fn divided(v: Int, alpha: Int) -> Int {
+    if alpha == 255 {
+        return v
+    }
+    if alpha == 0 {
+        return 0
+    }
+    ((v * 255 + alpha / 2) / alpha).min(255)
+}
+
+// Pixels with their colors multiplied by their alpha.
+fn multiplied(src: Bytes) -> Bytes {
+    let mut out = src
+    let mut i = 0
+    while i < src.len() {
+        let a = src[i + 3]
+        if a != 255 {
+            for k in i..<i + 3 {
+                out[k] = (src[k] * a + 128) * 257 >> 16
+            }
+        }
+        i = i + 4
+    }
+    out
+}
+
+// Each block of `bx` by `by` pixels as one, its average. Blocks at the right
+// and lower edge may be smaller.
+fn reduce(src: Bytes, width: Int, height: Int, n: Int, bx: Int, by: Int) -> Bytes {
+    let w = (width + bx - 1) / bx
+    let h = (height + by - 1) / by
+    let len = width * n
+    let mut out = bytes_of(0, w * h * n)
+    let mut sums: List[UInt32] = []
+    for _ in 0..<len + 16 {
+        sums.push(0)
+    }
+    let mut to = 0
+    for y in 0..<h {
+        let rows = by.min(height - y * by)
+        let mut i = 0
+        while i < len {
+            let mut a: Simd[UInt32, 16] = splat(0)
+            if i + 16 <= len {
+                for r in 0..<rows {
+                    let v: Simd[UInt8, 16] = simd(src, (y * by + r) * len + i)
+                    a = a + v.to_uint32()
+                }
+                sums.put_simd(i, a)
+            } else {
+                for k in i..<len {
+                    let mut t = 0
+                    for r in 0..<rows {
+                        t = t + src[(y * by + r) * len + k]
+                    }
+                    sums[k] = t.to_uint32()
+                }
+            }
+            i = i + 16
+        }
+        for x in 0..<w {
+            let cols = bx.min(width - x * bx)
+            let count = cols * rows
+            for k in 0..<n {
+                let mut t = count / 2
+                let from = x * bx * n + k
+                for c in 0..<cols {
+                    t = t + sums[from + c * n].to_int()
+                }
+                out[to] = t / count
+                to = to + 1
+            }
+        }
+    }
+    out
+}

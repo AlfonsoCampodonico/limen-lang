@@ -1,0 +1,52 @@
+// A server for the pictures people send. POST / takes a PNG or a JPEG and
+// answers with the paths of two copies that GET then gives: one of at most
+// 400 pixels a side for a page, and a square of 96 for lists. The file that
+// was sent is not kept. The copies are written anew from its pixels, so what
+// else was in it (the place a photo was taken, a script) reaches nobody.
+// Run: mkdir pictures
+//      limen run example.lmn --grant listen=127.0.0.1:8080 --grant fs=pictures -- 8080
+//      curl --data-binary @photo.jpg http://127.0.0.1:8080/
+use hash
+use http
+use image
+
+fn refuse(e: image.ReadError) -> http.Response {
+    let status = match e {
+        TooLarge(_, _) => 413,
+        Damaged(_) => 400,
+        _ => 415,
+    }
+    http.text(status, "{e.message()}\n")
+}
+
+fn copies(sent: Bytes) -> Result[(image.Image, image.Image), image.ReadError] {
+    Ok((image.thumbnail(sent, 400, 400)?, image.cover(sent, 96, 96)?))
+}
+
+fn keep(fs: Fs, sent: Bytes) -> http.Response {
+    match copies(sent) {
+        Err(e) => refuse(e),
+        Ok((page, square)) => {
+            let name = hash.sha256_hex(sent).slice(0, 16)
+            let kept = fs.write("{name}-page.jpg", page.jpeg().to_str()).flat_map(|_| fs.write("{name}-square.jpg", square.jpeg().to_str()))
+            match kept {
+                Ok(_) => http.text(201, "/{name}-page.jpg\n/{name}-square.jpg\n"),
+                Err(_) => http.text(500, "the picture could not be kept\n"),
+            }
+        },
+    }
+}
+
+fn give(fs: Fs, path: Str) -> http.Response {
+    match fs.read(path.slice(1, path.len())) {
+        Ok(data) => http.respond(200, [http.Header { name: "Content-Type", value: image.Format.Jpeg.mime() }], data),
+        Err(_) => http.text(404, "no such picture\n"),
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:{root.args()[0]}")?
+    let server = { http.server(root.clock) with max_body: 25MiB }
+    let fs = root.fs
+    server.serve_until(l, root.signals.stop_requested(), |r| if r.method == "POST" { keep(fs, r.body.to_bytes()) } else { give(fs, r.path) })
+}

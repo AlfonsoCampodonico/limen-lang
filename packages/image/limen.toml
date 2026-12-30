@@ -1,0 +1,4 @@
+[package]
+name = "image"
+description = "Pictures for web servers: read and write PNG and JPEG, resize, crop and convert, in Limen alone"
+limen = "0.9.28"

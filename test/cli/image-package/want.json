@@ -1,0 +1,26 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "image-package-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/image/check.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "13 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "image-package-example-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../packages/image/example.lmn"
+      ],
+      "exit": 0
+    }
+  ]
+}

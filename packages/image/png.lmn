@@ -1,0 +1,567 @@
+// PNG files (the PNG specification, third edition): every color type and bit
+// depth, interlaced or not. 16-bit pictures come out with 8 bits.
+use compress
+use raw
+
+fn magic() -> Bytes {
+    bytes([137, 80, 78, 71, 13, 10, 26, 10])
+}
+
+pub fn is_png(data: Bytes) -> Bool {
+    data.slice(0, 8) == magic()
+}
+
+fn damaged(what: Str) -> raw.Problem {
+    raw.Damaged(what)
+}
+
+// ---------- reading ----------
+
+// What the first chunk, IHDR, says.
+struct Header {
+    width: Int,
+    height: Int,
+    depth: Int,
+    // 0 gray, 2 RGB, 3 palette, 4 gray and alpha, 6 RGBA
+    kind: Int,
+    interlaced: Bool,
+}
+
+pub fn size(data: Bytes) -> Result[(Int, Int), raw.Problem] {
+    header(data).map(|h| (h.width, h.height))
+}
+
+fn header(data: Bytes) -> Result[Header, raw.Problem] {
+    if data.len() < 33 {
+        return Err(damaged("the file is cut off"))
+    }
+    if data.u32_be(8).to_int() != 13 || data.slice(12, 16).to_str() != "IHDR" {
+        return Err(damaged("a PNG must start with its header"))
+    }
+    if compress.crc32(data.slice(12, 29)) != data.u32_be(29).to_int() {
+        return Err(damaged("the checksum of its header does not match"))
+    }
+    let width = data.u32_be(16).to_int()
+    let height = data.u32_be(20).to_int()
+    let depth = data[24]
+    let kind = data[25]
+    if width < 1 || height < 1 || width > 0x7fff_ffff || height > 0x7fff_ffff {
+        return Err(damaged("a size of {width} by {height}"))
+    }
+    let depths = match kind {
+        0 => [1, 2, 4, 8, 16],
+        3 => [1, 2, 4, 8],
+        2 | 4 | 6 => [8, 16],
+        _ => [],
+    }
+    if !depths.contains(depth) {
+        return Err(damaged("color type {kind} with {depth} bits"))
+    }
+    if data[26] != 0 || data[27] != 0 || data[28] > 1 {
+        return Err(damaged("its header asks for a method that PNG does not have"))
+    }
+    Ok(Header { width, height, depth, kind, interlaced: data[28] == 1 })
+}
+
+// How many parts a stored pixel has.
+fn parts(h: Header) -> Int {
+    match h.kind {
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => 1,
+    }
+}
+
+// The bytes of a row of `width` stored pixels, without its filter byte.
+fn row_bytes(h: Header, width: Int) -> Int {
+    (width * parts(h) * h.depth + 7) / 8
+}
+
+// The seven passes of an interlaced picture: where each one starts, and how
+// far apart its pixels are.
+fn passes(h: Header) -> List[(Int, Int, Int, Int)] {
+    if !h.interlaced {
+        return [(0, 0, 1, 1)]
+    }
+    [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+}
+
+pub fn read(data: Bytes, max_pixels: Int) -> Result[raw.Raw, raw.Problem] {
+    let h = header(data)?
+    // each side is below 2^31, so the product fits
+    if h.width * h.height > max_pixels {
+        return Err(raw.TooLarge(h.width, h.height))
+    }
+    let mut need = 0
+    for (x, y, dx, dy) in passes(h) {
+        let w = (h.width - x + dx - 1) / dx
+        let rows = (h.height - y + dy - 1) / dy
+        if w > 0 && rows > 0 {
+            need = need + (row_bytes(h, w) + 1) * rows
+        }
+    }
+    let mut idat = bytes([])
+    let mut palette = bytes([])
+    let mut clear = bytes([])
+    let mut has_clear = false
+    let mut profile = bytes([])
+    let mut at = 33
+    let mut done = false
+    while !done && at + 8 <= data.len() {
+        let len = data.u32_be(at).to_int()
+        let name = data.slice(at + 4, at + 8).to_str()
+        let from = at + 8
+        let end = from + len
+        if end + 4 > data.len() {
+            return Err(damaged("the file is cut off"))
+        }
+        if name == "IDAT" || name == "PLTE" || name == "tRNS" {
+            let sum = compress.crc32(data.slice(at + 4, end))
+            if sum != data.u32_be(end).to_int() {
+                return Err(damaged("the checksum of its {name} chunk does not match"))
+            }
+        }
+        match name {
+            "IDAT" => idat.push_all(data.slice(from, end)),
+            "PLTE" => { palette = data.slice(from, end) },
+            "tRNS" => {
+                clear = data.slice(from, end)
+                has_clear = true
+            },
+            "iCCP" => { profile = read_profile(data.slice(from, end)) },
+            "IEND" => { done = true },
+            _ => {
+                // a capital first letter marks what a reader has to know
+                if data[at + 4] & 32 == 0 {
+                    return Err(raw.Unsupported("a PNG with a {name} chunk"))
+                }
+            },
+        }
+        at = end + 4
+    }
+    // DEFLATE makes at most 1032 bytes of one
+    if need > idat.len() * 1032 {
+        return Err(damaged(if idat.is_empty() { "it has no pixels" } else { "the file is cut off" }))
+    }
+    if h.kind == 3 && (palette.is_empty() || palette.len() % 3 != 0 || palette.len() > 768) {
+        return Err(damaged("a palette of {palette.len()} bytes"))
+    }
+    if has_clear && (h.kind == 0 && clear.len() != 2 || h.kind == 2 && clear.len() != 6 || h.kind == 3 && clear.len() > 256) {
+        return Err(damaged("{clear.len()} bytes of transparency"))
+    }
+    let mut buf = unpack(idat, need).map_error(|e| damaged(e.replace("compress: ", "")))?
+    if buf.len() < need {
+        return Err(damaged("rows are missing"))
+    }
+    let view = Look { h, palette, clear, has_clear: has_clear && (h.kind == 0 || h.kind == 2 || h.kind == 3) }
+    let n = view.parts()
+    if !h.interlaced {
+        unfilter(mut buf, 0, row_bytes(h, h.width), h.height, ((parts(h) * h.depth) / 8).max(1))?
+        let pixels = view.expand(buf, 0, h.width, h.height)
+        return Ok(raw.Raw { width: h.width, height: h.height, parts: n, pixels, profile: profile_for(h, profile) })
+    }
+    let mut out = bytes_of(0, h.width * h.height * n)
+    let mut start = 0
+    for (x, y, dx, dy) in passes(h) {
+        let w = (h.width - x + dx - 1) / dx
+        let rows = (h.height - y + dy - 1) / dy
+        if w > 0 && rows > 0 {
+            unfilter(mut buf, start, row_bytes(h, w), rows, ((parts(h) * h.depth) / 8).max(1))?
+            let some = view.expand(buf, start, w, rows)
+            let mut i = 0
+            for r in 0..<rows {
+                let mut to = ((y + r * dy) * h.width + x) * n
+                for _ in 0..<w {
+                    for k in 0..<n {
+                        out[to + k] = some[i + k]
+                    }
+                    i = i + n
+                    to = to + dx * n
+                }
+            }
+            start = start + (row_bytes(h, w) + 1) * rows
+        }
+    }
+    Ok(raw.Raw { width: h.width, height: h.height, parts: n, pixels: out, profile: profile_for(h, profile) })
+}
+
+// The rows in a picture's data. Some writers leave a little after the last
+// row, and some after the end of the compressed data: neither is a reason to
+// refuse a picture that is all there.
+fn unpack(idat: Bytes, need: Int) -> Result[Bytes, Str] {
+    match compress.unzlib(idat, need + 65536) {
+        Ok(b) => Ok(b),
+        Err(e) => {
+            let end = if e.contains("bytes after the end") { e.split("at byte ").last().flat_map(|n| n.parse_int()) ?? 0 } else { 0 }
+            if end > 0 && end < idat.len() { compress.unzlib(idat.slice(0, end), need + 65536) } else { Err(e) }
+        },
+    }
+}
+
+// The profile of an iCCP chunk: a name, a zero, the method and zlib data. A
+// broken one is left out, as browsers do, for the picture is still there.
+fn read_profile(chunk: Bytes) -> Bytes {
+    let mut p = 0
+    while p < chunk.len() && chunk[p] != 0 {
+        p = p + 1
+    }
+    if p + 2 >= chunk.len() || chunk[p + 1] != 0 {
+        return bytes([])
+    }
+    compress.unzlib(chunk.slice(p + 2, chunk.len()), 1_048_576) ?? bytes([])
+}
+
+// A profile goes with the colors it is for: "GRAY" or "RGB " at byte 16. Gray
+// with alpha comes out as Rgba, which a gray profile does not fit.
+fn profile_for(h: Header, profile: Bytes) -> Bytes {
+    let space = profile.slice(16, 20).to_str()
+    let gray = h.kind == 0
+    if gray && space == "GRAY" || h.kind != 0 && h.kind != 4 && space == "RGB " { profile } else { bytes([]) }
+}
+
+// Undoes the filters of `rows` rows from `start`, in place. `back` is how
+// many bytes lie between a byte and the same part of the pixel before it.
+fn unfilter(mut buf: Bytes, start: Int, len: Int, rows: Int, back: Int) -> Result[(), raw.Problem] {
+    for r in 0..<rows {
+        let row = start + r * (len + 1) + 1
+        let kind = buf[row - 1]
+        let above = row - len - 1
+        // the row above the first one is zero
+        let kind = if r > 0 { kind } else if kind == 2 { 0 } else if kind == 3 { 5 } else if kind == 4 { 1 } else { kind }
+        match kind {
+            0 => {},
+            1 => {
+                for i in row + back..<row + len {
+                    buf[i] = (buf[i] + buf[i - back]) & 255
+                }
+            },
+            2 => {
+                let mut i = 0
+                while i + 16 <= len {
+                    let a: Simd[UInt8, 16] = simd(buf, row + i)
+                    let b: Simd[UInt8, 16] = simd(buf, above + i)
+                    buf.put_simd(row + i, a + b)
+                    i = i + 16
+                }
+                for j in i..<len {
+                    buf[row + j] = (buf[row + j] + buf[above + j]) & 255
+                }
+            },
+            3 => {
+                for i in 0..<back.min(len) {
+                    buf[row + i] = (buf[row + i] + buf[above + i] / 2) & 255
+                }
+                for i in back..<len {
+                    buf[row + i] = (buf[row + i] + (buf[row + i - back] + buf[above + i]) / 2) & 255
+                }
+            },
+            4 => {
+                for i in 0..<back.min(len) {
+                    buf[row + i] = (buf[row + i] + buf[above + i]) & 255
+                }
+                for p in 0..<back {
+                    // each part of the pixels by itself, with its left and
+                    // upper left neighbor at hand
+                    let mut i = back + p
+                    if i < len {
+                        let mut a = buf[row + p]
+                        let mut c = buf[above + p]
+                        while i < len {
+                            let b = buf[above + i]
+                            a = (buf[row + i] + paeth(a, b, c)) & 255
+                            buf[row + i] = a
+                            c = b
+                            i = i + back
+                        }
+                    }
+                }
+            },
+            5 => {
+                // the third filter on the first row
+                for i in back..<len {
+                    buf[row + i] = (buf[row + i] + buf[row + i - back] / 2) & 255
+                }
+            },
+            _ => {
+                return Err(damaged("a row with filter {kind}"))
+            },
+        }
+    }
+    Ok(())
+}
+
+// Whichever of the left, upper and upper left neighbor is nearest to
+// `a + b - c`.
+fn paeth(a: Int, b: Int, c: Int) -> Int {
+    let pa = (b - c).abs()
+    let pb = (a - c).abs()
+    let pc = (a + b - c - c).abs()
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+// What it takes to make pixels of a file's bytes.
+struct Look {
+    h: Header,
+    palette: Bytes,
+    clear: Bytes,
+    has_clear: Bool,
+}
+
+fn parts(self: Look) -> Int {
+    match self.h.kind {
+        0 if !self.has_clear => 1,
+        2 | 3 if !self.has_clear => 3,
+        _ => 4,
+    }
+}
+
+// The pixels of `rows` rows of `w`, whose filters are undone, from `start`.
+fn expand(self: Look, buf: Bytes, start: Int, w: Int, rows: Int) -> Bytes {
+    let h = self.h
+    let len = row_bytes(h, w)
+    let n = self.parts()
+    let mut out = bytes([])
+    if h.depth == 8 && !self.has_clear && (h.kind == 0 || h.kind == 2 || h.kind == 6) {
+        out.reserve(len * rows)
+        for r in 0..<rows {
+            let row = start + r * (len + 1) + 1
+            out.push_all(buf.slice(row, row + len))
+        }
+        return out
+    }
+    out = bytes_of(255, w * rows * n)
+    let mut to = 0
+    if h.kind == 3 || h.depth < 8 {
+        // every value a pixel can have, looked up
+        let table = self.table()
+        let mask = (1 << h.depth) - 1
+        for r in 0..<rows {
+            let row = start + r * (len + 1) + 1
+            for x in 0..<w {
+                let bit = x * h.depth
+                let v = buf[row + bit / 8] >> (8 - h.depth - bit % 8) & mask
+                for k in 0..<n {
+                    out[to + k] = table[v * n + k]
+                }
+                to = to + n
+            }
+        }
+        return out
+    }
+    let wide = h.depth == 16
+    let step = h.depth / 8
+    let p = parts(h)
+    // the color that stands for clear, by its stored value
+    let key = if self.has_clear { (0..<p).map(|k| self.clear.u16_be(k * 2).to_int()) } else { [] }
+    for r in 0..<rows {
+        let mut at = start + r * (len + 1) + 1
+        for _ in 0..<w {
+            let a = part(buf, at, wide)
+            if h.kind == 4 {
+                let v = narrow(a, wide)
+                out[to] = v
+                out[to + 1] = v
+                out[to + 2] = v
+                out[to + 3] = narrow(part(buf, at + step, wide), wide)
+            } else if p == 1 {
+                let v = narrow(a, wide)
+                out[to] = v
+                if n == 4 {
+                    out[to + 1] = v
+                    out[to + 2] = v
+                    if a == key[0] {
+                        out[to + 3] = 0
+                    }
+                }
+            } else {
+                let g = part(buf, at + step, wide)
+                let b = part(buf, at + step * 2, wide)
+                out[to] = narrow(a, wide)
+                out[to + 1] = narrow(g, wide)
+                out[to + 2] = narrow(b, wide)
+                if p == 4 {
+                    out[to + 3] = narrow(part(buf, at + step * 3, wide), wide)
+                } else if n == 4 && a == key[0] && g == key[1] && b == key[2] {
+                    out[to + 3] = 0
+                }
+            }
+            to = to + n
+            at = at + p * step
+        }
+    }
+    out
+}
+
+fn part(buf: Bytes, at: Int, wide: Bool) -> Int {
+    if wide { buf[at] << 8 | buf[at + 1] } else { buf[at] }
+}
+
+// 16 bits as 8, to the nearest.
+fn narrow(v: Int, wide: Bool) -> Int {
+    if wide { (v * 255 + 32895) >> 16 } else { v }
+}
+
+// The pixel for each value of a palette or of gray with up to 8 bits. An
+// index past the palette's end is black.
+fn table(self: Look) -> Bytes {
+    let n = self.parts()
+    let count = 1 << self.h.depth
+    let mut out = bytes_of(255, count * n)
+    let key = if self.has_clear && self.h.kind == 0 { self.clear.u16_be(0).to_int() } else { -1 }
+    for v in 0..<count {
+        for k in 0..<n.min(3) {
+            out[v * n + k] = if self.h.kind == 3 { self.palette.get(v * 3 + k) ?? 0 } else { v * 255 / (count - 1) }
+        }
+        if n == 4 {
+            out[v * 4 + 3] = if self.h.kind == 3 { self.clear.get(v) ?? 255 } else if v == key { 0 } else { 255 }
+        }
+    }
+    out
+}
+
+// ---------- writing ----------
+
+pub fn write(img: raw.Raw, level: Int) -> Bytes {
+    let n = img.parts
+    let mut head = bytes_of(0, 13)
+    head.put_u32_be(0, img.width.to_uint32())
+    head.put_u32_be(4, img.height.to_uint32())
+    head[8] = 8
+    head[9] = match n {
+        1 => 0,
+        3 => 2,
+        _ => 6,
+    }
+    let mut out = magic()
+    chunk(mut out, "IHDR", head)
+    let profile = img.profile
+    if !profile.is_empty() {
+        chunk(mut out, "iCCP", "icc\0\0".to_bytes() + deflated(profile, 9))
+    }
+    let len = img.width * n
+    let rows = if level == 0 { plain(img.pixels, len, img.height) } else { filter(img.pixels, len, img.height, n) }
+    chunk(mut out, "IDAT", deflated(rows, level))
+    chunk(mut out, "IEND", bytes([]))
+    out
+}
+
+fn deflated(data: Bytes, level: Int) -> Bytes {
+    compress.zlib(data, compress.Level.from(level) ?? 6)
+}
+
+fn chunk(mut out: Bytes, name: Str, body: Bytes) {
+    let at = out.len()
+    out.push_all(bytes_of(0, 4))
+    out.put_u32_be(at, body.len().to_uint32())
+    out.push_all(name.to_bytes())
+    out.push_all(body)
+    let sum = compress.crc32_more(compress.crc32(name.to_bytes()), body)
+    out.push_all(bytes_of(0, 4))
+    out.put_u32_be(out.len() - 4, sum.to_uint32())
+}
+
+fn plain(pixels: Bytes, len: Int, rows: Int) -> Bytes {
+    let mut out = bytes([])
+    out.reserve((len + 1) * rows)
+    for r in 0..<rows {
+        out.push(0)
+        out.push_all(pixels.slice(r * len, (r + 1) * len))
+    }
+    out
+}
+
+// Each row with the filter that leaves the smallest numbers, which compress
+// best.
+fn filter(pixels: Bytes, len: Int, rows: Int, back: Int) -> Bytes {
+    let mut out = bytes_of(0, (len + 1) * rows)
+    // the row before and this one, with zeros to the left of both, and room
+    // for whole steps of 16
+    let room = back + len + 16
+    let mut above = bytes_of(0, room)
+    let mut row = bytes_of(0, room)
+    let mut tries = (0..<5).map(|_| bytes_of(0, len + 16))
+    for r in 0..<rows {
+        copy(pixels, r * len, mut row, back, len)
+        let mut best = 0
+        let mut least = 0x7fff_ffff_ffff_ffff
+        for kind in 0..<5 {
+            let cost = try_filter(kind, row, above, back, len, mut tries[kind])
+            if cost < least {
+                least = cost
+                best = kind
+            }
+        }
+        let to = r * (len + 1)
+        out[to] = best
+        copy(tries[best], 0, mut out, to + 1, len)
+        (above, row) = (row, above)
+    }
+    out
+}
+
+// Copies `n` bytes of `src` from `at` to `to`.
+fn copy(src: Bytes, at: Int, mut out: Bytes, to: Int, n: Int) {
+    let mut i = 0
+    while i + 32 <= n {
+        let v: Simd[UInt8, 32] = simd(src, at + i)
+        out.put_simd(to + i, v)
+        i = i + 32
+    }
+    while i < n {
+        out[to + i] = src[at + i]
+        i = i + 1
+    }
+}
+
+// A row through one filter, and the sum of what is left, each byte taken as
+// a small number above or below zero.
+fn try_filter(kind: Int, row: Bytes, above: Bytes, back: Int, len: Int, mut out: Bytes) -> Int {
+    let mut total = 0
+    let mut i = 0
+    while i < len {
+        let x: Simd[UInt8, 16] = simd(row, back + i)
+        let v = if kind == 0 {
+            x
+        } else if kind == 1 {
+            x - simd(row, i)
+        } else if kind == 2 {
+            x - simd(above, back + i)
+        } else {
+            let a: Simd[UInt8, 16] = simd(row, i)
+            let b: Simd[UInt8, 16] = simd(above, back + i)
+            if kind == 3 {
+                x - ((a & b) + ((a ^ b) >> 1))
+            } else {
+                let c: Simd[UInt8, 16] = simd(above, i)
+                x - paeth_16(a, b, c)
+            }
+        }
+        out.put_simd(i, v)
+        let zero: Simd[UInt8, 16] = splat(0)
+        let size = v.min(zero - v)
+        if len - i >= 16 {
+            total = total + size.to_uint16().sum().to_int()
+        } else {
+            for k in 0..<len - i {
+                total = total + size[k].to_int()
+            }
+        }
+        i = i + 16
+    }
+    total
+}
+
+fn paeth_16(a: Simd[UInt8, 16], b: Simd[UInt8, 16], c: Simd[UInt8, 16]) -> Simd[UInt8, 16] {
+    let wa = a.to_int16()
+    let wb = b.to_int16()
+    let wc = c.to_int16()
+    let da = wb - wc
+    let db = wa - wc
+    let dc = da + db
+    let pa = da.max(-da)
+    let pb = db.max(-db)
+    let pc = dc.max(-dc)
+    let low = pb.min(pc)
+    pa.le(low).choose(wa, pb.le(pc).choose(wb, wc)).to_uint8()
+}

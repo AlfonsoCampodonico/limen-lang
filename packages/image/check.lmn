@@ -1,0 +1,291 @@
+// The package's tests. The files in here are small ones that Pillow wrote,
+// and three of PngSuite, which come in a plain and an interlaced form of the
+// same picture.
+use base64
+use image
+
+fn file(text: Str) -> Bytes {
+    base64.decode(text) ?? panic("not base64")
+}
+
+fn good(r: Result[image.Image, image.ReadError]) -> image.Image {
+    match r {
+        Ok(p) => p,
+        Err(e) => panic(e.message()),
+    }
+}
+
+fn near(a: List[Int], b: List[Int], by: Int) -> Bool {
+    a.len() == b.len() && a.with_index().all(|x| (x.1 - b[x.0]).abs() <= by)
+}
+
+// The four fields of the test pictures: red, green, blue and light gray.
+fn is_fields(p: image.Image, by: Int) -> Bool {
+    let x = p.width / 8
+    let y = p.height / 6
+    near(p.pixel(x, y), [220, 30, 30], by) && near(p.pixel(p.width - 1 - x, y), [40, 200, 60], by) && near(p.pixel(x, p.height - 1 - y), [30, 40, 210], by) && near(p.pixel(p.width - 1 - x, p.height - 1 - y), [240, 240, 240], by)
+}
+
+fn fields(width: Int, height: Int) -> image.Image {
+    let mut b = bytes_of(0, width * height * 3)
+    for y in 0..<height {
+        for x in 0..<width {
+            let c = match (x * 2 < width, y * 2 < height) {
+                (true, true) => [220, 30, 30],
+                (false, true) => [40, 200, 60],
+                (true, false) => [30, 40, 210],
+                (false, false) => [240, 240, 240],
+            }
+            for i in 0..<3 {
+                b[(y * width + x) * 3 + i] = c[i]
+            }
+        }
+    }
+    image.from_pixels(width, height, image.Colors.Rgb, b)
+}
+
+// Numbers that look random and are the same every time.
+struct Dice {
+    state: Int,
+}
+
+fn roll(mut self: Dice, sides: Int) -> Int {
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    (self.state >> 8) % sides
+}
+
+fn noise(width: Int, height: Int, colors: image.Colors) -> image.Image {
+    let mut d = Dice { state: width * 31 + height }
+    let mut b = bytes_of(0, width * height * colors.channels())
+    for i in 0..<b.len() {
+        b[i] = d.roll(256)
+    }
+    image.from_pixels(width, height, colors, b)
+}
+
+test "a PNG gives back every pixel" {
+    for colors in [image.Colors.Gray, image.Colors.Rgb, image.Colors.Rgba] {
+        for (w, h) in [(1, 1), (7, 5), (33, 20)] {
+            let p = noise(w, h, colors)
+            for level in [0, 1, 6, 9] {
+                assert(image.read(p.png(level)) == Ok(p))
+            }
+        }
+    }
+}
+
+test "interlaced PNGs are the pictures of the plain ones" {
+    let p = good(image.read(file(palette_plain())))
+    assert((p.width, p.height, p.colors) == (32, 32, image.Colors.Rgb))
+    assert(image.read(file(palette_interlaced())) == Ok(p))
+    let g = good(image.read(file(gray_interlaced())))
+    assert(g.colors == image.Colors.Rgba)
+    // its alpha grows from left to right, and its gray from the top down
+    assert(g.pixel(0, 9) == [180, 180, 180, 0])
+    assert(g.pixel(31, 9) == [180, 180, 180, 255])
+}
+
+test "JPEGs of every kind" {
+    let p = good(image.read(file(restarts())))
+    assert((p.width, p.height, p.colors) == (48, 32, image.Colors.Rgb))
+    assert(is_fields(p, 3))
+    let c = good(image.read(file(cmyk())))
+    assert(is_fields(c, 4))
+    let g = good(image.read(file(gray())))
+    assert(g.colors == image.Colors.Gray)
+    assert(near(g.pixel(5, 5), [87], 2) && near(g.pixel(40, 28), [240], 2))
+}
+
+test "a photo on its side is turned upright" {
+    // progressive, and turned a quarter by its Exif data
+    let data = file(progressive())
+    let i = image.info(data) ?? panic("no picture")
+    assert((i.width, i.height, i.orientation, i.format.mime()) == (32, 48, 6, "image/jpeg"))
+    let p = good(image.read(data))
+    assert((p.width, p.height) == (32, 48))
+    assert(is_fields(p.turn_left(), 3))
+    let t = good(image.thumbnail(data, 16, 16))
+    assert((t.width, t.height) == (11, 16))
+    assert(is_fields(t.turn_left(), 8))
+}
+
+test "a JPEG written and read again" {
+    let p = fields(48, 32)
+    assert(is_fields(good(image.read(p.jpeg())), 3))
+    assert(is_fields(good(image.read(p.jpeg(95))), 2))
+    assert(p.jpeg(30).len() < p.jpeg(95).len())
+    // sizes that fill no block, down to one pixel
+    for (w, h) in [(1, 1), (9, 3), (17, 16)] {
+        for colors in [image.Colors.Gray, image.Colors.Rgb] {
+            let q = image.from_pixels(w, h, colors, bytes_of(90, w * h * colors.channels()))
+            let back = good(image.read(q.jpeg(70)))
+            assert((back.width, back.height, back.colors) == (w, h, colors))
+            assert(back.pixels.to_list().all(|v| (v - 90).abs() <= 1))
+        }
+    }
+    // clear pixels turn white, for a JPEG has no alpha
+    let clear = image.from_pixels(8, 8, image.Colors.Rgba, bytes_of(0, 256))
+    assert(near(good(image.read(clear.jpeg())).pixel(3, 3), [255, 255, 255], 1))
+}
+
+test "resize, fit and fill" {
+    let p = fields(120, 80)
+    let r = p.resize(30, 60)
+    assert((r.width, r.height) == (30, 60))
+    assert(is_fields(r, 1))
+    assert(p.resize(120, 80) == p)
+    let f = p.fit(60, 60)
+    assert((f.width, f.height) == (60, 40))
+    assert(is_fields(f, 1))
+    // never larger than it was
+    assert(p.fit(500, 500) == p)
+    let c = p.fill(40, 40)
+    assert((c.width, c.height) == (40, 40))
+    assert(is_fields(c, 1))
+    // one color stays that color, whatever the sizes
+    let one = image.from_pixels(50, 40, image.Colors.Gray, bytes_of(200, 2000))
+    for (w, h) in [(1, 1), (7, 90), (49, 41), (300, 3)] {
+        assert(one.resize(w, h).pixels == bytes_of(200, w * h))
+    }
+}
+
+test "the color of clear pixels does not bleed when resizing" {
+    // the left half is clear red, the right half solid blue
+    let mut b = bytes_of(0, 40 * 10 * 4)
+    for i in 0..<400 {
+        let solid = i % 40 >= 20
+        b[i * 4] = if solid { 0 } else { 255 }
+        b[i * 4 + 2] = if solid { 255 } else { 0 }
+        b[i * 4 + 3] = if solid { 255 } else { 0 }
+    }
+    let p = image.from_pixels(40, 10, image.Colors.Rgba, b).resize(9, 3)
+    for x in 0..<9 {
+        let c = p.pixel(x, 1)
+        assert(c[3] == 0 || (c[0] <= 2 && c[2] >= 253))
+    }
+}
+
+test "thumbnail and cover match reading and resizing" {
+    let p = fields(400, 240)
+    for data in [p.jpeg(90), p.png(1)] {
+        let t = good(image.thumbnail(data, 50, 50))
+        assert((t.width, t.height) == (50, 30))
+        assert(is_fields(t, 4))
+        let c = good(image.cover(data, 50, 50))
+        assert((c.width, c.height) == (50, 50))
+        assert(is_fields(c, 4))
+    }
+}
+
+test "crop and turn" {
+    let p = noise(5, 3, image.Colors.Rgb)
+    let c = p.crop(1, 1, 3, 2)
+    assert((c.width, c.height) == (3, 2))
+    assert(c.pixel(2, 1) == p.pixel(3, 2))
+    assert(p.turn_right().pixel(2, 0) == p.pixel(0, 0))
+    assert(p.turn_right().turn_left() == p)
+    assert(p.turn_right().turn_right() == p.turn_around())
+    assert(p.mirror().pixel(0, 1) == p.pixel(4, 1))
+}
+
+test "colors" {
+    let p = image.from_pixels(1, 1, image.Colors.Rgba, bytes([200, 100, 0, 128]))
+    assert(p.rgb().pixel(0, 0) == [200, 100, 0])
+    assert(near(p.over(0, 0, 0).pixel(0, 0), [100, 50, 0], 1))
+    assert(near(p.over(0, 0, 0).gray().pixel(0, 0), [59], 1))
+    assert(p.rgb().rgba().pixel(0, 0)[3] == 255)
+}
+
+test "a color profile is kept" {
+    // a profile says at byte 16 what colors it is for
+    let profile = bytes_of(7, 16) + "RGB ".to_bytes() + bytes_of(9, 70_000)
+    let p = noise(9, 9, image.Colors.Rgb).with_profile(profile)
+    // in two pieces in a JPEG
+    assert(good(image.read(p.jpeg())).color_profile() == profile)
+    assert(good(image.read(p.png())).color_profile() == profile)
+    assert(p.resize(3, 3).color_profile() == profile)
+}
+
+test "what is not a picture, and what is too large" {
+    assert(image.read("GIF89a".to_bytes()) == Err(image.ReadError.NotAnImage))
+    assert(image.read(bytes([])) == Err(image.ReadError.NotAnImage))
+    let p = noise(30, 20, image.Colors.Rgb)
+    for data in [p.png(), p.jpeg()] {
+        assert(image.read(data, max_pixels: 599) == Err(image.ReadError.TooLarge(30, 20)))
+        assert(image.thumbnail(data, 5, 5, max_pixels: 599) == Err(image.ReadError.TooLarge(30, 20)))
+        assert(image.read(data, max_pixels: 600).is_ok())
+        // nothing is read of a file that says it is huge
+        let mut huge = data
+        let at = if data[0] == 137 { 16 } else { size_at(data) }
+        huge[at] = 127
+        huge[at + 2] = 127
+        assert(image.read(huge).is_err())
+        for n in [3, 20, 60, data.len() / 2, data.len() - 20] {
+            assert(image.read(data.slice(0, n)).is_err())
+        }
+    }
+}
+
+// Where a JPEG's height and width are.
+fn size_at(data: Bytes) -> Int {
+    let mut at = 2
+    while data[at + 1] != 192 {
+        at = at + 2 + data.u16_be(at + 2).to_int()
+    }
+    at + 5
+}
+
+test "broken files give an error or a picture, never a panic" {
+    let files = [
+        file(progressive()),
+        file(restarts()),
+        file(cmyk()),
+        file(gray()),
+        file(palette_interlaced()),
+        noise(20, 20, image.Colors.Rgb).jpeg(),
+        noise(20, 20, image.Colors.Rgba).png(),
+    ]
+    let mut d = Dice { state: 1 }
+    for i in 0..<2000 {
+        let mut f = files[i % files.len()]
+        for _ in 0..<1 + d.roll(4) {
+            f[d.roll(f.len())] = if d.roll(2) == 0 { d.roll(256) } else { d.roll(8) }
+        }
+        if d.roll(8) == 0 {
+            f = f.slice(0, d.roll(f.len()))
+        }
+        match image.read(f, max_pixels: 100_000) {
+            Ok(p) => assert(p.pixels.len() == p.width * p.height * p.colors.channels()),
+            Err(e) => assert(e.message() != ""),
+        }
+        let _ = image.thumbnail(f, 9, 9, max_pixels: 100_000)
+    }
+}
+
+fn progressive() -> Str {
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wgARCAAgADADASIAAhEBAxEB/8QAFwABAQEBAAAAAAAAAAAAAAAAAAUHBv/EABgBAAMBAQAAAAAAAAAAAAAAAAIFBgME/9oADAMBAAIQAxAAAAGUOGqWY1kJsBmuXFy2a5keuLNQWaf/xAAUEAEAAAAAAAAAAAAAAAAAAABA/9oACAEBAAEFAkf/xAAaEQABBQEAAAAAAAAAAAAAAAAQAAMGQ4HB/9oACAEDAQE/AVIa94Wx/8QAGBEAAgMAAAAAAAAAAAAAAAAAABACBUL/2gAIAQIBAT8BJOxyv//EABQQAQAAAAAAAAAAAAAAAAAAAED/2gAIAQEABj8CR//EABQQAQAAAAAAAAAAAAAAAAAAAED/2gAIAQEAAT8hR//aAAwDAQACAAMAAAAQ8qBDCA//xAAWEQADAAAAAAAAAAAAAAAAAAAQIEH/2gAIAQMBAT8QRqH/xAAXEQADAQAAAAAAAAAAAAAAAAAAEMFB/9oACAECAQE/EDDvF//EABQQAQAAAAAAAAAAAAAAAAAAAED/2gAIAQEAAT8QR//Z"
+}
+
+fn restarts() -> Str {
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAgADADASEAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/90ABAAC/9oADAMBAAIRAxEAPwDlqK8M/VArsayqdD838Qv+Yb/t/wD9tP/QsUV8yfBHHUV1H9In/9Hlq7GvnqnQ7PEL/mG/7f8A/bQorI/Nj//S83or9NPOCvrivmeI/wDl18/0OnD9T//T9wooA+R6K/TTzj//1PN6+uK+n4j/AOXXz/Q58P1CivmDoP/Z"
+}
+
+fn cmyk() -> Str {
+    "/9j/7gAOQWRvYmUAZAAAAAAA/9sAQwAIBgYHBgUIBwcHCQkICgwUDQwLCwwZEhMPFB0aHx4dGhwcICQuJyAiLCMcHCg3KSwwMTQ0NB8nOT04MjwuMzQy/8AAFAgAIAAwBEMRAE0RAFkRAEsRAP/EABgAAQEBAQEAAAAAAAAAAAAAAAAIBQcE/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAA4EQwBNAFkASwAAPwDrjjrjrv4AAJLVU3gAAFaJVYIAACS1VN4AAB5UvqWAAAWkshvAAAItRuwQAAFpLIbwAAD/2Q=="
+}
+
+fn gray() -> Str {
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAgADABAREA/8QAFwABAQEBAAAAAAAAAAAAAAAAAAYIB//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AlgWII4FiDl4NcAyODXAP/9k="
+}
+
+fn palette_plain() -> Str {
+    "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgAgMAAAAOFJJnAAAABGdBTUEAAYagMeiWXwAAAANzQklUAQEBfC53ggAAAAxQTFRFAP8A/wAA//8AAAD/ZT8rugAAACJJREFUeJxj+B+6igGEGfAw8MnBGKugLHwMqNL/+BiDzD0AvUl/geqJjhsAAAAASUVORK5CYII="
+}
+
+fn palette_interlaced() -> Str {
+    "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgAgMAAAF5E6LxAAAABGdBTUEAAYagMeiWXwAAAANzQklUAQEBfC53ggAAAAxQTFRFAP8A/wAA//8AAAD/ZT8rugAAAFFJREFUeJxjeMewmwGEXRgEwdjMjCE5GUreuAFi9Pais78u+LqAgT+KP4oByPjKAGTw4xZDSCBkEUpIUvc/dBUYIxiYQqugLAQDKvEfwaCSOQC0Wn3pH3XhAwAAAABJRU5ErkJggg=="
+}
+
+fn gray_interlaced() -> Str {
+    "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAQAAAGudILpAAAABGdBTUEAAYagMeiWXwAAAI1JREFUeJztj80KgzAMx3+BHvTWvUH7KPbB9yhzT7Dt5LUeHBWiEkFWhpgQGtL/RyIZOhLJ3Zli2UgOJAvzgECcs/ygoZsDyb7wA5Hoek2pMpAXeDw3VaVbMHTUADx/biG5Wbt+Lve2LD4W4FKoZnFYQQZovtmqd8+kNR2sMG8wBU6wwQlOuDb4hw2OCozsTz0JHVlVXQAAAABJRU5ErkJggg=="
+}
