@@ -63,8 +63,10 @@ fn no_exits() -> Exits {
 // `refs`: the function's `mut` parameters, owned all through it and never
 // released, since the caller's place keeps the value; they are pinned
 // everywhere, handlers included.
-// `pin`: variables a defer's handler reads; they stay live at every point
-// of its guarded statements, since a panic can leave them anywhere.
+// `pin`: variables a defer's handler reads, and those read after a group's
+// body with a deadline; they stay live at every point of the guarded
+// statements or the body, since a panic or the deadline can leave them
+// anywhere.
 //
 // An `else if` chain, or a match lowered to one (a std table of thousands
 // of cases), nests each test in the last statement of the `else` before:
@@ -164,10 +166,12 @@ fn live_stmt(refs: List[Int], pin: List[Int], s: ir.Stmt, out: List[Int], ex: Ex
         Return(a) => plain(ids([a])),
         Drop(_) | GuardEnd(_) | Line(_) => plain(out),
         Scope(g, body) => {
-            // the deadline can stop the body anywhere; the code after reads
-            // only what is live after it, which the body keeps
-            let bb = live_block(refs, pin, body, out, ex)
-            (Ann { s, out, sub: ScopeSub(bb) }, intset.union(pin, intset.union(ids([g]), bb.lin)))
+            // The deadline can stop the body anywhere, and the code after then
+            // reads what is live there: those variables hold a value all
+            // through the body, also where the body would write a new one
+            // before reading them again.
+            let bb = live_block(refs, out, body, out, ex)
+            (Ann { s, out, sub: ScopeSub(bb) }, intset.union(ids([g]), bb.lin))
         },
         Guard(_, h, b) => {
             // A panic can leave the body anywhere, and the handler then reads
