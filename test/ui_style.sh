@@ -21,3 +21,6 @@ done
 sh "$root/dev/ui/drive.sh" "$limen" "$root/examples/chart_app.lmn" "10 l;20 p;2000 l;2200 p;2300 q" > "$tmp/got"
 printf 'light, Sans 14\ndark, Sans 14\n' > "$tmp/want"
 diff "$tmp/want" "$tmp/got" || { echo "ui: the window's style is not the desktop's"; exit 1; }
+# and a canvas is told
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/style.lmn" "2300 q")
+[ "$said" = "sized dark" ] || { echo "ui: a canvas heard of the style: $said"; exit 1; }

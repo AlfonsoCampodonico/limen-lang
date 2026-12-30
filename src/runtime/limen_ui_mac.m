@@ -1928,7 +1928,12 @@ static NSDictionary *ui_writing(LimenEditor *t);
 - (BOOL)isFlipped { return YES; }
 - (BOOL)isAccessibilityElement { return YES; }
 - (void)recolour:(NSNotification *)n { [self again]; }
-- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self again]; self.paper.needsDisplay = YES; }
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self again]; self.paper.needsDisplay = YES; [self styled]; }
+// The style is the window's, and the app's until there is one.
+- (void)styled {
+  NSAppearance *a = self.window ? self.effectiveAppearance : NSApp.effectiveAppearance;
+  ui_board_style(&board, [[a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua]);
+}
 - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self again]; }
 // Every colour or pixel may be another now.
 - (void)again { [self.ground forget]; [self shown]; }
@@ -1954,6 +1959,7 @@ static NSDictionary *ui_writing(LimenEditor *t);
 - (void)setFrameSize:(NSSize)z {
   [super setFrameSize:z];
   [self shown];
+  [self styled];
   ui_board_size(&board, z.width, z.height);
 }
 - (void)viewDidMoveToWindow {

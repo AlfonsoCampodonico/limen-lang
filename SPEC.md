@@ -5857,6 +5857,7 @@ A `ui.Picture` is shapes made ready once. A program that shows the same ones aga
 | `Pressed(key, held)` | a key is pressed: its name, one of `"Left"`, `"Right"`, `"Up"`, `"Down"`, `"Enter"`, `"Tab"`, `"Escape"`, `"Backspace"`, `"Delete"`, `"Home"`, `"End"`, `"PageUp"`, `"PageDown"` and `"F1"` to `"F12"`, or the text it types. Shift and Tab are `"Tab"` with `shift`. A canvas hears the keys `"F1"` to `"F12"` while the sidebar has the keyboard too |
 | `Edited(text, from, to)` | the user changed the field's text, or what is selected in it |
 | `Clicked(id)`, `Closed(id)` | one of the board's `controls` was pressed, or a tab of them is to close |
+| `Dark(yes)` | the platform's style is the dark one: before the first `Sized` when it is, and whenever it changes. The `Ink`s follow it by themselves; this is for a drawing in `Rgb` that has a dark kind |
 
 `held` is a `ui.Held`, whose `shift`, `alt` and `command` say which of these keys are down; `command` is Command on macOS and Ctrl on Linux, and `ui.held(shift, alt, command)` makes one for a test. `Board`, `Edit`, `Control`, `Style`, `Input` and `Held` may gain fields and variants. A program that falls behind is not buried: the `Moved` that come meanwhile are one, the last, the `Wheel` are one, their sum, and so for `Sized`. A letter with Command or Ctrl that no menu has is not heard. The text an input method or a dead key makes comes as one `Pressed` when it is done.
 

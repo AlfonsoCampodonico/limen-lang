@@ -11,13 +11,14 @@
      8 FROM TO TEXT      the field's text, and what is selected in bytes
      9 ID   a control was pressed           10 ID   a tab is to close
      11 X Y where the pointer is, before a 6 when that is another place
+     13 1   the platform's style is dark, or 13 0, light again
    The pointer and the wheel say more than a program can draw. So of 1, 3 and
    6 there is one on its way at a time, with its number as the event's change;
    what comes meanwhile is kept, the last place and the sum of the wheel's,
    until the program has drawn what came of that one (the operation Y). */
-enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED, UI_OVER };
+enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED, UI_OVER, UI_DARK = 13 };
 enum { UI_SHIFT = 1, UI_ALT = 2, UI_COMMAND = 4 };
-typedef struct { int id; int64_t sent, heard; int sized, moved, over; double width, height, x, y, dx, dy, ox, oy; } UiBoard;
+typedef struct { int id; int64_t sent, heard; int sized, moved, over, dark; double width, height, x, y, dx, dy, ox, oy; } UiBoard;
 
 static long long ui_mil(double x) { return x > -1e9 && x < 1e9 ? (long long)(x * 1000) : 0; }
 static void ui_board_say(UiBoard *b, int what, int64_t nth, double x, double y) {
@@ -44,6 +45,14 @@ static void ui_board_size(UiBoard *b, double width, double height) {
   b->height = height;
   b->sized = 1;
   ui_board_next(b);
+}
+/* before the first size, so that a program can draw by it from the start; light
+   is what it takes for granted */
+static void ui_board_style(UiBoard *b, int dark) {
+  if (dark == b->dark) return;
+  b->dark = dark;
+  ui_board_flush(b);
+  ui_event(b->id, 0, UI_DARK, dark ? "1" : "0");
 }
 static void ui_board_move(UiBoard *b, double x, double y) { b->x = x; b->y = y; b->moved = 1; ui_board_next(b); }
 /* where the wheel that comes next turns */
