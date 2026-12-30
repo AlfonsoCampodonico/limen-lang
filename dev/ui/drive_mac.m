@@ -270,7 +270,7 @@ static void act(const char *c) {
   if (strcmp(c, "e") == 0) c = "ef0";
   LimenUi *u = nil;
   NSString *text = @"";
-  if (c[1] && c[0] != 'p' && c[0] != 'q') {
+  if (c[1] && (c[0] != 'p' || c[1] == 'v') && c[0] != 'q') {   // "p" and "pN" are pictures
     text = c[3] ? @(c + 3 + (c[3] == ' ')) : @"";
     if (!(u = nth(c[1], c[2] - '0'))) { fprintf(stderr, "ui drive: no widget for %s\n", c); return; }
     if (c[1] == 'v') { on_canvas((LimenCanvas *)u.inner, c[0], text.UTF8String); return; }
@@ -486,9 +486,11 @@ static void allows(void) {
 }
 // What is printed goes to the next of UI_PICK, as a PDF, or nowhere with "".
 static void prints(void) {
+  // the class that AppKit makes one of has its own runOperation
+  Class made = NSClassFromString(@"NSConcretePrintOperation") ?: NSPrintOperation.class;
   static BOOL (*was)(id, SEL);
-  was = (BOOL (*)(id, SEL))class_getMethodImplementation(NSPrintOperation.class, @selector(runOperation));
-  stead(NSPrintOperation.class, @selector(runOperation), ^BOOL(NSPrintOperation *o) {
+  was = (BOOL (*)(id, SEL))class_getMethodImplementation(made, @selector(runOperation));
+  stead(made, @selector(runOperation), ^BOOL(NSPrintOperation *o) {
     char *end = strchr(picks, ';');
     if (end) *end = 0;
     NSString *to = @(picks);
