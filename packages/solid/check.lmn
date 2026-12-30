@@ -1,0 +1,256 @@
+// The package's tests. The numbers to compare with come from geometry, not
+// from other runs; the package was also compared with the Manifold library on
+// random models, see README.md.
+use solid
+
+fn near(a: Float, b: Float) -> Bool {
+    (a - b).abs() <= 0.000000001 * (1.0 + b.abs())
+}
+
+fn is_solid(s: solid.Solid, volume: Float, area: Float) {
+    assert_eq(s.fault(), "")
+    if !near(s.volume(), volume) || !near(s.area(), area) {
+        panic("volume {s.volume()} and area {s.area()}, not {volume} and {area}")
+    }
+}
+
+// Numbers that look random and are the same every time.
+struct Dice {
+    state: Int,
+}
+
+fn roll(mut self: Dice, sides: Int) -> Int {
+    self.state = (self.state * 1103515245 + 12345) % 2147483648
+    (self.state >> 8) % sides
+}
+
+fn size(mut self: Dice) -> Float {
+    (self.roll(6) + 1).to_float()
+}
+
+fn cube() -> solid.Solid {
+    solid.box(10.0, 10.0, 10.0)
+}
+
+test "shapes have the size they should" {
+    is_solid(cube(), 1000.0, 600.0)
+    assert_eq(cube().triangles(), 12)
+    // a square of diagonal 20, four sides to a circle
+    is_solid(solid.cylinder(10.0, 5.0, 4), 1000.0, 400.0 + 200.0.sqrt() * 20.0)
+    is_solid(solid.cone(10.0, 30.0, segments: 4), 2000.0, 200.0 + 2.0 * 200.0.sqrt() * (900.0 + 50.0).sqrt())
+    is_solid(solid.cone(0.0, 30.0, 10.0, 4), 2000.0, 200.0 + 2.0 * 200.0.sqrt() * (900.0 + 50.0).sqrt())
+    // an octahedron
+    is_solid(solid.sphere(10.0, 4), 4000.0 / 3.0, 400.0 * 3.0.sqrt())
+    let ball = solid.sphere(10.0, 256)
+    assert((ball.volume() / 4188.790204786391 - 1.0).abs() < 0.0005)
+    assert_eq(ball.bounds(), ((-10.0, -10.0, -10.0), (10.0, 10.0, 10.0)))
+    let ring = solid.torus(10.0, 2.0, 256)
+    assert((ring.volume() / 789.5683520871486 - 1.0).abs() < 0.001)
+    let round = solid.rounded_box(10.0, 20.0, 30.0, 2.0)
+    assert_eq(round.fault(), "")
+    assert_eq(round.bounds(), ((0.0, 0.0, 0.0), (10.0, 20.0, 30.0)))
+}
+
+test "outlines are pulled up and turned" {
+    let frame = solid.rect(10.0, 10.0).hole(solid.rect(4.0, 4.0).move(3.0, 3.0))
+    is_solid(solid.extrude(frame, 5.0), 420.0, 2.0 * 84.0 + 56.0 * 5.0)
+    // half as wide at the top: a pyramid without its tip
+    is_solid(solid.extrude(solid.rect(10.0, 10.0).move(-5.0, -5.0), 6.0, top: 0.5), 350.0, 125.0 + 4.0 * 7.5 * (36.0 + 6.25).sqrt())
+    let twisted = solid.extrude(frame.move(-5.0, -5.0), 20.0, twist: 360.0, slices: 400)
+    assert_eq(twisted.fault(), "")
+    assert((twisted.volume() / 1680.0 - 1.0).abs() < 0.01)
+    let point = solid.extrude(frame, 9.0, top: 0.0)
+    assert_eq(point.fault(), "")
+    assert(near(point.volume(), 84.0 * 9.0 / 3.0))
+    // a quarter of a square ring
+    let part = solid.revolve(solid.rect(2.0, 3.0).move(5.0), degrees: 90.0, segments: 4)
+    assert_eq(part.fault(), "")
+    assert_eq(part.triangles(), 12)
+    assert(near(solid.revolve(solid.rect(2.0, 3.0).move(5.0), segments: 4).volume(), (98.0 - 50.0) * 3.0))
+}
+
+test "joined and cut" {
+    let a = cube()
+    let b = a.move(5.0, 5.0, 5.0)
+    is_solid(a + b, 1875.0, 1050.0)
+    is_solid(a - b, 875.0, 600.0)
+    is_solid(a.intersect(b), 125.0, 150.0)
+    // a hole through a flat plate
+    let hole = solid.cylinder(2.0, 20.0, 4).move(5.0, 5.0, -5.0)
+    is_solid(a - hole, 920.0, 600.0 - 16.0 + 4.0 * 8.0.sqrt() * 10.0)
+    // a room inside, which has a surface of its own
+    is_solid(a - solid.box(2.0, 2.0, 2.0).move(4.0, 4.0, 4.0), 992.0, 624.0)
+}
+
+test "faces that lie on each other" {
+    let a = cube()
+    is_solid(a + a, 1000.0, 600.0)
+    is_solid(a.intersect(a), 1000.0, 600.0)
+    assert((a - a).is_empty())
+    // side by side: one box, with no wall inside and no seam
+    let long = a + a.move(10.0)
+    is_solid(long, 2000.0, 1000.0)
+    assert_eq(long.triangles(), 12)
+    is_solid(a - a.move(10.0), 1000.0, 600.0)
+    is_solid(a - a.move(5.0), 500.0, 400.0)
+    // through from face to face, with nothing left over it
+    is_solid(a - solid.box(4.0, 4.0, 10.0).move(3.0, 3.0), 840.0, 600.0 - 32.0 + 160.0)
+    // only an edge in common
+    let touching = a + a.move(10.0, 10.0)
+    is_solid(touching, 2000.0, 1200.0)
+    // turned, so that no number is whole
+    let (s, t) = (a.turn(17.0, 31.0, 47.0), a.move(10.0).turn(17.0, 31.0, 47.0))
+    is_solid(s + t, 2000.0, 1000.0)
+    assert_eq((s + t).triangles(), 12)
+}
+
+test "cut many times" {
+    // Menger's sponge: 20 of 27 parts stay in each round
+    let mut s = solid.box(27.0, 27.0, 27.0)
+    let mut size = 9.0
+    let mut n = 1
+    for _ in 0..<2 {
+        let mut bars: List[solid.Solid] = []
+        for i in 0..<n {
+            for j in 0..<n {
+                let x = size * (3 * i + 1).to_float()
+                let y = size * (3 * j + 1).to_float()
+                bars.push(solid.box(size, size, 27.0).move(x, y, 0.0))
+                bars.push(solid.box(size, 27.0, size).move(x, 0.0, y))
+                bars.push(solid.box(27.0, size, size).move(0.0, x, y))
+            }
+        }
+        s = s - solid.union(bars)
+        size = size / 3.0
+        n = n * 3
+    }
+    assert_eq(s.fault(), "")
+    assert(near(s.volume(), 400.0 * 27.0))
+}
+
+fn any_shape(mut d: Dice, whole: Bool) -> solid.Solid {
+    let (a, b, c) = (d.size(), d.size(), d.size())
+    let sides = [4, 6, 12][d.roll(3)]
+    let s = match d.roll(6) {
+        0 => solid.sphere(a, sides),
+        1 => solid.cylinder(a, b, sides),
+        2 => solid.cone(a, b, segments: sides),
+        3 => solid.extrude(solid.rect(a + 2.0, b + 2.0).hole(solid.rect(a, b).move(1.0, 1.0)), c),
+        _ => solid.box(a, b, c),
+    }
+    let angle = if whole { 90.0 } else { 7.3 }
+    s.turn(d.size() * angle, d.size() * angle, d.size() * angle).move(d.size(), d.size(), d.size())
+}
+
+test "what is in two solids adds up" {
+    for seed in 0..<120 {
+        let mut d = Dice { state: seed * 7919 }
+        // half of them on whole numbers, where faces and edges meet
+        let whole = seed % 2 == 0
+        let mut a = any_shape(mut d, whole)
+        for _ in 0..<4 {
+            let b = any_shape(mut d, whole)
+            let (sum, both, rest) = (a + b, a.intersect(b), a - b)
+            for s in [sum, both, rest] {
+                assert_eq(s.fault(), "")
+            }
+            assert(near(sum.volume() + both.volume(), a.volume() + b.volume()))
+            assert(near(rest.volume() + both.volume(), a.volume()))
+            a = if d.roll(2) == 0 { sum } else { rest }
+        }
+    }
+}
+
+test "moved, turned and mirrored" {
+    let a = solid.extrude(solid.polygon([(0.0, 0.0), (6.0, 0.0), (0.0, 3.0)]), 4.0)
+    let area = 18.0 + 4.0 * (9.0 + 45.0.sqrt())
+    is_solid(a, 36.0, area)
+    assert_eq(a.move(1.0, z: 2.0).bounds(), ((1.0, 0.0, 2.0), (7.0, 3.0, 6.0)))
+    assert_eq(a.turn(z: 90.0).bounds(), ((-3.0, 0.0, 0.0), (0.0, 6.0, 4.0)))
+    assert_eq(a.turn(x: 90.0).bounds(), ((0.0, -4.0, 0.0), (6.0, 0.0, 3.0)))
+    assert_eq(a.turn(y: 90.0).bounds(), ((0.0, 0.0, -6.0), (4.0, 3.0, 0.0)))
+    is_solid(a.turn(10.0, 20.0, 30.0), 36.0, area)
+    for m in [a.mirror_x(), a.mirror_y(), a.mirror_z()] {
+        is_solid(m, 36.0, area)
+        is_solid(m - m.scale(0.5), 31.5, (m - m.scale(0.5)).area())
+    }
+    is_solid(a.scale(2.0), 288.0, area * 4.0)
+    assert(near(a.stretch(z: 3.0).volume(), 108.0))
+    assert_eq(cube().center().bounds(), ((-5.0, -5.0, -5.0), (5.0, 5.0, 5.0)))
+}
+
+test "a hull has no dent" {
+    let a = cube()
+    is_solid(solid.hull([a, a.move(10.0)]), 2000.0, 1000.0)
+    let cross = solid.box(30.0, 10.0, 10.0).center() + solid.box(10.0, 30.0, 10.0).center()
+    // a square of 30 without four corners of 10 by 10 by half
+    assert(near(solid.hull([cross]).volume(), 7000.0))
+    let ball = solid.sphere(5.0)
+    assert(near(solid.hull([ball]).volume(), ball.volume()))
+    assert(solid.hull([]).is_empty())
+}
+
+test "wrong outlines and surfaces are errors" {
+    assert(solid.outline([(0.0, 0.0), (1.0, 0.0)]).is_err())
+    assert(solid.outline([(0.0, 0.0), (1.0, 1.0), (1.0, 0.0), (0.0, 1.0)]).is_err())
+    assert(solid.outline([(0.0, 0.0), (2.0, 0.0), (1.0, 0.0)]).is_err())
+    assert(solid.outline([(0.0, 0.0), (0.0 / 0.0, 0.0), (1.0, 1.0)]).is_err())
+    // clockwise, and with its first corner again at the end
+    assert(near(solid.extrude(solid.polygon([(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]), 1.0).volume(), 1.0))
+    assert(catch(|| solid.rect(4.0, 4.0).hole(solid.rect(2.0, 2.0))).is_err())
+    assert(catch(|| solid.box(-1.0, 1.0, 1.0)).is_err())
+    assert(catch(|| solid.sphere(0.0 / 0.0)).is_err())
+    let points = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
+    let faces = [(0, 2, 1), (0, 1, 3), (1, 2, 3), (0, 3, 2)]
+    for f in [faces, faces.map(|t| (t.0, t.2, t.1))] {
+        match solid.from_triangles(points, f) {
+            Ok(s) => assert(near(s.volume(), 1.0 / 6.0)),
+            Err(e) => panic(e),
+        }
+    }
+    assert(solid.from_triangles(points, faces.take(3)).is_err())
+    assert(solid.from_triangles(points, [(0, 1, 9)]).is_err())
+    assert(solid.from_triangles([], []).is_err())
+    let (p, t) = (cube() - solid.sphere(5.0)).surface()
+    assert(solid.from_triangles(p, t).is_ok())
+}
+
+test "an STL file" {
+    let b = cube().stl()
+    assert_eq(b.len(), 84 + 12 * 50)
+    assert_eq(b.u32_le(80).to_int(), 12)
+    assert(!b.to_str().starts_with("solid"))
+    let mut most = 0.0
+    for t in 0..<12 {
+        let n: Simd[Float32, 4] = simd(b, 84 + t * 50)
+        assert(near((n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).to_float(), 1.0))
+        for i in 1..<4 {
+            let v: Simd[Float32, 2] = simd(b, 84 + t * 50 + i * 12)
+            if v[0].to_float() > most {
+                most = v[0].to_float()
+            }
+        }
+        assert_eq(b.u16_le(84 + t * 50 + 48).to_int(), 0)
+    }
+    assert_eq(most, 10.0)
+    assert_eq(solid.empty().stl().len(), 84)
+}
+
+test "a GLB file" {
+    let part = cube().color(0xff0000) - solid.cylinder(2.0, 10.0).move(5.0, 5.0, 5.0).color(0x0000ff)
+    let b = solid.glb([("a \"part\"", part), ("ball", solid.sphere(3.0)), ("nothing", solid.empty())])
+    assert_eq(b.slice(0, 4).to_str(), "glTF")
+    assert_eq(b.u32_le(8).to_int(), b.len())
+    assert_eq(b.len() % 4, 0)
+    let head = b.slice(20, 20 + b.u32_le(12).to_int()).to_str()
+    assert(head.contains("\"name\":\"a \\\"part\\\"\""))
+    assert(!head.contains("nothing"))
+    // red, blue and the color of what has none
+    assert_eq(head.split("baseColorFactor").len(), 4)
+    assert(head.contains("[1,0,0,1]"))
+    // the box is 1 cm wide and glTF counts in metres
+    assert(head.contains("\"max\":[0.00999999977"))
+    // a cube has three corners at each point, one for each side
+    assert_eq(cube().glb().to_str().split("\"count\":24").len(), 3)
+    assert(solid.empty().glb().len() < 100)
+}

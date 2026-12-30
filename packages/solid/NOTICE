@@ -1,0 +1,9 @@
+How solids are joined and cut (join.lmn) follows Manifold,
+https://github.com/elalish/manifold, by Emmett Lalish and others, which is
+under the Apache License 2.0 (LICENSE-APACHE at the top of this repository
+holds its text). The method is from Julian Smith's dissertation, "Towards
+robust inexact geometric computation", University of Cambridge, 2009. The code
+here is written anew in Limen.
+
+How a hole is tied to the edge around it (cut.lmn) is David Eberly's way, as
+in https://github.com/mapbox/earcut (ISC License).

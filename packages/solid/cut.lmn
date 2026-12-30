@@ -1,0 +1,495 @@
+// Cuts flat faces with holes into triangles by clipping ears: a corner whose
+// triangle holds no other corner is cut off, until three are left.
+//
+// Faces cut from others by `join` are right only to within rounding: an edge
+// may cross its neighbor by the last digit. So a cut always ends, takes the
+// least bad ear when there is no good one, and every edge keeps its twin.
+use collections
+
+// What the cuts give. Triangle `t` has the corners `corners[t * 3 + i]`, and
+// `edges[t * 3 + i]` is the edge that leaves each. The twin of edge `k` is
+// `twin[k]`; edges inside a face are added to it.
+pub struct Pieces {
+    pub corners: List[Int],
+    pub edges: List[Int],
+    pub twin: List[Int],
+}
+
+// A face's corners, in rings: each knows the point it stands for, the edge
+// that leaves it, and its neighbors.
+pub struct Rings {
+    pub x: List[Float],
+    pub y: List[Float],
+    pub point: List[Int],
+    pub edge: List[Int],
+    pub next: List[Int],
+    pub prev: List[Int],
+}
+
+pub fn rings() -> Rings {
+    Rings { x: [], y: [], point: [], edge: [], next: [], prev: [] }
+}
+
+// Adds a corner by itself, to be linked.
+pub fn corner(mut self: Rings, x: Float, y: Float, point: Int, edge: Int) -> Int {
+    let k = self.x.len()
+    self.x.push(x)
+    self.y.push(y)
+    self.point.push(point)
+    self.edge.push(edge)
+    self.next.push(k)
+    self.prev.push(k)
+    k
+}
+
+pub fn link(mut self: Rings, a: Int, b: Int) {
+    self.next[a] = b
+    self.prev[b] = a
+}
+
+// How far `c` is to the left of the line from `a` to `b`, times its length.
+fn side(self: Rings, a: Int, b: Int, c: Int) -> Float {
+    (self.x[b] - self.x[a]) * (self.y[c] - self.y[a]) - (self.y[b] - self.y[a]) * (self.x[c] - self.x[a])
+}
+
+fn apart(self: Rings, a: Int, b: Int) -> Float {
+    let dx = self.x[b] - self.x[a]
+    let dy = self.y[b] - self.y[a]
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn same_place(self: Rings, a: Int, b: Int) -> Bool {
+    self.x[a] == self.x[b] && self.y[a] == self.y[b]
+}
+
+// Two edges between the same points with nothing between them: their
+// neighbors become each other's.
+fn zip(mut out: Pieces, e: Int, f: Int) {
+    let a = out.twin[e]
+    let b = out.twin[f]
+    if a != f {
+        out.twin[a] = b
+        out.twin[b] = a
+    }
+}
+
+// Cuts one face. Rings around it go counterclockwise and those around its
+// holes clockwise. Lengths up to `eps` don't count.
+pub fn face(mut out: Pieces, rings: Rings, eps: Float) {
+    let mut r = rings
+    if r.x.len() == 3 && r.next[0] != 0 && r.next[r.next[0]] != 0 {
+        let b = r.next[0]
+        let c = r.next[b]
+        for k in [0, b, c] {
+            out.corners.push(r.point[k])
+            out.edges.push(r.edge[k])
+        }
+        return
+    }
+    let mut starts: List[Int] = []
+    let mut holes: List[(Float, Int)] = []
+    let mut seen = r.x.map(|_| false)
+    let mut attached = r.x.map(|_| false)
+    for k in 0..<r.x.len() {
+        if seen[k] {
+            continue
+        }
+        // the ring's area, its length, and its corner farthest right
+        let mut double = 0.0
+        let mut around = 0.0
+        let mut right = k
+        let mut n = 0
+        let mut i = k
+        while !seen[i] {
+            seen[i] = true
+            n = n + 1
+            double = double + r.side(k, i, r.next[i])
+            around = around + r.apart(i, r.next[i])
+            if r.x[i] > r.x[right] {
+                right = i
+            }
+            i = r.next[i]
+        }
+        if n == 2 {
+            zip(mut out, r.edge[k], r.edge[r.next[k]])
+        } else if n > 2 {
+            if double < -eps * around {
+                holes.push((-r.x[right], right))
+            } else {
+                starts.push(k)
+                let mut j = k
+                for _ in 0..<n {
+                    attached[j] = true
+                    j = r.next[j]
+                }
+            }
+        }
+    }
+    // from the right, so that what a hole sees to its right is there already
+    for (_, h) in holes.sort() {
+        match bridge_to(r, attached, h) {
+            None => starts.push(h),
+            Some(m) => {
+                let mut i = h
+                while !attached[i] {
+                    attached[i] = true
+                    i = r.next[i]
+                }
+                let there = out.twin.len()
+                out.twin.push(there + 1)
+                out.twin.push(there)
+                // m -> h, around the hole, h again -> m again, and on
+                let h2 = r.corner(r.x[h], r.y[h], r.point[h], there + 1)
+                let m2 = r.corner(r.x[m], r.y[m], r.point[m], r.edge[m])
+                attached.push(true)
+                attached.push(true)
+                r.edge[m] = there
+                let after = r.next[m]
+                let last = r.prev[h]
+                r.link(m, h)
+                r.link(last, h2)
+                r.link(h2, m2)
+                r.link(m2, after)
+            },
+        }
+    }
+    for s in starts {
+        clip(mut out, mut r, s, eps)
+    }
+}
+
+// The corner that a hole can be tied to from its corner `h`, the one farthest
+// right: the first edge to the right of it, and there the corner nearest in
+// angle that is in sight (after David Eberly, as `earcut` does it).
+fn bridge_to(r: Rings, attached: List[Bool], h: Int) -> Option[Int] {
+    let hx = r.x[h]
+    let hy = r.y[h]
+    let mut best = 0.0
+    let mut m = -1
+    for p in 0..<attached.len() {
+        if !attached[p] {
+            continue
+        }
+        let q = r.next[p]
+        let py = r.y[p]
+        let qy = r.y[q]
+        if py <= hy && hy <= qy && py != qy {
+            let x = r.x[p] + (hy - py) * (r.x[q] - r.x[p]) / (qy - py)
+            if x >= hx && (m < 0 || x < best) {
+                best = x
+                m = if r.x[p] > r.x[q] { p } else { q }
+            }
+        }
+    }
+    let mut found = -1
+    if m >= 0 {
+        let mx = r.x[m]
+        let my = r.y[m]
+        let mut least = 0.0
+        for p in 0..<attached.len() {
+            let px = r.x[p]
+            if !attached[p] || px < hx || px > mx {
+                continue
+            }
+            let py = r.y[p]
+            // in the triangle of h, the place it sees and m
+            let in_it = if my == hy {
+                py == hy
+            } else {
+                let up = if my > hy { 1.0 } else { -1.0 }
+                let below = (mx - hx) * (py - hy) - (my - hy) * (px - hx)
+                let beyond = (mx - best) * (py - hy) - (my - hy) * (px - best)
+                (py - hy) * up >= 0.0 && below * up <= 0.0 && beyond * up >= 0.0
+            }
+            if r.same_place(p, h) {
+                return Some(p)
+            }
+            if (in_it || p == m) && r.sees(p, h) {
+                let slope = (py - hy).abs() / (px - hx + 0.000000000000000000001)
+                if found < 0 || slope < least || slope == least && px < r.x[found] {
+                    found = p
+                    least = slope
+                }
+            }
+        }
+        if found < 0 {
+            found = m
+        }
+    } else {
+        // rounding has put the hole outside: tie it to what is nearest
+        let mut least = 0.0
+        for p in 0..<attached.len() {
+            if attached[p] {
+                let d = r.apart(p, h)
+                if found < 0 || d < least {
+                    found = p
+                    least = d
+                }
+            }
+        }
+    }
+    if found < 0 { None } else { Some(found) }
+}
+
+// Whether the way from corner `a` to `b` starts out inside the face.
+fn sees(self: Rings, a: Int, b: Int) -> Bool {
+    let p = self.prev[a]
+    let n = self.next[a]
+    if self.side(p, a, n) > 0.0 {
+        self.side(a, n, b) >= 0.0 && self.side(p, a, b) >= 0.0
+    } else {
+        self.side(a, n, b) > 0.0 || self.side(p, a, b) > 0.0
+    }
+}
+
+// ---------- ears ----------
+
+// How good it is to cut a corner off next: a lower class first, then a lower
+// cost. 0 is an ear, 1 one that may be none, 2 one with another corner in it,
+// 3 no ear at all.
+struct Ear {
+    class: Int,
+    cost: Float,
+}
+
+// The corners of a large ring by where they are, to find those in a triangle.
+struct Grid {
+    x: Float,
+    y: Float,
+    // cells to a unit of length
+    per: Float,
+    across: Int,
+    down: Int,
+    cells: List[List[Int]],
+}
+
+// A ring with more corners than this gets a grid and a heap.
+fn many() -> Int { 48 }
+
+fn grid(r: Rings, ring: List[Int]) -> Grid {
+    let mut x0 = r.x[ring[0]]
+    let mut x1 = x0
+    let mut y0 = r.y[ring[0]]
+    let mut y1 = y0
+    for k in ring {
+        if r.x[k] < x0 {
+            x0 = r.x[k]
+        }
+        if r.x[k] > x1 {
+            x1 = r.x[k]
+        }
+        if r.y[k] < y0 {
+            y0 = r.y[k]
+        }
+        if r.y[k] > y1 {
+            y1 = r.y[k]
+        }
+    }
+    let w = x1 - x0
+    let h = y1 - y0
+    let long = if w > h { w } else { h }
+    let mut per = (ring.len().to_float() / (w * h + long * long * 0.0001)).sqrt()
+    if per * long > 4096.0 {
+        per = 4096.0 / long
+    }
+    let across = (w * per).to_int() + 1
+    let down = (h * per).to_int() + 1
+    let mut cells: List[List[Int]] = (0..<across * down).map(|_| [])
+    let g = Grid { x: x0, y: y0, per, across, down, cells: [] }
+    for k in ring {
+        cells[g.row(r.y[k]) * across + g.column(r.x[k])].push(k)
+    }
+    { g with cells }
+}
+
+fn column(self: Grid, x: Float) -> Int {
+    ((x - self.x) * self.per).to_int().max(0).min(self.across - 1)
+}
+
+fn row(self: Grid, y: Float) -> Int {
+    ((y - self.y) * self.per).to_int().max(0).min(self.down - 1)
+}
+
+// How much corner `p` is in the way of cutting off the triangle a, b, c: 2
+// when it is inside, 0 when it is not in the way, and 1 when that can't be
+// told from here. That is so when it lies on the triangle's edge and an edge
+// of its own runs along there: on its other side is a hole of the same
+// extent, or more of the face that only touches.
+fn blocks(r: Rings, p: Int, a: Int, b: Int, c: Int, eps: Float, ab: Float, bc: Float, ca: Float) -> Int {
+    let u = r.side(c, a, p)
+    if u < -ca {
+        return 0
+    }
+    let s = r.side(a, b, p)
+    let t = r.side(b, c, p)
+    if s < -ab || t < -bc || r.apart(p, a) <= eps || r.apart(p, c) <= eps {
+        return 0
+    }
+    if s > ab && t > bc && u > ca {
+        return 2
+    }
+    let mut most = if u <= ca { 1 } else { 0 }
+    for n in [r.prev[p], r.next[p]] {
+        let (x, y, z) = (r.side(a, b, n), r.side(b, c, n), r.side(c, a, n))
+        if s <= ab && x < -ab || t <= bc && y < -bc || u <= ca && z < -ca {
+            continue
+        }
+        let along = s <= ab && x <= ab || t <= bc && y <= bc || u <= ca && z <= ca
+        most = most.max(if along { 1 } else { 2 })
+    }
+    most
+}
+
+fn rate(r: Rings, ring: List[Int], g: Option[Grid], live: List[Bool], b: Int, eps: Float) -> Ear {
+    let a = r.prev[b]
+    let c = r.next[b]
+    if r.point[a] == r.point[c] {
+        return Ear { class: 0, cost: -1.0 }
+    }
+    let ca = r.apart(c, a)
+    let ab = r.apart(a, b)
+    let bc = r.apart(b, c)
+    let double = r.side(a, b, c)
+    let long = if ab > bc { ab } else { bc }
+    if ab <= eps || bc <= eps || ca <= eps || double.abs() <= eps * long && ca < long {
+        // a corner twice, or a way there and back: nothing is lost with it
+        return Ear { class: 0, cost: -1.0 }
+    }
+    if double <= eps * ca {
+        return Ear { class: 3, cost: -double / ca }
+    }
+    let e_ab = eps * ab
+    let e_bc = eps * bc
+    let e_ca = eps * ca
+    let mut class = 0
+    match g {
+        None => {
+            for p in ring {
+                if live[p] && p != a && p != b && p != c {
+                    class = class.max(blocks(r, p, a, b, c, eps, e_ab, e_bc, e_ca))
+                    if class == 2 {
+                        break
+                    }
+                }
+            }
+        },
+        Some(g) => {
+            let (x0, x1) = span(r.x[a], r.x[b], r.x[c])
+            let (y0, y1) = span(r.y[a], r.y[b], r.y[c])
+            rows: for i in g.row(y0 - eps)..<g.row(y1 + eps) + 1 {
+                for j in g.column(x0 - eps)..<g.column(x1 + eps) + 1 {
+                    for p in g.cells[i * g.across + j] {
+                        if live[p] && p != a && p != b && p != c {
+                            class = class.max(blocks(r, p, a, b, c, eps, e_ab, e_bc, e_ca))
+                            if class == 2 {
+                                break rows
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    }
+    Ear { class, cost: ca }
+}
+
+fn span(a: Float, b: Float, c: Float) -> (Float, Float) {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (if c < lo { c } else { lo }, if c > hi { c } else { hi })
+}
+
+fn clip(mut out: Pieces, mut r: Rings, start: Int, eps: Float) {
+    let mut ring: List[Int] = [start]
+    let mut more = r.next[start]
+    while more != start {
+        ring.push(more)
+        more = r.next[more]
+    }
+    let mut left = ring.len()
+    let large = left > many()
+    let g: Option[Grid] = if large { Some(grid(r, ring)) } else { None }
+    let mut live = r.x.map(|_| false)
+    for k in ring {
+        live[k] = true
+    }
+    let mut ears = r.x.map(|_| Ear { class: 4, cost: 0.0 })
+    let mut heap: collections.Heap[(Float, Int)] = collections.heap()
+    if left > 3 {
+        for k in ring {
+            ears[k] = rate(r, ring, g, live, k, eps)
+            if large && ears[k].class == 0 {
+                heap.push((ears[k].cost, k))
+            }
+        }
+    }
+    let mut at = start
+    while left > 3 {
+        // the best ear there is
+        let mut b = -1
+        while let Some((cost, k)) = heap.pop() {
+            if live[k] && ears[k].class == 0 && ears[k].cost == cost {
+                b = k
+                break
+            }
+        }
+        if b < 0 {
+            // an ear may be free since its cost was worked out
+            for k in ring {
+                if live[k] {
+                    if ears[k].class == 1 || ears[k].class == 2 {
+                        ears[k] = rate(r, ring, g, live, k, eps)
+                        if large && ears[k].class == 0 {
+                            heap.push((ears[k].cost, k))
+                        }
+                    }
+                    if b < 0 || ears[k].class < ears[b].class || ears[k].class == ears[b].class && ears[k].cost < ears[b].cost {
+                        b = k
+                    }
+                }
+            }
+        }
+        let a = r.prev[b]
+        let c = r.next[b]
+        live[b] = false
+        left = left - 1
+        if r.point[a] == r.point[c] {
+            // there and back again: no triangle, and one corner instead of two
+            zip(mut out, r.edge[a], r.edge[b])
+            live[c] = false
+            left = left - 1
+            r.edge[a] = r.edge[c]
+            r.link(a, r.next[c])
+        } else {
+            let there = out.twin.len()
+            out.twin.push(there + 1)
+            out.twin.push(there)
+            out.corners.push(r.point[a])
+            out.corners.push(r.point[b])
+            out.corners.push(r.point[c])
+            out.edges.push(r.edge[a])
+            out.edges.push(r.edge[b])
+            out.edges.push(there)
+            r.edge[a] = there + 1
+            r.link(a, c)
+        }
+        at = a
+        if left > 3 {
+            for k in [a, r.next[a]] {
+                ears[k] = rate(r, ring, g, live, k, eps)
+                if large && ears[k].class == 0 {
+                    heap.push((ears[k].cost, k))
+                }
+            }
+        }
+    }
+    let b = r.next[at]
+    if left == 3 {
+        for k in [at, b, r.next[b]] {
+            out.corners.push(r.point[k])
+            out.edges.push(r.edge[k])
+        }
+    } else if left == 2 {
+        zip(mut out, r.edge[at], r.edge[b])
+    }
+}
