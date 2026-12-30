@@ -29,19 +29,30 @@
    one to a line in the name's place. The helper can't know that they did: a
    program can put any path on the clipboard and say so. So it opens them and
    asks the user, by where they really are, before the first is handed over;
-   'h' asks for the next, until there is none. */
+   'h' asks for the next, until there is none.
+
+   Under `--grant ui=recent` the helper is called UI_RECENT_NAME and writes
+   down the folders the user picks, for the next time the program runs: where
+   the sandbox keeps the program from, by where the program itself is. 'r'
+   asks which they are, the last one first: 't' and their paths, one to a
+   line. 'a' has one of them in the name's place, and is answered as 'd' is,
+   without a dialog: that the user picked it once is what allows it, so any
+   other path is an error. 'x' has it forget them all, and is answered with
+   an empty 't'. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <limits.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -52,6 +63,7 @@ extern char *sandbox_extension_issue_file(const char *kind, const char *path, ui
 extern char **environ;
 #define UI_FILES_NAME "limen-ui-files"   /* the helper's argv[0] */
 #define UI_FILES_MAX (1 << 20)           /* a request or an answer, in bytes */
+#define UI_RECENT_NAME "limen-ui-recent"
 static pthread_mutex_t uf_mu = PTHREAD_MUTEX_INITIALIZER;
 
 #ifndef UI_NO_HELPER
@@ -148,6 +160,7 @@ static void ui_files_open(int to, char kind, const char *path) {
   if (fd >= 0) close(fd);
   ui_files_answer(to, 'e', why, -1);
 }
+static void ui_recent_put(const char *dir, int in);
 static void ui_files_folder(int to, const char *path) {
   struct stat st;
   char *dir = realpath(path, NULL), why[1200];
@@ -177,11 +190,123 @@ static void ui_files_folder(int to, const char *path) {
     char *all = malloc(n);
     if (!all) abort();
     snprintf(all, n, "%s\x1f%s\x1f%s", token, file, dir);
+    ui_recent_put(dir, 1);
     ui_files_answer(to, 'd', all, -1);
     free(all);
   } else ui_files_answer(to, 'e', why, -1);
   free(token);
   free(dir);
+}
+/* ---------- the folders that were picked before ---------- */
+
+enum { UI_RECENT_MOST = 10 };
+static int uf_recent;   /* whether they are kept; what follows is the serving thread's */
+/* Makes the directories that a file is in. */
+static void ui_recent_room(char *path) {
+  for (char *p = path + 1; (p = strchr(p, '/')); p++) {
+    *p = 0;
+    mkdir(path, 0700);
+    *p = '/';
+  }
+}
+/* Where this program's are kept, and in `self` where the program is. */
+static int ui_recent_at(char *at, size_t room, char *self) {
+#ifdef __APPLE__
+  char raw[PATH_MAX];
+  uint32_t n = sizeof raw;
+  if (_NSGetExecutablePath(raw, &n) != 0 || !realpath(raw, self)) return -1;
+#else
+  ssize_t n = readlink("/proc/self/exe", self, PATH_MAX - 1);
+  if (n <= 0) return -1;
+  self[n] = 0;
+#endif
+  uint64_t h = 14695981039346656037u;
+  for (const char *c = self; *c; c++) h = (h ^ (unsigned char)*c) * 1099511628211u;
+  const char *home = getenv("HOME");
+#ifndef __APPLE__
+  const char *state = getenv("XDG_STATE_HOME");
+  int k = state && *state == '/' ? snprintf(at, room, "%s/limen/recent/%016llx", state, (unsigned long long)h)
+        : home && *home == '/' ? snprintf(at, room, "%s/.local/state/limen/recent/%016llx", home, (unsigned long long)h) : -1;
+#else
+  int k = home && *home == '/' ? snprintf(at, room, "%s/Library/Application Support/Limen/recent/%016llx", home, (unsigned long long)h) : -1;
+#endif
+  return k > 0 && (size_t)k < room ? 0 : -1;
+}
+/* The file: where the program is, and then the folders, one to a line. Gives
+   those, "" without any. */
+static char *ui_recent_read(void) {
+  char at[PATH_MAX + 64], self[PATH_MAX];
+  char *all = calloc(1, 1);
+  if (!all) abort();
+  if (!uf_recent || ui_recent_at(at, sizeof at, self) != 0) return all;
+  int fd = open(at, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return all;
+  size_t n = 0;
+  char b[4096];
+  for (ssize_t r; n < UI_FILES_MAX / 2 && (r = read(fd, b, sizeof b)) > 0;) {
+    all = realloc(all, n + (size_t)r + 1);
+    if (!all) abort();
+    memcpy(all + n, b, (size_t)r);
+    all[n += (size_t)r] = 0;
+  }
+  close(fd);
+  size_t own = strlen(self);
+  /* another program's, whose name gives the same number */
+  if (strncmp(all, self, own) != 0 || all[own] != '\n') { all[0] = 0; return all; }
+  memmove(all, all + own + 1, n - own);
+  n = strlen(all);
+  if (n && all[n - 1] == '\n') all[n - 1] = 0;
+  return all;
+}
+static int ui_recent_has(const char *dir) {
+  char *all = ui_recent_read(), *rest = all;
+  int has = 0;
+  for (char *p; (p = strsep(&rest, "\n"));) if (*p && strcmp(p, dir) == 0) has = 1;
+  free(all);
+  return has;
+}
+/* Puts a folder before the others, or takes it out. */
+static void ui_recent_put(const char *dir, int in) {
+  char at[PATH_MAX + 64], to[PATH_MAX + 80], self[PATH_MAX];
+  if (!uf_recent || strchr(dir, '\n') || ui_recent_at(at, sizeof at, self) != 0 || strchr(self, '\n')) return;
+  char *all = ui_recent_read(), *rest = all;
+  ui_recent_room(at);
+  snprintf(to, sizeof to, "%s.%ld", at, (long)getpid());
+  int fd = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+  FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
+  if (f) {
+    int n = 0;
+    fprintf(f, "%s\n", self);
+    if (in) n = fprintf(f, "%s\n", dir) > 0;
+    for (char *p; (p = strsep(&rest, "\n"));) if (*p && strcmp(p, dir) != 0 && n < UI_RECENT_MOST) { fprintf(f, "%s\n", p); n++; }
+    if (fclose(f) != 0 || rename(to, at) != 0) unlink(to);
+  } else if (fd >= 0) close(fd);
+  free(all);
+}
+static void ui_recent_clear(void) {
+  char at[PATH_MAX + 64], self[PATH_MAX];
+  if (uf_recent && ui_recent_at(at, sizeof at, self) == 0) unlink(at);
+}
+/* One of them again. It has to be the folder it was: a link that has come to
+   be there leads to one that nobody picked. */
+static void ui_recent_open(int to, const char *path) {
+  char *dir = NULL, why[1200];
+  struct stat st;
+  if (!ui_recent_has(path)) snprintf(why, sizeof why, "%s: not a folder that was picked here before", path);
+  else if (!(dir = realpath(path, NULL)) || stat(dir, &st) != 0) {
+    int e = errno;
+    snprintf(why, sizeof why, "%s: %s", path, strerror(e));
+    if (e == ENOENT || e == ENOTDIR) ui_recent_put(path, 0);
+  } else if (strcmp(dir, path) != 0 || !S_ISDIR(st.st_mode)) {
+    snprintf(why, sizeof why, "%s: not the folder it was", path);
+    ui_recent_put(path, 0);
+  } else {
+    ui_files_folder(to, dir);
+    free(dir);
+    return;
+  }
+  free(dir);
+  ui_files_answer(to, 'e', why, -1);
 }
 #ifdef __APPLE__
 enum { UI_GIVEN_MOST = 8 };   /* no more than the question can name */
@@ -234,6 +359,9 @@ static void *ui_files_serve(void *arg) {
     if (a.name >= b + n) break;
     a.kinds = a.name + strlen(a.name) + 1;
     if (a.kinds >= b + n) break;
+    if (a.kind == 'x') { ui_recent_clear(); a.kind = 'r'; }
+    if (a.kind == 'r') { char *all = ui_recent_read(); ui_files_answer(3, 't', all, -1); free(all); free(b); continue; }
+    if (a.kind == 'a') { ui_recent_open(3, a.name); free(b); continue; }
 #ifdef __APPLE__
     char *shown = NULL;
     if (a.kind == 'h') { ui_files_next(3); free(b); continue; }
@@ -278,7 +406,8 @@ static void *ui_files_leave(void *arg) {
   while (read(4, &c, 1) < 0 && errno == EINTR) {}
   _exit(0);
 }
-static void ui_files_help(void (*allow)(const char *dir)) {
+static void ui_files_help(const char *name, void (*allow)(const char *dir)) {
+  uf_recent = strcmp(name, UI_RECENT_NAME) == 0;
   uf_allow = allow;
   pthread_t t;
   signal(SIGPIPE, SIG_IGN);
@@ -298,7 +427,7 @@ static pthread_mutex_t uf_turn = PTHREAD_MUTEX_INITIALIZER;   /* one dialog at a
 
 static const char *(*uf_picked)(const char *token, const char *dir);
 /* Start the helper: before the sandbox, and before any thread. */
-static void ui_files_start(const char *(*picked)(const char *token, const char *dir), int far) {
+static void ui_files_start(const char *(*picked)(const char *token, const char *dir), int far, bool recent) {
   uf_picked = picked;
   char self[4096];
 #ifdef __APPLE__
@@ -323,7 +452,7 @@ static void ui_files_start(const char *(*picked)(const char *token, const char *
      helper: it can be a moment behind, or wait at a dialog. */
   posix_spawn_file_actions_addopen(&f, 0, "/dev/null", O_RDONLY, 0);
   posix_spawn_file_actions_addopen(&f, 1, "/dev/null", O_WRONLY, 0);
-  char *argv[] = { UI_FILES_NAME, NULL };
+  char *argv[] = { recent ? UI_RECENT_NAME : UI_FILES_NAME, NULL };
   pid_t pid;
   if (posix_spawn(&pid, self, &f, NULL, argv, environ) == 0) uf_to = up[0]; else { close(up[0]); close(up[3]); }
   posix_spawn_file_actions_destroy(&f);
@@ -394,13 +523,13 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
   return ui_files_keep(k, fd, text);
 }
 #endif /* !UI_NO_HELPER */
-/* 'f', 'd', 'n' or 'e' as above; then the file's name, what was pointed at in
-   the folder and where that is, or what went wrong */
+/* 'f', 'd', 'n', 't' or 'e' as above; then the file's name, what was pointed at in
+   the folder and where that is, the folders picked before, or what went wrong */
 const char *limen_ui_file_kind(int64_t id) {
   pthread_mutex_lock(&uf_mu);
   char k = uf_files[id].kind;
   pthread_mutex_unlock(&uf_mu);
-  return k == 'f' ? "f" : k == 'd' ? "d" : k == 'n' ? "n" : "e";
+  return k == 'f' ? "f" : k == 'd' ? "d" : k == 'n' ? "n" : k == 't' ? "t" : "e";
 }
 /* the text stays where it is for good */
 const char *limen_ui_file_text(int64_t id) {

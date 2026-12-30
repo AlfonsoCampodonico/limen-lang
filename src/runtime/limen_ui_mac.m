@@ -15,7 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 
-typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
+typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far, bool recent); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #ifndef UI_BOARD   // dev/ui/drive_mac.m has one that is not the user's
 #define UI_BOARD NSPasteboard.generalPasteboard
@@ -229,11 +229,11 @@ static NSColor *ui_own_ink(NSString *icon);
   [self hovered];
 }
 // The title of a section, a line of two, and the chosen one stand out; where
-// the row marks that one, a section's is as large as the others and only faint.
+// the row marks that one, a section's is as large as the others, and faint.
 - (void)weigh {
   BOOL over = (self.is & UI_SECTION) != 0, two = self.imageView.hidden && self.note.stringValue.length && !self.brief[1].active;
   BOOL faint = over && !self.textField;
-  self.title.font = [NSFont systemFontOfSize:over && !faint ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:!faint && (over || two || self.chosen) ? NSFontWeightSemibold : NSFontWeightRegular];
+  self.title.font = [NSFont systemFontOfSize:over && !faint ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:over || (!faint && (two || self.chosen)) ? NSFontWeightSemibold : NSFontWeightRegular];
 }
 // Whether the pointer is over it, which a list that came anew, or was scrolled
 // under it, does not say by itself.
@@ -726,7 +726,7 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
 - (BOOL)noted:(NSInteger)i { return self.places[(NSUInteger)i * 3].length == 0 && ![self.places[(NSUInteger)i * 3 + 2] containsString:@"\x1c"]; }
 - (BOOL)section:(NSInteger)i { return ui_is_section(self.places[(NSUInteger)i * 3 + 1]); }
 - (CGFloat)tableView:(NSTableView *)t heightOfRow:(NSInteger)i { return [self section:i] ? 34 : [self noted:i] ? 44 : t.rowHeight; }
-- (BOOL)tableView:(NSTableView *)t shouldSelectRow:(NSInteger)i { return ![self section:i]; }
+- (BOOL)tableView:(NSTableView *)t shouldSelectRow:(NSInteger)i { return !(ui_signs(self.places[(NSUInteger)i * 3 + 1]) & (UI_SECTION | UI_FOLDS)); }
 - (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)i {
   LimenLine *v = [t makeViewWithIdentifier:@"line" owner:nil] ?: [[LimenLine alloc] initWith:2];
   NSUInteger at = (NSUInteger)i * 3;
@@ -738,12 +738,14 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
   NSInteger i = self.side.selectedRow;
   if (!ui_applying && i >= 0) ui_event(-6, self.ident, i, self.places[(NSUInteger)i * 3 + 1].UTF8String);
 }
-// A section that folds is never the place the window is at, so it is pressed.
-- (void)pressed:(NSTableView *)t { [self press:t.clickedRow]; }
+// What folds is pressed and not chosen: the list comes anew while the button is
+// still down, and AppKit would choose the row once more as it goes up, which
+// folds it again. The second press of a double one is not another.
+- (void)pressed:(NSTableView *)t { if (NSApp.currentEvent.clickCount < 2) [self press:t.clickedRow]; }
 - (void)press:(NSInteger)i {
   if (i < 0 || i >= self.side.numberOfRows) return;
   NSString *title = self.places[(NSUInteger)i * 3 + 1];
-  if (ui_is_section(title) && ui_signs(title) & UI_FOLDS) ui_event(-6, self.ident, i, title.UTF8String);
+  if (ui_signs(title) & UI_FOLDS) ui_event(-6, self.ident, i, title.UTF8String);
 }
 // The program is asked for the lines of a place's menu, which then shows `at`.
 - (void)asks:(NSInteger)i at:(NSPoint)at {
@@ -2060,6 +2062,8 @@ static NSDictionary *ui_writing(LimenEditor *t);
   double by = e.hasPreciseScrollingDeltas ? 1 : 16, x = -e.scrollingDeltaX * by, y = -e.scrollingDeltaY * by;
   // fingers never go quite straight
   if (fabs(y) > 2 * fabs(x)) x = 0; else if (fabs(x) > 2 * fabs(y)) y = 0;
+  NSPoint at = [self place:e];
+  ui_board_over(&board, at.x, at.y);
   ui_board_wheel(&board, x, y);
 }
 
@@ -4962,6 +4966,6 @@ static char **ui_args(int *argc, char **argv) {
     return ui_app_args(grants, home, argc, argv);
   }
 }
-static void ui_help(const char *name, void (*allow)(const char *dir)) { (void)name; ui_files_help(allow); }
+static void ui_help(const char *name, void (*allow)(const char *dir)) { ui_files_help(name, allow); }
 static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done, ui_args };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

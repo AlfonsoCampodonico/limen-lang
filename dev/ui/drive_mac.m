@@ -242,7 +242,7 @@ static void act(const char *c) {
     if (c[1] != 'o') [w asks:atoi(c + 1) at:NSMakePoint(NSMaxX(v.frame), NSMaxY([w.side rectOfRow:atoi(c + 1)]))];
     return;
   }
-  if (c[0] == 's' && ui_is_section(ui_win_of(ui_window).places[(NSUInteger)atoi(c + 1) * 3 + 1])) { [ui_win_of(ui_window) press:atoi(c + 1)]; return; }
+  if (c[0] == 's' && ui_signs(ui_win_of(ui_window).places[(NSUInteger)atoi(c + 1) * 3 + 1]) & UI_FOLDS) { [ui_win_of(ui_window) press:atoi(c + 1)]; return; }
   if (c[0] == 's') {
     [ui_wins[@0].side selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)atoi(c + 1)] byExtendingSelection:NO];
     return;
@@ -480,7 +480,7 @@ static void unseen(void) {
   }
 }
 __attribute__((constructor)) static void drive(int argc, char **argv) {
-  if (argc > 0 && strcmp(argv[0], UI_FILES_NAME) == 0) {
+  if (argc > 0 && (strcmp(argv[0], UI_FILES_NAME) == 0 || strcmp(argv[0], UI_RECENT_NAME) == 0)) {
     picks = strdup(getenv("UI_PICK") ?: "");
     allows();
     if (getenv("UI_BEHIND")) { unseen(); return; }

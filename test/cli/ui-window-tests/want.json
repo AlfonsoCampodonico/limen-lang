@@ -155,6 +155,15 @@
       "exit": 0
     },
     {
+      "name": "ui-recent-check",
+      "run": [
+        "limen",
+        "check",
+        "recent.lmn"
+      ],
+      "exit": 0
+    },
+    {
       "name": "ui-folder-work-check",
       "run": [
         "limen",
@@ -210,7 +219,7 @@
       ],
       "exit": 2,
       "stderr_has": [
-        "ui grant: write ui=window, ui=files or ui=clipboard"
+        "ui grant: write ui=window, ui=files, ui=recent or ui=clipboard"
       ]
     }
   ]

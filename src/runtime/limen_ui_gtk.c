@@ -101,7 +101,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
+typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far, bool recent); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_files.h"
 #include "limen_ui_clip.h"
@@ -647,6 +647,7 @@ typedef struct {
   guint telling, held;
   gint64 moved, pressed;
   int times;
+  double over_x, over_y;   /* where the pointer is */
 } LimenCanvas;
 typedef struct { GtkWidgetClass parent; } LimenCanvasClass;
 G_DEFINE_TYPE(LimenCanvas, limen_canvas, GTK_TYPE_WIDGET)
@@ -780,6 +781,7 @@ static void canvas_aside(LimenCanvas *c, double x, double y) {
   ui_board_at(&c->board, UI_ASIDE, x, y);
 }
 static void on_aside(GtkGestureClick *g, int times, double x, double y, gpointer p) { (void)g; (void)times; canvas_aside(p, x, y); }
+static void on_over(GtkEventControllerMotion *g, double x, double y, gpointer p) { (void)g; ((LimenCanvas *)p)->over_x = x; ((LimenCanvas *)p)->over_y = y; }
 static gboolean on_wheel(GtkEventControllerScroll *g, double dx, double dy, gpointer p) {
   /* as far as GTK's own lists go for a step of the wheel, or for a trackpad */
   double by = pow(MAX(gtk_widget_get_height(p), 1), 2.0 / 3);
@@ -787,7 +789,9 @@ static gboolean on_wheel(GtkEventControllerScroll *g, double dx, double dy, gpoi
   if (gtk_event_controller_scroll_get_unit(g) == GDK_SCROLL_UNIT_SURFACE) by = 2.5;
 #endif
   if (gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(g)) & GDK_SHIFT_MASK && !dx) { dx = dy; dy = 0; }
-  ui_board_wheel(&((LimenCanvas *)p)->board, dx * by, dy * by);
+  LimenCanvas *c = p;
+  ui_board_over(&c->board, c->over_x, c->over_y);
+  ui_board_wheel(&c->board, dx * by, dy * by);
   return TRUE;
 }
 
@@ -1024,6 +1028,10 @@ static void limen_canvas_init(LimenCanvas *c) {
   gtk_widget_add_controller(w, GTK_EVENT_CONTROLLER(g));
   GtkEventController *s = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES);
   g_signal_connect(s, "scroll", G_CALLBACK(on_wheel), c);
+  gtk_widget_add_controller(w, s);
+  s = gtk_event_controller_motion_new();
+  g_signal_connect(s, "enter", G_CALLBACK(on_over), c);
+  g_signal_connect(s, "motion", G_CALLBACK(on_over), c);
   gtk_widget_add_controller(w, s);
 }
 static void limen_canvas_class_init(LimenCanvasClass *k) {
@@ -2412,7 +2420,7 @@ static void ui_switch(Win *w, char **f, int n) {
       ui_pictured(GTK_BUTTON(b), f[i * 2 + 1]);
       ui_worded(b, f[i * 2 + 2]);
       g_object_set_data(G_OBJECT(b), "limen-line", GINT_TO_POINTER(i));
-      g_signal_connect_data(b, "toggled", G_CALLBACK(on_switched), g_strdup(f[i * 2 + 2]), (GClosureNotify)(void (*)(void))g_free, 0);
+      g_signal_connect_data(b, "clicked", G_CALLBACK(on_switched), g_strdup(f[i * 2 + 2]), (GClosureNotify)(void (*)(void))g_free, 0);
       gtk_box_append(GTK_BOX(w->switcher), b);
     }
     g_object_set_data_full(G_OBJECT(w->switcher), "limen-is", is, g_free);
@@ -3211,7 +3219,7 @@ static void ui_files_show(const UiAsk *a) { g_idle_add(ui_files_dialog, (gpointe
 static void ui_help(const char *name, void (*allow)(const char *dir)) {
   if (strcmp(name, UI_READER_NAME) == 0) ui_reader_help();
   if (strcmp(name, UI_STYLE_NAME) == 0) ui_style_help();
-  ui_files_help(allow);
+  ui_files_help(name, allow);
 }
 static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done, NULL };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

@@ -1,0 +1,42 @@
+// The folders that the user picked in an earlier run of the program, in a
+// window (test/ui.sh).
+use ui
+
+enum Msg {
+    Pick,
+    Again(Str),
+    Forget,
+}
+
+fn base(path: Str) -> Str { path.split("/").last() ?? "" }
+
+fn view(a: List[Str]) -> ui.Node[Msg] {
+    ui.Column([ui.Button("Pick", Pick)] + a.map(|p| ui.Button(base(p), Again(p))) + [ui.Button("Forget", Forget)])
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let before = ui.recent_folders(root.ui)?
+    root.stdout.print("{before.map(|p| base(p))}")
+    // one that nobody picked
+    root.stdout.print("{ui.open_recent(root.ui, "/").is_ok()}")
+    let inbox: Chan[Msg] = channel(0)
+    let asks: Chan[Msg] = channel(4)
+    let closed: Chan[()] = channel(0)
+    let _ = group g until closed.recv() {
+        g.go(|| {
+            while let Some(m) = asks.recv() {
+                match m {
+                    Pick => if let Ok(Some(f)) = ui.open_folder(root.ui, "Open", []) { root.stdout.print("picked {base(f.path)}") },
+                    Forget => root.stdout.print("{ui.forget_recent(root.ui).is_ok()} {ui.recent_folders(root.ui) ?? []}"),
+                    Again(p) => match ui.open_recent(root.ui, p) {
+                        Ok(f) => root.stdout.print("{base(f.path)} {f.fs.read("a.md") ?? "-"}"),
+                        Err(_) => root.stdout.print("no {base(p)}"),
+                    },
+                }
+            }
+        })
+        let _ = ui.run(root.ui, "Recent", before, inbox, view, |mut a: List[Str], m: Msg| asks.send(m))
+        closed.close()
+    }
+    Ok(())
+}

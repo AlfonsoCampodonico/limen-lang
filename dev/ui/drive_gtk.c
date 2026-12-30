@@ -299,7 +299,7 @@ static gboolean pick(gpointer data) {
 }
 G_GNUC_END_IGNORE_DEPRECATIONS
 __attribute__((constructor)) static void drive(int argc, char **argv) {
-  if (argc > 0 && strcmp(argv[0], UI_FILES_NAME) == 0) {
+  if (argc > 0 && (strcmp(argv[0], UI_FILES_NAME) == 0 || strcmp(argv[0], UI_RECENT_NAME) == 0)) {
     char f[4096], *to = getenv("UI_SHOT");
     snprintf(f, sizeof f, "%s-pick.png", to ? to : "/dev/null");
     for (int i = 0; i < 8; i++) shots[i] = open(f, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0644);

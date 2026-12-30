@@ -1833,11 +1833,12 @@ extern WFiber *w_main_fiber;
    that, and gives NULL or what went wrong. Linux's sandbox does not widen:
    there the helper does what is done to that folder's files, asked through
    the descriptor `far`, which it has as its 5; `allow` has it do so for a
-   folder (limen_sandbox.h, the folders of others). Under `ui=window`, `connect` runs before the
+   folder (limen_sandbox.h, the folders of others). Under `ui=recent` the
+   helper also remembers the folders that were picked. Under `ui=window`, `connect` runs before the
    sandbox is entered, `loop` on the process's first thread, which macOS
    keeps for windows, while Limen's tasks run on others; `loop` returns after
    `done`. */
-typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
+typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far, bool recent); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #define W_UI_HELP "limen-ui-"
 W_RT bool Cap_ui_allows(WCap *c, WStr *what);
