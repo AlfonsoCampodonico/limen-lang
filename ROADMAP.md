@@ -34,8 +34,8 @@ Before 1.0:
 
 Getting Limen to people:
 
-- `image`, `pdf`, `mcp` and `workflow` through `limen add`. The index holds
-  only `k8s`, and a git dependency can't name a directory of a repository.
+- `image`, `pdf`, `mcp`, `workflow` and `edit` through `limen add`: built,
+  and their index entries go out with 0.9.31 (`dev/release/index.sh`).
 - `limen-lang` on npm, with its Vite plugin.
 - The VS Code extension on the Marketplace, with debugging set up.
 - A GitHub action that installs Limen.
@@ -498,6 +498,10 @@ kubeconfig.
   `limen add` use github.com/AlfonsoCampodonico/limen-index unless
   `LIMEN_INDEX` names another, and publishing a version is a pull request
   there with what `limen index entry` prints.
+- Packages that are one directory of their repository. Done: `dir` after
+  `git` in limen.toml, limen.lock and the index, so this repository's own
+  (`packages/image`, `pdf`, `mcp`, `workflow` and `edit`) install with
+  `limen add` from the first release that has it, 0.9.31.
 - Packages with dependencies of their own. Done: a program lists what it
   uses, and what its packages need comes with them, each package at one
   version, the latest anyone asks for (E0325 when that does not fit).

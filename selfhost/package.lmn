@@ -119,10 +119,12 @@ pub struct Package {
     pub modules: List[Str],
 }
 
-// A dependency fetched with git: the repository and the revision, written
-// as limen.lock writes it, `tag:v1.0` or `commit:0a1b2c3`.
+// A dependency fetched with git: the repository, the package's directory in
+// it ("" for its top), and the revision, written as limen.lock writes it,
+// `tag:v1.0` or `commit:0a1b2c3`.
 pub struct Git {
     pub url: Str,
+    pub dir: Str,
     pub rev: Str,
 }
 
@@ -133,6 +135,17 @@ pub enum Revision {
 
 pub fn source(self: Git) -> Revision {
     if self.rev.starts_with("tag:") { Tag(self.rev.slice(4, self.rev.len())) } else { Commit(self.rev.slice((self.rev.index_of(":") ?? -1) + 1, self.rev.len())) }
+}
+
+// The directory of a git dependency as its line in limen.toml has it, after
+// `git`; "" when it is the repository's top.
+pub fn dir_field(dir: Str) -> Str {
+    if dir == "" { "" } else { ", dir = \"{dir}\"" }
+}
+
+// Where a git dependency comes from, for messages.
+pub fn from(self: Git) -> Str {
+    if self.dir == "" { self.url } else { "{self.dir} of {self.url}" }
 }
 
 // The version of a package as it is shown: its tag, or the start of its
@@ -420,6 +433,13 @@ fn dependency(name: Str, value: tables.Value, span: ast.Span, dir: Str, own: Boo
     let git_url = text_field(fields, "git", span)?
     let tag = text_field(fields, "tag", span)?
     let commit = text_field(fields, "commit", span)?
+    let part = text_field(fields, "dir", span)?
+    if part.is_some() && git_url.is_none() {
+        return Err(bad("`dir` goes with `git`: the package's directory in the repository"))
+    }
+    if let Some(p) = part && !repo_dir_ok(p) {
+        return Err(bad(repo_dir_error()))
+    }
     let (dir, git) = match (path, git_url, tag, commit) {
         (Some(p), None, None, None) => (if paths.is_relative(p) { paths.concat(dir, p) } else { p }, None),
         (None, Some(url), _, _) => {
@@ -443,7 +463,7 @@ fn dependency(name: Str, value: tables.Value, span: ast.Span, dir: Str, own: Boo
                     return Err(bad("a git dependency needs exactly one of `tag` and `commit`"))
                 },
             }
-            ("", Some(Git { url, rev }))
+            ("", Some(Git { url, dir: part ?? "", rev }))
         },
         (Some(_), Some(_), _, _) => {
             return Err(bad("a dependency has `path` or `git`, not both"))
@@ -464,7 +484,7 @@ fn dependency(name: Str, value: tables.Value, span: ast.Span, dir: Str, own: Boo
     }
     check_caps(name, caps, span)?
     for f in fields {
-        if own && !["path", "git", "tag", "commit", "caps"].contains(f.0) {
+        if own && !["path", "git", "dir", "tag", "commit", "caps"].contains(f.0) {
             return Err(bad("unknown dependency field `{f.0}`"))
         }
     }
@@ -759,6 +779,18 @@ pub fn git_url_ok(u: Str) -> Bool {
         (Some(a), Some(c)) => a > 0 && c > a + 1 && !u.slice(0, c).contains("/"),
         _ => false,
     }
+}
+
+// A directory of a repository: names with `/` between them, that need no
+// quoting in limen.toml, limen.lock or git's arguments, and none of them
+// `.`, `..` or `.git`.
+pub fn repo_dir_ok(d: Str) -> Bool {
+    let plain = |c: Int| (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95
+    d.split("/").all(|p| p != "" && p != "." && p != ".." && p.to_lower() != ".git" && p.bytes().all(plain))
+}
+
+pub fn repo_dir_error() -> Str {
+    "`dir` is the package's directory from the top of the repository, names of letters, digits, `_`, `-` and `.` with `/` between them: \"packages/color\""
 }
 
 pub fn tag_ok(t: Str) -> Bool {
