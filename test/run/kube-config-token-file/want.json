@@ -4,7 +4,7 @@
   "grants": ["net=127.0.0.1", "listen=127.0.0.1:23003", "env=KUBERNETES_SERVICE_HOST", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
   "args": [],
   "env": {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "23003"},
-  "stdout": "GET /api auth=Bearer s3cret accept=application/json type=- body=\n200 {\"kind\":\"APIVersions\"}\nErr(Failed(\"kube: user `u`'s tokenFile `none`: fs: `kc/none` does not exist\"))\n",
+  "stdout": "GET /api auth=Bearer s3cret accept=application/json type=- body=\n200 {\"kind\":\"APIVersions\"}\nErr(NotFound(\"kube: user `u`'s tokenFile `none`: fs: `kc/none` does not exist\"))\n",
   "stderr": "",
   "exit": 0
 }

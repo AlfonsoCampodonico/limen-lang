@@ -9,7 +9,7 @@ use parser
 pub fn text() -> Str {
     "enum Option[T] \{ Some(T), None }
 enum Result[T, E] \{ Ok(T), Err(E) }
-enum IoError \{ Denied(Str), Failed(Str) }
+enum IoError \{ Denied(Str), Failed(Str), NotFound(Str), AlreadyExists(Str), TimedOut(Str), Refused(Str), Closed(Str), .. }
 struct ProcessOutput \{ pub code: Int, pub stdout: Str, pub stderr: Str }
 struct HttpResponse \{ pub status: Int, pub headers: Map[Str, Str], pub body: Str }
 struct Handle \{ pub addr: Int }
@@ -26,7 +26,7 @@ struct Template[V] \{ pub parts: List[Str], pub values: List[V] }
 fn message(self: WrappedError) -> Str \{ \"\{self.context}: \{self.inner.message()}\" }
 fn cause(self: WrappedError) -> Option[dyn Error] \{ Some(self.inner) }
 fn str_message(s: Str) -> Str \{ s }
-fn ioerror_message(e: IoError) -> Str \{ match e \{ Denied(m) => \"denied: \{m}\", Failed(m) => m } }
+fn ioerror_message(e: IoError) -> Str \{ match e \{ Denied(m) => \"denied: \{m}\", Failed(m) | NotFound(m) | AlreadyExists(m) | TimedOut(m) | Refused(m) | Closed(m) => m } }
 fn no_cause[T](x: T) -> Option[dyn Error] \{ None }
 enum Os \{ Linux, MacOS, Wasi, Bare, Ios }
 enum Arch \{ X86_64, Arm64, Wasm32, Arm32, Riscv32 }

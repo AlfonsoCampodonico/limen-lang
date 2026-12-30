@@ -86,7 +86,17 @@ Three things follow from that:
 - **A function can't reach what it wasn't given.** `count_words` above has no
   way to open a socket: there is no `root` in scope and no global to call.
   For it to phone home, its signature has to change to take a `Net`, and
-  every caller has to hand one over. That shows up in review.
+  every caller has to hand one over. That shows up in review, and
+  `limen caps --diff main` says it in words:
+
+  ```console
+  $ limen caps --diff main
+  This change lets `main.lmn` connect to the network.
+    + network: root.net.only("api.example.com:443")  (main.lmn:4)
+    + function count_words: Net, was pure  (main.lmn:15)
+  ```
+
+  [An action](actions/caps/README.md) puts that on every pull request.
 - **Dependencies declare what they may receive.** Each one in `limen.toml`
   lists its capabilities, and a package that takes more doesn't build:
 

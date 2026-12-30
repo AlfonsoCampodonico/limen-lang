@@ -1,0 +1,14 @@
+pub enum Read {
+    Typed(Str),
+    Closed,
+}
+
+pub enum Found {
+    NotFound(Str),
+}
+
+pub fn message(self: Found) -> Str {
+    match self {
+        NotFound(p) => "no {p}",
+    }
+}

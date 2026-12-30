@@ -3459,6 +3459,9 @@ static WStr *read_file(int fd, const struct stat *st) {
   s->data[s->len] = 0;
   return s;
 }
+/* An error of the system, as its text. */
+W_RT WIo w_sys_io(int err);
+W_RT WIo w_sys_io(int err) { return io_err(w_io_kind(err), strerror(err)); }
 W_RT WIo w_fs_fail(WFsErr *e);
 W_RT WIo w_fs_fail(WFsErr *e) { return io_err(e->kind, e->msg); }
 /* ---------- a test's files in memory ----------
@@ -3997,9 +4000,9 @@ static WIo w_named_err(int kind, WStr *rel, const char *why) {
 }
 static WIo w_named_sys(WStr *rel, int err) {
   char m[200];
-  if (err == ENOENT) return w_named_err(2, rel, " does not exist");
+  if (err == ENOENT) return w_named_err(W_IO_NOT_FOUND, rel, " does not exist");
   snprintf(m, sizeof m, ": %s", strerror(err));
-  return w_named_err(2, rel, m);
+  return w_named_err(w_io_kind(err), rel, m);
 }
 /* The file `rel` names, open; NULL with *r saying why not. */
 static WNamed *w_named_file(WStr *rel, WIo *r) {
@@ -4180,7 +4183,7 @@ W_RT WIo Cap_fs_read_at(WCap *fs, WStr *rel, int64_t off, int64_t n) {
   while (got < n) {
     ssize_t k = pread(fd, s->data + got, (size_t)(n - got), (off_t)(off + got));
     if (k < 0 && errno == EINTR) continue;
-    if (k < 0) { int err = errno; close(fd); Str_drop(s); char m[1300]; snprintf(m, sizeof m, "fs: `%.*s`: %s", (int)rel->len, rel->data, strerror(err)); return io_err(2, m); }
+    if (k < 0) { int err = errno; close(fd); Str_drop(s); char m[1300]; snprintf(m, sizeof m, "fs: `%.*s`: %s", (int)rel->len, rel->data, strerror(err)); return io_err(w_io_kind(err), m); }
     if (k == 0) break;
     got += k;
   }
@@ -4200,7 +4203,7 @@ W_RT WIo w_fs_put(WCap *fs, WStr *rel, WStr *data, int mode) {
   if (fd < 0) return w_fs_fail(&e);
   int err = w_fs_write_all(fd, data->data, (size_t)data->len);
   close(fd);
-  if (err) { char msg[1300]; snprintf(msg, sizeof msg, "fs: `%.*s`: %s", (int)rel->len, rel->data, strerror(err)); return io_err(2, msg); }
+  if (err) { char msg[1300]; snprintf(msg, sizeof msg, "fs: `%.*s`: %s", (int)rel->len, rel->data, strerror(err)); return io_err(w_io_kind(err), msg); }
   return io_ok(NULL);
 }
 W_RT WIo Cap_fs_write(WCap *fs, WStr *rel, WStr *data) { return w_fs_put(fs, rel, data, W_FS_WRITE); }
@@ -4667,7 +4670,7 @@ W_RT WIo Cap_zone_data(WStr *name) {
   if (err == ENOENT) snprintf(m, sizeof m, "time: no zone `%.*s` in the system's zone database", (int)n, nm);
   else if (err == 0) snprintf(m, sizeof m, "time: `%.*s` is not a TZif zone file", (int)n, nm);
   else snprintf(m, sizeof m, "time: zone `%.*s`: %s", (int)n, nm, strerror(err));
-  return io_err(2, m);
+  return io_err(w_io_kind(err), m);
 }
 #if defined(__aarch64__) || defined(__arm64__)
 __asm__(
@@ -7577,9 +7580,9 @@ W_RT void Cap_faults_clear(void) {
   }
 }
 static void w_mem_free(int fd);
-/* An end connected to host:port. -1 with err set; -2 if the task was
+/* An end connected to host:port. -1 with err and *kind set; -2 if the task was
    cancelled while the other side kept silent. */
-static int w_mem_connect(const char *host, int port, char *err, size_t en) {
+static int w_mem_connect(const char *host, int port, char *err, size_t en, int *kind) {
   int lf;
   if (w_nnf && w_nf_find(host, port, W_NF_SILENT)) {
     int wait = w_mem_new(1);   /* nothing answers: it waits until the fault is cleared */
@@ -7589,10 +7592,10 @@ static int w_mem_connect(const char *host, int port, char *err, size_t en) {
     w_mem_free(wait);
     if (c == -2) return -2;
   }
-  if (w_nnf && w_nf_find(host, port, W_NF_REFUSE)) { snprintf(err, en, "%s", strerror(ECONNREFUSED)); return -1; }
+  if (w_nnf && w_nf_find(host, port, W_NF_REFUSE)) { snprintf(err, en, "%s", strerror(ECONNREFUSED)); *kind = W_IO_REFUSED; return -1; }
   WMemEnd *l = w_mem_at(host, port, &lf);
   if (!l) {
-    if (w_mem_known(host)) snprintf(err, en, "%s", strerror(ECONNREFUSED)); else snprintf(err, en, "cannot resolve %s", host);
+    if (w_mem_known(host)) { snprintf(err, en, "%s", strerror(ECONNREFUSED)); *kind = W_IO_REFUSED; } else snprintf(err, en, "cannot resolve %s", host);
     return -1;
   }
   int a = w_mem_new(1), b = w_mem_new(1);
@@ -8351,7 +8354,7 @@ W_RT struct addrinfo *w_lookup(const char *h, int port, char *err, size_t en) {
   return res;
 }
 #define W_MEM_NO_UDP "a test's virtual network has no UDP"
-W_RT WIo w_errno_io(void) { return io_err(2, strerror(errno)); }
+W_RT WIo w_errno_io(void) { return w_sys_io(errno); }
 
 /* What every TCP connection starts with (one accepted takes the keep-alive
    settings of its listener). TCP_NODELAY: without it a small
@@ -8536,25 +8539,26 @@ W_RT WIo Cap_accept(WCap *l) {
    there are none: for a server that is about to close l, which would reset
    them. */
 W_RT void w_listen_last(WCap *l) { __atomic_store_n(&l->drained, 1, __ATOMIC_RELAXED); }
-/* One connection attempt: the connected fd, -1 with err set, or it unwinds
+/* One connection attempt: the connected fd, -1 with err and *kind set, or it unwinds
    if the task is cancelled. */
-W_RT int w_connect_one(struct addrinfo *a, char *err, size_t en) {
+W_RT int w_connect_one(struct addrinfo *a, char *err, size_t en, int *kind) {
+  *kind = W_IO_FAILED;
   int fd = socket(a->ai_family, SOCK_STREAM, 0);
   if (fd < 0) { snprintf(err, en, "%s", strerror(errno)); return -1; }
   w_nonblock(fd);
   w_tcp_options(fd);
   if (connect(fd, a->ai_addr, a->ai_addrlen) == 0) return fd;
-  if (errno != EINPROGRESS) { snprintf(err, en, "%s", strerror(errno)); close(fd); return -1; }
+  if (errno != EINPROGRESS) { int e = errno; *kind = w_io_kind(e); snprintf(err, en, "%s", strerror(e)); close(fd); return -1; }
   for (;;) {
     int wr = w_wait_fd(fd, 1);
     if (wr == -2) { w_sock_release_fd(fd); return -2; }
     if (wr < 0) { w_sock_release_fd(fd); snprintf(err, en, "cannot wait on socket"); return -1; }
     int e = 0; socklen_t el = sizeof e;
     getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &el);
-    if (e) { w_sock_release_fd(fd); snprintf(err, en, "%s", strerror(e)); return -1; }
+    if (e) { w_sock_release_fd(fd); *kind = w_io_kind(e); snprintf(err, en, "%s", strerror(e)); return -1; }
     struct sockaddr_storage peer; socklen_t pl = sizeof peer;
     if (getpeername(fd, (struct sockaddr *)&peer, &pl) == 0) return fd;   /* connected */
-    if (errno != ENOTCONN) { snprintf(err, en, "%s", strerror(errno)); w_sock_release_fd(fd); return -1; }
+    if (errno != ENOTCONN) { int e = errno; *kind = w_io_kind(e); snprintf(err, en, "%s", strerror(e)); w_sock_release_fd(fd); return -1; }
   }
 }
 W_RT WIo Cap_net_connect(WCap *n, WStr *addr) {
@@ -8567,21 +8571,25 @@ W_RT WIo Cap_net_connect(WCap *n, WStr *addr) {
   if (!res && !w_mem_net) return io_err(2, err);
   /* each address in turn, as the resolver ordered them (IPv6 first where
      the host has a route for it); the last failure is the error */
-  int fd = w_mem_net ? w_mem_connect(h, port, err, sizeof err) : -1;
+  int kind = W_IO_FAILED;
+  int fd = w_mem_net ? w_mem_connect(h, port, err, sizeof err, &kind) : -1;
   if (fd == -2) w_cancel_unwind();
   for (struct addrinfo *a = res; a && fd < 0; a = a->ai_next) {
     if (a->ai_family != AF_INET && a->ai_family != AF_INET6) continue;
-    fd = w_connect_one(a, err, sizeof err);
+    fd = w_connect_one(a, err, sizeof err, &kind);
     if (fd == -2) { freeaddrinfo(res); w_cancel_unwind(); }
   }
   if (res) freeaddrinfo(res);
-  if (fd < 0) return io_err(2, err);
+  if (fd < 0) return io_err(kind, err);
   WCap *c = cap_new(CAP_CONN);
   c->fd = fd;
   w_rv_inherit(c, n);
   if (n->client) c->client = w_tls_client_dup(n->client);   /* for connect_tls and start_tls */
   return io_ok_ptr(c);
 }
+/* One step of a read or a write: how many bytes; -1 when it has to wait,
+   with *dir the direction; -2 for an error, with err its text and *dir its
+   kind. */
 W_RT ssize_t w_conn_step(WCap *c, int fd, int wr, char *buf, size_t n, int *dir, char *err, size_t en) {
   if (!wr && w_mem_pieces && n > (size_t)w_mem_pieces) n = (size_t)w_mem_pieces;
   if (c->tls) return w_tls_step(c, wr, buf, n, dir, err, en);
@@ -8598,7 +8606,9 @@ W_RT ssize_t w_conn_step(WCap *c, int fd, int wr, char *buf, size_t n, int *dir,
     if (k >= 0) return k;
     if (errno == EINTR) continue;
     if (errno == EAGAIN || errno == EWOULDBLOCK) { *dir = wr; return -1; }
-    snprintf(err, en, "%s", strerror(errno));
+    int e = errno;
+    snprintf(err, en, "%s", strerror(e));
+    *dir = w_io_kind_conn(e);
     return -2;
   }
 }
@@ -8627,7 +8637,7 @@ W_RT WIo Cap_conn_write(WCap *c, WStr *s) { return Cap_conn_write_until(c, s, 0,
 static WIo w_timed_out(int64_t ms) {
   char m[64];
   snprintf(m, sizeof m, "timed out after %lld ms", (long long)ms);
-  return io_err(2, m);
+  return io_err(W_IO_TIMED_OUT, m);
 }
 /* Conn.read_within(clock, ms) and write_within(clock, ms, s): as read and
    write, but an error once ms milliseconds have passed while waiting. The
@@ -8692,7 +8702,7 @@ W_RT WIo Cap_conn_read_until(WCap *c, int64_t at, int64_t ms) {
       __atomic_store_n(&c->drained, 0, __ATOMIC_RELAXED);
       continue;
     }
-    r = w_sock_closing(c) ? io_err(2, "connection is closed") : io_err(2, err);
+    r = w_sock_closing(c) ? io_err(2, "connection is closed") : io_err(dir, err);
     break;
   }
   w_sock_unclaim(&c->reading, held);
@@ -8749,7 +8759,7 @@ W_RT WIo Cap_conn_write_until(WCap *c, WStr *s, int64_t at, int64_t ms) {
       if (wr < 0) { r = io_err(2, "another task is already writing this connection"); break; }
       continue;
     }
-    r = io_err(2, err);
+    r = io_err(dir, err);
     break;
   }
   w_sock_unclaim(&c->writing, held);
@@ -8893,7 +8903,7 @@ static WIo w_udp_recv(WCap *c, WUdpTo *from, int64_t at, int64_t ms) {
     if (w_sock_closing(c)) { if (s) Str_drop(s); r = io_err(2, "socket is closed"); break; }
     if (n >= 0) { r = io_ok(s); break; }
     if (e == EINTR) continue;
-    if (e != EAGAIN && e != EWOULDBLOCK) { r = io_err(2, strerror(e)); break; }
+    if (e != EAGAIN && e != EWOULDBLOCK) { r = w_sys_io(e); break; }
     if (at && __atomic_exchange_n(&c->poked, 0, __ATOMIC_SEQ_CST)) { r = w_timed_out(ms); break; }
     int wr = w_sock_claim(&c->reading, &held) ? w_wait_fd_until(fd, 0, at) : -1;
     if (wr == -2) { cancelled = 1; break; }
@@ -8943,7 +8953,7 @@ W_RT WIo Cap_udp_send(WCap *c, WStr *s) {
       if (wr == -1) wr = w_nap(1);   /* another task waits to send: after it */
     } else if (e == ENOBUFS && ++full <= 1000) {
       wr = w_nap(1);   /* the interface's queue is full, which nothing reports the end of */
-    } else { r = io_err(2, strerror(e)); break; }
+    } else { r = w_sys_io(e); break; }
     if (wr == -2) { cancelled = 1; break; }
     if (wr < 0) { r = io_err(2, "cannot wait on socket"); break; }
   }
@@ -9120,6 +9130,7 @@ W_RT int w_tls_step(WCap *c, int wr, char *buf, size_t n, int *dir, char *err, s
   if (k >= 0) return k;
   if (k == VTLS_WANT_READ) { *dir = 0; return -1; }
   if (k == VTLS_WANT_WRITE) { *dir = 1; return -1; }
+  *dir = w_io_kind_conn(vtls_why());
   return -2;
 }
 /* A session on an end of a test's own network (w_mem_net): OpenSSL reads
@@ -9185,7 +9196,7 @@ W_RT WIo w_net_connect_tls(WCap *n, WStr *addr, int offer) {
   for (;;) {
     int k = vtls_step(t, VTLS_HANDSHAKE, NULL, 0, err, sizeof err);
     if (k == 0) return io_ok_ptr(c);
-    if (k == VTLS_ERROR) { Cap_sock_close(c); Cap_drop(c); return io_err(2, err); }
+    if (k == VTLS_ERROR) { int kind = w_io_kind_conn(vtls_why()); Cap_sock_close(c); Cap_drop(c); return io_err(kind, err); }
     int wr = w_wait_fd(c->fd, k == VTLS_WANT_WRITE);
     if (wr == -2) { Cap_sock_close(c); Cap_drop(c); w_cancel_unwind(); }
     if (wr < 0) { Cap_sock_close(c); Cap_drop(c); return io_err(2, "cannot wait on socket"); }
@@ -9379,7 +9390,7 @@ W_RT WIo Cap_conn_start_tls(WCap *c, WStr *host) {
       if (w_sock_closing(c)) { r = io_err(2, "connection is closed"); break; }
       int k = vtls_step(t, VTLS_HANDSHAKE, NULL, 0, err, sizeof err);
       if (k == 0) break;
-      if (k == VTLS_ERROR) { r = io_err(2, err); break; }
+      if (k == VTLS_ERROR) { r = io_err(w_io_kind_conn(vtls_why()), err); break; }
       int wr = w_wait_fd(fd, k == VTLS_WANT_WRITE);
       if (wr == -2) { cancelled = 1; break; }
       if (wr < 0) { r = io_err(2, "cannot wait on socket"); break; }
@@ -11377,7 +11388,7 @@ static WIo w_tool_child(const char *what, char **args, int64_t nargs) {
   }
   if (rc != 0) {
     buf_puts(&b, strerror(rc));
-    return (WIo){ 2, NULL, buf_take(&b), NULL };
+    return (WIo){ w_io_kind(rc), NULL, buf_take(&b), NULL };
   }
   WProc *p = (WProc *)w_raw(sizeof(WProc));
   p->code = 0;
@@ -11501,7 +11512,7 @@ W_RT WIo Cap_exec_run(WCap *x, WStr *prog_s, L_Str *args) {
   if (rc != 0) {
     WBuf b; buf_init(&b);
     buf_puts(&b, "exec: cannot run `"); buf_puts(&b, prog); buf_puts(&b, "`: "); buf_puts(&b, strerror(rc));
-    res = (WIo){ 2, NULL, buf_take(&b), NULL };
+    res = (WIo){ w_io_kind(rc), NULL, buf_take(&b), NULL };
     goto done;
   }
   {
@@ -11651,7 +11662,7 @@ W_RT WIo Cap_exec_start(WCap *x, WStr *prog_s, L_Str *args) {
   if (rc != 0) {
     WBuf b; buf_init(&b);
     buf_puts(&b, "exec: cannot run `"); buf_puts(&b, prog); buf_puts(&b, "`: "); buf_puts(&b, strerror(rc));
-    res = (WIo){ 2, NULL, buf_take(&b), NULL };
+    res = (WIo){ w_io_kind(rc), NULL, buf_take(&b), NULL };
     goto done;
   }
   {
@@ -11678,12 +11689,13 @@ done:
 }
 /* a Conn's errors in a Process's words */
 static WIo w_child_said(WCap *c, WIo r, const char *closed, const char *twice) {
-  if (r.kind != 2) return r;
+  int kind = r.kind;
+  if (kind != W_IO_FAILED && kind != W_IO_CLOSED) return r;
   const char *m = w_revoked(c) ? "exec: revoked" : strncmp(r.msg->data, "connection is closed", 20) == 0 ? closed
     : strncmp(r.msg->data, "another task", 12) == 0 ? twice : strcmp(r.msg->data, strerror(EPIPE)) == 0 ? "exec: the program reads no more of its input" : NULL;
   if (!m) return r;
   Str_drop(r.msg);
-  return io_err(w_revoked(c) ? 1 : 2, m);
+  return io_err(w_revoked(c) ? W_IO_DENIED : kind, m);
 }
 #define W_CHILD_READING "exec: another task is already reading this program's output"
 W_RT WIo Cap_process_read(WCap *c) { return w_child_said(c, Cap_conn_read(c->child->out), "exec: the program's output is closed", W_CHILD_READING); }
@@ -11855,7 +11867,7 @@ W_RT WIo Cap_exec_replace(WCap *x, WStr *prog_s, L_Str *args) {
   {
     WBuf b; buf_init(&b);
     buf_puts(&b, "exec: cannot run `"); buf_puts(&b, prog); buf_puts(&b, "`: "); buf_puts(&b, strerror(err));
-    res = (WIo){ 2, NULL, buf_take(&b), NULL };
+    res = (WIo){ w_io_kind(err), NULL, buf_take(&b), NULL };
   }
 done:
   for (int64_t i = 0; i <= args->len; i++) free(argv[i]);
@@ -11879,7 +11891,9 @@ W_RT void w_http_free(WHttp *h) {
   if (h->body) Str_drop(h->body);
   free(h);
 }
-W_RT WIo w_http_fail(WHttp *h, const char *m) { w_http_free(h); return io_err(2, m); }
+W_RT WIo w_http_fail(WHttp *h, const char *m) { w_http_free(h); return io_err(W_IO_FAILED, m); }
+/* the server closed the connection in the middle of the response */
+static WIo w_http_cut(WHttp *h, const char *m) { w_http_free(h); return io_err(W_IO_CLOSED, m); }
 
 /* cut: the TLS stream ended without a close message (this is its error
    text), so a body that runs until the close may be incomplete and is
@@ -11888,7 +11902,7 @@ W_RT WIo w_http_parse(const char *d, int64_t n, const char *cut) {
   /* bounded, so a hostile server cannot make the header merging quadratic */
   int64_t e = w_find_bytes(d, n < 65536 + 4 ? n : 65536 + 4, "\r\n\r\n", 0);
   if (e > 65536 || (e < 0 && n > 65536)) return io_err(2, "http: response headers larger than 64 KiB");
-  if (e < 0) return io_err(2, "http: incomplete response headers");
+  if (e < 0) return io_err(W_IO_CLOSED, "http: incomplete response headers");
   int64_t lines = 1;
   for (int64_t k = 0; k < e; k++) if (d[k] == '\n') lines++;
   if (lines > 1000 + 1) return io_err(2, "http: more than 1000 response headers");
@@ -11954,7 +11968,7 @@ W_RT WIo w_http_parse(const char *d, int64_t n, const char *cut) {
     int64_t p = 0;
     for (;;) {
       int64_t eol = w_find_bytes(raw, rn, "\r\n", p);
-      if (eol < 0) { free(b.p); return w_http_fail(h, "http: truncated chunked body"); }
+      if (eol < 0) { free(b.p); return w_http_cut(h, "http: truncated chunked body"); }
       int64_t sa = p, sb = eol;
       const char *semi = memchr(raw + p, ';', (size_t)(eol - p));
       if (semi) sb = semi - raw;
@@ -11968,7 +11982,7 @@ W_RT WIo w_http_parse(const char *d, int64_t n, const char *cut) {
       if (!ok) { free(b.p); return w_http_fail(h, "http: bad chunk size"); }
       if (size == 0) break;
       int64_t start = eol + 2;
-      if (start + size > rn) { free(b.p); return w_http_fail(h, "http: truncated chunked body"); }
+      if (start + size > rn) { free(b.p); return w_http_cut(h, "http: truncated chunked body"); }
       buf_putn(&b, raw + start, size);
       p = start + size + 2;
     }
@@ -11980,9 +11994,9 @@ W_RT WIo w_http_parse(const char *d, int64_t n, const char *cut) {
     int64_t len = 0;
     for (int64_t k = a; ok && k < b; k++) { if (cl->data[k] < '0' || cl->data[k] > '9') ok = false; else len = len * 10 + (cl->data[k] - '0'); }
     if (!ok) return w_http_fail(h, "http: bad Content-Length");
-    if (rn < len) return w_http_fail(h, "http: truncated body");
+    if (rn < len) return w_http_cut(h, "http: truncated body");
     h->body = Str_from(raw, len);
-  } else if (cut) return w_http_fail(h, cut);
+  } else if (cut) return w_http_cut(h, cut);
   else h->body = Str_from(raw, rn);
   return io_ok_ptr(h);
 }
@@ -12764,7 +12778,7 @@ W_RT ssize_t w_conn_step(WCap *c, int id, int wr, char *buf, size_t n, int *dir,
   (void)c;
   int32_t k = wr ? w_js_write(id, buf, (int32_t)(n > INT32_MAX ? INT32_MAX : n)) : w_js_read(id, buf, (int32_t)n);
   if (k == -1) *dir = 0;
-  else if (k < 0) { int32_t m = w_js_error(id, err, (int32_t)en - 1); err[m] = 0; }
+  else if (k < 0) { int32_t m = w_js_error(id, err, (int32_t)en - 1); err[m] = 0; *dir = W_IO_FAILED; }
   return k;
 }
 W_RT void w_sock_release_fd(int id) { if (id >= 0) w_js_close(id); }

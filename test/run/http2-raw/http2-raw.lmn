@@ -81,7 +81,7 @@ fn raw(net: Net, clock: Clock, addr: Str, name: Str, data: Bytes, wait: Int[ms] 
             Ok(m) => {
                 buf = buf + m.to_bytes()
             },
-            Err(Failed(m)) if m.starts_with("timed out") => { break },
+            Err(TimedOut(_)) => { break },
             Err(_) => {
                 end = "closed"
                 break

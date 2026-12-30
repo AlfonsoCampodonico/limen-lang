@@ -8,7 +8,7 @@
     "fs=@TEST@/tls:ro"
   ],
   "args": [],
-  "stdout": "client read 1297075 727332614\ndeadline: Failed(\"timed out after 200 ms\")\nserver read 1297075 727332614\nsent 1297075 727332614\n",
+  "stdout": "client read 1297075 727332614\ndeadline: TimedOut(\"timed out after 200 ms\")\nserver read 1297075 727332614\nsent 1297075 727332614\n",
   "stderr": "",
   "exit": 0
 }

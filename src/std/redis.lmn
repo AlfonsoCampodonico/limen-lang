@@ -181,7 +181,7 @@ pub fn run(self: Client, words: List[Str]) -> Result[Reply, IoError] {
             None => {
                 let more = self.conn.read()?
                 if more == "" {
-                    return Err(Failed("redis: the server closed the connection"))
+                    return Err(Closed("redis: the server closed the connection"))
                 }
                 buf.push_all(more.to_bytes())
             },

@@ -3905,7 +3905,7 @@ fn act(self: Connection, f: fn(mut Core) -> Got) -> Got {
             let m = (self.hubs[0].send)(t)
             if m != "" && !self.server && m.contains("refused") {
                 let _ = (self.hubs[0].with)(|mut c: Core| {
-                    c.heard(Err(Failed(m)))
+                    c.heard(Err(Refused(m)))
                     got(0)
                 }, me)
                 // look again at once
@@ -3948,7 +3948,7 @@ fn until(self: Connection, key: Int, by: By, f: fn(mut Core) -> Got) -> Result[G
             return if g.n == -1 { Err(Failed(g.why)) } else { Ok(g) }
         }
         if late {
-            return Err(Failed("quic: timed out"))
+            return Err(TimedOut("quic: timed out"))
         }
         if g.stuck && (self.hubs[0].move)() {
             let _ = self.act(|mut c: Core| {
@@ -3974,7 +3974,7 @@ fn until(self: Connection, key: Int, by: By, f: fn(mut Core) -> Got) -> Result[G
             })
         })
     }
-    Err(Failed("quic: timed out"))
+    Err(TimedOut("quic: timed out"))
 }
 
 // What reading a client's socket gave.
@@ -3984,9 +3984,9 @@ fn heard(mut self: Core, r: Result[Option[Bytes], IoError]) {
         Ok(None) => {},
         // nobody listens there, or there is no network; once connected, it
         // may pass
-        Err(Failed(m)) if self.ready && ["refused", "unreachable", "is down", "No route"].any(|w| m.contains(w)) => {},
-        Err(Failed(m)) => self.over("quic: {m}"),
-        Err(e) => self.over("quic: {e}"),
+        Err(Refused(_)) if self.ready => {},
+        Err(Failed(m)) if self.ready && ["unreachable", "is down", "No route"].any(|w| m.contains(w)) => {},
+        Err(e) => self.over("quic: {e.message()}"),
     }
 }
 
@@ -4128,7 +4128,7 @@ pub fn two_way(self: Stream) -> Bool {
 }
 
 // The same stream, whose reads and writes give up `ms` from
-// now with `Err(Failed("quic: timed out"))`.
+// now with `Err(TimedOut("quic: timed out"))`.
 pub fn within(self: Stream, ms: Int[ms]) -> Stream {
     { self with by: Some(self.conn.clock.now_ms().value() + ms.value()) }
 }
@@ -4401,7 +4401,7 @@ pub fn connect(net: Net, clock: Clock, rand: Rand, addr: Str, alpn: List[Str], m
     core.handshake(0, empty())
     let hub = hub_of(core, clock, |t| limen_udp_conn_train(u, t.data, t.each).to_str(), |_| addr, || limen_quic_conn(u, 7, 0, 0, empty(), empty(), empty()) == bytes([0, 1]), Some(|wait: Int| match u.recv_within(clock, wait.with_unit(ms)) {
         Ok(d) => Ok(Some(d)),
-        Err(Failed(m)) if m.starts_with("timed out") => Ok(None),
+        Err(TimedOut(_)) => Ok(None),
         Err(e) => Err(e),
     }), || u.close(), || {
         // cut short the wait of the task that reads, which knows only of

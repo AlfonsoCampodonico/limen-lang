@@ -1015,8 +1015,8 @@ pub fn encode(self: Tracer, spans: List[SpanData]) -> Bytes {
 // that is missing stays `Denied`.
 fn about(e: IoError, what: Str) -> IoError {
     match e {
-        Denied(m) => Denied(m),
-        Failed(m) => Failed("trace: {what}: {m}"),
+        Denied(_) => e,
+        _ => e.prefix("trace: {what}: "),
     }
 }
 

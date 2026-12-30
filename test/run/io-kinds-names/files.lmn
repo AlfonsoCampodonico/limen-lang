@@ -1,0 +1,4 @@
+// This file does not use `term`: its `Closed` is IoError's.
+pub fn over() -> IoError {
+    Closed("over")
+}

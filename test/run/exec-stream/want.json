@@ -10,7 +10,7 @@
     "exec=pgrep"
   ],
   "args": [],
-  "stdout": "first: hello \nwait gives the rest: 0 5 [world] []\nwait again: 0 0 [] []\nwrite after wait: Failed(\"exec: the program's input is closed\")\nread after wait: 0\nthrough cat: 20000000\ncat: 0 0 [] []\ncode and stderr: 3 4 [out\n] [oops]\nit stopped reading: Err(Failed(\"exec: the program reads no more of its input\"))\nhead: 0 3 [AAA] []\nstopped: 143 0 [] []\nits child has the pipe: 143 0 [] []\nstopped while waited for: 143 0 [] []\na second reader: Err(Failed(\"exec: another task is already reading this program's output\"))\nthe first: Err(Failed(\"exec: the program's output is closed\"))\nquick: true\nrevoked: Err(Denied(\"exec: revoked\")) Err(Denied(\"exec: revoked\")) true\nFailed(\"exec: cannot run `nothing-here`: No such file or directory\")\nDenied(\"exec: `ls` is not granted\")\ndropped true\nleft: []\n",
+  "stdout": "first: hello \nwait gives the rest: 0 5 [world] []\nwait again: 0 0 [] []\nwrite after wait: Failed(\"exec: the program's input is closed\")\nread after wait: 0\nthrough cat: 20000000\ncat: 0 0 [] []\ncode and stderr: 3 4 [out\n] [oops]\nit stopped reading: Err(Closed(\"exec: the program reads no more of its input\"))\nhead: 0 3 [AAA] []\nstopped: 143 0 [] []\nits child has the pipe: 143 0 [] []\nstopped while waited for: 143 0 [] []\na second reader: Err(Failed(\"exec: another task is already reading this program's output\"))\nthe first: Err(Failed(\"exec: the program's output is closed\"))\nquick: true\nrevoked: Err(Denied(\"exec: revoked\")) Err(Denied(\"exec: revoked\")) true\nNotFound(\"exec: cannot run `nothing-here`: No such file or directory\")\nDenied(\"exec: `ls` is not granted\")\ndropped true\nleft: []\n",
   "stderr": "",
   "exit": 0,
   "native_only": true

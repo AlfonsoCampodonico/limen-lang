@@ -40,6 +40,9 @@ pub struct Program {
     pub files: List[diag.Source],
     // each module that belongs to a limen.toml dependency, with it
     pub packages: List[(Str, Str)],
+    // the modules each file uses, by its number, by the names the program
+    // shows them by
+    pub uses: List[(Int, List[Str])],
     // the standard library modules the program uses: the name the program
     // gives each (`std/NAME` when it has a module NAME of its own) and its
     // name in the standard library
@@ -159,7 +162,7 @@ pub enum Input {
 }
 
 pub fn failed(files: List[diag.Source], diags: List[diag.Diag]) -> Program {
-    Program { items: [], diags, warnings: [], files, packages: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [], inputs: None, only: "", cache: no_cache(), placed: [] }
+    Program { items: [], diags, warnings: [], files, packages: [], uses: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [], inputs: None, only: "", cache: no_cache(), placed: [] }
 }
 
 // What finding modules needs, the same for the whole load.
@@ -663,6 +666,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, h
     let items = items + derived
     let (promoted, next_id) = forwarders.forwarders(items, next_id)
     let names = promoted.map(rename.item_name)
+    let uses = order.map(|m| (m.file, view(m, named, loading.resolved).values().map(|x| x.name)))
     let placed = if tasks {
         order.map(|m| {
             let uses = view(m, named, loading.resolved).entries().map(|e| (e.0, e.1.file))
@@ -670,7 +674,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, h
         })
     } else { [] }
     let _ = phases.mark(tm, "rename", t0)
-    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), only: "", cache: Cache { parses: loading.parses, renamed: if reused { setup.how.cache.flat_map(|c| c.renamed) } else { renamed } }, placed }
+    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, uses, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), only: "", cache: Cache { parses: loading.parses, renamed: if reused { setup.how.cache.flat_map(|c| c.renamed) } else { renamed } }, placed }
 }
 
 // Some modules of a program that an earlier build loaded whole
@@ -753,8 +757,9 @@ pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Plac
     let items = items + derived
     let (promoted, next_id) = forwarders.forwarders(items, next_id)
     let packages = placed.flat_map(|p| p.package.map(|x| [(p.name, x)]) ?? [])
+    let uses = views.map(|x| (x.0.file, x.1.values().map(|m| m.name)))
     let _ = phases.mark(tm, "rename", t0)
-    Some({ failed(files, []) with items: items + promoted, warnings, packages, next_id, forwarders: promoted.map(rename.item_name) })
+    Some({ failed(files, []) with items: items + promoted, warnings, packages, uses, next_id, forwarders: promoted.map(rename.item_name) })
 }
 
 struct RenamedModule {

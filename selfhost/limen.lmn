@@ -78,6 +78,7 @@ use prelude
 use prune
 use pure
 use quick
+use reach
 use registry
 use release
 use repl
@@ -232,13 +233,14 @@ fn main(root: Root) -> Int {
             }
             check_project(cx, files.get(0), rest.contains("--json"), true)
         },
+        ["caps", ..rest] if rest.contains("--diff") => caps_diff_args(cx, root.exec, root.env, root.rand, rest),
         ["caps", ..rest] => {
             let flags = rest.filter(|a| a == "--all" || a == "--json")
             let files = rest.filter(|a| a != "--all" && a != "--json")
             let all = flags.contains("--all")
             let json = flags.contains("--json")
             if files.len() != 1 || flags.len() != (if all { 1 } else { 0 }) + (if json { 1 } else { 0 }) {
-                return die_usage(err, "caps takes one FILE, and optionally --all and --json")
+                return die_usage(err, "caps takes one FILE, and optionally --all and --json, or --diff COMMIT")
             }
             match caps_built(cx, files[0]) {
                 Some(got) => caps_program(cx, files[0], got, json),
@@ -1074,6 +1076,193 @@ fn caps_of(cx: Ctx, file: Str, all: Bool) -> Int {
         out.print("package {d.name}{at}{from}: {if d.caps.is_empty() { "no capabilities" } else { d.caps.join(", ") }}{libs}")
     }
     0
+}
+
+// How `caps --diff` writes what changed.
+enum DiffForm {
+    AsText,
+    AsMarkdown,
+    AsJson,
+}
+
+// `caps [FILE] --diff REV [--strict] [--json | --markdown]`: what the program
+// can reach now that it could not at REV, a commit of its git repository. As
+// a pull request does, it compares with the last commit REV has in common
+// with the one checked out. Without a FILE, each program of the project.
+fn caps_diff_args(cx: Ctx, exec: Exec, env: Env, rand: Rand, args: List[Str]) -> Int {
+    let mut rev: Option[Str] = None
+    let mut files: List[Str] = []
+    let mut form = AsText
+    let mut forms = 0
+    let mut strict = false
+    let mut i = 0
+    while i < args.len() {
+        match args[i] {
+            "--diff" if rev.is_none() && i + 1 < args.len() && args[i + 1] != "" && !args[i + 1].starts_with("-") => {
+                rev = Some(args[i + 1])
+                i = i + 1
+            },
+            "--diff" => {
+                return die_usage(cx.err, "caps --diff takes one commit to compare with, as in `limen caps --diff main`")
+            },
+            "--strict" => { strict = true },
+            "--json" => {
+                form = AsJson
+                forms = forms + 1
+            },
+            "--markdown" => {
+                form = AsMarkdown
+                forms = forms + 1
+            },
+            a if a.starts_with("-") => {
+                return die_usage(cx.err, "unknown caps --diff option " + a)
+            },
+            a => files.push(a),
+        }
+        i = i + 1
+    }
+    if files.len() > 1 || forms > 1 {
+        return die_usage(cx.err, "caps --diff takes at most one FILE, and one of --json and --markdown")
+    }
+    let files = if files.is_empty() {
+        match programs(cx) {
+            Some(fs) => fs,
+            None => {
+                return no_project(cx.err, "caps --diff")
+            },
+        }
+    } else { files }
+    for f in files {
+        if !cx.fs.exists(cx.place.locate(f)) {
+            cx.err.print("limen: {f}: No such file or directory")
+            return 2
+        }
+    }
+    let dir = scratch(cx, env, rand, "limen-caps-")
+    let status = match older_tree(cx, exec, rev ?? "", dir) {
+        Ok(top) => caps_diff(cx, exec, env, top, paths.concat(dir, "tree"), files, form, strict),
+        Err(why) => {
+            cx.err.print("limen: caps --diff: " + why)
+            2
+        },
+    }
+    remove_tree(cx.fs, cx.place.locate(dir))
+    status
+}
+
+// The project's programs: its files with a `main`, and for a package the
+// modules that others use.
+fn programs(cx: Ctx) -> Option[List[Str]] {
+    let files = project_files(cx)?
+    let has_main = |f: Str| (cx.fs.read(cx.place.locate(f)) ?? "").split("\n").any(|l| l.starts_with("fn main("))
+    let shared = files.first().flat_map(|f| match program_toml(cx, f) {
+        Ok(m) => m,
+        Err(_) => None,
+    }).map(|m| {
+        let dir = paths.dirname(m.path)
+        ([m.name] + m.modules).map(|n| paths.concat(if dir == "." { "" } else { dir }, n + ".lmn"))
+    }) ?? []
+    Some(files.filter(|f| shared.contains(f) || has_main(f)))
+}
+
+// The files of the commit that `rev` and the one checked out have in common,
+// written to `dir`/tree; gives the repository's own directory. The repository
+// is only read: git gets an index of its own in `dir`.
+fn older_tree(cx: Ctx, exec: Exec, rev: Str, dir: Str) -> Result[Str, Str] {
+    let git = |args: List[Str]| match exec.run("env", ["GIT_INDEX_FILE=" + paths.concat(dir, "index"), "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"] + args) {
+        Ok(o) if o.code == 0 => Ok(o.stdout.trim()),
+        Ok(o) if o.code == 127 => Err("cannot run git; is it installed?"),
+        Ok(o) => Err(o.stderr.trim()),
+        Err(_) => Err("cannot run git; is it installed?"),
+    }
+    let top = git(["rev-parse", "--show-toplevel"])?
+    let commit = git(["rev-parse", "--verify", "--quiet", "--end-of-options", rev + "^\{commit}"]).map_error(|_| "no commit `{rev}` in this repository (a shallow clone leaves out older ones)")?
+    // unrelated, or in a shallow clone, the commit itself
+    let base = git(["merge-base", "HEAD", commit]) ?? commit
+    git(["-C", top, "read-tree", base])?
+    git(["-C", top, "checkout-index", "--all", "--prefix=" + paths.concat(dir, "tree") + "/"])?
+    Ok(top)
+}
+
+// `files` as they are in the repository at `top`, against `old`, a directory
+// with the files it had. Each is loaded from the repository's own directory,
+// so the paths of both are the repository's.
+fn caps_diff(cx: Ctx, exec: Exec, env: Env, top: Str, old: Str, files: List[Str], form: DiffForm, strict: Bool) -> Int {
+    let within = |dir: Str| { cx with place: { cx.place with cwd: cx.place.locate(dir) } }
+    let (now, then) = (within(top), within(old))
+    let mut diffs: List[reach.Diff] = []
+    for f in files {
+        let full = cx.fs.full_path(cx.place.locate(f)) ?? f
+        if !full.starts_with(top + "/") {
+            cx.err.print("limen: caps --diff: {f} is not in the repository {top}")
+            return 2
+        }
+        let file = full.slice(top.len() + 1, full.len())
+        let after = match front_reach(now, exec, env, file) {
+            Ok(r) => r,
+            Err(why) => {
+                cx.err.write(why)
+                return 1
+            },
+        }
+        let (before, was) = if !then.fs.exists(then.place.locate(file)) { (reach.Absent, reach.nothing()) } else {
+            match front_reach(then, exec, env, file) {
+                Ok(r) => (reach.Known, r),
+                Err(why) => (reach.Unknown(why.split("\n")[0]), reach.nothing()),
+            }
+        }
+        diffs.push(reach.diff(file, before, was, after))
+    }
+    cx.out.write(match form {
+        AsText => diffs.map(|d| d.to_text()).join("\n"),
+        AsMarkdown => diffs.filter(|d| diffs.len() == 1 || !d.changes.is_empty()).map(|d| d.to_markdown()).join("\n"),
+        AsJson => "\{\"programs\":[" + diffs.map(|d| d.to_json()).join(",") + "]}\n",
+    })
+    if strict && diffs.any(|d| d.gains()) { 1 } else { 0 }
+}
+
+// What the program `file` can reach, or its errors as `check` writes them.
+fn front_reach(cx: Ctx, exec: Exec, env: Env, file: Str) -> Result[reach.Reach, Str] {
+    let f = front(cx, file)
+    let c = match f.checked {
+        Some(c) if f.errors.is_empty() => c,
+        _ => {
+            return Err(reported(f))
+        },
+    }
+    let own = c.infos.filter(|i| listed(f.loaded, false, i))
+    let fns = own.map(|i| {
+        let takes = (i.caps + i.later.map(|l| l.cap)).filter(|x| x != "Foreign" || i.libs.is_empty()) + i.libs.map(|l| "C library " + l)
+        reach.Func { name: i.name, takes: takes.distinct(), shown: caps.describe(i), at: reach.place(f.files, i.span) }
+    })
+    // what it asks of Kubernetes is in the code it is lowered to, which is
+    // for one platform: the one `limen deploy` builds for
+    let asked = if f.loaded.std_modules.any(|m| m.1 == "kube") && own.any(|i| i.name == "main") {
+        let g = on_platform(cx, Some(target.named("linux-amd64", [], exec, env)?), file, f)
+        match g.checked {
+            Some(k) if g.errors.is_empty() => {
+                let a = roles.asked(lower.lower_program(k.prelude, k.items, k.cx, k.state, false, true).0)
+                // with rules of its own limen.toml has said what those are
+                let ruled = !(f.loaded.manifest.map(|m| m.deploy.rules) ?? []).is_empty()
+                reach.acts(a.rules + a.own) + if ruled { [] } else { a.unknown.map(|u| reach.Act { verb: "call", on: u.0, name: "on a kind of object known only when it runs" }).distinct() }
+            },
+            _ => [],
+        }
+    } else { [] }
+    let r = { reach.nothing() with uses: reach.uses(c, f.files), acts: asked, fns }
+    let m = match f.loaded.manifest {
+        Some(m) => m,
+        None => {
+            return Ok(r)
+        },
+    }
+    let users = caps.c_users(f.loaded.items, f.loaded.packages)
+    let packages = m.deps.map(|d| {
+        let libs = users.find(|u| u.0 == d.name).map(|u| u.1.map(|l| "C library " + l)) ?? []
+        reach.Pkg { name: d.name, version: package.version_text(d), takes: (d.caps + if m.trust.contains(d.name) { ["any C code"] + libs } else { [] }).distinct() }
+    })
+    let grant = |deploy: Bool| |g: (Str, Str)| reach.Grant { kind: g.0, value: if g.0 == "fs" { reach.tidy(g.1) } else { g.1 }, deploy }
+    Ok({ r with packages, grants: m.grants.map(grant(false)) + (m.deploy.grants ?? []).map(grant(true)), embed_roots: m.embed_roots.map(|e| e.0), acts: (asked + reach.acts(m.deploy.rules)).distinct(), toml: f.files.find(|s| s.path == m.path) })
 }
 
 fn spaces(n: Int) -> Str {

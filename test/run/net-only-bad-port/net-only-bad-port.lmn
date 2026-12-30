@@ -4,7 +4,7 @@ fn main(root: Root) {
         match root.net.only(a).get("http://127.0.0.1:1/") {
             Ok(_) => out.print("{a}: answered"),
             Err(Denied(_)) => out.print("{a}: denied"),
-            Err(Failed(_)) => out.print("{a}: granted"),
+            Err(_) => out.print("{a}: granted"),
         }
     }
 }

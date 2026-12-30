@@ -11,7 +11,7 @@ check	Check a file or the current project.	[FILE] [--strict] [--json]
 test	Run tests, benchmarks or fuzz tests.	[FILE] [--run TEXT] [--bench] [--bench-time 1s|100x]\       [--fuzz] [--fuzz-time 10s|1000x] [--coverage] [--seed N]\       [--grant net=HOST] [--grant env=NAME] [--target BOARD] [--json]
 fmt	Format source files.	FILE... [--write | --check]
 lint	Find or fix lint issues.	FILE... [--fix] [--all] [--json]
-caps	Inspect the capabilities a program uses, or the grants built into one.	FILE|PROGRAM [--all] [--json]
+caps	Inspect the capabilities a program uses, or the grants built into one.	FILE|PROGRAM [--all] [--json]\       limen caps [FILE] --diff COMMIT [--strict] [--json | --markdown]
 Manage packages
 search	Search the package index (LIMEN_INDEX).	[WORDS...]
 add	Add a dependency to limen.toml.	NAME[@VERSION]

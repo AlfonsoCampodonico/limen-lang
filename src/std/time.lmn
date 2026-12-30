@@ -428,7 +428,7 @@ fn read_iso(s: Str) -> Result[(Int[ms], Option[Int[min]]), Str] {
 }
 
 // Runs `f` with a deadline: its result if it finishes within `ms`,
-// else `Err(Failed("timed out after {ms} ms"))`. `f` runs as a
+// else `Err(TimedOut("timed out after {ms} ms"))`. `f` runs as a
 // task of a group with that deadline, so at the deadline it stops at its
 // next wait (a socket, a channel, a sleep, a name lookup) or checkpoint (a
 // loop's next round, a call), its defers run and what it holds is freed. A
@@ -440,7 +440,7 @@ pub fn within[T](clock: Clock, ms: Int[ms], f: fn() -> Result[T, IoError]) -> Re
     }
     match r.get(0) {
         Some(Some(v)) => v,
-        _ => Err(Failed("timed out after {ms} ms")),
+        _ => Err(TimedOut("timed out after {ms} ms")),
     }
 }
 

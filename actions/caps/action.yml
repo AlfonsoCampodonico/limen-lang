@@ -1,0 +1,57 @@
+# On a pull request, what the change lets a Limen program reach that it could
+# not before: `limen caps --diff` as a comment, as warnings on the lines that
+# do it, and in the run's summary. README.md here says how to use it.
+name: Limen permission changes
+description: Show on a pull request what it lets a Limen program reach that it could not before
+author: Alfonso Campodonico
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  files:
+    description: The programs to look at, separated by spaces or lines. Without it, those of every limen.toml in the repository.
+    default: ""
+  strict:
+    description: Fail the check when a permission is added
+    default: "false"
+  comment:
+    description: Comment on the pull request (needs `pull-requests` write permission)
+    default: "true"
+  version:
+    description: The release of Limen to install, `1.2.0`; the latest without it. An installed `limen` is used as it is.
+    default: ""
+  token:
+    description: The token that comments
+    default: ${{ github.token }}
+
+outputs:
+  gains:
+    description: Whether a permission is added, `true` or `false`
+    value: ${{ steps.caps.outputs.gains }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Limen
+      shell: sh
+      env:
+        LIMEN_VERSION: ${{ inputs.version }}
+      run: |
+        if ! command -v limen > /dev/null; then
+          curl -fsSL https://limen-lang.org/install -o "$RUNNER_TEMP/install-limen"
+          sh "$RUNNER_TEMP/install-limen"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        fi
+
+    - name: Compare permissions
+      id: caps
+      shell: sh
+      env:
+        FILES: ${{ inputs.files }}
+        STRICT: ${{ inputs.strict }}
+        COMMENT: ${{ inputs.comment }}
+        GH_TOKEN: ${{ inputs.token }}
+        BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        PR: ${{ github.event.pull_request.number }}
+      run: sh "$GITHUB_ACTION_PATH/caps.sh"

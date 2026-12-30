@@ -1856,7 +1856,7 @@ fn fill(mut self: Reader, n: Int) -> Result[(), IoError] {
     while self.buf.len() - self.at < n {
         let more = self.conn.read()?
         if more == "" {
-            return Err(Failed("mysql: the server closed the connection"))
+            return Err(Closed("mysql: the server closed the connection"))
         }
         if self.is_empty() {
             self.buf = more.to_bytes()

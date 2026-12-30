@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "io-kinds-names.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Typed(\"a\") Closed\nClosed(\"c\") Closed(\"over\") false\nover\nfound no x\nno file y\ntimed out z\nover\n",
+  "stderr": "",
+  "exit": 0
+}
