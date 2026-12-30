@@ -8759,6 +8759,21 @@ W_RT WIo Cap_accept(WCap *l) {
       if (w_sock_closing(l)) { r = io_err(2, "listener is closed"); break; }
       continue;
     }
+    /* The program or the system has no descriptor (or memory) left for it:
+       the connection stays in the system's queue until another one closes.
+       A server that got an error here would end over one busy moment.
+       Nothing says when a descriptor is free, so it looks every 10 ms: a
+       listener never becomes writable, which makes this a sleep that
+       closing it ends. */
+    if ((errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) && !w_sock_closing(l)
+        && !__atomic_load_n(&l->drained, __ATOMIC_RELAXED)) {
+      int e = errno;
+      if (!w_sock_claim(&l->reading, &held)) { r = io_err(2, "another task is already accepting on this listener"); break; }
+      int wr = w_wait_fd_until(fd, 1, w_mono_ns() + 10000000);
+      if (wr == -2) { cancelled = 1; break; }
+      if (wr == 0 || wr == -4) continue;   /* closed meanwhile: the next accept fails */
+      errno = e;
+    }
     r = w_sock_closing(l) ? io_err(2, "listener is closed") : w_errno_io();
     break;
   }
