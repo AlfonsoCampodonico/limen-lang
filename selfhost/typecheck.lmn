@@ -303,7 +303,11 @@ pub fn check(p: loader.Program, methods: Str, how: How) -> Checked {
     let pre = if items.any(is_named_builtin) { rewrite_with(builtin_calls(pre), pre) } else { pre }
     // a method is for its type's platforms, unless it says (SPEC 4, Platforms)
     let items = platforms.inherit(items)
-    let mut cx = env.empty_cx(files, prelude_file, methods_file, p.forwarders, p.packages.map(|x| x.0))
+    let mut uses: Map[Int, List[Str]] = map()
+    for (file, mods) in p.uses {
+        uses[file] = mods
+    }
+    let mut cx = env.empty_cx(files, prelude_file, methods_file, p.forwarders, p.packages.map(|x| x.0), uses)
     let builtin_items = pre.filter(|i| item_file(i) == methods_file)
     for tn in ["Int", "Float", "Bool", "Str", "Bytes", "List", "Map", "Option", "Result", "IoError", "Iter"] {
         cx.builtin_names[tn] = prelude.method_names(builtin_items, tn)

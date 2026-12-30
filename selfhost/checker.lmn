@@ -1859,13 +1859,20 @@ fn add_bounds(mut st: env.State, cx: env.Cx, name: Str, inst: List[(Str, types.T
 
 // The enums a bare variant name can mean in `file`: the file's own enums
 // shadow the prelude's, which shadow other modules'. More than one at the
-// nearest level is ambiguous.
+// nearest level is ambiguous. IoError may gain variants, so all but its
+// first two come after those of the modules the file uses: a `Closed` that
+// meant `term.Closed` still does.
 fn variant_scope(cx: env.Cx, v: Str, file: Int) -> List[Str] {
     let ens = cx.owners.get(v) ?? []
     let from = |f: Int| ens.filter(|en| cx.enums.get(en).map(|e| e.span.file == f) ?? false)
     match from(file) {
         [] => match from(cx.prelude_file) {
             [] => ens,
+            ["IoError"] if v != "Denied" && v != "Failed" => {
+                let used = cx.uses.get(file) ?? []
+                let theirs = ens.filter(|en| en.last_index_of(".").map(|i| used.contains(en.slice(0, i))) ?? false)
+                if theirs.is_empty() { ["IoError"] } else { theirs }
+            },
             p => p,
         },
         own => own,

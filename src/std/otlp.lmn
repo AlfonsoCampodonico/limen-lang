@@ -54,8 +54,8 @@ pub fn endpoint(send: fn(Str, Bytes) -> Result[(), IoError]) -> Endpoint {
 // that is missing stays `Denied`.
 fn about(e: IoError, what: Str) -> IoError {
     match e {
-        Denied(m) => Denied(m),
-        Failed(m) => Failed("otlp: {what}: {m}"),
+        Denied(_) => e,
+        _ => e.prefix("otlp: {what}: "),
     }
 }
 

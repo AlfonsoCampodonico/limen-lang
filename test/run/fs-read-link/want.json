@@ -3,7 +3,7 @@
   "file": "fs-read-link.lmn",
   "grants": ["fs=@FIXTURE@"],
   "args": [],
-  "stdout": "Ok(\"a.txt\") Ok(\"../a.txt\") Ok(\"nowhere\") Ok(\"../outside\")\nOk(\"../a.txt\") Ok(\"a.txt\") Ok(\"../a.txt\")\nErr(Failed(\"fs: `a.txt` is not a symbolic link\")) Err(Failed(\"fs: `sub` is not a symbolic link\")) Err(Failed(\"fs: `nope` does not exist\")) Err(Denied(\"fs: path escapes the granted directory\"))\n",
+  "stdout": "Ok(\"a.txt\") Ok(\"../a.txt\") Ok(\"nowhere\") Ok(\"../outside\")\nOk(\"../a.txt\") Ok(\"a.txt\") Ok(\"../a.txt\")\nErr(Failed(\"fs: `a.txt` is not a symbolic link\")) Err(Failed(\"fs: `sub` is not a symbolic link\")) Err(NotFound(\"fs: `nope` does not exist\")) Err(Denied(\"fs: path escapes the granted directory\"))\n",
   "stderr": "",
   "exit": 0
 }

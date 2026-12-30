@@ -1,4 +1,4 @@
-// Built-in methods of List and Map written in Limen. Every file sees them,
+// Built-in methods written in Limen, most of List and Map. Every file sees them,
 // like the methods in SPEC.md section 11 that are written in C. They never
 // panic, so a panic location never points in here. Plain Limen: no
 // destructuring (it is expanded when modules load, and this file is not a
@@ -371,6 +371,22 @@ fn merge[K: Key, V](self: Map[K, V], other: Map[K, V]) -> Map[K, V] {
         m[e.0] = e.1
     }
     m
+}
+
+// ---------- IoError ----------
+
+// The same error, of the same kind, with `text` before its message:
+// `fs.read(name).map_error(|e| e.prefix("the settings: "))`.
+fn prefix(self: IoError, text: Str) -> IoError {
+    match self {
+        Denied(m) => Denied(text + m),
+        Failed(m) => Failed(text + m),
+        NotFound(m) => NotFound(text + m),
+        AlreadyExists(m) => AlreadyExists(text + m),
+        TimedOut(m) => TimedOut(text + m),
+        Refused(m) => Refused(text + m),
+        Closed(m) => Closed(text + m),
+    }
 }
 
 // ---------- Option and Result ----------

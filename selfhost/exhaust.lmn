@@ -89,7 +89,8 @@ pub fn alternatives(p: ast.Pat) -> List[ast.Pat] {
 // such variants out: there are none to see in what the compiler wrote.
 fn may_gain(cx: env.Cx, file: Int, n: Str) -> Bool {
     match cx.enums.get(n) {
-        Some(e) => file >= 0 && e.grows.is_some() && e.span.file != file,
+        // (the prelude and the built-in methods are one module)
+        Some(e) => file >= 0 && e.grows.is_some() && e.span.file != file && file != cx.methods_file,
         None => false,
     }
 }

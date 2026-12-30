@@ -4,7 +4,7 @@
   "server": "python3 @TEST@/tls/cut_server.py @TEST@/tls/server.pem @TEST@/tls/server-key.pem 9",
   "grants": ["net=127.0.0.1"],
   "args": ["@PORT@"],
-  "stdout": "200 hello\nFailed(\"tls: the connection was closed without a TLS close message, so the data may be cut short\")\n30 Err(Failed(\"tls: the connection was closed without a TLS close message, so the data may be cut short\"))\n",
+  "stdout": "200 hello\nClosed(\"tls: the connection was closed without a TLS close message, so the data may be cut short\")\n30 Err(Closed(\"tls: the connection was closed without a TLS close message, so the data may be cut short\"))\n",
   "stderr": "",
   "exit": 0
 }

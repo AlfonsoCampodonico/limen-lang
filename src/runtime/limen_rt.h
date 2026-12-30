@@ -2253,7 +2253,7 @@ W_RT void w_sock_unclaim(int *slot, int held);
 
 W_RT int w_tls_accept(WCap *l, WCap *conn, WIo *err);
 W_RT WIo Cap_accept(WCap *l);
-W_RT int w_connect_one(struct addrinfo *a, char *err, size_t en);
+W_RT int w_connect_one(struct addrinfo *a, char *err, size_t en, int *kind);
 W_RT WIo Cap_net_connect(WCap *n, WStr *addr);
 /* One read or write on a connection, plain or TLS: the bytes moved (0 at
    the end of a read stream), or -1 if the socket must first be ready in

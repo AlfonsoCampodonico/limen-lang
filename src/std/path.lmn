@@ -279,7 +279,7 @@ fn items_slowly(fs: Fs, dir: Str, only: Option[List[Str]]) -> Result[List[Item],
 pub fn write_new(fs: Fs, at: Str, text: Str) -> Result[(), IoError] {
     let why = limen_fs_make(fs, at, text, 0)
     if why == "?" {
-        if fs.exists(at) { return Err(Failed("fs: `{at}`: File exists")) }
+        if fs.exists(at) { return Err(AlreadyExists("fs: `{at}`: File exists")) }
         return fs.write(at, text)
     }
     made(why)
@@ -294,7 +294,13 @@ fn made(why: Str) -> Result[(), IoError] {
     if why == "" { return Ok(()) }
     if why == "?" { return Err(Failed("fs: there are no symbolic links here")) }
     let text = why.slice(1, why.len())
-    Err(if why.starts_with("1") { Denied(text) } else { Failed(text) })
+    // the kind: W_IO_DENIED and those after it in limen_sandbox.h
+    Err(match why.slice(0, 1) {
+        "1" => Denied(text),
+        "3" => NotFound(text),
+        "4" => AlreadyExists(text),
+        _ => Failed(text),
+    })
 }
 
 // The runtime's: see `w_fs_dir`, `w_fs_items` and `w_fs_make` in limen_rt.c.

@@ -594,6 +594,11 @@ of it breaks code, so it can land in a 1.x.
   only those left. Left for later: a set the compiler infers for a private
   function, errors that are only a name, and a set with a type parameter in
   it (`E | Timeout`), which a generic retry or timeout would return.
+- What went wrong as a variant, done: `IoError` also has `NotFound`,
+  `AlreadyExists`, `TimedOut`, `Refused` and `Closed`, and may gain more, so
+  a `match` on it needs an arm for the rest (SPEC.md section 4). Before 1.0
+  because programs had come to compare the texts of `Failed`, and adding the
+  `..` later would break them.
 - Durable workflows, done: the package `workflow` (`packages/workflow`) runs
   code of named steps that goes on where it stopped after a crash or a
   deploy, with sleeps of days, events, cancelling and steps side by side,

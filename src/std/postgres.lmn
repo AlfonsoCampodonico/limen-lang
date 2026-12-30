@@ -1112,7 +1112,7 @@ fn advance(mut self: Reader) -> Result[Int, IoError] {
         }
         let more = self.conn.read()?
         if more == "" {
-            return Err(Failed("postgres: the server closed the connection"))
+            return Err(Closed("postgres: the server closed the connection"))
         }
         if have == 0 {
             self.buf = more.to_bytes()

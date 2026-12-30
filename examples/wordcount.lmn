@@ -15,7 +15,7 @@ fn main(root: Root) -> Result[(), IoError] {
     match root.fs.write("out.txt", "nope") {
         Ok(_) => root.stdout.print("wrote out.txt"),
         Err(Denied(why)) => root.stdout.print("denied: {why}"),
-        Err(Failed(why)) => root.stdout.print("failed: {why}"),
+        Err(e) => root.stdout.print("failed: {e.message()}"),
     }
     Ok(())
 }

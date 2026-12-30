@@ -197,7 +197,7 @@ pub fn call_bytes_within(self: Client, clock: Clock, ms: Int[ms], path: Str, req
     }
     let headers = request_headers(metadata, timeout(ms))?
     match self.h2.request_within(clock, ms, "POST", path, headers, frame(req)) {
-        Err(e) if e.message() == "http2: timed out after {ms} ms" => Err(status(DeadlineExceeded, "the deadline of {ms} ms passed")),
+        Err(TimedOut(_)) => Err(status(DeadlineExceeded, "the deadline of {ms} ms passed")),
         Err(e) => Err(status(Unavailable, e.message())),
         Result.Ok(r) => answer(r),
     }
@@ -254,11 +254,9 @@ pub fn open_within(self: Client, clock: Clock, ms: Int[ms], path: Str, metadata:
 
 // A failure of the exchange under a stream as its status.
 fn failed(e: IoError) -> Status {
-    let m = e.message()
-    if m.starts_with("http2: timed out after ") {
-        status(DeadlineExceeded, "the deadline of {m.slice(23, m.len()).replace(" ms", "")} ms passed")
-    } else {
-        status(Unavailable, m)
+    match e {
+        TimedOut(m) => status(DeadlineExceeded, "the deadline of {m.replace("http2: timed out after ", "")} passed"),
+        _ => status(Unavailable, e.message()),
     }
 }
 
