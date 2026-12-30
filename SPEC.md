@@ -442,6 +442,8 @@ f.ack                                       // true
 
 ### Devices
 
+**Experimental**: what this part describes is outside the promise of section 20 and may change in any release.
+
 A microcontroller's devices are controlled through registers, which are words at fixed addresses. `device` declares a kind of device, with a place for each register, and `chip` says which devices a chip has and where:
 
 ```
@@ -2956,7 +2958,7 @@ upat       = "_" | IDENT | tuplepat ;
   - `--limit` and `--without` (section 9) go in with the grants: `limen build tool.lmn --grant fs=args:ro --limit memory=256MB --without clock`. `limen caps` prints them after the grants, `built in limit memory=256MB`, and with `--json` gives them as `limits`. Whoever runs the program can lower the limits or add one, never raise one, with the variable `LIMEN_LIMIT`: `LIMEN_LIMIT=memory=64MB,time=5s`.
   - It is not for tests, `--emit-c`, WebAssembly or a board. An app for macOS or iOS has its grants another way (below).
   - What is built in is the word of whoever built it. That a program can only do what it was given holds for code you build, or that somebody you trust built.
-- `limen build --quick FILE` is a release build made in a fraction of the time: the compiler writes optimised machine code itself instead of handing C to the C compiler. The program does the same and runs somewhat slower than one built without the flag, which stays the way to build the binary you ship. It goes with none of `--dev`, `--tests`, `--emit-c`, `--profile`, `--coverage` and `--target`.
+- `limen build --quick FILE` (experimental, outside the promise of section 20) is a release build made in a fraction of the time: the compiler writes optimised machine code itself instead of handing C to the C compiler. The program does the same and runs somewhat slower than one built without the flag, which stays the way to build the binary you ship. It goes with none of `--dev`, `--tests`, `--emit-c`, `--profile`, `--coverage` and `--target`.
 - **Building for another platform.** `limen build --target NAME FILE` makes a program for another system or processor than this machine's, with that platform's `@os` and `@arch` code (section 4, Platforms):
 
   | NAME | what it makes |
@@ -3045,7 +3047,7 @@ upat       = "_" | IDENT | tuplepat ;
 
     A test on `kube.fake` that is given `role: embed("deploy/base/rbac.yaml")` checks the operator against it.
   - An image with a `net` grant for a host out of the cluster has the certificates this machine trusts in it, at `/etc/ssl/certs/ca-certificates.crt`, for TLS.
-- **Microcontrollers.** `limen build --target rp2350 blink.lmn` makes a program that is all the chip runs, with nothing but Zig installed: `blink.uf2`, which a Pico 2 takes as a file (hold BOOTSEL while plugging it in, and copy the file to the drive that appears), and `blink.elf`, for a debugger. It says how much flash and RAM the program takes: hello world is about 45 KB of the 4 MB, and 10 KB of the 520. With `--target rp2040` the program is for the first Pico, whose chip has 264 KB of RAM. The RP2350 has two Arm processors and two RISC-V ones, and starts whichever pair the program is for: `--target rp2350-riscv` makes it for the second, which calculate `Float`s in code, not with instructions.
+- **Microcontrollers.** This is experimental, and outside the promise of section 20. `limen build --target rp2350 blink.lmn` makes a program that is all the chip runs, with nothing but Zig installed: `blink.uf2`, which a Pico 2 takes as a file (hold BOOTSEL while plugging it in, and copy the file to the drive that appears), and `blink.elf`, for a debugger. It says how much flash and RAM the program takes: hello world is about 45 KB of the 4 MB, and 10 KB of the 520. With `--target rp2040` the program is for the first Pico, whose chip has 264 KB of RAM. The RP2350 has two Arm processors and two RISC-V ones, and starts whichever pair the program is for: `--target rp2350-riscv` makes it for the second, which calculate `Float`s in code, not with instructions.
 
   The language is the same, with reference counting, panics that `catch` stops, and tasks: `group`, channels, `select`, timers and `Shared` run on one thread, one task at a time, and a task goes on until it waits. A program that starts none does not carry their code. What differs:
 
@@ -5580,7 +5582,7 @@ login(config.user, config.password.reveal())
 
 ### mmio
 
-The registers of a microcontroller's devices (section 4, Devices). The fields of a `device` have these types: `Reg[T]` for `T`, `ReadReg[T]` for `read T`, `WriteReg[T]` for `write T` and `AddrReg` for `Addr`. An `Interrupt` of a `chip` is a `mmio.Interrupt`.
+The registers of a microcontroller's devices (section 4, Devices). **Experimental**: it is outside the promise of section 20 and may change in any release. The fields of a `device` have these types: `Reg[T]` for `T`, `ReadReg[T]` for `read T`, `WriteReg[T]` for `write T` and `AddrReg` for `Addr`. An `Interrupt` of a `chip` is a `mmio.Interrupt`.
 
 | Item | Meaning |
 | --- | --- |
@@ -6020,6 +6022,8 @@ Only the latest minor release gets patch releases, security fixes included. A fi
 - `limen eval`, `limen repl` and the playground, which run a subset of the language and may change what they refuse, and what the REPL prints.
 - Which platforms releases are built for (section 21).
 - What is marked experimental: the `ui` module and its capability `Ui`, and the `quic` module (section 19).
+- `limen build --quick` (section 17), experimental too: which programs it takes, and whether the flag stays.
+- Microcontrollers, which have run in emulators and not on a real board: `device`, `chip`, `Addr` and `root.chip` (section 4, Devices), the `mmio` module (section 19), and in sections 17 and 18 the `--target` names of chips, boards and QEMU, `[board.NAME]`, `limen flash` and `limen gen` from an SVD file.
 
 ### Exceptions
 

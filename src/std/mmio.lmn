@@ -1,4 +1,5 @@
-// The registers of a microcontroller's devices.
+// The registers of a microcontroller's devices. Experimental: it may change
+// in any release.
 //
 // A program declares what its hardware has, and the types here are what the
 // fields of a `device` become: `data: UInt32` is a `Reg[UInt32]`, `state:
