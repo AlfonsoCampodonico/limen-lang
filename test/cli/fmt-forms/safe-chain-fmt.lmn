@@ -1,0 +1,11 @@
+fn f(a: Option[A]) {
+    let b = (a?.b).is_some()
+    let c = a?.b.is_some()
+    let d = (a?.b.c)[0]
+    let e = a?.b[0]
+    let g = (a?.b)(1)
+    let h = (a?.b) ?? 1
+    let i = a?.b?.c
+    let j = (a?.b?.c).d
+    let k = -(a?.b)
+}

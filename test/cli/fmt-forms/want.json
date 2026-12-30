@@ -420,6 +420,16 @@
       ],
       "exit": 0,
       "stdout": "fn f(x: Result[Option[A], Str]) -> Result[Option[Int], Str] {\n    let a = (x?)?.b\n    let c = ((x?)?).b\n    let d = (x?)?\n    let e = (x?).b\n    let g = x? ?? 1\n    Ok(a)\n}\n"
+    },
+    {
+      "name": "safe-chain-fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "safe-chain-fmt.lmn"
+      ],
+      "exit": 0,
+      "stdout": "fn f(a: Option[A]) {\n    let b = (a?.b).is_some()\n    let c = a?.b.is_some()\n    let d = (a?.b.c)[0]\n    let e = a?.b[0]\n    let g = (a?.b)(1)\n    let h = a?.b ?? 1\n    let i = a?.b?.c\n    let j = (a?.b?.c).d\n    let k = -a?.b\n}\n"
     }
   ]
 }
