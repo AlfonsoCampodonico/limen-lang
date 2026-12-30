@@ -536,7 +536,9 @@ pub enum Input {
     WheelAt(Float, Float),
     // a key, by its name, or the text it types: "Left", "Right", "Up", "Down",
     // "Enter", "Tab", "Escape", "Backspace", "Delete", "Home", "End",
-    // "PageUp", "PageDown", "F1" to "F12"
+    // "PageUp", "PageDown", "F1" to "F12". In a field that takes it, a letter
+    // with Control is the character that terminals make of the two: "\u{3}" is
+    // Control-C
     Pressed(Str, Held),
     // the field's text and what is selected in it, once the user has changed
     // either

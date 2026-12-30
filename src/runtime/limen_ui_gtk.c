@@ -714,6 +714,12 @@ static gboolean on_field_key(GtkEventControllerKey *k, guint key, guint code, Gd
   LimenCanvas *c = p;
   char typed[8] = "";
   const char *name = ui_key(key);
+  if (!name && (s & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SHIFT_MASK)) == GDK_CONTROL_MASK) {
+    /* one with Control is the character that terminals make of it, as macOS
+       has it: Control-C is 3 */
+    gunichar u = g_unichar_toupper(gdk_keyval_to_unicode(key));
+    if (u > '@' && u <= '_') { typed[0] = (char)(u & 31); name = typed; s &= ~GDK_CONTROL_MASK; }
+  }
   if (!name && !(s & (GDK_CONTROL_MASK | GDK_ALT_MASK))) { typed[g_unichar_to_utf8(gdk_keyval_to_unicode(key), typed)] = 0; name = typed; }
   if (!name || !*name || c->composing || !c->takes || !g_strv_contains((const char *const *)c->takes, name)) return FALSE;
   canvas_pressed(c, name, s);
