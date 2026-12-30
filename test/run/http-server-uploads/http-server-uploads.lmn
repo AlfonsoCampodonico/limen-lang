@@ -1,0 +1,106 @@
+// `uploads` of a `Server`: a handler that reads the body as it arrives, on
+// a connection that other requests share.
+use http
+use text
+
+// how many bytes, in how many reads at most, and what ended it
+fn count(mut body: http.Body) -> http.Response {
+    let said = body.length().map(|n| "{n}") ?? "unsaid"
+    let mut n = 0
+    while true {
+        match body.read() {
+            Ok("") => { return http.text(200, "{n} of {said}, then {body.read()}\r\n") },
+            Ok(s) => { n = n + s.len() },
+            Err(e) => { return http.text(400, "{n} of {said}: {e}, then {body.read()}\r\n") },
+        }
+    }
+    http.text(500, "")
+}
+
+fn first(mut body: http.Body) -> http.Response {
+    http.text(200, "first {body.read()}\r\n")
+}
+
+fn uploads(r: http.Request) -> Option[fn(mut http.Body) -> http.Response] {
+    if r.path == "/count" {
+        Some(|mut body: http.Body| count(mut body))
+    } else if r.path == "/first" {
+        Some(|mut body: http.Body| first(mut body))
+    } else if r.path == "/refuse" {
+        Some(|mut _body: http.Body| http.text(403, "no\r\n"))
+    } else if r.path == "/panic" {
+        Some(|mut _body: http.Body| panic("oops"))
+    } else {
+        None
+    }
+}
+
+fn small(r: http.Request) -> http.Response {
+    http.text(200, "handler {r.body.len()}\r\n")
+}
+
+fn exchange(net: Net, port: Int, pieces: List[Str]) -> Str {
+    match talk(net, port, pieces) {
+        Ok(s) => s,
+        Err(e) => "{e}",
+    }
+}
+
+fn talk(net: Net, port: Int, pieces: List[Str]) -> Result[Str, IoError] {
+    let c = net.connect("127.0.0.1:{port}")?
+    defer c.close()
+    for p in pieces { c.write(p)? }
+    let mut got = ""
+    while true {
+        let s = c.read()?
+        if s == "" { break }
+        got = got + s
+    }
+    let mut out = []
+    for l in got.split("\r\n") {
+        if l.starts_with("HTTP/1.1 ") { out.push(l.slice(9, 12)) }
+        if l.starts_with("Connection: ") { out.push(l.slice(12, l.len())) }
+        if !l.contains(": ") && l.trim() != "" && !l.starts_with("HTTP/") || l.contains(" of ") {
+            out.push("[" + l.trim() + "]")
+        }
+    }
+    Ok(out.join(" "))
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let net = root.net
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let s = { http.server(root.clock) with max_body: 10B, body_ms: 300ms, uploads }
+    let stop: Chan[()] = channel(0)
+    let big = text.repeat("0123456789", 300000)
+    let host = "Host: h\r\n"
+    let last = "GET /x HTTP/1.1\r\n{host}Connection: close\r\n\r\n"
+    let chunked = "Transfer-Encoding: chunked\r\n\r\n"
+    let cases = [
+        ("a length", ["POST /count HTTP/1.1\r\n{host}Content-Length: 3000000\r\n\r\n", big, last]),
+        ("chunks", ["POST /count HTTP/1.1\r\n{host}{chunked}3\r\nabc\r", "\n5;x=1\r\nde", "fgh\r\n0\r\nA: b\r\n\r", "\n{last}"]),
+        ("no body", ["POST /count HTTP/1.1\r\n{host}\r\n{last}"]),
+        ("two at once", ["POST /count HTTP/1.1\r\n{host}Content-Length: 4\r\n\r\nabcdPOST /count HTTP/1.1\r\n{host}Content-Length: 2\r\n\r\nab{last}"]),
+        ("told to go on", ["POST /count HTTP/1.1\r\n{host}Expect: 100-continue\r\nContent-Length: 2\r\n\r\n", "ab{last}"]),
+        ("refused, not told to go on", ["POST /refuse HTTP/1.1\r\n{host}Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"]),
+        ("refused, sent all the same", ["POST /refuse HTTP/1.1\r\n{host}Content-Length: 3000000\r\n\r\n", big, last]),
+        ("the rest is no request", ["POST /first HTTP/1.1\r\n{host}{chunked}3\r\nabc\r\n", "0\r\n\r\n{last}"]),
+        ("a panic", ["POST /panic HTTP/1.1\r\n{host}Content-Length: 2\r\n\r\nab{last}"]),
+        ("a bad chunk", ["POST /count HTTP/1.1\r\n{host}{chunked}3\r\nabcX\r\n0\r\n\r\n"]),
+        ("a bad size", ["POST /count HTTP/1.1\r\n{host}{chunked}-3\r\nabc\r\n0\r\n\r\n"]),
+        ("two lengths", ["POST /count HTTP/1.1\r\n{host}Content-Length: 3\r\n{chunked}0\r\n\r\n"]),
+        ("a client that stops", ["POST /count HTTP/1.1\r\n{host}Content-Length: 5\r\n\r\nab"]),
+        ("the handler, small and too large", ["POST /x HTTP/1.1\r\n{host}Content-Length: 2\r\n\r\nabPOST /x HTTP/1.1\r\n{host}Content-Length: 11\r\n\r\n"]),
+    ]
+    group g {
+        g.go(|| {
+            let _ = s.serve_until(l, stop, small)
+        })
+        for (name, pieces) in cases {
+            root.stdout.print("{name}: {exchange(net, port, pieces)}")
+        }
+        stop.close()
+    }
+    Ok(())
+}

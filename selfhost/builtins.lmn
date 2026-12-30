@@ -280,7 +280,9 @@ fn cap_methods(c: Str, io: types.Ty) -> List[Method] {
         "Rand" => [m("int", [TInt, TInt], TInt), m("float", [], TFloat), m("bytes", [TInt], TBytes)],
         "Stdin" => [m("read_line", [], types.opt(TStr)), m("read_all", [], TStr), m("read", [TInt], TBytes), m("ready", [], TBool)],
         "Env" => [m("get", [TStr], types.opt(TStr)), revocable],
-        "Exec" => [m("run", [TStr, TList(TStr)], res(TNamed("ProcessOutput", []))), m("replace", [TStr, TList(TStr)], res(TUnit)), m("only", [TStr], TCap("Exec")), m("only_args", [TStr, TList(TStr)], TCap("Exec")), revocable],
+        "Exec" => [m("run", [TStr, TList(TStr)], res(TNamed("ProcessOutput", []))), m("start", [TStr, TList(TStr)], res(TCap("Process"))), m("replace", [TStr, TList(TStr)], res(TUnit)), m("only", [TStr], TCap("Exec")), m("only_args", [TStr, TList(TStr)], TCap("Exec")), revocable],
+        // a program that runs, from `Exec.start`
+        "Process" => [m("read", [], res(TStr)), m("read_full", [TInt], res(TStr)), m("write", [TStr], res(TUnit)), m("close_input", [], TUnit), m("wait", [], res(TNamed("ProcessOutput", []))), m("stop", [], TUnit)],
         "Foreign" => [m("only", [TStr], TCap("Foreign")), m("allows", [TStr], TBool), m("copy", [TNamed("Handle", []), TInt], TBytes), revocable],
         "Revoker" => [m("revoke", [], TUnit), m("is_revoked", [], TBool)],
         "Signals" => [m("stop_requested", [], TChan(TUnit)), m("on", [TStr], TChan(TUnit))],
@@ -368,11 +370,11 @@ pub fn root_fields() -> List[(Str, types.Ty)] {
 }
 
 pub fn type_names() -> List[Str] {
-    ["Int", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Array", "Simd", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults", "Mmio", "Map"]
+    ["Int", "Float", "Float32", "Bool", "Str", "Bytes", "List", "Array", "Simd", "Chan", "Atomic", "Shared", "Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults", "Mmio", "Process", "Map"]
 }
 
 pub fn cap_names() -> List[Str] {
-    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults", "Mmio"]
+    ["Root", "Net", "Fs", "Stdout", "Stderr", "Clock", "Listen", "Listener", "Conn", "Rand", "Stdin", "Env", "Exec", "Foreign", "Revoker", "Signals", "UdpConn", "UdpListener", "UdpPeer", "Ui", "Faults", "Mmio", "Process"]
 }
 
 // Built-in bounds with no methods: `Ordered` (the type has `<`) and `Key`
