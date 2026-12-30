@@ -451,6 +451,11 @@ static void image_measure(GtkWidget *w, GtkOrientation o, int across, int *least
   *least = MIN(*natural, 32);   /* never quite gone from a window that is full */
   *b = *c = -1;
 }
+static int ui_is_dark(GtkWidget *w) {
+  gboolean dark = FALSE;
+  g_object_get(gtk_widget_get_settings(w), "gtk-application-prefer-dark-theme", &dark, NULL);
+  return dark ? 1 : 0;
+}
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS   /* gtk_widget_get_color takes GTK 4.10, and the theme's other colours have no other way */
 static GdkRGBA sketch_color(GtkWidget *w, const UiMark *m) {
   static const guint32 own[] = { 0xe01b24, 0xff7800, 0xe5a50a, 0x2ec27e, 0x3584e4, 0x9141ac, 0x9a9996, 0xffffff, 0xd56199, 0x2190a4 };   /* UI_RED and on, GNOME's */
@@ -459,9 +464,7 @@ static GdkRGBA sketch_color(GtkWidget *w, const UiMark *m) {
   guint32 rgb = m->color >= 0 ? (guint32)m->color : m->color <= UI_RED && m->color >= UI_TEAL ? own[UI_RED - m->color] : own[4];
   it = (GdkRGBA){ (float)(rgb >> 16 & 255) / 255, (float)(rgb >> 8 & 255) / 255, (float)(rgb & 255) / 255, 1 };
   if (ui_has_ink(m->color)) {
-    gboolean dark = FALSE;
-    g_object_get(gtk_widget_get_settings(w), "gtk-application-prefer-dark-theme", &dark, NULL);
-    rgb = uk_own[-m->color][dark ? 1 : 0];
+    rgb = uk_own[-m->color][ui_is_dark(w)];
     it = (GdkRGBA){ (float)(rgb >> 16 & 255) / 255, (float)(rgb >> 8 & 255) / 255, (float)(rgb & 255) / 255, 1 };
   } else if (m->color == UI_PLAIN || m->color == UI_FAINT) {
     gtk_style_context_get_color(c, &it);
@@ -985,6 +988,7 @@ static void canvas_measure(GtkWidget *w, GtkOrientation o, int across, int *leas
   *least = *natural = o == GTK_ORIENTATION_HORIZONTAL ? 120 : 80;
   *b = *c = -1;
 }
+static void canvas_styled(LimenCanvas *c) { ui_board_style(&c->board, ui_is_dark(GTK_WIDGET(c))); }
 static void canvas_allocate(GtkWidget *w, int width, int height, int baseline) {
   (void)baseline;
   LimenCanvas *c = (LimenCanvas *)w;
@@ -1002,6 +1006,7 @@ static void canvas_allocate(GtkWidget *w, int width, int height, int baseline) {
     gtk_widget_size_allocate(k->w, &(GtkAllocation){ (int)k->x, (int)k->y, MAX((int)k->width, wide), MAX((int)k->height, tall) }, -1);
   }
   if (c->menu) gtk_popover_present(GTK_POPOVER(c->menu));
+  canvas_styled(c);
   ui_board_size(&c->board, width, height);
 }
 static void canvas_draw(GtkWidget *w, GtkSnapshot *snap) {
@@ -1039,6 +1044,7 @@ static void canvas_finalize(GObject *o) {
 }
 static void limen_canvas_init(LimenCanvas *c) {
   GtkWidget *w = GTK_WIDGET(c);
+  g_signal_connect_object(gtk_widget_get_settings(w), "notify::gtk-application-prefer-dark-theme", G_CALLBACK(canvas_styled), c, G_CONNECT_SWAPPED);
   gtk_widget_set_focusable(w, TRUE);
   gtk_widget_set_overflow(w, GTK_OVERFLOW_HIDDEN);
   GtkEventController *k = gtk_event_controller_key_new();

@@ -430,8 +430,11 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
 - (void)layoutSubviews {
   [super layoutSubviews];
   self.wheel.frame = self.bounds;
+  [self styled];
   ui_board_size(&board, self.bounds.size.width, self.bounds.size.height);
 }
+- (void)traitCollectionDidChange:(UITraitCollection *)was { [super traitCollectionDidChange:was]; [self styled]; }
+- (void)styled { if (self.window) ui_board_style(&board, self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark); }
 - (void)didMoveToWindow {
   [super didMoveToWindow];
   if (!self.window) { [self stops]; [self.still invalidate]; self.still = nil; return; }

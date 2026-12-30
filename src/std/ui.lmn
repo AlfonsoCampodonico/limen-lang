@@ -592,6 +592,9 @@ pub enum Input {
     // it pressed one of those, or went to one, which should come into view
     Reached(Int),
     Sought(Int),
+    // whether the platform's style is the dark one: before the first Sized
+    // when it is, and whenever it changes
+    Dark(Bool),
     ..
 }
 
@@ -1932,6 +1935,7 @@ fn input(what: Int, text: Str) -> Option[Input] {
         15 => Some(Listened),
         16 => Some(Reached(whole(0))),
         17 => Some(Sought(whole(0))),
+        14 => Some(Input.Dark(whole(0) == 1)),
         _ => None,
     }
 }
