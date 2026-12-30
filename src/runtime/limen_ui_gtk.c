@@ -521,23 +521,6 @@ int64_t limen_ui_photo(const char *data, int64_t n) {
   if (!ok) { cairo_surface_destroy(is); return -1; }
   return ui_photo_keep(is, w, h);
 }
-/* No sound nor film here yet: nothing makes a picture for one. */
-static void ui_film_shown(int64_t id) { (void)id; }
-int64_t limen_ui_speaker(int64_t rate, int64_t channels) { return -1; }
-int64_t limen_ui_speaker_play(int64_t id, const char *data, int64_t n) { return 0; }
-int64_t limen_ui_speaker_heard(int64_t id) { return 0; }
-void limen_ui_speaker_hold(int64_t id, int64_t yes) {}
-void limen_ui_speaker_loud(int64_t id, int64_t thousandths) {}
-void limen_ui_speaker_hush(int64_t id) {}
-void limen_ui_speaker_close(int64_t id) {}
-int64_t limen_ui_film_decoder(const char *codec, const char *setup, int64_t n, int64_t width, int64_t height) { return -1; }
-int64_t limen_ui_sound_decoder(const char *codec, const char *setup, int64_t n, int64_t rate, int64_t channels) { return -1; }
-int64_t limen_ui_sound_says(int64_t id, int64_t what) { return 0; }
-int64_t limen_ui_decode_film(int64_t id, const char *data, int64_t n) { return -1; }
-int64_t limen_ui_decode_sound(int64_t id, const char *data, int64_t n) { return -1; }
-void limen_ui_decoded(int64_t id, char *to, int64_t n) {}
-void limen_ui_decoder_reset(int64_t id) {}
-void limen_ui_decoder_close(int64_t id) {}
 /* Letters as wide as their font has them, not whole points: a program that puts
    words of several colours in one line counts on it */
 static void sketch_exact(GtkWidget *w) {
@@ -3526,7 +3509,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
       canvas_place((LimenCanvas *)u->inner, f + 3, n - 3, atoll(f[2]) < u->seq); break;
     case 'x': canvas_controls((LimenCanvas *)u->inner, f + 2, n - 2); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u->inner)->board, atoll(f[2])); break;
-    case 'o': ui_board_hovers(&((LimenCanvas *)u->inner)->board, f[2][0] == '1'); break;
+    case 'u': ui_board_hovers(&((LimenCanvas *)u->inner)->board, f[2][0] == '1'); break;
     case 'U': ui_pop((LimenCanvas *)u->inner, f + 2, (n - 2) / 4); break;
     case 'm': g_strlcpy(u->asks, f[2], sizeof u->asks); break;
     case 'E': gtk_widget_set_sensitive(u->outer, f[2][0] == '1'); break;

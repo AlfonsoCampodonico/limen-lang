@@ -19,7 +19,7 @@
    and 12 there is one on its way at a time, with its number as the event's
    change; what comes meanwhile is kept, the last place and the sum of the
    wheel's, until the program has drawn what came of that one (the operation
-   Y). 12 and 13 are for a board that hovers alone (the operation o). */
+   Y). 12 and 13 are for a board that hovers alone (the operation u). */
 enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED, UI_OVER, UI_HOVERED, UI_UNHOVERED, UI_DARK, UI_LISTENED, UI_REACHED, UI_SOUGHT };
 enum { UI_SHIFT = 1, UI_ALT = 2, UI_COMMAND = 4 };
 typedef struct { int id; int64_t sent, heard; int sized, moved, over, hovers, hovered, inside, dark; double width, height, x, y, dx, dy, ox, oy, hx, hy; } UiBoard;

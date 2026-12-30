@@ -1372,7 +1372,7 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
         op(mut o, ["y", "{id}"] + b.spoken)
     }
     if a.hovers != b.hovers {
-        op(mut o, ["o", "{id}", if b.hovers { "1" } else { "0" }])
+        op(mut o, ["u", "{id}", if b.hovers { "1" } else { "0" }])
     }
     // before the field, which comes with it
     let strip = b.edit.map(|e| e.strip) ?? []

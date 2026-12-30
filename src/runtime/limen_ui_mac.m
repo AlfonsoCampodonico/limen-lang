@@ -4911,7 +4911,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     case 'x': [(LimenCanvas *)u.inner controls:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
     case 'y': [(LimenCanvas *)u.inner spoken:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
     case 'l': ((LimenCanvas *)u.inner).takenBy = f.count > 3 ? [f subarrayWithRange:NSMakeRange(2, 2)] : nil; break;
-    case 'o': [(LimenCanvas *)u.inner hovers:f[2].boolValue]; break;
+    case 'u': [(LimenCanvas *)u.inner hovers:f[2].boolValue]; break;
     case 'J': ui_tint(u, f[3].UTF8String, f[2].longLongValue < u.typed); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
     case 'U': ui_pop(u, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]); break;
