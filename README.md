@@ -215,7 +215,7 @@ described in [dev/release/README.md](dev/release/README.md).
 | `selfhost/` | the compiler, written in Limen |
 | `src/std/`, `src/runtime/` | the standard library, written in Limen, and the C runtime |
 | `bootstrap/` | the C seed the compiler is built from |
-| `editors/vscode/` | highlighting and the language server for VS Code |
+| `editors/vscode/` | highlighting, the language server and debugging for VS Code |
 | `examples/`, `bench/` | programs to read, and the benchmarks |
 
 What's still missing is in [ROADMAP.md](ROADMAP.md). Issues and pull requests

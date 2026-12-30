@@ -1,9 +1,10 @@
 // Starts `limen lsp` for .lmn files. Highlighting needs none of this: it
-// comes from the grammar in syntaxes/.
+// comes from the grammar in syntaxes/. debug/ has the debugger.
 const vscode = require("vscode");
 const fs = require("fs");
 const path = require("path");
 const { LanguageClient } = require("vscode-languageclient/node");
+const debug = require("./debug/debug");
 
 let client;
 let output;
@@ -13,8 +14,7 @@ let output;
 // while working on Limen itself. A workspace can never choose the executable:
 // opening a folder must not run a program that folder supplies.
 function findLimen() {
-  const set = vscode.workspace.getConfiguration("limen").inspect("path");
-  const userPath = set && (set.globalValue || set.defaultValue);
+  const userPath = debug.setting("path");
   if (userPath) return userPath;
   const dirs = (process.env.PATH || "").split(path.delimiter);
   for (const d of dirs) {
@@ -84,12 +84,13 @@ async function activate(context) {
       if (!client) await start();
     }),
     vscode.workspace.onDidChangeConfiguration(async (e) => {
-      if (e.affectsConfiguration("limen")) {
+      if (e.affectsConfiguration("limen.path") || e.affectsConfiguration("limen.languageServer")) {
         await stop();
         await start();
       }
     })
   );
+  debug.activate(context, output, findLimen);
   await start();
 }
 
