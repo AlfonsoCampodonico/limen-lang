@@ -53,7 +53,6 @@ For web services and small APIs:
 For Kubernetes:
 
 - Operators and `limen deploy` run on a real EKS or GKE cluster.
-- gRPC health checks, reflection, compression and load balancing.
 
 The rest:
 
@@ -344,7 +343,10 @@ kubeconfig.
   list of methods, unary or streaming. Typed streams are done: a
   `Stream`'s and a `ServerCall`'s `send_message` and `recv_message`,
   written by the compiler for each message type as `call` is, beside the
-  bytes `send` and `recv`.
+  bytes `send` and `recv`. What a cluster asks of it is done: `grpc.health`
+  for probes and balancers, `grpc.reflection` for `grpcurl`, from the
+  message types themselves, gzip both ways, and `grpc.balance`, a client
+  over every address of a headless Service.
 - Leader election, so an operator can run as several replicas and only one
   acts. Done: `kube.lease` and `k.lead`, which make, renew or take over a
   coordination.k8s.io/v1 Lease with `replace`, a `PUT` carrying the
