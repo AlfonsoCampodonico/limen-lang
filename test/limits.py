@@ -6,7 +6,7 @@ the compiler that reads those, in the sandbox.
 
   python3 test/limits.py LIMEN_EXE
 """
-import concurrent.futures, http.server, json, os, resource, shutil, subprocess, sys, tempfile, threading, time
+import concurrent.futures, http.server, json, os, resource, shutil, socket, subprocess, sys, tempfile, threading, time
 
 limen = os.path.abspath(sys.argv[1]) if os.sep in sys.argv[1] else sys.argv[1]
 tmp = os.path.realpath(tempfile.mkdtemp(prefix="limen-limits-"))
@@ -290,6 +290,44 @@ put("t.lmn", 'test "grows" {\n    let mut s = "0123456789abcdef"\n    while true
 code, out, err, _ = run([limen, "test", "t.lmn", "--limit", "memory=100MB", "--limit", "time=20s"])
 ok("test --limit", code == 1 and "ok    fine" in out and "(--limit memory=100MB)" in out, (code, out, err))
 ok("test --limit, usage", run([limen, "test", "t.lmn", "--limit", "memory=x"])[0] == 2, "")
+
+# a server with no descriptor left for a new connection waits for one: it does
+# not end, and answers again once some have closed
+put("full.lmn", """use http
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    root.stderr.print("{l.port()}")
+    Err(http.serve_forever(l, |r| http.text(200, "here")))
+}
+""")
+code, out, err, _ = run([limen, "build", "full.lmn", "-o", "full"])
+ok("full: builds", code == 0, (out, err))
+p = subprocess.Popen(["sh", "-c", "ulimit -n 40; exec ./full --grant listen=127.0.0.1:0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=tmp, env=env)
+port = int(p.stderr.readline())
+
+
+def get():
+    c = socket.create_connection(("127.0.0.1", port), timeout=10)
+    c.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    return c
+
+
+many = [socket.create_connection(("127.0.0.1", port), timeout=10) for _ in range(60)]
+time.sleep(0.5)
+late = get()
+for c in many:
+    c.close()
+for name, c in (("the one that waited", late), ("a new one", get())):
+    got = b""
+    try:
+        while d := c.recv(4096):
+            got += d
+    except OSError as e:
+        got = repr(e).encode()
+    ok("full: answers " + name, got.endswith(b"here"), got)
+ok("full: still runs", p.poll() is None, p.poll())
+p.kill()
+p.communicate()
 
 shutil.rmtree(tmp)
 print("limits: %d checks, %d failed" % (total[0], len(failed)))
