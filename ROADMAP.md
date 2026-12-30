@@ -56,7 +56,6 @@ For Kubernetes:
 
 The rest:
 
-- Faster builds after an edit to a type.
 - `ui` out of its experimental state.
 
 ### Later, the larger pieces
@@ -1155,13 +1154,18 @@ Done:
   (0.58 s before), and other parameters for one the main file calls 0.29 s
   (0.62 s). After an edit to a type the program is loaded once, not twice:
   0.47 s (0.59 s).
+- A type, a method and a generic function are like any other declaration: an
+  edit to one has a development build make again the modules whose names lead
+  to it, and of the generic instances those made from it. A field added to a
+  type in a module of the program above takes 0.13 s (0.33 s before, the two
+  timed together), about as an edit inside a function does (0.11 s), and a
+  generic function added 0.09 s (0.36 s).
 
 Next:
 
-- The rest of a build after an edit to a type, a method or a generic
-  function: it still loads every module (their declarations), checks every
-  declaration and makes the program's generic instances again. So does any
-  edit to a module that converts json and the like.
+- The rest of a build after another `use`, or after an edit to a declaration
+  in a module that converts json and the like: it still loads every module
+  (their declarations) and checks every declaration.
 
 clang in place of gcc, and smaller C, for development builds were measured
 and left: such builds write their machine code themselves, and the C

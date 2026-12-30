@@ -1,0 +1,7 @@
+pub fn twice[T](x: T) -> List[T] {
+    [x, x]
+}
+
+pub fn last[T](xs: List[T]) -> T {
+    xs[xs.len() - 1]
+}

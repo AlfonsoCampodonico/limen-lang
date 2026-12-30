@@ -1,0 +1,7 @@
+pub struct Item {
+    pub price: Int,
+}
+
+pub fn make(price: Int) -> Item {
+    Item { price }
+}
