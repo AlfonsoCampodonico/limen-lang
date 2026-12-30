@@ -1,0 +1,178 @@
+// The command line of `edit`. Paths are inside the folder it runs in:
+//
+//     limen build main.lmn -o edit --grant fs=. --grant exec=ffmpeg --grant exec=ffprobe
+//     edit join out.mp4 intro.mp4 talk.mp4@12.5-40
+//     edit render film.json film.mp4
+use edit
+use ffmpeg
+use flags
+use path
+
+fn spec() -> flags.Spec {
+    flags.spec("edit", "Edits videos and sound.\n\n  edit render EDIT.json OUTPUT     renders an edit\n  edit check EDIT.json             says what is wrong with an edit, or how long it is\n  edit join OUTPUT FILE[@FROM-TO]...   puts files, or parts of them in seconds, one after another\n  edit info FILE...                says what files are like\n\nOUTPUT ends in .mp4, .mov, .mkv or .webm, or for sound alone in .m4a, .mp3, .wav, .flac or .opus.")
+        .option("crf", help: "quality of the picture: less is better, and larger").default("20")
+        .option("preset", help: "ultrafast to veryslow: slower is smaller").default("medium")
+        .option("fade", help: "join: seconds of cross-fade between the parts").default("0")
+        .flag("print", help: "join: print the edit as JSON instead, to go on from")
+        .positional("COMMAND", "render, check, join or info")
+        .rest("FILE", "what it works on")
+}
+
+fn main(root: Root) -> Int {
+    let s = spec()
+    let p = match s.parse(root.args()) {
+        Ok(p) => p,
+        Err(why) => {
+            root.stderr.print("edit: {why}\n{s.usage()}")
+            return 2
+        },
+    }
+    if p.help {
+        root.stdout.print(s.help())
+        return 0
+    }
+    match run(root, p) {
+        Ok(_) => 0,
+        Err(why) => {
+            root.stderr.print("edit: {why}")
+            1
+        },
+    }
+}
+
+fn said(e: ffmpeg.Failure) -> Str {
+    e.message()
+}
+
+fn run(root: Root, p: flags.Parsed) -> Result[(), Str] {
+    let out = root.stdout
+    match (p.arg("COMMAND"), p.rest()) {
+        ("render", [file, output]) => {
+            let e = open(root.fs, file)?
+            render(root, p, e, path.dir(file), output)
+        },
+        ("check", [file]) => {
+            let e = ffmpeg.settle(root.exec, open(root.fs, file)?, path.dir(file)).map_error(said)?
+            let n = edit.length(e)
+            out.print("{file} is fine: {edit.seconds(e.fps, n):.2} seconds, {n} frames")
+            Ok(())
+        },
+        ("join", [output, first, ..more]) => {
+            let e = join(root.exec, [first] + more, p.float("fade")?)?
+            if p.bool("print") {
+                out.print(edit.write(e))
+                return Ok(())
+            }
+            render(root, p, e, "", output)
+        },
+        ("info", [first, ..more]) => {
+            for f in [first] + more {
+                let m = ffmpeg.probe(root.exec, f).map_error(said)?
+                let length = if m.still { "a still picture" } else { "{m.seconds:.2} seconds" }
+                let picture = if m.width > 0 { ", {m.width}x{m.height}" } else { "" }
+                let sound = if m.channels > 0 { ", sound of {m.channels} channels" } else { ", no sound" }
+                out.print("{f}: {length}{picture}{sound}")
+            }
+            Ok(())
+        },
+        (c, _) => Err("`{c}` with these files is not something it does\n{spec().help()}"),
+    }
+}
+
+fn open(fs: Fs, file: Str) -> Result[edit.Edit, Str] {
+    let text = fs.read(file).map_error(|e| e.message())?
+    edit.parse(text).map_error(|why| "{file}:\n{why}")
+}
+
+// "talk.mp4@12.5-40", "talk.mp4@12.5-" or "talk.mp4".
+fn part(s: Str) -> edit.Clip {
+    if let Some(at) = s.last_index_of("@") {
+        if let [from, to] = s.slice(at + 1, s.len()).split("-") {
+            let file = edit.clip(s.slice(0, at))
+            match (from.parse_float(), to.parse_float()) {
+                (Some(from), Some(to)) => { return { file with from: from, to: Some(to) } },
+                (Some(from), None) => if to == "" { return { file with from: from } },
+                (None, Some(to)) => if from == "" { return { file with to: Some(to) } },
+                _ => {},
+            }
+        }
+    }
+    edit.clip(s)
+}
+
+// The parts one after another, the size and speed of the first one with a
+// picture. Parts without a picture are heard, and nothing is seen.
+fn join(exec: Exec, files: List[Str], fade: Float) -> Result[edit.Edit, Str] {
+    let parts = files.map(part)
+    let mut media: Map[Str, edit.Media] = map()
+    for c in parts {
+        if !media.contains(c.file) { media[c.file] = ffmpeg.probe(exec, c.file).map_error(said)? }
+    }
+    let base = match parts.find(|c| media[c.file].width > 0) {
+        Some(c) => ffmpeg.like(exec, c.file).map_error(said)?,
+        None => edit.empty(),
+    }
+    // two tracks in turns, so that each part may begin before the last ends
+    let mut tracks: List[List[edit.Clip]] = [[], []]
+    let mut sounds: List[List[edit.Clip]] = [[], []]
+    let mut at = 0.0
+    for (i, c) in parts.with_index() {
+        let m = media[c.file]
+        let to = c.to ?? m.seconds
+        let length = to - c.from
+        let last = i == parts.len() - 1
+        if fade > 0.0 && length < fade * 2.0 { return Err("{c.file} is too short for fades of {fade} seconds") }
+        // The track in front does the fading: over the one behind it comes
+        // in, and goes out to show the next. Sound always fades both ways.
+        let front = i % 2 == 1
+        let come = if i > 0 { fade } else { 0.0 }
+        let go = if last { 0.0 } else { fade }
+        let placed = { c with
+            at: Some(at),
+            to: Some(to),
+            picture: { c.picture with fade_in: if front { come } else { 0.0 }, fade_out: if front { go } else { 0.0 } },
+            sound: { c.sound with fade_in: come, fade_out: go },
+        }
+        let k = if fade > 0.0 { i % 2 } else { 0 }
+        if m.width > 0 { tracks[k] = tracks[k] + [placed] } else { sounds[k] = sounds[k] + [placed] }
+        at = at + length - go
+    }
+    let made = |all: List[List[edit.Clip]]| all.filter(|cs| !cs.is_empty()).map(|cs| edit.track(cs))
+    Ok({ base with pictures: made(tracks), sounds: made(sounds) })
+}
+
+// To a name of its own first, so that `output` is whole or not there.
+fn render(root: Root, p: flags.Parsed, e: edit.Edit, folder: Str, output: Str) -> Result[(), Str] {
+    let fs = root.fs
+    let name = path.base(output)
+    let part = path.join(path.dir(output), ".part-{name}")
+    let shown = shared(-1)
+    let progress = |x: ffmpeg.Progress| {
+        let percent = x.frame * 100 / x.total
+        if percent > shown.get() {
+            shown.set(percent)
+            root.stderr.write("\r{output}: {percent}%")
+        }
+        true
+    }
+    let (crf, preset) = (p.int("crf")?, p.str("preset"))
+    // Ctrl-C ends the render and ffmpeg with it, and what it left is removed
+    let stop = root.signals.stop_requested()
+    let ended = group g until stop.recv() {
+        g.go(|| ffmpeg.render(root.exec, e, folder, part, progress, crf: crf, preset: preset))
+    }
+    let r = ended[0] ?? Err(ffmpeg.Stopped)
+    if shown.get() >= 0 { root.stderr.write("\n") }
+    match r {
+        Ok(done) => {
+            fs.rename(part, output).map_error(|e| e.message())?
+            for n in done.notes { root.stderr.print("note: {n}") }
+            root.stdout.print("{output}: {edit.seconds(e.fps, done.frames):.2} seconds")
+            Ok(())
+        },
+        Err(why) => {
+            let _ = fs.remove(part)
+            Err(why.message())
+        },
+    }
+}

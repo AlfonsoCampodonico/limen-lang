@@ -6,7 +6,7 @@ fn example() -> edit.Edit {
 }
 
 fn film(length: Float) -> edit.Media {
-    edit.Media { seconds: length, width: 1280, height: 720, still: false, sound: true }
+    edit.Media { seconds: length, width: 1280, height: 720, still: false, channels: 2 }
 }
 
 test "an edit is written as it was read" {
@@ -53,7 +53,7 @@ test "clips follow each other and touch in frames" {
 }
 
 test "files that don't fit the edit" {
-    let still = edit.Media { seconds: 0.0, width: 100, height: 100, still: true, sound: false }
+    let still = edit.Media { seconds: 0.0, width: 100, height: 100, still: true, channels: 0 }
     let media = map([("a.mp4", film(10.0)), ("logo.png", still)])
     let late = { edit.clip("a.mp4") with to: Some(11.0) }
     let early = { edit.clip("a.mp4") with at: Some(5.0) }

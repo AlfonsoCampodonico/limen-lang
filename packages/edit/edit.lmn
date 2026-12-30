@@ -199,6 +199,11 @@ pub fn seconds(fps: Float, frame: Int) -> Float {
     frame.to_float() * d.to_float() / n.to_float()
 }
 
+// The sample, of 48,000 a second, at which a frame begins.
+pub fn sample(fps: Float, frame: Int) -> Int {
+    near(seconds(fps, frame) * 48000.0)
+}
+
 // The frames of a clip that has its `at` and `to`: the first one, and the
 // one after its last. Two clips that touch in seconds touch in frames.
 pub fn frames(self: Clip, fps: Float) -> (Int, Int) {
@@ -268,7 +273,8 @@ pub struct Media {
     pub width: Int,
     pub height: Int,
     pub still: Bool,
-    pub sound: Bool,
+    // of its sound; 0 without any
+    pub channels: Int,
 }
 
 // The edit with the `at` and `to` of every clip filled in, or what is wrong
@@ -289,7 +295,7 @@ pub fn settle(e: Edit, media: Map[Str, Media]) -> Result[Edit, List[Str]] {
                     continue
                 }
                 if kind == "pictures" && m.width == 0 { wrong.push("{here}: `{c.file}` has no picture; put it in `sounds`") }
-                if kind == "sounds" && !m.sound { wrong.push("{here}: `{c.file}` has no sound") }
+                if kind == "sounds" && m.channels == 0 { wrong.push("{here}: `{c.file}` has no sound") }
                 let to = c.to ?? m.seconds
                 if m.still {
                     if c.to.is_none() { wrong.push("{here}: `{c.file}` is a still picture, so `to` has to say for how long it shows") }
