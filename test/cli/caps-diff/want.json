@@ -1,0 +1,226 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "write": {
+        "app/main.lmn": "use text2\n\nfn load(fs: Fs) -> Str {\n    fs.read(\"today.txt\") ?? \"\"\n}\n\nfn main(root: Root) {\n    let words = text2.count(load(root.fs.under(\"data\").read_only()))\n    root.stdout.print(\"{words}\")\n}\n",
+        "app/text2.lmn": "pub fn count(text: Str) -> Int {\n    text.split(\" \").len()\n}\n",
+        "app/limen.toml": "[package]\nname = \"demo\"\n\n[grants]\nfs = \"data:ro\"\n\n[dependencies]\nfetch = { path = \"fetch\" }\n",
+        "app/fetch/fetch.lmn": "pub fn name() -> Str { \"f\" }\n"
+      }
+    },
+    {
+      "name": "commit",
+      "run": [
+        "sh",
+        "-c",
+        "git init -q -b main . && git add -A && git -c user.name=t -c user.email=t@example.com commit -q -m one"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "same",
+      "run": [
+        "limen",
+        "caps",
+        "--diff",
+        "main"
+      ],
+      "cwd": "app",
+      "exit": 0,
+      "stdout": "`app/main.lmn` can reach what it could before.\n"
+    },
+    {
+      "write": {
+        "app/main.lmn": "use text2\n\nfn load(fs: Fs) -> Str {\n    fs.read(\"today.txt\") ?? \"\"\n}\n\nfn main(root: Root) {\n    let net = root.net.only(\"api.example.com:443\")\n    let words = text2.count(net, load(root.fs))\n    root.stdout.print(\"{words}\")\n}\n",
+        "app/text2.lmn": "pub fn count(net: Net, text: Str) -> Int {\n    let _ = net.get(\"https://api.example.com/x\")\n    text.split(\" \").len()\n}\n",
+        "app/limen.toml": "[package]\nname = \"demo\"\n\n[grants]\nfs = \"data\"\nnet = \"api.example.com:443\"\n\n[dependencies]\nfetch = { path = \"fetch\", caps = [\"net\"] }\n"
+      }
+    },
+    {
+      "name": "gains",
+      "run": [
+        "limen",
+        "caps",
+        "--diff",
+        "main"
+      ],
+      "cwd": "app",
+      "exit": 0,
+      "stdout": "This change lets `app/main.lmn` connect to the network and reach more files.\n  + network: root.net.only(\"api.example.com:443\")  (app/main.lmn:8)\n  + files: root.fs, was root.fs.under(\"data\").read_only()  (app/main.lmn:9)\n  + grant: fs=app/data, was fs=app/data:ro  (app/limen.toml:5)\n  + grant: net=api.example.com:443  (app/limen.toml:6)\n  + package fetch: net  (app/limen.toml:9)\n  + function text2.count: Net, was pure  (app/text2.lmn:1)\n"
+    },
+    {
+      "name": "strict-json",
+      "run": [
+        "limen",
+        "caps",
+        "app/main.lmn",
+        "--diff",
+        "main",
+        "--strict",
+        "--json"
+      ],
+      "exit": 1,
+      "json": [
+        [
+          "programs.0.program",
+          "app/main.lmn"
+        ],
+        [
+          "programs.0.before",
+          "checked"
+        ],
+        [
+          "programs.0.gains",
+          true
+        ],
+        [
+          "programs.0.changes.0.line",
+          8
+        ],
+        [
+          "programs.0.changes.0.kind",
+          "net"
+        ]
+      ]
+    },
+    {
+      "name": "markdown",
+      "run": [
+        "limen",
+        "caps",
+        "app/main.lmn",
+        "--diff",
+        "main",
+        "--markdown"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "**This change lets `app/main.lmn` connect to the network and reach more files.**",
+        "| added | network: `root.net.only(\"api.example.com:443\")` | `app/main.lmn:8` |"
+      ]
+    },
+    {
+      "name": "untouched",
+      "run": [
+        "sh",
+        "-c",
+        "test -z \"$(git diff --cached --name-only)\" && git diff --name-only"
+      ],
+      "exit": 0,
+      "stdout": "app/limen.toml\napp/main.lmn\napp/text2.lmn\n"
+    },
+    {
+      "name": "take away",
+      "run": [
+        "sh",
+        "-c",
+        "git add -A && git -c user.name=t -c user.email=t@example.com commit -q -m two && git checkout -q HEAD~1 -- app"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "losses",
+      "run": [
+        "limen",
+        "caps",
+        "app/main.lmn",
+        "--diff",
+        "HEAD",
+        "--strict"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "This change takes permissions away from `app/main.lmn`.",
+        "  - network: root.net.only(\"api.example.com:443\")  (app/main.lmn:8)"
+      ]
+    },
+    {
+      "write": {
+        "app/new.lmn": "fn main(root: Root) {\n    root.stdout.print(\"hi\")\n}\n",
+        "old.lmn": "fn main(root: Root) {\n    oops\n}\n"
+      }
+    },
+    {
+      "name": "commit broken",
+      "run": [
+        "sh",
+        "-c",
+        "git add old.lmn && git -c user.name=t -c user.email=t@example.com commit -q -m three old.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "write": {
+        "old.lmn": "fn main(root: Root) {\n    root.stdout.print(root.env.get(\"A\") ?? \"\")\n}\n"
+      }
+    },
+    {
+      "name": "new program",
+      "run": [
+        "limen",
+        "caps",
+        "app/new.lmn",
+        "--diff",
+        "HEAD"
+      ],
+      "exit": 0,
+      "stdout": "`app/new.lmn` is new, and can reach files.\n  + grant: fs=app/data:ro  (app/limen.toml:5)\n"
+    },
+    {
+      "name": "older one broken",
+      "run": [
+        "limen",
+        "caps",
+        "old.lmn",
+        "--diff",
+        "HEAD",
+        "--strict"
+      ],
+      "exit": 1,
+      "stdout": "`old.lmn` can read environment variables.\nThe older version could not be checked, so everything counts as added: error[E0101]: unknown name `oops`\n  + environment variables: root.env  (old.lmn:2)\n"
+    },
+    {
+      "name": "no such commit",
+      "run": [
+        "limen",
+        "caps",
+        "old.lmn",
+        "--diff",
+        "nope"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "no commit `nope` in this repository"
+      ]
+    },
+    {
+      "name": "an option for a commit",
+      "run": [
+        "limen",
+        "caps",
+        "old.lmn",
+        "--diff",
+        "--strict"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "caps --diff takes one commit"
+      ]
+    },
+    {
+      "name": "no project",
+      "run": [
+        "limen",
+        "caps",
+        "--diff",
+        "HEAD"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "caps --diff needs a FILE, or a limen.toml"
+      ]
+    }
+  ]
+}

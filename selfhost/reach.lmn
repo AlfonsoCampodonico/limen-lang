@@ -1,0 +1,561 @@
+// What a program can reach, and how that changed: `limen caps --diff REV`
+// (limen.lmn), whose Markdown the action in actions/caps puts on a pull
+// request.
+//
+// Only a program's own code can hold `Root`, so each `root.net` it writes,
+// with the `only` or `under` that narrows it there, is all it can ever hand
+// on. Beside those stand limen.toml's grants, what each package may take,
+// what the program asks of the Kubernetes API server, and what each of its
+// own functions takes.
+//
+// Where it cannot tell whether something is more than before, it says that
+// it is.
+use ast
+use cluster
+use diag
+use package
+use typecheck
+use walk
+
+// A place in a file, by its path; the line is 0 when only the file is known.
+pub struct Place {
+    pub file: Str,
+    pub line: Int,
+}
+
+// A field of `root` that the program uses, `net`, and how it is narrowed
+// where it is written, a step for each call: `only("api.example.com")`.
+pub struct Use {
+    pub kind: Str,
+    pub steps: List[Str],
+    pub at: Place,
+}
+
+// A grant as limen.toml gives it, in [grants] or in [deploy.grants].
+pub struct Grant {
+    pub kind: Str,
+    pub value: Str,
+    pub deploy: Bool,
+}
+
+// A package and what limen.toml lets it take, `net`, and the C libraries it
+// calls, `C library z`.
+pub struct Pkg {
+    pub name: Str,
+    pub version: Str,
+    pub takes: List[Str],
+}
+
+// Something the program does to objects in Kubernetes: `delete` on
+// `deployments.apps`, of the object `name` ("" for any of them).
+pub struct Act {
+    pub verb: Str,
+    pub on: Str,
+    pub name: Str,
+}
+
+// One of the program's own functions: the capabilities it takes, and all
+// that `limen caps` says of it.
+pub struct Func {
+    pub name: Str,
+    pub takes: List[Str],
+    pub shown: Str,
+    pub at: Place,
+}
+
+pub struct Reach {
+    pub uses: List[Use],
+    pub grants: List[Grant],
+    pub embed_roots: List[Str],
+    pub packages: List[Pkg],
+    pub acts: List[Act],
+    pub fns: List[Func],
+    // limen.toml, for the place of what it says
+    pub toml: Option[diag.Source],
+}
+
+pub fn nothing() -> Reach {
+    Reach { uses: [], grants: [], embed_roots: [], packages: [], acts: [], fns: [], toml: None }
+}
+
+// ---------- what a program reaches ----------
+
+pub fn place(files: List[diag.Source], span: ast.Span) -> Place {
+    Place { file: tidy(diag.path_of(files, span.file)), line: diag.line_col(files, span.file, span.lo).0 }
+}
+
+// `./limen.toml` is `limen.toml`.
+pub fn tidy(path: Str) -> Str {
+    if path.starts_with("./") { tidy(path.slice(2, path.len())) } else { path }
+}
+
+// What every program may do without a grant.
+fn always() -> List[Str] {
+    ["stdout", "stderr", "stdin", "clock", "rand", "signals"]
+}
+
+// The capabilities that go with those, and with none.
+fn harmless(cap: Str) -> Bool {
+    always().contains(cap.to_lower()) || cap == "Revoker"
+}
+
+// Every use of a field of `root` that needs a grant. The one furthest out is
+// kept: `root.fs.under("a").read_only()` is one use, not three.
+pub fn uses(c: typecheck.Checked, files: List[diag.Source]) -> List[Use] {
+    let mut out: List[Use] = []
+    let mut inside: Map[Int, Bool] = map()
+    for i in c.items {
+        for e in walk.item(i) {
+            if inside.contains(e.id) {
+                continue
+            }
+            if let Some((kind, steps, ids)) = chain(c, files, e) {
+                for id in ids {
+                    inside[id] = true
+                }
+                if !always().contains(kind) {
+                    out.push(Use { kind, steps, at: place(files, e.span) })
+                }
+            }
+        }
+    }
+    out
+}
+
+// `e` as a field of `root` with calls on it that narrow it, or that leave
+// what it can reach as it is; and the ids of the expressions it is made of.
+fn chain(c: typecheck.Checked, files: List[diag.Source], e: ast.Expr) -> Option[(Str, List[Str], List[Int])] {
+    let is_root = |r: ast.Expr| c.state.types.get(r.id).map(|t| c.state.subst.repr(t) == TCap("Root")) ?? false
+    match e.desc {
+        EField(r, name, _) if is_root(r) => Some((name, [], [e.id])),
+        EMethod(r, "folder", _, args) if is_root(r) => Some(("folder", [step(files, "folder", args)], [e.id])),
+        EMethod(r, name, _, args) if ["only", "only_args", "under", "read_only"].contains(name) => chain(c, files, r).map(|x| (x.0, x.1 + [step(files, name, args)], x.2 + [e.id])),
+        EMethod(r, name, _, _) if ["trusting", "presenting", "offering", "cached"].contains(name) => chain(c, files, r).map(|x| (x.0, x.1, x.2 + [e.id])),
+        ETry(r, _) => chain(c, files, r).map(|x| (x.0, x.1, x.2 + [e.id])),
+        _ => None,
+    }
+}
+
+// The call as the source writes it, on one line.
+fn step(files: List[diag.Source], name: Str, args: List[ast.Expr]) -> Str {
+    let written = args.map(|a| {
+        let text = files.get(a.span.file).map(|f| f.text) ?? ""
+        text.slice(a.span.lo.min(text.len()), a.span.hi.min(text.len()))
+    })
+    line("{name}({written.join(", ")})")
+}
+
+// `s` on one line, with no byte that a terminal obeys.
+fn line(s: Str) -> Str {
+    let mut out: List[Int] = []
+    for b in s.bytes() {
+        if b >= 32 && b != 127 {
+            out.push(b)
+        } else if out.last() != Some(32) {
+            out.push(32)
+        }
+    }
+    bytes(out).to_str()
+}
+
+// The rules of a role, an act for each verb on each resource. Of a rule for
+// objects by name, one for each name.
+pub fn acts(rules: List[cluster.Rule]) -> List[Act] {
+    rules.flat_map(|r| {
+        let groups = if r.groups.is_empty() { [""] } else { r.groups }
+        let on = r.resources.flat_map(|x| groups.map(|g| named(x, g)))
+        let names = if r.names.is_empty() { [""] } else { r.names }
+        r.verbs.flat_map(|verb| on.flat_map(|o| names.map(|name| Act { verb, on: o, name })))
+    }).distinct()
+}
+
+// `deployments.apps`, and `deployments.apps/status` for a part of one, as
+// kubectl writes them.
+fn named(resource: Str, api: Str) -> Str {
+    let k = resource.index_of("/") ?? resource.len()
+    resource.slice(0, k) + (if api == "" { "" } else { "." + api }) + resource.slice(k, resource.len())
+}
+
+// ---------- the change ----------
+
+// A thing the program can reach now and could not (`gained`), or the other
+// way round.
+pub struct Change {
+    pub gained: Bool,
+    // "program", "grant", "package", "kubernetes" or "function"
+    pub of: Str,
+    // the kind of permission, `net`, or the package's or the function's name
+    pub kind: Str,
+    // what it is, in words, whose, for a package or a function, and as code
+    pub what: Str,
+    pub name: Str,
+    pub code: Str,
+    // what it was before, narrower ("" for nothing), and whether its
+    // package or function is new
+    pub was: Str,
+    pub new: Bool,
+    pub at: Option[Place],
+    // whether it is a permission, and not only something that every
+    // program may do
+    pub counts: Bool,
+}
+
+pub struct Diff {
+    pub file: Str,
+    // None: the program was not there before, or did not check, so all of
+    // what it reaches counts as gained; why, for `Unknown`
+    pub before: Before,
+    pub changes: List[Change],
+    // the kinds of permission the program had none of before
+    pub fresh: List[Str],
+}
+
+pub enum Before {
+    Known,
+    Absent,
+    Unknown(Str),
+}
+
+pub fn diff(file: Str, before: Before, was: Reach, now: Reach) -> Diff {
+    let changes = one_way(true, was, now) + one_way(false, now, was)
+    let had = was.uses.map(|u| u.kind)
+    let fresh = changes.filter(|c| c.gained && (c.of == "program" || c.of == "grant") && !had.contains(c.kind)).map(|c| c.kind).distinct()
+    let fresh = fresh + if was.acts.is_empty() { ["kubernetes"] } else { [] }
+    Diff { file, before, changes, fresh }
+}
+
+// What `b` has and `a` does not.
+fn one_way(gained: Bool, a: Reach, b: Reach) -> List[Change] {
+    let mut out: List[Change] = []
+    let add = |of: Str, kind: Str, what: Str, code: Str, was: Str, at: Option[Place]| Change { gained, of, kind, what, name: "", code, was: if gained { was } else { "" }, new: false, at, counts: true }
+    let mut said: List[(Str, List[Str])] = []
+    for u in b.uses {
+        // each step only narrows, so what has all of another's is within it
+        if a.uses.any(|o| o.kind == u.kind && o.steps.all(|s| u.steps.contains(s))) || said.contains((u.kind, u.steps)) {
+            continue
+        }
+        said.push((u.kind, u.steps))
+        let was = a.uses.filter(|o| o.kind == u.kind && u.steps.all(|s| o.steps.contains(s))).map(written).distinct()
+        out.push(add("program", u.kind, noun(u.kind), written(u), was.join(" and "), Some(u.at)))
+    }
+    for g in b.grants {
+        if a.grants.any(|o| o.deploy == g.deploy && o.kind == g.kind && covers(g.kind, o.value, g.value)) {
+            continue
+        }
+        let was = a.grants.filter(|o| o.deploy == g.deploy && o.kind == g.kind && covers(g.kind, g.value, o.value))
+        out.push(add("grant", g.kind, if g.deploy { "grant in the cluster" } else { "grant" }, line("{g.kind}={g.value}"), was.map(|o| line("{o.kind}={o.value}")).join(" and "), b.said(if g.kind == "fs" { "\"" + last_of(g.value, "/") } else { g.value })))
+    }
+    for r in b.embed_roots.filter(|r| !a.embed_roots.contains(r)) {
+        out.push(add("grant", "embed", "files built into the program", line(r), "", b.said(r)))
+    }
+    for p in b.packages {
+        let old = a.packages.find(|o| o.name == p.name)
+        let more = p.takes.filter(|t| !(old.map(|o| o.takes) ?? []).contains(t))
+        if !more.is_empty() {
+            let named = p.name + if p.version == "" { "" } else { " " + p.version }
+            let c = add("package", p.name, "package", line(more.join(", ")), "", b.said(p.name))
+            out.push({ c with name: line(named), new: gained && old.is_none() })
+        }
+    }
+    for t in b.acts.filter(|t| !a.acts.any(|o| allows(o, t))).map(|t| (t.on, t.name)).distinct() {
+        let verbs = b.acts.filter(|x| (x.on, x.name) == t && !a.acts.any(|o| allows(o, x))).map(|x| x.verb)
+        out.push(add("kubernetes", "kubernetes", "Kubernetes", line("{verbs.join(", ")} {t.0}{if t.1 == "" { "" } else { " " + t.1 }}"), "", None))
+    }
+    if gained {
+        for f in b.fns {
+            let old = a.fns.find(|o| o.name == f.name)
+            let more = f.takes.filter(|t| !(old.map(|o| o.takes) ?? []).contains(t))
+            // (what `main` does with its Root is in `uses`)
+            // one that only moved to another module takes what it took
+            let moved = old.is_none() && a.fns.any(|o| last(o.name) == last(f.name) && f.takes.all(|t| o.takes.contains(t)) && !b.fns.any(|x| x.name == o.name))
+            if more.is_empty() || moved || f.name == "main" || (old.is_none() && f.takes.all(harmless)) {
+                continue
+            }
+            let c = add("function", f.name, "function", line(f.shown), old.map(|o| line(o.shown)) ?? "", Some(f.at))
+            out.push({ c with name: f.name, new: old.is_none(), counts: !more.all(harmless) })
+        }
+    }
+    out
+}
+
+fn written(u: Use) -> Str {
+    "root" + (if u.kind == "folder" { "" } else { "." + u.kind }) + u.steps.map(|s| "." + s).join("")
+}
+
+fn last(name: Str) -> Str {
+    last_of(name, ".")
+}
+
+// What follows the last `sep` of `name`.
+fn last_of(name: Str, sep: Str) -> Str {
+    match name.last_index_of(sep) {
+        Some(k) => name.slice(k + 1, name.len()),
+        None => name,
+    }
+}
+
+// The line of limen.toml that has `text`, or only the file.
+fn said(self: Reach, text: Str) -> Option[Place] {
+    self.toml.map(|t| {
+        let at = t.text.split("\n").with_index().find(|l| l.1.contains(text) && !l.1.trim().starts_with("#"))
+        Place { file: tidy(t.path), line: at.map(|l| l.0 + 1) ?? 0 }
+    })
+}
+
+fn allows(a: Act, b: Act) -> Bool {
+    (a.verb == b.verb || a.verb == "*") && (a.on == b.on || a.on == "*") && (a.name == b.name || a.name == "")
+}
+
+// Whether the grant `b` lets a program reach nothing that `a`, of the same
+// kind, does not. It says no where it is not sure.
+fn covers(kind: Str, a: Str, b: Str) -> Bool {
+    if a == b {
+        return true
+    }
+    match kind {
+        "net" | "listen" => host_covers(a, b),
+        "fs" => {
+            let (da, ra) = mode(a)
+            let (db, rb) = mode(b)
+            if ra && !rb || da == "args" || db == "args" {
+                return false
+            }
+            let up = db.split("/").contains("..")
+            da == db || (da == "." && !up && !db.starts_with("/")) || (!up && db.starts_with(if da.ends_with("/") { da } else { da + "/" }))
+        },
+        // a program alone is that program with any arguments
+        "exec" => {
+            let program = |g: Str| g.split(" ")[0]
+            a == "*" || (a == program(b)) || (program(a) == program(b) && a != program(a) && b != program(b) && prefixes(b).all(|p| prefixes(a).contains(p)))
+        },
+        _ => a == "*",
+    }
+}
+
+// `data:ro` is `data`, only read.
+fn mode(g: Str) -> (Str, Bool) {
+    if g.ends_with(":ro") { (g.slice(0, g.len() - 3), true) } else { (g, false) }
+}
+
+fn prefixes(g: Str) -> List[Str] {
+    let k = g.index_of(" ") ?? g.len()
+    g.slice(k, g.len()).split("|").map(|p| p.trim())
+}
+
+fn host_covers(a: Str, b: Str) -> Bool {
+    let udp = a.ends_with("/udp")
+    if udp != b.ends_with("/udp") {
+        return false
+    }
+    let cut = |g: Str| if udp { g.slice(0, g.len() - 4) } else { g }.to_lower()
+    let (a, b) = (cut(a), cut(b))
+    if a == "*" || a == b {
+        return true
+    }
+    // an IPv6 address or a range is only itself
+    if [a, b].any(|g| g.contains("[") || g.contains("/") || g.split(":").len() > 2) {
+        return false
+    }
+    let parts = |g: Str| match g.index_of(":") {
+        Some(k) => (g.slice(0, k), g.slice(k, g.len())),
+        None => (g, ""),
+    }
+    let ((ha, pa), (hb, pb)) = (parts(a), parts(b))
+    (pa == "" || pa == pb) && (ha == hb || ha == "*" || (ha.starts_with("*.") && hb.ends_with(ha.slice(1, ha.len()))))
+}
+
+// ---------- in words ----------
+
+fn noun(kind: Str) -> Str {
+    match kind {
+        "net" => "network",
+        "listen" => "incoming connections",
+        "fs" => "files",
+        "env" => "environment variables",
+        "exec" => "other programs",
+        "foreign" => "C code",
+        "ui" => "windows",
+        "folder" => "another folder",
+        "chip" => "hardware",
+        other => other,
+    }
+}
+
+fn can(kind: Str) -> Str {
+    match kind {
+        "net" => "connect to the network",
+        "listen" => "accept connections",
+        "fs" => "reach files",
+        "env" => "read environment variables",
+        "exec" => "run other programs",
+        "foreign" => "call C code",
+        "ui" => "open windows",
+        "folder" => "reach another folder",
+        "embed" => "carry files from outside its directory",
+        "chip" => "reach hardware",
+        "kubernetes" => "act on objects in Kubernetes",
+        other => "use {other}",
+    }
+}
+
+fn list(xs: List[Str]) -> Str {
+    if xs.len() < 2 { xs.join("") } else { xs.take(xs.len() - 1).join(", ") + " and " + xs[xs.len() - 1] }
+}
+
+// Whether the change gave the program, or code in it, a permission.
+pub fn gains(self: Diff) -> Bool {
+    self.changes.any(|c| c.gained && c.counts)
+}
+
+// The change in one sentence.
+pub fn headline(self: Diff) -> Str {
+    let file = "`{self.file}`"
+    let more = self.changes.filter(|c| c.gained && c.counts)
+    let whole = more.filter(|c| c.of == "program" || c.of == "grant" || c.of == "kubernetes").map(|c| c.kind).distinct()
+    let (fresh, wider) = (whole.filter(|k| self.fresh.contains(k)), whole.filter(|k| !self.fresh.contains(k)))
+    let packages = more.filter(|c| c.of == "package").map(|c| "`{c.kind}`")
+    let fns = more.filter(|c| c.of == "function").len()
+    let lets = list(fresh.map(can) + wider.map(more_of))
+    let said = match self.before {
+        Absent => if whole.is_empty() { "{file} is new, and needs no permission" } else { "{file} is new, and can {list(whole.map(can))}" },
+        Unknown(_) => if whole.is_empty() { "{file} needs no permission" } else { "{file} can {list(whole.map(can))}" },
+        Known => if lets != "" {
+            "This change lets {file} {lets}"
+        } else if !packages.is_empty() {
+            "This change lets {if packages.len() == 1 { "package" } else { "packages" }} {list(packages)} take more"
+        } else if fns > 0 {
+            "{file} can reach what it could before, and {if fns == 1 { "1 of its functions takes" } else { "{fns} of its functions take" }} more"
+        } else if self.changes.any(|c| !c.gained) {
+            "This change takes permissions away from {file}"
+        } else { "{file} can reach what it could before" },
+    }
+    said + "."
+}
+
+// For what it could already do some of.
+fn more_of(kind: Str) -> Str {
+    match kind {
+        "net" => "reach more of the network",
+        "listen" => "accept connections in more places",
+        "fs" => "reach more files",
+        "env" => "read more environment variables",
+        "exec" => "run more programs",
+        "foreign" => "call more C code",
+        "kubernetes" => "do more in Kubernetes",
+        other => can(other),
+    }
+}
+
+// What there is to say about the older version, if anything.
+fn caveat(self: Diff) -> Option[Str] {
+    match self.before {
+        Unknown(why) => Some("The older version could not be checked, so everything counts as added: {line(why)}"),
+        _ => None,
+    }
+}
+
+fn shown(p: Place) -> Str {
+    if p.line == 0 { p.file } else { "{p.file}:{p.line}" }
+}
+
+// For a terminal.
+pub fn to_text(self: Diff) -> Str {
+    let mut out = [self.headline()]
+    if let Some(c) = self.caveat() {
+        out.push(c)
+    }
+    for c in self.changes {
+        let more = if c.was != "" { ", was {c.was}" } else if c.new { ", new" } else { "" }
+        out.push("  {if c.gained { "+" } else { "-" }} {c.what}{if c.name == "" { "" } else { " " + c.name }}: {c.code}{more}{c.at.map(|p| "  ({shown(p)})") ?? ""}")
+    }
+    out.join("\n") + "\n"
+}
+
+// `s` as code in Markdown, in a table too. All a program wrote goes through
+// here, so that none of it is a link, a mention or a table's cell.
+fn code(s: Str) -> Str {
+    "`" + line(s).replace("`", "'").replace("|", "\\|") + "`"
+}
+
+pub fn to_markdown(self: Diff) -> Str {
+    let mut out = ["**{self.headline()}**", ""]
+    if let Some(c) = self.caveat() {
+        out = out + [code(c), ""]
+    }
+    let table = |cs: List[Change]| ["| | Permission | Where |", "| --- | --- | --- |"] + cs.map(|c| {
+        let more = if c.was != "" { ", was {code(c.was)}" } else if c.new { ", new" } else { "" }
+        let what = "{c.what}{if c.name == "" { "" } else { " " + code(c.name) }}: {code(c.code)}{more}"
+        "| {if c.gained { "added" } else { "removed" }} | {what} | {c.at.map(|p| code(shown(p))) ?? ""} |"
+    }) + [""]
+    let (fns, rest) = (self.changes.filter(|c| c.of == "function"), self.changes.filter(|c| c.of != "function"))
+    if !rest.is_empty() {
+        out = out + table(rest)
+    }
+    if !fns.is_empty() {
+        out = out + ["<details><summary>Functions that take more ({fns.len()})</summary>", ""] + table(fns) + ["</details>", ""]
+    }
+    out.join("\n")
+}
+
+pub fn to_json(self: Diff) -> Str {
+    let before = match self.before {
+        Known => "\"checked\"",
+        Absent => "\"absent\"",
+        Unknown(_) => "\"unknown\"",
+    }
+    let one = |c: Change| {
+        let at = match c.at {
+            Some(p) => "\"file\":{diag.jstr(p.file)},\"line\":{p.line.max(1)}",
+            None => "\"file\":null,\"line\":null",
+        }
+        "\{\"change\":{if c.gained { "\"added\"" } else { "\"removed\"" }},\"of\":{diag.jstr(c.of)},\"kind\":{diag.jstr(c.kind)},\"what\":{diag.jstr(c.what)},\"name\":{diag.jstr(c.name)},\"code\":{diag.jstr(c.code)},\"was\":{if c.was == "" { "null" } else { diag.jstr(c.was) }},{at},\"permission\":{c.counts}}"
+    }
+    "\{\"program\":{diag.jstr(self.file)},\"before\":{before},\"gains\":{self.gains()},\"summary\":{diag.jstr(self.headline())},\"changes\":[{self.changes.map(one).join(",")}]}"
+}
+
+test "a grant within another is no gain" {
+    for (kind, a, b, want) in [
+        ("net", "*", "a.com:443", true),
+        ("net", "a.com", "a.com:443", true),
+        ("net", "a.com:443", "a.com", false),
+        ("net", "*.a.com", "x.a.com", true),
+        ("net", "*.a.com", "a.com", false),
+        ("net", "*.a.com", "xa.com", false),
+        ("net", "*:443", "a.com:443", true),
+        ("net", "*:443", "a.com:80", false),
+        ("net", "*", "a.com/udp", false),
+        ("net", "10.0.0.0/8", "10.0.0.0/16", false),
+        ("fs", "data", "data:ro", true),
+        ("fs", "data:ro", "data", false),
+        ("fs", "data", "data/x", true),
+        ("fs", "data", "database", false),
+        ("fs", ".", "../x", false),
+        ("fs", "data", "data/../x", false),
+        ("fs", ".", "args", false),
+        ("exec", "git", "git status", true),
+        ("exec", "git status", "git", false),
+        ("exec", "git status|log", "git log", true),
+        ("exec", "git status", "make", false),
+        ("env", "A", "B", false),
+    ] {
+        assert_eq((kind, a, b, covers(kind, a, b)), (kind, a, b, want))
+    }
+}
+
+test "a narrower use is no gain, a wider one is" {
+    let at = Place { file: "main.lmn", line: 3 }
+    let one = |steps: List[Str]| { nothing() with uses: [Use { kind: "net", steps, at }] }
+    let (all, some) = (one([]), one(["only(\"a.com\")"]))
+    assert(!diff("main.lmn", Known, all, some).gains())
+    assert(diff("main.lmn", Known, some, all).gains())
+    assert(diff("main.lmn", Known, some, one(["only(\"b.com\")"])).gains())
+    assert_eq(diff("main.lmn", Known, nothing(), some).headline(), "This change lets `main.lmn` connect to the network.")
+    assert_eq(diff("main.lmn", Known, some, all).headline(), "This change lets `main.lmn` reach more of the network.")
+}
+
+test "what a program wrote stays code in Markdown" {
+    let at = Place { file: "main.lmn", line: 3 }
+    let now = { nothing() with uses: [Use { kind: "net", steps: [line("only(\"`@x|\n<b>\")")], at }] }
+    let md = diff("main.lmn", Known, nothing(), now).to_markdown()
+    assert(md.contains("| added | network: `root.net.only(\"'@x\\| <b>\")` | `main.lmn:3` |"))
+}
