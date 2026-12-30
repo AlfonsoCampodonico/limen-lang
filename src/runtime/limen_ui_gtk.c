@@ -775,17 +775,19 @@ static void canvas_move(LimenCanvas *c, double x, double y) {
   c->moved = g_get_monotonic_time();
   ui_board_move(&c->board, x, y);
 }
+static gboolean canvas_within(LimenCanvas *c) { return c->lastx >= 0 && c->lasty >= 0 && c->lastx < gtk_widget_get_width(GTK_WIDGET(c)) && c->lasty < gtk_widget_get_height(GTK_WIDGET(c)); }
 static void canvas_up(LimenCanvas *c) {
   if (c->held) g_source_remove(c->held);
   c->held = 0;
   if (c->down) ui_board_at(&c->board, UI_UP, c->lastx, c->lasty);
   c->down = FALSE;
+  /* let go outside, where nothing says that it left */
+  if (!canvas_within(c)) ui_board_unhover(&c->board);
 }
 /* held still outside, it says where it is again and again */
 static gboolean canvas_held(gpointer p) {
   LimenCanvas *c = p;
-  gboolean in = c->lastx >= 0 && c->lasty >= 0 && c->lastx < gtk_widget_get_width(p) && c->lasty < gtk_widget_get_height(p);
-  if (!in && g_get_monotonic_time() - c->moved > 30000) ui_board_move(&c->board, c->lastx, c->lasty);
+  if (!canvas_within(c) && g_get_monotonic_time() - c->moved > 30000) ui_board_move(&c->board, c->lastx, c->lasty);
   return G_SOURCE_CONTINUE;
 }
 /* on one of its buttons or tabs, one that cannot be pressed too */
@@ -816,7 +818,15 @@ static void canvas_aside(LimenCanvas *c, double x, double y) {
   ui_board_at(&c->board, UI_ASIDE, x, y);
 }
 static void on_aside(GtkGestureClick *g, int times, double x, double y, gpointer p) { (void)g; (void)times; canvas_aside(p, x, y); }
-static void on_over(GtkEventControllerMotion *g, double x, double y, gpointer p) { (void)g; ((LimenCanvas *)p)->over_x = x; ((LimenCanvas *)p)->over_y = y; }
+static void on_over(GtkEventControllerMotion *g, double x, double y, gpointer p) {
+  (void)g;
+  LimenCanvas *c = p;
+  c->over_x = x;
+  c->over_y = y;
+  if (c->down) return;   /* which on_drag says */
+  if (on_control_at(c, x, y)) ui_board_unhover(&c->board); else ui_board_hover(&c->board, x, y);
+}
+static void on_leave(GtkEventControllerMotion *g, gpointer p) { (void)g; if (!((LimenCanvas *)p)->down) ui_board_unhover(&((LimenCanvas *)p)->board); }
 static gboolean on_wheel(GtkEventControllerScroll *g, double dx, double dy, gpointer p) {
   /* as far as GTK's own lists go for a step of the wheel, or for a trackpad */
   double by = pow(MAX(gtk_widget_get_height(p), 1), 2.0 / 3);
@@ -1070,6 +1080,7 @@ static void limen_canvas_init(LimenCanvas *c) {
   s = gtk_event_controller_motion_new();
   g_signal_connect(s, "enter", G_CALLBACK(on_over), c);
   g_signal_connect(s, "motion", G_CALLBACK(on_over), c);
+  g_signal_connect(s, "leave", G_CALLBACK(on_leave), c);
   gtk_widget_add_controller(w, s);
 }
 static void limen_canvas_class_init(LimenCanvasClass *k) {
@@ -2962,6 +2973,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
       canvas_place((LimenCanvas *)u->inner, f + 3, n - 3, atoll(f[2]) < u->seq); break;
     case 'x': canvas_controls((LimenCanvas *)u->inner, f + 2, n - 2); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u->inner)->board, atoll(f[2])); break;
+    case 'o': ui_board_hovers(&((LimenCanvas *)u->inner)->board, f[2][0] == '1'); break;
     case 'U': ui_pop((LimenCanvas *)u->inner, f + 2, (n - 2) / 4); break;
     case 'm': g_strlcpy(u->asks, f[2], sizeof u->asks); break;
     case 'E': gtk_widget_set_sensitive(u->outer, f[2][0] == '1'); break;

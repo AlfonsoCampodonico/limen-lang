@@ -97,6 +97,11 @@ static void on_canvas(LimenCanvas *v, char step, const char *text) {
       break;
     case 'r': mouse(v, NSEventTypeRightMouseDown, at[0], at[1]); break;
     case 'u': ui_board_wheel(&v->board, at[0], at[1]); break;
+    case 'h':
+      if (!*text) { ui_board_unhover(&v->board); break; }
+      [v mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:[v convertPoint:NSMakePoint(at[0], at[1]) toView:nil] modifierFlags:0 timestamp:0
+                                   windowNumber:v.window.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0]];
+      break;
     case 'n': key(v.window, text); break;
     case 'p': {   // as a screen reader: "pvN" asks what is there, "pvN I" presses it I, "pvN I at" goes to it
       NSMutableArray<LimenSpoken *> *all = [NSMutableArray array];

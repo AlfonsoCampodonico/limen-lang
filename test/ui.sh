@@ -55,6 +55,10 @@ if [ "$(uname -s)" = Darwin ]; then
   want=$(printf 'AXHeading A title= 10 10 80 20\nAXLink a link= 10 40 80 20\nAXCheckBox a box=0 10 70 80 20\nAXStaticText =some text 10 400 80 20\nlistened reached 2 reached 3 sought 4 true')
   [ "$said" = "$want" ] || { echo "ui: the reader found $said"; exit 1; }
 fi
+# the pointer with no button down, once the board asks for it: over the drawing,
+# on a button of the board's, over it again and outside
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/hover.lmn" "1000 hv0 5 5;1200 cv0 10 10;1400 hv0 20 30;1600 hv0 130 10;1800 hv0 40 41;2000 hv0;2200 hv0;2500 q") || { echo "ui: the pointer failed"; exit 1; }
+[ "$said" = "20,30 gone 40,41 gone" ] || { echo "ui: the pointer said $said"; exit 1; }
 # an editor: what is typed, what the program changes in it, undone, and another
 # text, which has nothing to undo; and the bar beside what is selected
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/write.lmn" "1000 te0 é one;1500 cb0;2000 te0 two;2500 ze0;3000 cb1;3500 ze0;4000 te0 new;4500 cb1;5000 he0 0 3;5500 j0;6000 q") || { echo "ui: the editor failed"; exit 1; }
