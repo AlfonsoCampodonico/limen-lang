@@ -46,3 +46,5 @@ The output `gains` is `true` when a permission is added.
 
 The same on your machine is `limen caps --diff main`. It needs git, and
 Limen 0.9.29 or later.
+
+To install Limen for the rest of your workflow, see [actions/setup](../setup).

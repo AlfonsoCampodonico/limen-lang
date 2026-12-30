@@ -5,6 +5,6 @@ set -e
 cd "$(dirname "$0")"
 npm install --no-audit --no-fund --silent
 npm test --silent
-npx --no-install vsce package --allow-missing-repository --skip-license -o limen.vsix
+npm run --silent package
 code --install-extension limen.vsix --force
 echo "Installed. Reload VS Code windows that have .lmn files open (Developer: Reload Window)."

@@ -289,7 +289,7 @@ fn check(route: Str, t: shape.Type) {
             }
             check(route, v)
         },
-        shape.List(ts) | shape.Option(ts) | shape.Tuple(ts) | shape.Simd(ts, _) => {
+        shape.List(ts) | shape.Option(ts) | shape.Tuple(ts) | shape.Simd(ts, _) | shape.Refined(_, ts, _) => {
             for t in ts {
                 check(route, t)
             }
@@ -314,7 +314,7 @@ fn check(route: Str, t: shape.Type) {
 }
 
 fn check_query(route: Str, t: shape.Type) {
-    let plain = |t: shape.Type| match t {
+    let plain = |t: shape.Type| match shape.base(t) {
         shape.StrType | shape.IntType | shape.FloatType | shape.Float32Type | shape.BoolType | shape.Fixed(_) => true,
         shape.Enum(_, cs) => cs.all(|c| c.payload.is_empty()),
         _ => false,
@@ -343,7 +343,7 @@ fn as_string(f: shape.Field) -> Bool {
 fn is_int(t: shape.Type) -> Bool {
     match t {
         shape.IntType | shape.Fixed(_) => true,
-        shape.Option([a]) => is_int(a),
+        shape.Option([a]) | shape.Refined(_, [a], _) => is_int(a),
         _ => false,
     }
 }
@@ -378,6 +378,7 @@ fn writes(t: shape.Type, around: Around) -> Write {
     match t {
         // made when a value gets there, or it would never end
         shape.Again(n) => |v: shape.Value, mut out: Str| writes(around[n], around)(v, mut out),
+        shape.Refined(_, [a], _) => writes(a, around),
         shape.Option([a]) => {
             let some = writes(a, around)
             |v: shape.Value, mut out: Str| if v == shape.Null { out = out + "null" } else { some(v, mut out) }
@@ -502,7 +503,10 @@ fn all_of(ts: List[shape.Type], around: Around) -> Write {
 }
 
 fn unsigned(t: shape.Type) -> Bool {
-    t == shape.Fixed("UInt64") || t == shape.Option([shape.Fixed("UInt64")])
+    match t {
+        shape.Option([a]) | shape.Refined(_, [a], _) => unsigned(a),
+        _ => t == shape.Fixed("UInt64"),
+    }
 }
 
 // Why a value does not fit, and where: `todos[2].title`, "" for the whole.
@@ -545,6 +549,8 @@ fn reads(t: shape.Type, around: Around) -> Read {
     let around = inside(t, around)
     match t {
         shape.Again(n) => |v| reads(around[n], around)(v),
+        // the type's own `from` checks its limits
+        shape.Refined(_, [a], _) => reads(a, around),
         shape.Option([a]) => {
             let some = reads(a, around)
             |v| if v == json.Null { Ok(shape.Null) } else { some(v) }
@@ -704,6 +710,7 @@ fn names(cs: List[shape.Case]) -> Str {
 fn from_query(t: shape.Type, q: http.Params) -> Result[shape.Value, Str] {
     let shape.Struct(_, fs) = t else { return Err("not a struct") }
     let one = |f: shape.Field, t: shape.Type, s: Str| {
+        let t = shape.base(t)
         let wrong = |what: Str| Err("`{f.key}`: expected {what}, found {json.quote(s)}")
         match t {
             shape.StrType => Ok(shape.Str(s)),
@@ -766,6 +773,7 @@ pub fn typescript(rs: List[Route]) -> Str {
     let mut w = writer()
     let mut methods: List[Str] = []
     let mut queries = false
+    let mut reads: List[Str] = []
     for r in rs {
         let mut ps: List[Str] = []
         let mut path = ""
@@ -796,6 +804,9 @@ pub fn typescript(rs: List[Route]) -> Str {
                 ps.push("body: {w.typed(t, map())}")
             },
         }
+        if r.method == "GET" {
+            reads.push("{r.name}: {ps.len()}")
+        }
         ps.push("init?: RequestInit")
         let gives = match r.output {
             Some(t) => w.typed(t, map()),
@@ -804,7 +815,7 @@ pub fn typescript(rs: List[Route]) -> Str {
         methods.push("    {r.name}: ({ps.join(", ")}): Promise<{gives}> =>\n      call(\"{r.method}\", {address}, init{body}),\n")
     }
     let search = if queries { "\n" + search_ts() } else { "" }
-    "// Written by the API's program (api.typescript): do not edit.\n\n" + w.out.map(|d| d + "\n").join("") + client_ts() + methods.join("") + "  };\n}\n" + search
+    "// Written by the API's program (api.typescript): do not edit.\n\n" + w.out.map(|d| d + "\n").join("") + client_ts() + methods.join("") + reads_ts(reads) + "  };\n}\n" + search
 }
 
 // The TypeScript types of `ts`, and of what they hold, each as
@@ -874,6 +885,7 @@ fn typed(mut self: Writer, t: shape.Type, around: Around) -> Str {
             let x = self.typed(a, around)
             if x.ends_with(" | null") { x } else { x + " | null" }
         },
+        shape.Refined(_, [a], _) => self.typed(a, around),
         shape.Map([_, a]) => "Record<string, {self.typed(a, around)}>",
         shape.Tuple(ts) => self.tuple(ts, around),
         shape.Struct(n, _) | shape.Enum(n, _) => self.declared(n, t, around),
@@ -1017,6 +1029,12 @@ fn client_ts() -> Str {
       return \{
 
     """
+}
+
+// Which methods read, each with how many arguments go before `init`. No
+// method can have the name, which holds a `$`.
+fn reads_ts(reads: List[Str]) -> Str {
+    "    /** The methods that only read, with the place of `init` in each: for limen-lang/react and limen-lang/vue. */\n    $reads: \{{if reads.is_empty() { "" } else { " " + reads.join(", ") + " " }}},\n"
 }
 
 fn search_ts() -> Str {
@@ -1165,6 +1183,7 @@ fn schema(mut self: Schemas, t: shape.Type, around: Around) -> json.Value {
         shape.List([a]) => json.Obj([json.field("type", json.Str("array")), json.field("items", self.schema(a, around))]),
         shape.Simd([a], n) => json.Obj([json.field("type", json.Str("array")), json.field("items", self.schema(a, around))] + exactly(n)),
         shape.Option([a]) => or_null(self.schema(a, around)),
+        shape.Refined(_, [a], limits) => limited(self.schema(a, around), limits),
         shape.Map([_, a]) => json.Obj([json.field("type", json.Str("object")), json.field("additionalProperties", self.schema(a, around))]),
         shape.Tuple(ts) => self.items(ts, around),
         shape.Struct(n, _) | shape.Enum(n, _) => {
@@ -1238,7 +1257,14 @@ fn ref(self: Schemas, name: Str) -> json.Value {
 // A field's schema, with what its `about=` tag says.
 fn described(s: json.Value, f: shape.Field) -> json.Value {
     match (s, shape.tag(f, "about")) {
-        (json.Obj(fs), Some(text)) => json.Obj(fs + [json.field("description", json.Str(text))]),
+        (json.Obj(fs), Some(text)) => {
+            // what a limit had to say in words comes after it
+            let more = match s.get("description") {
+                Some(json.Str(d)) => " ({d})",
+                _ => "",
+            }
+            json.Obj(fs.filter(|x| x.key != "description") + [json.field("description", json.Str(text + more))])
+        },
         _ => s,
     }
 }
@@ -1279,6 +1305,42 @@ fn integer(t: shape.Type) -> json.Value {
         _ => ("int64", []),
     }
     json.Obj([json.field("type", json.Str("integer")), json.field("format", json.Str(format))] + more)
+}
+
+// The schema `s` of a refined type's base, with what its `where` says.
+fn limited(s: json.Value, l: shape.Limits) -> json.Value {
+    let json.Obj(fs) = s else { return s }
+    let mut more: List[json.Field] = []
+    if l.len {
+        // Limen counts bytes of UTF-8 and JSON Schema characters, which are
+        // of 1 to 4 bytes: the bounds here leave out no text that is in
+        // range, and where they let more through, the words say it
+        if let Some(n) = l.low && n > 0 {
+            more.push(json.field("minLength", json.Int((n - 1) / 4 + 1)))
+        }
+        if let Some(n) = l.high {
+            more.push(json.field("maxLength", json.Int(n)))
+        }
+        match (l.low, l.high) {
+            (Some(a), Some(b)) if a > 1 => more.push(json.field("description", json.Str("{a} to {b} bytes of UTF-8"))),
+            (Some(a), None) if a > 1 => more.push(json.field("description", json.Str("At least {a} bytes of UTF-8"))),
+            (_, Some(b)) => more.push(json.field("description", json.Str("At most {b} bytes of UTF-8"))),
+            _ => {},
+        }
+    } else {
+        if let Some(n) = l.low {
+            more.push(json.field("minimum", json.Int(n)))
+        }
+        if let Some(n) = l.high {
+            more.push(json.field("maximum", json.Int(n)))
+        }
+    }
+    if let Some(p) = l.pattern && !["(?i", "(?m", "(?s", "\\A", "\\z"].any(|x| p.contains(x)) {
+        // JSON Schema looks for a pattern anywhere in the text
+        more.push(json.field("pattern", json.Str("^(?:" + p.replace("(?P<", "(?<") + ")$")))
+    }
+    // a range of its own goes before that of an integer's size
+    json.Obj(fs.filter(|f| !more.any(|m| m.key == f.key)) + more)
 }
 
 // An integer that is sent as a string (`api.string`).

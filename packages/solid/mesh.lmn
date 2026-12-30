@@ -1,0 +1,222 @@
+// A closed surface made of triangles, and what every part of the package
+// asks of one.
+//
+// Edge `e` belongs to triangle `e / 3`. It goes from point `from[e]` to the
+// start of the next edge of its triangle, and `twin[e]` is the edge of the
+// neighbor that goes the other way. Every edge has a twin, so the surface has
+// no hole. Seen from outside, a triangle's edges go counterclockwise.
+use vec
+
+pub struct Mesh {
+    pub points: List[vec.Vec],
+    pub from: List[Int],
+    pub twin: List[Int],
+    // for each triangle, the way it faces. A sliver has the normal of the
+    // face it was cut from, which its own corners no longer tell.
+    pub normals: List[vec.Vec],
+    // for each triangle, its color as 0xrrggbb, or -1
+    pub paint: List[Int],
+}
+
+pub fn empty() -> Mesh {
+    Mesh { points: [], from: [], twin: [], normals: [], paint: [] }
+}
+
+pub fn next(e: Int) -> Int {
+    if e % 3 == 2 { e - 2 } else { e + 1 }
+}
+
+pub fn prev(e: Int) -> Int {
+    if e % 3 == 0 { e + 2 } else { e - 1 }
+}
+
+pub fn count(self: Mesh) -> Int {
+    self.from.len() / 3
+}
+
+pub fn corner(self: Mesh, t: Int, i: Int) -> vec.Vec {
+    self.points[self.from[t * 3 + i]]
+}
+
+// Twice the triangle's area, along the way it faces.
+pub fn span(self: Mesh, t: Int) -> vec.Vec {
+    let a = self.corner(t, 0)
+    (self.corner(t, 1) - a).cross(self.corner(t, 2) - a)
+}
+
+pub fn volume(self: Mesh) -> Float {
+    if self.points.is_empty() {
+        return 0.0
+    }
+    // from a point of the surface, which loses less than from far away
+    let o = self.points[0]
+    let mut total = 0.0
+    for t in 0..<self.count() {
+        let a = self.corner(t, 0) - o
+        total = total + a.dot((self.corner(t, 1) - o).cross(self.corner(t, 2) - o))
+    }
+    total / 6.0
+}
+
+pub fn area(self: Mesh) -> Float {
+    let mut total = 0.0
+    for t in 0..<self.count() {
+        total = total + self.span(t).length()
+    }
+    total / 2.0
+}
+
+// The least and the greatest of each coordinate; two zeros when empty.
+pub fn bounds(self: Mesh) -> (vec.Vec, vec.Vec) {
+    if self.points.is_empty() {
+        return (vec.vec(0.0, 0.0, 0.0), vec.vec(0.0, 0.0, 0.0))
+    }
+    let mut lo = self.points[0]
+    let mut hi = lo
+    for p in self.points {
+        lo = vec.vec(low(lo.x, p.x), low(lo.y, p.y), low(lo.z, p.z))
+        hi = vec.vec(high(hi.x, p.x), high(hi.y, p.y), high(hi.z, p.z))
+    }
+    (lo, hi)
+}
+
+pub fn low(a: Float, b: Float) -> Float {
+    if a < b { a } else { b }
+}
+
+pub fn high(a: Float, b: Float) -> Float {
+    if a > b { a } else { b }
+}
+
+// The largest coordinate, which sets how far apart two points must be for
+// the difference to mean anything.
+pub fn scale(self: Mesh) -> Float {
+    let (lo, hi) = self.bounds()
+    let mut most = 0.0
+    for i in 0..<3 {
+        most = high(most, high(lo.axis(i).abs(), hi.axis(i).abs()))
+    }
+    most
+}
+
+// For each point the way the surface faces there: the normals around it, by
+// the angle that each triangle has at the point.
+pub fn point_normals(self: Mesh) -> List[vec.Vec] {
+    let mut sums = self.points.map(|_| vec.vec(0.0, 0.0, 0.0))
+    for t in 0..<self.count() {
+        let n = self.normals[t]
+        let ab = (self.corner(t, 1) - self.corner(t, 0)).unit()
+        let bc = (self.corner(t, 2) - self.corner(t, 1)).unit()
+        let ca = (self.corner(t, 0) - self.corner(t, 2)).unit()
+        let weights = (vec.between(ab, -ca), vec.between(bc, -ab), vec.between(ca, -bc))
+        let (a, b, c) = (self.from[t * 3], self.from[t * 3 + 1], self.from[t * 3 + 2])
+        sums[a] = sums[a] + n * weights.0
+        sums[b] = sums[b] + n * weights.1
+        sums[c] = sums[c] + n * weights.2
+    }
+    sums
+}
+
+// ---------- making one ----------
+
+pub enum Flaw {
+    // no triangles
+    Nothing,
+    // a point that is not a number, or a corner that names no point
+    Point(Int),
+    // an edge that not exactly two triangles share, each its own way
+    Open(vec.Vec, vec.Vec),
+}
+
+// The closed surface with these triangles, each three places in `points`. One
+// that names a point twice has no area and is left out.
+pub fn build(points: List[vec.Vec], triangles: List[(Int, Int, Int)], paint: Int) -> Result[Mesh, Flaw] {
+    for (i, p) in points.with_index() {
+        if !p.is_finite() {
+            return Err(Point(i))
+        }
+    }
+    let n = points.len()
+    let mut from: List[Int] = []
+    for (a, b, c) in triangles {
+        for k in [a, b, c] {
+            if k < 0 || k >= n {
+                return Err(Point(k))
+            }
+        }
+        if a != b && b != c && c != a {
+            from.push(a)
+            from.push(b)
+            from.push(c)
+        }
+    }
+    if from.is_empty() {
+        return Err(Nothing)
+    }
+    let mut edges: Map[Int, Int] = map()
+    for e in 0..<from.len() {
+        let key = from[e] * n + from[next(e)]
+        if edges.contains(key) {
+            return Err(Open(points[from[e]], points[from[next(e)]]))
+        }
+        edges[key] = e
+    }
+    let mut twin: List[Int] = []
+    for e in 0..<from.len() {
+        match edges.get(from[next(e)] * n + from[e]) {
+            Some(other) => twin.push(other),
+            None => {
+                return Err(Open(points[from[e]], points[from[next(e)]]))
+            },
+        }
+    }
+    let tris = 0..<from.len() / 3
+    let m = Mesh { points, from, twin, normals: [], paint: tris.map(|_| paint) }
+    Ok(split({ m with normals: tris.map(|t| m.span(t).unit()) }))
+}
+
+// The same surface with a point of its own for each ring of triangles, so
+// that two parts that meet in a single point don't share it, and without
+// points that nothing uses.
+pub fn split(m: Mesh) -> Mesh {
+    let mut from = m.from.map(|_| -1)
+    let mut points: List[vec.Vec] = []
+    for e in 0..<m.from.len() {
+        if from[e] < 0 {
+            let mut k = e
+            while from[k] < 0 {
+                from[k] = points.len()
+                k = m.twin[prev(k)]
+            }
+            points.push(m.points[m.from[e]])
+        }
+    }
+    { m with points, from }
+}
+
+// What is wrong with how the mesh is put together, or "" when nothing is.
+// For the package's own tests.
+pub fn fault(self: Mesh) -> Str {
+    let n = self.from.len()
+    if n % 3 != 0 || self.twin.len() != n || self.normals.len() * 3 != n || self.paint.len() * 3 != n {
+        return "lists of the wrong length"
+    }
+    for e in 0..<n {
+        let t = self.twin[e]
+        if t < 0 || t >= n || t == e || self.twin[t] != e {
+            return "edge {e} has no twin"
+        }
+        if self.from[t] != self.from[next(e)] || self.from[e] != self.from[next(t)] {
+            return "edge {e} and its twin have other ends"
+        }
+        if self.from[e] == self.from[next(e)] {
+            return "edge {e} has one end"
+        }
+    }
+    for p in self.points {
+        if !p.is_finite() {
+            return "a point that is not a number"
+        }
+    }
+    ""
+}

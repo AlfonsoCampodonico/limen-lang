@@ -4090,10 +4090,15 @@ pub fn stands_alone(r: ir.Rhs) -> Bool {
 // The json module's writers that only hand their arguments to a function of
 // the runtime (limen_json.h), which always has an answer in C: what comes
 // after that call is for `limen eval`. Encoding a struct makes many such
-// calls, each for a few bytes, so they go to the runtime at once.
+// calls, each for a few bytes, so they go to the runtime at once. The
+// runtime only borrows its arguments, so a function that owns its text and
+// releases it, as each does in a development build, is still called.
 fn straight(fns: List[ir.Fn]) -> Map[Str, Str] {
     let mut out: Map[Str, Str] = map()
     for f in fns {
+        if f.params.any(|p| p.ty == TStr && !p.by_ref && !f.borrowed.contains(p.id)) {
+            continue
+        }
         for (name, sym) in [("_json_put_8", "limen_json_8"), ("_json_put_int_at", "limen_json_int"), ("_json_put_str_at", "limen_json_str")] {
             if f.fname.ends_with(name) && f.body.any(|s| match s {
                 Let(_, CallC(cs, _, [], _)) => cs.trusted && cs.sym == sym,

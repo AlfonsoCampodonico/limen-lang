@@ -211,6 +211,11 @@ fn simple(t: shape.Type) -> Option[List[json.Field]] {
         shape.FloatType | shape.Float32Type => Some(ty("number")),
         shape.BoolType => Some(ty("boolean")),
         shape.Enum(_, cs) if cs.all(|c| c.payload.is_empty()) => Some(ty("string") + [json.field("enum", json.Arr(cs.map(|c| json.Str(c.name))))]),
+        // what a form knows of ranges
+        shape.Refined(..) => match api.json_schema(t) {
+            json.Obj(fs) => Some(fs.filter(|f| ["type", "minimum", "maximum", "minLength", "maxLength"].contains(f.key))),
+            _ => None,
+        },
         shape.List([shape.Enum(n, cs)]) => simple(shape.Enum(n, cs)).map(|s| ty("array") + [json.field("items", json.Obj(s))]),
         _ => None,
     }
@@ -251,7 +256,7 @@ pub struct Nothing {}
 pub fn tool[A, T](name: Str, about: Str, takes: shape.Of[A], gives: shape.Of[T], f: fn(Call, A) -> Result[T, Fail]) -> Tool {
     let read = api.decoder(takes)
     let write = api.encoder(gives)
-    let plain = gives.ty == shape.StrType
+    let plain = shape.base(gives.ty) == shape.StrType
     let schema = if plain { None } else { Some(api.json_schema(gives.ty)) }
     made(name, about, arguments(name, takes.ty), schema, |c, args| {
         let given = read(args)?

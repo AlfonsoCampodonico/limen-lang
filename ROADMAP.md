@@ -5,14 +5,81 @@ one goal and a test for when it's done; the items under it are what stands
 between here and that test. There are no dates: this is a one-person
 project, and the order matters more than the calendar.
 
-The short version: make a Limen server safe to run on the internet, then
-make the language less tedious to write, then make it pleasant to debug,
-then harden it, then promise not to break it.
+The short version: a Limen server is safe to run on the internet, and the
+language is less tedious to write, pleasant to debug and hardened. Left
+before the promise not to break it: what is listed first below.
 
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
 Updated 2026-12-30, after 0.9.30.
+
+## What is next
+
+Chosen on 2026-12-30. The goal it is ranked by: the best language for web,
+Kubernetes and small APIs. The sections after this one keep what was done
+and why, release by release.
+
+### Under way
+
+Before 1.0:
+
+- No memory leak in programs built with `--dev --target linux-x86_64` that
+  decode JSON or YAML, and CI builds with the two flags together.
+- What the promise of 1.0 leaves out: `quic`, `--quick` and microcontrollers,
+  decided on 2026-12-30 (SPEC.md section 20). `ui` is out too, unless it
+  leaves its experimental state first.
+- One commit with every test passing on Linux x86-64, Linux arm64 and macOS.
+
+Getting Limen to people:
+
+- `image`, `pdf`, `mcp`, `workflow`, `edit` and `solid` through `limen add`:
+  built, and their index entries go out with 0.9.31
+  (`dev/release/index.sh`).
+- `limen-lang` on npm, with its Vite plugin.
+- The VS Code extension on the Marketplace, with debugging set up.
+- A GitHub action that installs Limen.
+
+For web services and small APIs:
+
+- `http` serves a folder of files, with ETags and ranges.
+- Sign-in with Google, GitHub and OpenID Connect.
+- Rate limits for an `http` server.
+- Sending mail.
+- Jobs on a schedule, run by one replica at a time.
+- Postgres `LISTEN`, `NOTIFY` and `COPY`.
+- API descriptions with the ranges of refined types, and errors that name
+  the field (done, after 0.9.30).
+- Compression for WebSockets, and Brotli or zstd for `http`.
+- A page to look at `workflow` runs.
+- A TypeScript client that updates each time the server is saved, with
+  React and Vue helpers (done, after 0.9.30).
+
+For Kubernetes:
+
+- Operators and `limen deploy` run on a real EKS or GKE cluster.
+- gRPC health checks, reflection, compression and load balancing.
+- Running a command in a pod and forwarding a port, from `kube`.
+- A Helm chart from `limen deploy`.
+
+The rest:
+
+- Limits on what each module of a program's own may reach, as `caps` does
+  for dependencies.
+- Faster builds after an edit to a type.
+- `ui` out of its experimental state.
+
+### Later, the larger pieces
+
+- The outside security review of the sandbox and the capability checks. It
+  comes before 1.0.
+- Clients for NATS and Kafka.
+- SQL checked against the database's schema when the program builds.
+- In the API gateway: HTTP/2 to clients, gRPC, and TLS to the services.
+- A command that makes a virtual machine's image with no operating system.
+- Windows.
+- Contracts proven when the program builds.
+- Android, and builds for a real iPhone.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
@@ -429,6 +496,10 @@ kubeconfig.
   `limen add` use github.com/AlfonsoCampodonico/limen-index unless
   `LIMEN_INDEX` names another, and publishing a version is a pull request
   there with what `limen index entry` prints.
+- Packages that are one directory of their repository. Done: `dir` after
+  `git` in limen.toml, limen.lock and the index, so this repository's own
+  (`packages/image`, `pdf`, `mcp`, `workflow`, `edit` and `solid`) install
+  with `limen add` from the first release that has it, 0.9.31.
 - Packages with dependencies of their own. Done: a program lists what it
   uses, and what its packages need comes with them, each package at one
   version, the latest anyone asks for (E0325 when that does not fit).
@@ -453,8 +524,8 @@ kubeconfig.
   Fs, Listen, Env, Exec and Foreign capabilities); `dev/release/wasm.sh`
   writes the two files a release adds. `eval` is only in the self-hosted
   compiler: the one deliberate exception to every change going into both
-  compilers. The book's `/play` page runs it in a worker. Left: the
-  short videos.
+  compilers. The book's `/play` page runs it in a worker. The
+  videos are six, drawn from the book's own examples (`make videos` there).
 
 Done when someone can install Limen, add a package and publish their own
 without reading anything but the book.
@@ -632,6 +703,11 @@ of it breaks code, so it can land in a 1.x.
   font, Arabic and Hebrew, pictures, links, and tags for screen readers. Left
   for later: the scripts of India, Burmese and Khmer, and PDF/A with an
   electronic invoice inside.
+- 3D models from code, done: the package `solid` (`packages/solid`)
+  describes parts to print or show on a page, in pure Limen: shapes,
+  outlines pulled up or turned, `+` and `-` between solids, and STL and GLB
+  files. Its solids have the volume that Manifold's have on 120,000 random
+  models. Left for later: text, rounding any edge, and 3MF.
 - `bits` types, done: an integer whose bits have names, for registers,
   packet headers and flags (SPEC.md section 4). Fields say where they are,
   so there is no layout to guess, and bits without a name survive a change.

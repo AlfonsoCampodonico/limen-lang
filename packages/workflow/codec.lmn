@@ -53,6 +53,7 @@ fn from_json(t: shape.Type, v: json.Value, outer: Around) -> Result[shape.Value,
     let around = within(t, outer)
     match (t, v) {
         (shape.Again(n), x) => from_json(around[n], x, around),
+        (shape.Refined(_, ts, _), x) => from_json(ts[0], x, around),
         (shape.Option(_), Null) => Ok(shape.Null),
         (shape.Option(ts), x) => from_json(ts[0], x, around),
         (shape.StrType, Str(s)) => Ok(shape.Str(s)),

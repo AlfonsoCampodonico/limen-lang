@@ -1,0 +1,194 @@
+// The tightest shape without a dent around some points (the quickhull
+// method): it starts with four of them and takes in the farthest outside,
+// until none is.
+use mesh
+use vec
+
+struct Face {
+    a: Int,
+    b: Int,
+    c: Int,
+    // the faces across a-b, b-c and c-a
+    near: List[Int],
+    normal: vec.Vec,
+    // the points in front of it, and the farthest of them
+    outside: List[Int],
+    best: Int,
+    far: Float,
+    gone: Bool,
+}
+
+struct Work {
+    points: List[vec.Vec],
+    faces: List[Face],
+    eps: Float,
+}
+
+fn height(self: Work, f: Int, p: Int) -> Float {
+    (self.points[p] - self.points[self.faces[f].a]).dot(self.faces[f].normal)
+}
+
+fn face(mut self: Work, a: Int, b: Int, c: Int) -> Int {
+    let o = self.points[a]
+    let normal = (self.points[b] - o).cross(self.points[c] - o).unit()
+    self.faces.push(Face { a, b, c, near: [-1, -1, -1], normal, outside: [], best: -1, far: 0.0, gone: false })
+    self.faces.len() - 1
+}
+
+// Gives each point to the first face that it is in front of; the others are
+// inside.
+fn share(mut self: Work, points: List[Int], from: Int) {
+    for p in points {
+        for f in from..<self.faces.len() {
+            let h = self.height(f, p)
+            if h > self.eps {
+                self.faces[f].outside.push(p)
+                if h > self.faces[f].far {
+                    self.faces[f].far = h
+                    self.faces[f].best = p
+                }
+                break
+            }
+        }
+    }
+}
+
+fn farthest(points: List[vec.Vec], how: fn(vec.Vec) -> Float) -> (Int, Float) {
+    let mut at = 0
+    let mut most = -1.0
+    for (i, p) in points.with_index() {
+        let d = how(p)
+        if d > most {
+            most = d
+            at = i
+        }
+    }
+    (at, most)
+}
+
+// `None` when the points lie in one plane.
+pub fn hull(points: List[vec.Vec], paint: Int) -> Option[mesh.Mesh] {
+    if points.len() < 4 {
+        return None
+    }
+    let size = { mesh.empty() with points }.scale()
+    let eps = size * 0.0000000001
+    let (i, _) = farthest(points, |p| (p - points[0]).length())
+    let a = points[i]
+    let (j, wide) = farthest(points, |p| (p - a).length())
+    let along = (points[j] - a).unit()
+    let (k, broad) = farthest(points, |p| (p - a).cross(along).length())
+    let up = along.cross(points[k] - a).unit()
+    let (l, high) = farthest(points, |p| (p - a).dot(up).abs())
+    if !(wide > eps && broad > eps && high > eps) {
+        return None
+    }
+    let mut w = Work { points, faces: [], eps }
+    let (x, y) = if (points[l] - a).dot(up) > 0.0 { (k, j) } else { (j, k) }
+    // the base faces away from l
+    let _ = w.face(i, x, y)
+    let _ = w.face(x, i, l)
+    let _ = w.face(y, x, l)
+    let _ = w.face(i, y, l)
+    w.faces[0].near = [1, 2, 3]
+    w.faces[1].near = [0, 3, 2]
+    w.faces[2].near = [0, 1, 3]
+    w.faces[3].near = [0, 2, 1]
+    w.share(0..<points.len(), 0)
+    let mut todo = [0, 1, 2, 3]
+    while let Some(f) = todo.pop() {
+        if !w.faces[f].gone && w.faces[f].best >= 0 {
+            let first = w.faces.len()
+            if w.take_in(f) {
+                for n in first..<w.faces.len() {
+                    todo.push(n)
+                }
+            } else {
+                todo.push(f)
+            }
+        }
+    }
+    let tris = w.faces.filter(|f| !f.gone).map(|f| (f.a, f.b, f.c))
+    mesh.build(points, tris, paint).ok()
+}
+
+// Puts the farthest point in front of face `f` on the hull. Where rounding
+// makes the edge of what it sees no single ring, the point is left out: it is
+// then no farther out than rounding goes.
+fn take_in(mut self: Work, f: Int) -> Bool {
+    let p = self.faces[f].best
+    let mut seen = [f]
+    let mut is_seen: Map[Int, Bool] = map()
+    is_seen[f] = true
+    let mut at = 0
+    // where each edge around starts: its end, and the face behind it
+    let mut edge: Map[Int, (Int, Int)] = map()
+    let mut count = 0
+    while at < seen.len() {
+        let g = seen[at]
+        at = at + 1
+        for n in self.faces[g].near {
+            if !is_seen.contains(n) && self.height(n, p) > self.eps {
+                is_seen[n] = true
+                seen.push(n)
+            }
+        }
+    }
+    for g in seen {
+        let (a, b, c) = (self.faces[g].a, self.faces[g].b, self.faces[g].c)
+        for (i, ends) in [(a, b), (b, c), (c, a)].with_index() {
+            let n = self.faces[g].near[i]
+            if !is_seen.contains(n) {
+                edge[ends.0] = (ends.1, n)
+                count = count + 1
+            }
+        }
+    }
+    let start = edge.keys()[0]
+    let mut ring: List[Int] = []
+    let mut v = start
+    while ring.len() <= count {
+        ring.push(v)
+        v = match edge.get(v) {
+            Some(e) => e.0,
+            None => -1,
+        }
+        if v == start || v < 0 {
+            break
+        }
+    }
+    if v != start || ring.len() != count || count < 3 {
+        self.leave_out(f, p)
+        return false
+    }
+    let first = self.faces.len()
+    for (i, a) in ring.with_index() {
+        let (b, behind) = edge[a]
+        let g = self.face(a, b, p)
+        self.faces[g].near = [behind, first + (i + 1) % count, first + (i + count - 1) % count]
+        let k = if self.faces[behind].a == b { 0 } else if self.faces[behind].b == b { 1 } else { 2 }
+        self.faces[behind].near[k] = g
+    }
+    for g in seen {
+        let points = self.faces[g].outside
+        self.faces[g].outside = []
+        self.faces[g].gone = true
+        self.share(points, first)
+    }
+    true
+}
+
+fn leave_out(mut self: Work, f: Int, p: Int) {
+    let rest = self.faces[f].outside.filter(|q| q != p)
+    self.faces[f].outside = []
+    self.faces[f].best = -1
+    self.faces[f].far = 0.0
+    for q in rest {
+        let h = self.height(f, q)
+        self.faces[f].outside.push(q)
+        if h > self.faces[f].far {
+            self.faces[f].far = h
+            self.faces[f].best = q
+        }
+    }
+}

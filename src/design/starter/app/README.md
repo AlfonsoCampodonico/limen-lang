@@ -11,8 +11,9 @@ cd web && npm install && npm run dev        # the page, on http://localhost:5173
 
 - `todos.lmn` has the API: its types, its queries and its routes.
 - `web/src/api.ts` is the page's client of it, with the same types. The program
-  writes it: after a change to the routes run `npm run client` in `web/`, and
-  the TypeScript compiler shows what in the page no longer fits.
+  writes it: `npm run dev` has it written again each time you save a `.lmn`
+  file (`npm run client` does it once), and your editor and the TypeScript
+  compiler show what in the page no longer fits.
 - `main.lmn` serves the API and the built page.
 - `web/` is an ordinary [Vite](https://vite.dev) project with no framework in
   it. Add React, Vue or Svelte as Vite's own documentation says.
