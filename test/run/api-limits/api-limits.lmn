@@ -1,0 +1,47 @@
+// Refined types in an API: the ranges its description gives, and the field
+// that an answer names when a value is out of its range.
+use api
+use http
+use json
+use shape
+
+type Port = Int where 1..=65535
+type Small = UInt8 where 3..
+type Name = Str where len 8..=20, matches `[a-z]+`
+type Word = Str where len ..<10
+
+@derive(shape)
+pub struct Item { pub port: Port @tag("about=Where it listens"), pub name: Name @tag("about=Its name"), pub w: Option[Word], pub s: Small }
+
+@derive(shape)
+pub enum Ev { One(Port), Two(Str, Port), Three }
+
+@derive(shape)
+pub struct New { pub items: List[Item], pub by: Map[Str, Port], pub ev: Option[Ev], pub t: (Port, Int8), pub id: Option[Port] @tag("api.string") }
+
+@derive(shape)
+pub struct Q { pub port: Option[Port], pub ports: List[Port] }
+
+fn rs() -> List[api.Route] {
+    [
+        api.post("add", "/a", shape.of(), shape.of(), |_, n: New| Ok(n)),
+        api.query("find", "/a", shape.of(), shape.of(), |_, q: Q| Ok(q.ports.len())),
+    ]
+}
+
+fn main(root: Root) {
+    root.stdout.print(api.openapi(rs(), "Limits", "1"))
+    let new: shape.Of[Item] = shape.of()
+    root.stdout.print(json.stringify(api.json_schema(new.ty)))
+    let app = api.routes(rs(), |w| panic(w))
+    let good = `"by":{"abcdefgh":1},"t":[1,2]`
+    let it = `{"port":1,"name":"abcdefgh","s":4}`
+    for b in [`{"items":[` + it + `],` + good + `}`, `{"items":[` + it + `,{"port":0,"name":"abcdefgh","s":4}],` + good + `}`, `{"items":[{"port":1,"name":"ab","s":4}],` + good + `}`, `{"items":[{"port":1,"name":"ABCDEFGHI","s":2}],` + good + `}`, `{"items":[],"by":{"abcdefgh":0},"t":[1,2]}`, `{"items":[],"by":{"a":1},"t":[1,2]}`, `{"items":[],"by":{},"t":[1,200]}`, `{"items":[],"by":{},"t":[1,2],"ev":{"One":0}}`, `{"items":[],"by":{},"t":[1,2],"ev":{"Two":["a",0]}}`, `{"items":[],"by":{},"t":[1,2],"id":"0"}`] {
+        let r = http.route(http.new_request("POST", "/a", [http.Header { name: "Content-Type", value: "application/json" }], b), app)
+        root.stdout.print("{r.status} {r.body}")
+    }
+    for p in ["/a?port=0", "/a?ports=1&ports=0", "/a?ports=1"] {
+        let r = http.route(http.new_request("GET", p, [], ""), app)
+        root.stdout.print("{r.status} {r.body}")
+    }
+}
