@@ -155,7 +155,13 @@ fn render(root: Root, p: flags.Parsed, e: edit.Edit, folder: Str, output: Str) -
         }
         true
     }
-    let r = ffmpeg.render(root.exec, e, folder, part, progress, crf: p.int("crf")?, preset: p.str("preset"))
+    let (crf, preset) = (p.int("crf")?, p.str("preset"))
+    // Ctrl-C ends the render and ffmpeg with it, and what it left is removed
+    let stop = root.signals.stop_requested()
+    let ended = group g until stop.recv() {
+        g.go(|| ffmpeg.render(root.exec, e, folder, part, progress, crf: crf, preset: preset))
+    }
+    let r = ended[0] ?? Err(ffmpeg.Stopped)
     if shown.get() >= 0 { root.stderr.write("\n") }
     match r {
         Ok(done) => {

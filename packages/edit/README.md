@@ -20,6 +20,46 @@ Sound alone works too.
 
 `example.json` has more of it.
 
+## Running it
+
+It needs `ffmpeg` and `ffprobe`, and Limen's `exec.start`, which comes with the release after 0.9.28.
+
+```sh
+limen build main.lmn -o edit --grant fs=. --grant exec=ffmpeg --grant exec=ffprobe
+edit render film.json film.mp4
+edit check film.json                              # what is wrong with it, or how long it is
+edit join out.mp4 intro.mp4 talk.mp4@12.5-40      # without a JSON file; one part alone is a cut
+edit join --fade 0.5 --print out.mp4 a.mp4 b.mp4  # the same with cross-fades, as JSON to go on from
+```
+
+It works in the folder it is started in, and sees no other. The ending of the output says what it becomes: `.mp4`,
+`.mov`, `.m4v` or `.mkv` (H.264 and AAC), `.webm` (VP9 and Opus), or sound alone in `.m4a`, `.mp3`, `.wav`,
+`.flac`, `.opus` or `.ogg`.
+
+From a program:
+
+```limen
+use edit
+use edit/ffmpeg
+
+let talk = { edit.clip("talk.mp4") with from: 12.5, to: Some(40.0) }
+let e = { edit.empty() with pictures: [edit.track([edit.clip("intro.mp4"), talk])] }
+let done = ffmpeg.render(exec, e, folder, "film.part.mp4", |p| {
+    out.print("{p.frame} of {p.total}")
+    true // false ends the render, as cancelling the task does
+})
+```
+
+`folder` is where relative paths start. Render to a name of its own and rename the file when it is done: what a
+render that failed or was stopped leaves is of no use.
+
+- Titles and burnt-in captions need an ffmpeg with libass. Without it the render says so.
+- HDR video (HLG or PQ, as phones record) becomes SDR. That needs ffmpeg's `zscale` filter; without it the colours
+  are paler, and the render has a note.
+- An edit with more than 12 parts to show is made in pieces, one ffmpeg after another, which keeps the memory small.
+  Such an edit can have some 500 clips with sound.
+- `render_check.py` renders made-up files and compares every frame and the sound with the rules below.
+
 ## The edit
 
 Times are seconds. What is left out has the value in brackets. A name that isn't here is an error.
@@ -72,7 +112,7 @@ For a program that shows an edit by other means and has to agree with the render
 - **Place.** `edit.spot` gives the pixels. A side is scaled by `min(box width / width, box height / height)` for
   `contain` and by the `max` for `cover`, rounded to an even number, and put in the middle of the box. Width and height
   are the file's as shown, turned upright and with square pixels.
-- **Opacity.** At its frame `i` of `n`, with fades of `a` and `b` frames (`frame(fade_in)` and `frame(fade_out)`), a
+- **Opacity.** At its frame `i` of `n`, with fades of `a` and `b` frames (`frame(fade_in)` and `frame(fade_out)`, at most `n`), a
   picture has `opacity * min(1, i / a) * min(1, (n - i) / b)`. That is mixed with what is behind it, on the values as
   they are stored, not in linear light.
 - **Sound.** 48,000 samples a second, in stereo; a mono file is as loud on both sides as it is. A clip's sound begins
