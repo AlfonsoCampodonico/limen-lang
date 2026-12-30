@@ -365,6 +365,12 @@ kubeconfig.
   whole new database, from there. It moves the rows to more or fewer shards
   while they are written. Open in it: a chosen moment between two backups,
   TLS inside the cluster, and more than one cell.
+- An API gateway, `examples/gateway` (done): the Gateway API's HTTP routes,
+  with sign-in and rate limits, as a controller and the proxies it makes. All
+  72 conformance tests of v1.7.1 for the features it has pass on k3s. For it
+  `http` got requests and answers in pieces on both sides (`serve_calls`,
+  `upstream`), and a listener several certificates. Open in it: HTTP/2 to
+  clients, gRPC, TLS to the services, and ListenerSets.
 - A collector of logs and metrics, `examples/node_collector` (done): one
   program on each node that reads the log files and the kernel's numbers and
   sends them as OTLP, without any access to the API server. It takes about

@@ -1,0 +1,261 @@
+// The gateway on a cluster in memory: what clients get, for the objects that
+// are there. The conformance tests of the Gateway API do the same on a real
+// one; README.md says how to run them.
+use api
+use http
+use json
+use jwt
+use kube
+use metrics
+use secret
+use serve
+use yaml
+
+fn plural(kind: Str) -> Str {
+    if kind == "GatewayClass" { "gatewayclasses" } else { "{kind.to_lower()}s" }
+}
+
+// `kubectl apply -f` of these documents.
+fn apply(k: kube.Client, text: Str) {
+    let mut k = k
+    for n in yaml.parse_all(text) ?? panic("not YAML") {
+        let v = yaml.to_json(n) ?? panic("no JSON")
+        let word = |key: Str| v.get(key)?.as_str() ?? ""
+        let of = |key: Str| v.get("metadata")?.get(key)?.as_str() ?? ""
+        let base = if word("apiVersion").contains("/") { "/apis/{word("apiVersion")}" } else { "/api/{word("apiVersion")}" }
+        let place = if of("namespace") == "" { "" } else { "/namespaces/{of("namespace")}" }
+        let (code, said) = k.apply("{base}{place}/{plural(word("kind"))}/{of("name")}", "test", v) ?? panic("no answer")
+        if code >= 300 { panic("{word("kind")} {of("name")}: {code} {json.stringify(said)}") }
+    }
+}
+
+fn gateway() -> Str {
+    "
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: \{name: web, namespace: shop\}
+spec:
+  gatewayClassName: limen
+  listeners:
+  - \{name: http, port: 80, protocol: HTTP\}
+"
+}
+
+// A service of one server, at `address`.
+fn backend(name: Str, address: Str) -> Str {
+    "
+apiVersion: v1
+kind: Service
+metadata: \{name: {name}, namespace: shop\}
+spec: \{ports: [\{port: 80, targetPort: 8080\}]\}
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata: \{name: {name}-1, namespace: shop, labels: \{kubernetes.io/service-name: {name}\}\}
+addressType: IPv4
+ports: [\{port: 8080\}]
+endpoints: [\{addresses: [{address}], conditions: \{ready: true\}\}]
+"
+}
+
+fn route(name: Str, rules: Str) -> Str {
+    "
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: \{name: {name}, namespace: shop\}
+spec:
+  parentRefs: [\{name: web\}]
+  rules:
+{rules}"
+}
+
+// Runs a proxy for `web`, with servers at each address that say what they got,
+// and `body` once the proxy is ready.
+fn proxied(net: Net, listen: Listen, clock: Clock, rand: Rand, objects: Str, body: fn(kube.Client) -> ()) {
+    kube.fake(net, listen, |k, user| {
+        apply(user, objects)
+        let log: Shared[List[Str]] = shared([])
+        let settings = serve.Settings { namespace: "shop", name: "web", secret: "web-certificates", clock, rand, net, listen, log: |line| {
+            let _ = log.update(|l| l + [line])
+        } }
+        let stop: Chan[()] = channel(0)
+        let quit: Chan[()] = channel(0)
+        let up: Chan[()] = channel(100)
+        // a panic would wait for the proxy, which does not end by itself
+        let failed = shared("")
+        let _ = group g {
+            for a in ["10.0.0.1", "10.0.0.2"] {
+                let l = listen.on("{a}:8080") ?? panic("cannot listen")
+                g.go(|| http.server(clock).serve_until(l, quit, |r| echo(a, r, clock)))
+            }
+            g.go(|| {
+                let _ = serve.run(k, settings, metrics.registry(), stop, |ok| if ok { up.send(()) })
+                quit.close()
+            })
+            let _ = up.recv()
+            if let Err(why) = catch(|| body(user)) { failed.set("{why}\nthe proxy said:\n{log.get().join("\n")}") }
+            stop.close()
+        }
+        if failed.get() != "" { panic(failed.get()) }
+        Ok(())
+    })
+}
+
+fn echo(name: Str, r: http.Request, clock: Clock) -> http.Response {
+    if r.path == "/slow" { clock.sleep(1min) }
+    let shown = r.headers.filter(|h| h.name.to_lower() != "content-length").map(|h| "{h.name}: {h.value}")
+    let x = http.text(200, "{name} {r.method} {r.path}\n{shown.join("\n")}\n{r.body}")
+    { x with headers: x.headers + [http.Header { name: "X-Server", value: name }] }
+}
+
+fn ask(net: Net, path: Str, host: Str = "shop.example.com", headers: List[http.Header] = [], method: Str = "GET", body: Str = "") -> http.Response {
+    let up = http.upstream(net, "http://localhost:61080", idle: 1) ?? panic("no such server")
+    let mut x = up.open(method, path, [http.Header { name: "Host", value: host }] + headers, length: if body == "" { None } else { Some(body.len()) }) ?? panic("no connection")
+    defer x.end()
+    if body != "" {
+        let _ = x.send(body)
+        let _ = x.finish()
+    }
+    let r = x.head() ?? panic("no answer")
+    let mut all = ""
+    while let Ok(piece) = x.read() {
+        if piece == "" { break }
+        all = all + piece
+    }
+    { r with body: all }
+}
+
+test "a request goes through" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let objects = [gateway(), backend("a", "10.0.0.1"), backend("b", "10.0.0.2"), route("all", "
+  - matches: [\{path: \{value: /b\}\}]
+    filters: [\{type: URLRewrite, urlRewrite: \{path: \{type: ReplacePrefixMatch, replacePrefixMatch: /\}\}\}]
+    backendRefs: [\{name: b, port: 80\}]
+  - matches: [\{path: \{value: /none\}\}]
+    backendRefs: [\{name: none, port: 80\}]
+  - backendRefs: [\{name: a, port: 80\}]
+")].join("---")
+    proxied(net, listen, clock, rand, objects, |user| {
+        let r = ask(net, "/x?y=1", headers: [http.Header { name: "Connection", value: "X-Secret" }, http.Header { name: "X-Secret", value: "1" }])
+        assert_eq(r.body, "10.0.0.1 GET /x?y=1\nHost: shop.example.com\nX-Forwarded-For: 127.0.0.1\nX-Forwarded-Proto: http\nX-Forwarded-Host: shop.example.com\n")
+        assert_eq(r.header("X-Server"), Some("10.0.0.1"))
+        assert_eq(ask(net, "/b/c").body.lines()[0], "10.0.0.2 GET /c")
+        assert_eq(ask(net, "/none").status, 500)
+        assert_eq(ask(net, "/x/..%2fb").status, 400)
+        let mut big = "0123456789"
+        while big.len() < 1000000 { big = big + big }
+        assert(ask(net, "/x", method: "POST", body: big).body.ends_with(big))
+        // the routes change under it
+        apply(user, route("more", "  - matches: [\{path: \{value: /more\}\}]\n    backendRefs: [\{name: b, port: 80\}]\n"))
+        clock.sleep(1s)
+        assert_eq(ask(net, "/more").body.lines()[0], "10.0.0.2 GET /more")
+    })
+}
+
+fn named(name: Str, value: Str) -> http.Header {
+    http.Header { name, value }
+}
+
+fn extension(kind: Str, name: Str) -> Str {
+    "\{type: ExtensionRef, extensionRef: \{group: gateway.limen.dev, kind: {kind}, name: {name}\}\}"
+}
+
+test "a client that asks too often waits" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let objects = [gateway(), backend("a", "10.0.0.1"), "
+apiVersion: gateway.limen.dev/v1
+kind: RateLimit
+metadata: \{name: slow, namespace: shop\}
+spec: \{requests: 1, per: 10s, burst: 2, by: Header, name: X-Client\}
+", route("all", "
+  - matches: [\{path: \{value: /typo\}\}]
+    filters: [{extension("RateLimit", "no-such-limit")}]
+    backendRefs: [\{name: a, port: 80\}]
+  - filters: [{extension("RateLimit", "slow")}]
+    backendRefs: [\{name: a, port: 80\}]
+")].join("---")
+    proxied(net, listen, clock, rand, objects, |user| {
+        let one = || ask(net, "/", headers: [named("X-Client", "one")])
+        assert_eq([one().status, one().status], [200, 200])
+        let r = one()
+        assert_eq((r.status, r.header("Retry-After"), r.header("X-Server")), (429, Some("10"), None))
+        assert_eq(ask(net, "/", headers: [named("X-Client", "two")]).status, 200)
+        // a change of a route does not forgive what was counted
+        apply(user, route("more", "  - matches: [\{path: \{value: /more\}\}]\n    backendRefs: [\{name: a, port: 80\}]\n"))
+        clock.sleep(1s)
+        assert_eq(one().status, 429)
+        clock.sleep(9s)
+        assert_eq([one().status, one().status], [200, 429])
+        // a limit that is not there lets nobody through
+        assert_eq(ask(net, "/typo").status, 500)
+    })
+}
+
+test "only those with a token get in" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let signer = |n: Int| jwt.ed25519(secret.hide(bytes([1, 2, 3, 4, 5, 6, 7, 8].flat_map(|i| [i, n, i, n]))), id: "k") ?? panic("no key")
+    let ours = signer(1)
+    let objects = [gateway(), backend("a", "10.0.0.1"), "
+apiVersion: gateway.limen.dev/v1
+kind: SignIn
+metadata: \{name: staff, namespace: shop\}
+spec:
+  issuer: https://id.example.com
+  audiences: [shop, stock]
+  keys: '{jwt.published([ours])}'
+  claims: [\{name: groups, values: [admins, clerks]\}]
+  headers: [\{name: X-User, claim: sub\}, \{name: X-Team, claim: team\}]
+---
+apiVersion: gateway.limen.dev/v1
+kind: RateLimit
+metadata: \{name: each, namespace: shop\}
+spec: \{requests: 1, per: 1m, by: Claim, name: sub\}
+", route("all", "
+  - matches: [\{path: \{value: /limited\}\}]
+    filters: [{extension("SignIn", "staff")}, {extension("RateLimit", "each")}]
+    backendRefs: [\{name: a, port: 80\}]
+  - filters: [{extension("SignIn", "staff")}]
+    backendRefs: [\{name: a, port: 80\}]
+")].join("---")
+    let token = |by: jwt.Signer, who: Str, audience: Str, group_name: Str| by.token(clock, who, "https://id.example.com", audience, 1h, claims: [json.Field { key: "groups", value: json.to_value([group_name]) }])
+    let with = |t: Str, path: Str| ask(net, path, headers: [named("Authorization", "Bearer {t}"), named("x-user", "root"), named("X-Team", "root")])
+    proxied(net, listen, clock, rand, objects, |_| {
+        let none = ask(net, "/")
+        assert_eq((none.status, none.header("WWW-Authenticate"), none.header("X-Server")), (401, Some("Bearer"), None))
+        let good = with(token(ours, "ada", "stock", "clerks"), "/")
+        assert_eq(good.status, 200)
+        // what the token says goes on, and what the client made up does not
+        assert(good.body.contains("X-User: ada\n"))
+        assert(!good.body.contains("root"))
+        assert_eq(with(token(signer(2), "ada", "stock", "clerks"), "/").status, 401)
+        assert_eq(with(token(ours, "ada", "bank", "clerks"), "/").status, 401)
+        assert_eq(with(token(ours, "ada", "shop", "guests"), "/").status, 403)
+        let old = token(ours, "ada", "shop", "admins")
+        assert_eq([with(old, "/limited").status, with(old, "/limited").status], [200, 429])
+        assert_eq(with(token(ours, "bob", "shop", "admins"), "/limited").status, 200)
+        clock.sleep(2h)
+        assert_eq(with(old, "/").status, 401)
+    })
+}
+
+test "servers that are slow or away" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let objects = [gateway(), backend("a", "10.0.0.1"), backend("away", "10.0.0.9"), "
+apiVersion: v1
+kind: Service
+metadata: \{name: empty, namespace: shop\}
+spec: \{ports: [\{port: 80\}]\}
+", route("all", "
+  - matches: [\{path: \{value: /slow\}\}]
+    timeouts: \{request: 2s\}
+    backendRefs: [\{name: a, port: 80\}]
+  - matches: [\{path: \{value: /away\}\}]
+    backendRefs: [\{name: away, port: 80\}]
+  - matches: [\{path: \{value: /empty\}\}]
+    backendRefs: [\{name: empty, port: 80\}]
+")].join("---")
+    proxied(net, listen, clock, rand, objects, |_| {
+        let from = clock.now_ms()
+        assert_eq(ask(net, "/slow").status, 504)
+        assert_eq(clock.now_ms() - from, 2s)
+        assert_eq(ask(net, "/away").status, 502)
+        assert_eq(ask(net, "/empty").status, 503)
+        assert_eq(ask(net, "/elsewhere").status, 404)
+    })
+}

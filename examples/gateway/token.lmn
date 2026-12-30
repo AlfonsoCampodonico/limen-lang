@@ -1,0 +1,29 @@
+// Sign-in: whether a request's token is one to trust, by std's `jwt`.
+use api
+use json
+use jwt
+use proxy
+
+// What a token says, for those that `s` lets in.
+pub fn checker(net: Net, clock: Clock, s: api.SignInSpec) -> fn(Str) -> Result[json.Value, proxy.Refusal] {
+    let keys = match (s.keys, s.keys_url) {
+        (Some(text), _) => match jwt.key_set(text) {
+            Ok(k) => k,
+            Err(e) => { return |_| Err(proxy.NoKeys("the keys of {s.issuer}: {e}")) },
+        },
+        (None, Some(at)) => jwt.fetched(net, clock, at),
+        (None, None) => jwt.provider(net, clock, s.issuer),
+    }
+    let named = (s.algorithms ?? ["RS256", "ES256", "EdDSA"]).flat_map(|n| match jwt.algorithm(n) {
+        Some(a) => [a],
+        None => [],
+    })
+    // whom a token is for is checked below, since there may be several
+    let c = jwt.checker(clock, keys, named, issuer: s.issuer, audience: None)
+    |token| match c.check(token) {
+        Ok(who) if who.audience.any(|a| s.audiences.contains(a)) => Ok(who.all),
+        Ok(_) => Err(proxy.BadToken("the token is for another service")),
+        Err(jwt.Unavailable(why)) => Err(proxy.NoKeys("the keys of {s.issuer}: {why}")),
+        Err(e) => Err(proxy.BadToken(e.message())),
+    }
+}

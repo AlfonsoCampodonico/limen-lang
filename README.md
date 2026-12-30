@@ -132,8 +132,10 @@ the grants they gave it.
   Kubernetes operator with leader election (`site_operator.lmn`), and one
   that keeps Postgres databases ([`database_operator`](examples/database_operator)),
   one that runs MySQL split over shards with Vitess
-  ([`vitess_operator`](examples/vitess_operator)), and a collector of a
-  cluster's logs and metrics ([`node_collector`](examples/node_collector)).
+  ([`vitess_operator`](examples/vitess_operator)), a collector of a cluster's
+  logs and metrics ([`node_collector`](examples/node_collector)), and an API
+  gateway that passes the Gateway API's conformance tests for HTTP
+  ([`gateway`](examples/gateway)).
 
 ## What else is in it
 

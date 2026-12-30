@@ -1,0 +1,233 @@
+# The gateway's own kinds, its controller, and the rights both parts have. The
+# Gateway API's kinds are Kubernetes' own and go in first; README.md says how.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: limen-gateway
+  labels: { pod-security.kubernetes.io/enforce: restricted }
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: { name: ratelimits.gateway.limen.dev }
+spec:
+  group: gateway.limen.dev
+  scope: Namespaced
+  names: { kind: RateLimit, listKind: RateLimitList, plural: ratelimits, singular: ratelimit }
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - { name: Requests, type: integer, jsonPath: .spec.requests }
+        - { name: Per, type: string, jsonPath: .spec.per }
+        - { name: By, type: string, jsonPath: .spec.by }
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            apiVersion: { type: string }
+            kind: { type: string }
+            metadata: { type: object }
+            spec:
+              type: object
+              description: How often each client may ask, for a route that names this in an ExtensionRef filter. Each proxy counts by itself.
+              required: [requests]
+              properties:
+                requests: { type: integer, minimum: 1, maximum: 1000000, description: So many requests in the time `per`. }
+                per: { type: string, pattern: '^([0-9]{1,5}(h|m|s|ms)){1,4}$', default: 1s, description: "A duration, such as 1s, 1m or 1h." }
+                burst: { type: integer, minimum: 1, maximum: 1000000, description: How many may come at once. As many as `requests` when left out. }
+                by: { type: string, enum: [Address, Header, Claim, Everyone], default: Address, description: "What tells clients apart: their address, a header, a claim of the token that a SignIn before this one checked, or nothing." }
+                name: { type: string, maxLength: 256, description: The name of the header or the claim. }
+              x-kubernetes-validations:
+                - rule: "!(self.by in ['Header', 'Claim']) || (has(self.name) && self.name != '')"
+                  message: by Header and by Claim need a name
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: { name: signins.gateway.limen.dev }
+spec:
+  group: gateway.limen.dev
+  scope: Namespaced
+  names: { kind: SignIn, listKind: SignInList, plural: signins, singular: signin }
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - { name: Issuer, type: string, jsonPath: .spec.issuer }
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            apiVersion: { type: string }
+            kind: { type: string }
+            metadata: { type: object }
+            spec:
+              type: object
+              description: "Whose tokens a request must have one of, as `Authorization: Bearer`, for a route that names this in an ExtensionRef filter."
+              required: [issuer, audiences]
+              properties:
+                issuer: { type: string, minLength: 1, maxLength: 1024, description: "The token's `iss`, to the letter." }
+                audiences: { type: array, minItems: 1, maxItems: 16, items: { type: string, minLength: 1, maxLength: 1024 }, description: "The token's `aud` has one of these." }
+                keysUrl: { type: string, pattern: '^https://', maxLength: 2048, description: "Where the issuer's keys are (its `jwks_uri`). Found by the issuer's OpenID Connect discovery when left out." }
+                keys: { type: string, maxLength: 65536, description: "The keys themselves, a JSON Web Key Set, in place of `keysUrl`." }
+                algorithms:
+                  type: array
+                  minItems: 1
+                  maxItems: 10
+                  items: { type: string, enum: [RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA] }
+                  default: [RS256, ES256, EdDSA]
+                claims:
+                  type: array
+                  maxItems: 16
+                  description: What the token must say besides. A request whose token does not gets a 403.
+                  items:
+                    type: object
+                    required: [name, values]
+                    properties:
+                      name: { type: string, minLength: 1, maxLength: 256 }
+                      values: { type: array, minItems: 1, maxItems: 64, items: { type: string, maxLength: 1024 }, description: "The claim is one of these, or a list or words with one of them." }
+                headers:
+                  type: array
+                  maxItems: 16
+                  description: Claims that the backend gets as headers. Those of the same names that the client sent are taken out.
+                  items:
+                    type: object
+                    required: [name, claim]
+                    properties:
+                      name: { type: string, minLength: 1, maxLength: 256, pattern: "^[A-Za-z0-9!#$%&'*+\\-.^_\\x60|~]+$" }
+                      claim: { type: string, minLength: 1, maxLength: 256 }
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: { name: limen }
+spec: { controllerName: gateway.limen.dev/controller }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: controller, namespace: limen-gateway }
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: limen-gateway-controller }
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses, gateways, httproutes, referencegrants]
+    verbs: [get, list, watch]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses/status, gateways/status, httproutes/status]
+    verbs: [patch]
+  - apiGroups: [gateway.limen.dev]
+    resources: [ratelimits, signins]
+    verbs: [get, list, watch]
+  # the certificates that listeners name, wherever they are
+  - apiGroups: [""]
+    resources: [secrets, services, namespaces]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: limen-gateway-controller }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: limen-gateway-controller }
+subjects: [{ kind: ServiceAccount, name: controller, namespace: limen-gateway }]
+---
+# in its own namespace, where the proxies are
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: { name: controller, namespace: limen-gateway }
+rules:
+  - apiGroups: [""]
+    resources: [serviceaccounts, secrets, services]
+    verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list, watch, create, patch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, create, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles, rolebindings]
+    verbs: [get, create, patch]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: { name: controller, namespace: limen-gateway }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: controller }
+subjects: [{ kind: ServiceAccount, name: controller, namespace: limen-gateway }]
+---
+# what every proxy may read. Its certificates come on top, by a Role of its own
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: { name: limen-gateway-proxy }
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gateways, httproutes, referencegrants]
+    verbs: [get, list, watch]
+  - apiGroups: [gateway.limen.dev]
+    resources: [ratelimits, signins]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [services, namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: { name: limen-gateway-proxy }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: limen-gateway-proxy }
+subjects: [{ apiGroup: rbac.authorization.k8s.io, kind: Group, name: "system:serviceaccounts:limen-gateway" }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: controller, namespace: limen-gateway }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app.kubernetes.io/name: limen-gateway-controller } }
+  template:
+    metadata: { labels: { app.kubernetes.io/name: limen-gateway-controller } }
+    spec:
+      serviceAccountName: controller
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: controller
+          image: limen-gateway
+          args:
+            - --grant
+            - fs=/var/run/secrets/kubernetes.io/serviceaccount:ro
+            - --grant
+            - env=*
+            # the API server, and nothing else
+            - --grant
+            - net=$(KUBERNETES_SERVICE_HOST):$(KUBERNETES_SERVICE_PORT)
+            - --grant
+            - listen=*
+            - --
+            - controller
+          env:
+            - { name: POD_NAME, valueFrom: { fieldRef: { fieldPath: metadata.name } } }
+            # what the proxies run: the same image
+            - { name: IMAGE, value: limen-gateway }
+            # LoadBalancer, NodePort or ClusterIP
+            - { name: SERVICE_TYPE, value: LoadBalancer }
+            - { name: PROXY_REPLICAS, value: "2" }
+          ports: [{ name: admin, containerPort: 60999 }]
+          readinessProbe: { httpGet: { path: /ready, port: admin }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: admin }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 512Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }

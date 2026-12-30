@@ -1,0 +1,471 @@
+// The controller: for each Gateway of its class it makes a proxy, in its own
+// namespace, and it writes into the statuses of Gateways and routes what has
+// become of them.
+//
+// A proxy is a Deployment and a Service, and a Secret with copies of the
+// certificates that its listeners name. Its account may read that Secret and
+// no other. All of them belong to the account, so they go when it goes.
+use api
+use base64
+use build
+use hash
+use k8s
+use kube
+use passes
+use serve
+use time
+
+pub struct Settings {
+    pub namespace: Str,   // its own, where the proxies go
+    pub clock: Clock,
+    pub rand: Rand,
+    pub listen: Listen,          // to try certificates with
+    pub log: fn(Str),
+    pub image: Str,
+    pub service_type: Str,
+    pub replicas: Int,
+}
+
+fn manager() -> Str {
+    "limen-gateway"
+}
+
+// On what belongs to a Gateway, with its namespace and its name.
+fn label() -> Str {
+    "gateway.limen.dev/for"
+}
+
+pub fn run(k: kube.Client, s: Settings, lease: kube.Lease, stop: Chan[()], leading: fn(Bool)) -> Result[(), IoError] {
+    let ns = s.namespace
+    let written: Shared[Map[Str, (Str, Str)]] = shared(map())
+    let own = [
+        kube.watch(api.gatewayclasses()).cached(),
+        kube.watch(kube.metadata(k8s.secrets())),
+        kube.watch(k8s.deployments(ns)).cached(),
+        kube.watch(k8s.serviceaccounts(ns)).cached(),
+    ]
+    passes.follow(k, serve.watches() + own, s.clock, s.rand, stop, s.log, 100ms, |k| pass(k, s, |key, now| {
+        // whether this is what was written last, on what is still there as it was left
+        written.get().get(key) == Some(now)
+    }, |key, now| {
+        let _ = written.update(|m| {
+            let mut m = m
+            m[key] = now
+            m
+        })
+    }), lease: Some(lease), leading: Some(leading))
+}
+
+fn pass(k: kube.Client, s: Settings, same: fn(Str, (Str, Str)) -> Bool, wrote: fn(Str, (Str, Str))) -> Result[(), dyn Error] {
+    let mut k = k
+    let w = serve.world(k)?
+    let mut ours: Map[Str, Bool] = map()
+    for c in k.all(api.gatewayclasses())? {
+        if c.spec.controller_name == api.controller_name() {
+            ours[api.name_of(c.metadata)] = true
+            class_status(mut k, s, c)?
+        }
+    }
+    let gateways = (k.all(api.gateways())?).filter(|g| ours.get(g.spec.gateway_class_name).is_some() && g.metadata?.deletion_timestamp == None)
+    // one Gateway that cannot be made does not keep the others waiting
+    let mut failed: List[Str] = []
+    for g in gateways {
+        if let Err(e) = gateway(mut k, s, w, g, same, wrote) { failed.push("Gateway {api.key_of(g.metadata)}: {e.message()}") }
+    }
+    for r in w.routes {
+        if let Err(e) = route_status(mut k, s, w, r, gateways) { failed.push("HTTPRoute {api.key_of(r.metadata)}: {e.message()}") }
+    }
+    let names = gateways.map(proxy_name)
+    for a in k.all(k8s.serviceaccounts(s.namespace))? {
+        if (a.metadata?.labels ?? map()).get(label()).is_some() && !names.contains(api.name_of(a.metadata)) {
+            (s.log)("removing the proxy {api.name_of(a.metadata)}, whose Gateway is gone")
+            let _ = k.remove(k8s.serviceaccounts(s.namespace), a)?
+        }
+    }
+    if failed.is_empty() { Ok(()) } else { Err(Failed(failed.join("; "))) }
+}
+
+// ---------- conditions ----------
+
+struct Says {
+    type: Str,
+    ok: Bool,
+    reason: Str,
+    message: Str,
+}
+
+fn yes(type: Str, message: Str = "") -> Says {
+    Says { type, ok: true, reason: type, message }
+}
+
+fn no(type: Str, reason: Str, message: Str) -> Says {
+    Says { type, ok: false, reason, message }
+}
+
+fn unless(type: Str, p: Option[build.Problem]) -> Says {
+    match p {
+        Some(x) => no(type, x.reason, x.message),
+        None => yes(type),
+    }
+}
+
+// The conditions as they are now. The time of one is when it last turned, so it
+// stays while its status does.
+fn conditions(old: List[k8s.Condition], all: List[Says], generation: Option[Int], now: Int[ms]) -> List[k8s.Condition] {
+    all.map(|x| {
+        let status = if x.ok { "True" } else { "False" }
+        let at = match old.find(|c| c.type == x.type && c.status == status) {
+            Some(c) => c.last_transition_time,
+            None => time.format(now, "%Y-%m-%dT%H:%M:%SZ"),
+        }
+        k8s.Condition { type: x.type, status, reason: x.reason, message: x.message, observed_generation: generation, last_transition_time: at }
+    })
+}
+
+fn class_status(mut k: kube.Client, s: Settings, c: api.GatewayClass) -> Result[(), kube.Error] {
+    let old = c.status?.conditions ?? []
+    let all = conditions(old, [yes("Accepted")], c.metadata?.generation, s.clock.now_ms())
+    let status = Some(api.GatewayClassStatus { conditions: Some(all), supported_features: Some(features().map(|f| api.Feature { name: f })) })
+    let mine = old.filter(|x| x.type == "Accepted")
+    if mine == all && c.status?.supported_features == status?.supported_features { return Ok(()) }
+    k.put_status(api.gatewayclasses(), manager(), { c with status: status })
+}
+
+// The parts of the Gateway API there are here, by the names of its conformance
+// tests, in the order of the alphabet.
+pub fn features() -> List[Str] {
+    [
+        "Gateway",
+        "GatewayHTTPListenerIsolation",
+        "GatewayPort8080",
+        "HTTPRoute",
+        "HTTPRoute303RedirectStatusCode",
+        "HTTPRoute307RedirectStatusCode",
+        "HTTPRoute308RedirectStatusCode",
+        "HTTPRouteBackendProtocolWebSocket",
+        "HTTPRouteBackendRequestHeaderModification",
+        "HTTPRouteBackendTimeout",
+        "HTTPRouteBackendURLRewrite",
+        "HTTPRouteCORS",
+        "HTTPRouteDestinationPortMatching",
+        "HTTPRouteHostRewrite",
+        "HTTPRouteMethodMatching",
+        "HTTPRouteNamedRouteRule",
+        "HTTPRouteParentRefPort",
+        "HTTPRoutePathRedirect",
+        "HTTPRoutePathRewrite",
+        "HTTPRoutePortRedirect",
+        "HTTPRouteQueryParamMatching",
+        "HTTPRouteRequestMirror",
+        "HTTPRouteRequestMultipleMirrors",
+        "HTTPRouteRequestPercentageMirror",
+        "HTTPRouteRequestTimeout",
+        "HTTPRouteResponseHeaderModification",
+        "HTTPRouteRetryCodes",
+        "HTTPRouteRetryConnectionError",
+        "HTTPRouteSchemeRedirect",
+        "ReferenceGrant",
+    ]
+}
+
+// ---------- routes ----------
+
+// What this controller has to say of a route. Others may have their Gateways
+// among its parents, whose entries stay as they are.
+fn route_status(mut k: kube.Client, s: Settings, w: build.World, r: api.HTTPRoute, gateways: List[api.Gateway]) -> Result[(), kube.Error] {
+    let old = r.status?.parents ?? []
+    let others = old.filter(|p| p.controller_name != api.controller_name())
+    let at = gateways.flat_map(|g| build.attach(w, r, g))
+    if at.is_empty() && others.len() == old.len() { return Ok(()) }
+    let missing = build.unresolved(w, r)
+    let refs = match missing.first() {
+        None => yes("ResolvedRefs"),
+        Some(p) => no("ResolvedRefs", p.reason, missing.map(|x| x.message).distinct().join("; ")),
+    }
+    let mine = at.map(|a| {
+        let before = old.find(|p| p.controller_name == api.controller_name() && p.parent_ref == a.parent)
+        api.ParentStatus {
+            parent_ref: a.parent,
+            controller_name: api.controller_name(),
+            conditions: Some(conditions(before?.conditions ?? [], [unless("Accepted", a.refused), refs], r.metadata?.generation, s.clock.now_ms())),
+        }
+    })
+    if others + mine == old { return Ok(()) }
+    match k.put_status(api.httproutes(), manager(), { r with status: Some(api.RouteStatus { parents: others + mine }) }) {
+        // it was deleted meanwhile
+        Err(kube.Refused(404, _, _)) => Ok(()),
+        x => x,
+    }
+}
+
+// ---------- gateways ----------
+
+struct Certificates {
+    good: List[Str],              // each with its chain and its key
+    problem: Option[build.Problem],
+}
+
+// The certificates that a listener names, as far as they can be used.
+fn certificates(k: kube.Client, s: Settings, w: build.World, g: api.Gateway, l: api.Listens) -> Result[Certificates, kube.Error] {
+    let mut out = Certificates { good: [], problem: None }
+    if l.protocol != "HTTPS" { return Ok(out) }
+    let bad = |message: Str| Some(build.Problem { reason: "InvalidCertificateRef", message })
+    let refs = l.tls?.certificate_refs ?? []
+    if refs.is_empty() { out.problem = bad("an HTTPS listener needs a certificate in `certificateRefs`") }
+    let own = api.namespace_of(g.metadata)
+    for x in refs {
+        let ns = x.namespace ?? own
+        if x.api_group ?? "" != "" || x.kind ?? "Secret" != "Secret" {
+            out.problem = bad("a certificate is in a Secret, not in {x.kind ?? "Secret"} of {x.api_group ?? ""}")
+            continue
+        }
+        if !build.granted(w.grants, build.From { api_group: api.api_group(), kind: "Gateway", namespace: own }, "", "Secret", ns, x.name) {
+            out.problem = Some(build.Problem { reason: "RefNotPermitted", message: "no ReferenceGrant in {ns} allows the Secret {x.name}" })
+            continue
+        }
+        let mut live = k.live()
+        let Some(secret) = live.read(k8s.secrets(ns), x.name)? else {
+            out.problem = bad("there is no Secret {ns}/{x.name}")
+            continue
+        }
+        let part = |key: Str| (secret.data ?? map()).get(key).flat_map(|t| match base64.decode(t) {
+            Ok(b) => Some(b.to_str()),
+            Err(_) => None,
+        }) ?? ""
+        let (certificate, key) = (part("tls.crt"), part("tls.key"))
+        // a listener takes only a certificate that goes with its key
+        match s.listen.on_tls("127.0.0.1:0", certificate, key) {
+            Ok(l) => {
+                l.close()
+                out.good.push("{certificate}\n{key}\n")
+            },
+            Err(e) => { out.problem = bad("the Secret {ns}/{x.name} has no certificate with its key: {e.message()}") },
+        }
+    }
+    Ok(out)
+}
+
+fn gateway(mut k: kube.Client, s: Settings, w: build.World, g: api.Gateway, same: fn(Str, (Str, Str)) -> Bool, wrote: fn(Str, (Str, Str))) -> Result[(), dyn Error] {
+    let ns = s.namespace
+    let listeners = g.spec.listeners ?? []
+    let shapes = listeners.map(|l| build.shape(g, l))
+    let served = build.served(g)
+    let refused = if (g.spec.infrastructure?.parameters_ref).is_some() {
+        Some(build.Problem { reason: "InvalidParameters", message: "this gateway takes no `parametersRef`" })
+    } else if !(g.spec.addresses ?? []).is_empty() {
+        Some(build.Problem { reason: "UnsupportedAddress", message: "addresses cannot be asked for: the Service gets one" })
+    } else if served.is_empty() {
+        Some(build.Problem { reason: "ListenersNotValid", message: "no listener can be served" })
+    } else {
+        None
+    }
+
+    let mut data: Map[Str, Str] = map()
+    let mut certs: List[Certificates] = []
+    for l in listeners {
+        let c = certificates(k, s, w, g, l)?
+        certs.push(c)
+        for pem in c.good {
+            // several listeners on a port may name the same one
+            let text = base64.encode(pem.to_bytes())
+            let there = data.entries().filter(|e| e.0.starts_with("{l.port}-"))
+            if !there.any(|e| e.1 == text) { data["{l.port}-{there.len()}.pem"] = text }
+        }
+    }
+
+    let name = proxy_name(g)
+    let mut ready = false
+    let mut address: Option[Str] = None
+    if refused.is_none() {
+        make(mut k, s, g, name, data, same, wrote)?
+        let d = k.read(k8s.deployments(ns), name)?
+        ready = d?.status?.available_replicas ?? 0 > 0
+        let sv = k.read(k8s.services(ns), name)?
+        address = address_of(sv, s.service_type)
+    }
+
+    let now = s.clock.now_ms()
+    let generation = g.metadata?.generation
+    let before = g.status?.listeners ?? []
+    let attached = w.routes.flat_map(|r| build.attach(w, r, g).flat_map(|a| a.to.map(|t| t.0.name)).distinct())
+    let mut statuses: List[api.ListenerStatus] = []
+    let mut sound = true
+    for (i, l) in listeners.with_index() {
+        let (shape, cert) = (shapes[i], certs[i])
+        let refs = if shape.bad_kinds.is_some() { shape.bad_kinds } else { cert.problem }
+        let can = shape.accepted.is_none() && shape.conflicted.is_none() && (l.protocol != "HTTPS" || !cert.good.is_empty()) && !shape.kinds.is_empty()
+        sound = sound && can
+        let programmed = if !can {
+            no("Programmed", "Invalid", "the listener cannot be served")
+        } else if refused.is_some() || !ready {
+            no("Programmed", "Pending", "the proxy is not ready yet")
+        } else {
+            yes("Programmed")
+        }
+        let conflict = match shape.conflicted {
+            Some(p) => Says { type: "Conflicted", ok: true, reason: p.reason, message: p.message },
+            None => no("Conflicted", "NoConflicts", ""),
+        }
+        statuses.push(api.ListenerStatus {
+            name: l.name,
+            supported_kinds: shape.kinds,
+            attached_routes: attached.count(|n| n == l.name),
+            conditions: conditions(before.find(|b| b.name == l.name)?.conditions ?? [], [
+                unless("Accepted", if shape.accepted.is_some() { shape.accepted } else { shape.conflicted }),
+                conflict,
+                unless("ResolvedRefs", refs),
+                programmed,
+            ], generation, now),
+        })
+    }
+    let accepted = match refused {
+        Some(p) => no("Accepted", p.reason, p.message),
+        None if !sound => Says { type: "Accepted", ok: true, reason: "ListenersNotValid", message: "some listeners cannot be served" },
+        None => yes("Accepted"),
+    }
+    let programmed = if let Some(p) = refused {
+        no("Programmed", "Invalid", p.message)
+    } else if address.is_none() {
+        no("Programmed", "AddressNotAssigned", "the Service {ns}/{name} has no address yet")
+    } else if !ready {
+        no("Programmed", "Pending", "the proxy {ns}/{name} is not ready yet")
+    } else {
+        yes("Programmed")
+    }
+    let old = g.status?.conditions ?? []
+    let ours = ["Accepted", "Programmed"]
+    let addresses = match address {
+        Some(a) => [api.Address { type: Some(if a.bytes().any(|b| b > 57) && !a.contains(":") { "Hostname" } else { "IPAddress" }), value: Some(a) }],
+        None => [],
+    }
+    let status = api.GatewayStatus {
+        addresses: Some(addresses),
+        conditions: Some(conditions(old, [accepted, programmed], generation, now)),
+        listeners: Some(statuses),
+    }
+    // conditions of others are theirs, and are left out of what is compared
+    let was = api.GatewayStatus {
+        addresses: Some(g.status?.addresses ?? []),
+        conditions: Some(ours.flat_map(|t| old.filter(|c| c.type == t))),
+        listeners: Some(before),
+    }
+    if status == was { return Ok(()) }
+    k.put_status(api.gateways(), manager(), { g with status: Some(status) })?
+    Ok(())
+}
+
+fn address_of(sv: Option[k8s.Service], type: Str) -> Option[Str] {
+    if type == "LoadBalancer" {
+        let i = sv?.status?.load_balancer?.ingress?.first()?
+        return if i.ip.is_some() { i.ip } else { i.hostname }
+    }
+    let ip = sv?.spec?.cluster_ip?
+    if ip == "" || ip == "None" { None } else { Some(ip) }
+}
+
+// The name of what belongs to a Gateway: its own, as far as there is room, and
+// a mark that no other Gateway has.
+pub fn proxy_name(g: api.Gateway) -> Str {
+    let start = "{api.namespace_of(g.metadata)}-{api.name_of(g.metadata)}".replace(".", "-")
+    "gw-{start.slice(0, 45)}-{hash.sha256_hex(api.key_of(g.metadata).to_bytes()).slice(0, 8)}"
+}
+
+fn amounts(cpu: Str, memory: Str) -> Map[Str, Str] {
+    let mut m: Map[Str, Str] = map()
+    if cpu != "" { m["cpu"] = cpu }
+    m["memory"] = memory
+    m
+}
+
+// Brings the proxy of a Gateway in step.
+fn make(mut k: kube.Client, s: Settings, g: api.Gateway, name: Str, certificates: Map[Str, Str], same: fn(Str, (Str, Str)) -> Bool, wrote: fn(Str, (Str, Str))) -> Result[(), dyn Error] {
+    let ns = s.namespace
+    let mut chosen: Map[Str, Str] = map()
+    chosen["app.kubernetes.io/name"] = "limen-gateway-proxy"
+    chosen[label()] = name
+    let mut labels = g.spec.infrastructure?.labels ?? map()
+    for (a, b) in chosen.entries() { labels[a] = b }
+    labels["app.kubernetes.io/managed-by"] = manager()
+    let mut notes = g.spec.infrastructure?.annotations ?? map()
+    notes["gateway.limen.dev/gateway"] = api.key_of(g.metadata)
+    let meta = Some(k8s.object_meta(name: Some(name), namespace: Some(ns), labels: Some(labels), annotations: Some(notes)))
+    let selector = k8s.label_selector(match_labels: Some(chosen))
+
+    let accounts = k8s.serviceaccounts(ns)
+    let account = match k.read(accounts, name)? {
+        Some(a) if a.metadata?.deletion_timestamp == None => a,
+        Some(_) => { return Err(Failed("the proxy of an earlier Gateway of this name is still going away")) },
+        None => k.put(accounts, manager(), k8s.service_account(metadata: meta))?,
+    }
+    let owner = Some(kube.owner(accounts, account))
+    let uid = account.metadata?.uid ?? ""
+    // what somebody has removed is made again
+    let there = (k.read(k8s.deployments(ns), name)?).is_some() && (k.read(k8s.services(ns), name)?).is_some()
+    let fresh = |part: Str, x: Str| !there || !same("{name}/{part}", (uid, x))
+    let done = |part: Str, x: Str| wrote("{name}/{part}", (uid, x))
+
+    let role = k8s.role(metadata: meta, rules: Some([k8s.policy_rule(["get", "list", "watch"], api_groups: Some([""]), resources: Some(["secrets"]), resource_names: Some([name]))]))
+    if fresh("role", "{role}") {
+        k.put(k8s.roles(ns), manager(), role, owner: owner)?
+        k.put(k8s.rolebindings(ns), manager(), k8s.role_binding(k8s.role_ref("Role", name, api_group: Some("rbac.authorization.k8s.io")), metadata: meta, subjects: Some([k8s.subject("ServiceAccount", name, namespace: Some(ns))])), owner: owner)?
+        done("role", "{role}")
+    }
+    let secret = k8s.secret(metadata: meta, data: Some(certificates))
+    // only a mark of it is kept, for there are keys in it
+    let mark = hash.sha256_hex("{secret}".to_bytes())
+    if fresh("secret", mark) {
+        k.put(k8s.secrets(ns), manager(), secret, owner: owner)?
+        done("secret", mark)
+    }
+
+    let ports = build.served(g).map(|l| l.port).distinct().map(|p| k8s.service_port(p, name: Some("p{p}"), protocol: Some("TCP"), target_port: Some(k8s.port(serve.pod_port(p)))))
+    let balanced = s.service_type == "LoadBalancer"
+    let service = k8s.service(metadata: meta, spec: Some(k8s.service_spec(
+        type: Some(s.service_type),
+        selector: Some(chosen),
+        ports: Some(ports),
+        // so that the proxies see who the clients are
+        external_traffic_policy: if balanced { Some("Local") } else { None },
+    )))
+    if fresh("service", "{service}") {
+        k.put(k8s.services(ns), manager(), service, owner: owner)?
+        done("service", "{service}")
+    }
+
+    let probe = |path: Str| k8s.probe(http_get: Some(k8s.http_get_action(k8s.port(serve.admin_port()), path: Some(path))), period_seconds: Some(2), failure_threshold: Some(if path == "/ready" { 1 } else { 15 }))
+    let c = k8s.container(
+        "proxy",
+        image: Some(s.image),
+        args: Some(["--grant", "fs=/var/run/secrets/kubernetes.io/serviceaccount:ro", "--grant", "env=*", "--grant", "net=*", "--grant", "listen=*", "--", "proxy"]),
+        env: Some([
+            k8s.env_var("GATEWAY_NAMESPACE", value: Some(api.namespace_of(g.metadata))),
+            k8s.env_var("GATEWAY_NAME", value: Some(api.name_of(g.metadata))),
+            k8s.env_var("CERTIFICATES", value: Some(name)),
+        ]),
+        ports: Some([k8s.container_port(serve.admin_port(), name: Some("admin"))]),
+        readiness_probe: Some(probe("/ready")),
+        liveness_probe: Some(probe("/healthz")),
+        resources: Some(k8s.resource_requirements(requests: Some(amounts("100m", "64Mi")), limits: Some(amounts("", "512Mi")))),
+        security_context: Some(k8s.security_context(allow_privilege_escalation: Some(false), read_only_root_filesystem: Some(true), capabilities: Some(k8s.capabilities(drop: Some(["ALL"]))))),
+    )
+    let spread = k8s.topology_spread_constraint(1, "kubernetes.io/hostname", "ScheduleAnyway", label_selector: Some(selector))
+    let pod = k8s.pod_template_spec(metadata: Some(k8s.object_meta(labels: Some(labels), annotations: Some(notes))), spec: Some(k8s.pod_spec(
+        [c],
+        service_account_name: Some(name),
+        enable_service_links: Some(false),
+        termination_grace_period_seconds: Some(35),
+        topology_spread_constraints: Some([spread]),
+        security_context: Some(k8s.pod_security_context(run_as_non_root: Some(true), run_as_user: Some(65532), run_as_group: Some(65532), seccomp_profile: Some(k8s.seccomp_profile("RuntimeDefault")))),
+    )))
+    let deployment = k8s.deployment(metadata: meta, spec: Some(k8s.deployment_spec(selector, pod, replicas: Some(s.replicas))))
+    if fresh("deployment", "{deployment}") {
+        k.put(k8s.deployments(ns), manager(), deployment, owner: owner)?
+        if s.replicas > 1 {
+            let budget = k8s.pod_disruption_budget(metadata: meta, spec: Some(k8s.pod_disruption_budget_spec(max_unavailable: Some(k8s.port(1)), selector: Some(selector))))
+            let _ = k.put(k8s.poddisruptionbudgets(ns), manager(), budget, owner: owner)?
+        }
+        done("deployment", "{deployment}")
+        (s.log)("Gateway {api.key_of(g.metadata)}: its proxy is {ns}/{name}")
+    }
+    Ok(())
+}

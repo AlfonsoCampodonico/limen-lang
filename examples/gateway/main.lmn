@@ -1,0 +1,84 @@
+// An API gateway for Kubernetes. README.md says what it does and how to run it.
+//
+//   main.lmn        the two parts it runs as, health and metrics
+//   controller.lmn  makes a proxy for each Gateway, and writes the statuses
+//   serve.lmn       a proxy: one Gateway's ports, and what it follows
+//   proxy.lmn       one request, answered
+//   table.lmn       which rule answers a request
+//   build.lmn       from the cluster's objects to that table
+//   limit.lmn       rate limits
+//   token.lmn       sign-in
+//   passes.lmn      following the cluster
+//   api.lmn         the types of the Gateway API, and of its own two kinds
+use controller
+use http
+use kube
+use metrics
+use serve
+use time
+
+fn main(root: Root) -> Result[(), IoError] {
+    let (clock, env, out) = (root.clock, root.env, root.stdout)
+    let log = |line: Str| out.print("{time.iso(clock.now_ms())} {line}")
+    let need = |name: Str| match env.get(name) {
+        Some(v) if v != "" => Ok(v),
+        _ => Err(Failed("{name} is not set")),
+    }
+    let k = kube.in_cluster(root.fs.read_only(), env, root.net)?
+    let reg = metrics.registry()
+    reg.runtime()
+    let stop = root.signals.stop_requested()
+    let ready = atomic(0)
+    let quit: Chan[()] = channel(0)
+    let ended: Shared[Result[(), IoError]] = shared(Ok(()))
+    let run = match root.args() {
+        ["controller"] => {
+            let s = controller.Settings {
+                namespace: k.namespace(),
+                clock,
+                rand: root.rand,
+                listen: root.listen,
+                log,
+                image: need("IMAGE")?,
+                service_type: env.get("SERVICE_TYPE") ?? "LoadBalancer",
+                replicas: ((env.get("PROXY_REPLICAS") ?? "").parse_int() ?? 2).max(1),
+            }
+            let lease = kube.lease(k.namespace(), "limen-gateway", need("POD_NAME")?)
+            let leading = reg.gauge("gateway_leading", "1 in the controller that leads")
+            ready.set(1)
+            || controller.run(k, s, lease, stop, |now| leading.set(if now { 1.0 } else { 0.0 }))
+        },
+        ["proxy"] => {
+            let s = serve.Settings {
+                namespace: need("GATEWAY_NAMESPACE")?,
+                name: need("GATEWAY_NAME")?,
+                secret: need("CERTIFICATES")?,
+                clock,
+                rand: root.rand,
+                net: root.net,
+                listen: root.listen,
+                log,
+            }
+            || serve.run(k, s, reg, stop, |ok| ready.set(if ok { 1 } else { 0 }))
+        },
+        _ => { return Err(Failed("usage: gateway controller | gateway proxy")) },
+    }
+    let routes = [
+        reg.route(),
+        http.on("GET /healthz", |_, _| http.text(200, "ok\n")),
+        http.on("GET /ready", |_, _| if ready.get() == 1 { http.text(200, "ok\n") } else { http.text(503, "not yet\n") }),
+    ]
+    let admin = root.listen.on("0.0.0.0:{serve.admin_port()}")?
+    let _ = group g interleaved {
+        g.go(|| {
+            if let Err(e) = http.server(clock).serve_until(admin, quit, |r| http.route(r, routes)) { log("admin: {e.message()}") }
+        })
+        ended.set(run())
+        quit.close()
+    }
+    match ended.get() {
+        Ok(()) => log("stopped"),
+        Err(e) => log("stopped: {e.message()}"),
+    }
+    ended.get()
+}

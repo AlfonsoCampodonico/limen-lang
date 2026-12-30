@@ -1,0 +1,443 @@
+// The Kubernetes Gateway API, as far as this gateway reads it, and its own two
+// kinds, RateLimit and SignIn.
+//
+// `limen gen` would write the types out of the CRDs. These are by hand, since
+// the CRDs repeat the filters in two places, and a type for each would double
+// the code that applies them.
+use json
+use k8s
+use kube
+
+pub fn api_group() -> Str {
+    "gateway.networking.k8s.io"
+}
+
+pub fn own_group() -> Str {
+    "gateway.limen.dev"
+}
+
+// The name GatewayClasses choose this gateway by.
+pub fn controller_name() -> Str {
+    "gateway.limen.dev/controller"
+}
+
+// ---------- GatewayClass ----------
+
+pub struct GatewayClass {
+    pub api_version: Option[Str] @key("apiVersion"),
+    pub kind: Option[Str],
+    pub metadata: Option[k8s.ObjectMeta],
+    pub spec: GatewayClassSpec,
+    pub status: Option[GatewayClassStatus],
+}
+
+pub struct GatewayClassSpec {
+    pub controller_name: Str @key("controllerName"),
+}
+
+pub struct GatewayClassStatus {
+    pub conditions: Option[List[k8s.Condition]],
+    pub supported_features: Option[List[Feature]] @key("supportedFeatures"),
+}
+
+pub struct Feature {
+    pub name: Str,
+}
+
+pub fn gatewayclasses() -> kube.Collection[GatewayClass] {
+    kube.collection("{api_group()}/v1", "GatewayClass", "gatewayclasses", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
+// ---------- Gateway ----------
+
+pub struct Gateway {
+    pub api_version: Option[Str] @key("apiVersion"),
+    pub kind: Option[Str],
+    pub metadata: Option[k8s.ObjectMeta],
+    pub spec: GatewaySpec,
+    pub status: Option[GatewayStatus],
+}
+
+pub struct GatewaySpec {
+    pub gateway_class_name: Str @key("gatewayClassName"),
+    pub listeners: Option[List[Listens]],
+    pub addresses: Option[List[Address]],
+    pub infrastructure: Option[Infrastructure],
+}
+
+pub struct Address {
+    pub type: Option[Str],
+    pub value: Option[Str],
+}
+
+pub struct Infrastructure {
+    pub labels: Option[Map[Str, Str]],
+    pub annotations: Option[Map[Str, Str]],
+    pub parameters_ref: Option[ParametersRef] @key("parametersRef"),
+}
+
+pub struct ParametersRef {
+    pub api_group: Str @key("group"),
+    pub kind: Str,
+    pub name: Str,
+}
+
+// A listener. `Listener` is a type of Limen's own.
+pub struct Listens {
+    pub name: Str,
+    pub hostname: Option[Str],
+    pub port: Int,
+    pub protocol: Str,
+    pub tls: Option[ListenerTls],
+    pub allowed_routes: Option[AllowedRoutes] @key("allowedRoutes"),
+}
+
+pub struct ListenerTls {
+    pub mode: Option[Str],
+    pub certificate_refs: Option[List[ObjectRef]] @key("certificateRefs"),
+}
+
+pub struct AllowedRoutes {
+    pub namespaces: Option[RouteNamespaces],
+    pub kinds: Option[List[RouteKind]],
+}
+
+pub struct RouteNamespaces {
+    pub from: Option[Str],
+    pub selector: Option[k8s.LabelSelector],
+}
+
+pub struct RouteKind {
+    pub api_group: Option[Str] @key("group"),
+    pub kind: Str,
+}
+
+pub struct GatewayStatus {
+    pub addresses: Option[List[Address]],
+    pub conditions: Option[List[k8s.Condition]],
+    pub listeners: Option[List[ListenerStatus]],
+}
+
+pub struct ListenerStatus {
+    pub name: Str,
+    pub supported_kinds: List[RouteKind] @key("supportedKinds"),
+    pub attached_routes: Int @key("attachedRoutes"),
+    pub conditions: List[k8s.Condition],
+}
+
+pub fn gateways(namespace: Str = "") -> kube.Collection[Gateway] {
+    kube.collection("{api_group()}/v1", "Gateway", "gateways", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
+// ---------- HTTPRoute ----------
+
+pub struct HTTPRoute {
+    pub api_version: Option[Str] @key("apiVersion"),
+    pub kind: Option[Str],
+    pub metadata: Option[k8s.ObjectMeta],
+    pub spec: HTTPRouteSpec,
+    pub status: Option[RouteStatus],
+}
+
+pub struct HTTPRouteSpec {
+    pub parent_refs: Option[List[ParentRef]] @key("parentRefs"),
+    pub hostnames: Option[List[Str]],
+    pub rules: Option[List[RouteRule]],
+}
+
+pub struct ParentRef {
+    pub api_group: Option[Str] @key("group"),
+    pub kind: Option[Str],
+    pub namespace: Option[Str],
+    pub name: Str,
+    pub section_name: Option[Str] @key("sectionName"),
+    pub port: Option[Int],
+}
+
+pub struct RouteRule {
+    pub name: Option[Str],
+    pub matches: Option[List[RouteMatch]],
+    pub filters: Option[List[Filter]],
+    pub backend_refs: Option[List[BackendRef]] @key("backendRefs"),
+    pub timeouts: Option[Timeouts],
+    pub retry: Option[Retry],
+}
+
+pub struct Timeouts {
+    pub request: Option[Str],
+    pub backend_request: Option[Str] @key("backendRequest"),
+}
+
+pub struct Retry {
+    pub codes: Option[List[Int]],
+    pub attempts: Option[Int],
+    pub backoff: Option[Str],
+}
+
+pub struct RouteMatch {
+    pub path: Option[PathMatch],
+    pub headers: Option[List[ValueMatch]],
+    pub query_params: Option[List[ValueMatch]] @key("queryParams"),
+    pub method: Option[Str],
+}
+
+pub struct PathMatch {
+    pub type: Option[Str],
+    pub value: Option[Str],
+}
+
+pub struct ValueMatch {
+    pub type: Option[Str],
+    pub name: Str,
+    pub value: Str,
+}
+
+// A Secret or a Service, say, that something names.
+pub struct ObjectRef {
+    pub api_group: Option[Str] @key("group"),
+    pub kind: Option[Str],
+    pub name: Str,
+    pub namespace: Option[Str],
+    pub port: Option[Int],
+}
+
+pub struct BackendRef {
+    pub api_group: Option[Str] @key("group"),
+    pub kind: Option[Str],
+    pub name: Str,
+    pub namespace: Option[Str],
+    pub port: Option[Int],
+    pub weight: Option[Int],
+    pub filters: Option[List[Filter]],
+}
+
+pub struct Filter {
+    pub type: Str,
+    pub request_header_modifier: Option[HeaderFilter] @key("requestHeaderModifier"),
+    pub response_header_modifier: Option[HeaderFilter] @key("responseHeaderModifier"),
+    pub request_mirror: Option[Mirror] @key("requestMirror"),
+    pub request_redirect: Option[Redirect] @key("requestRedirect"),
+    pub url_rewrite: Option[Rewrite] @key("urlRewrite"),
+    pub cors: Option[Cors],
+    pub extension_ref: Option[ExtensionRef] @key("extensionRef"),
+}
+
+pub struct HeaderFilter {
+    pub set: Option[List[NamedValue]],
+    pub add: Option[List[NamedValue]],
+    pub remove: Option[List[Str]],
+}
+
+pub struct NamedValue {
+    pub name: Str,
+    pub value: Str,
+}
+
+pub struct Mirror {
+    pub backend_ref: ObjectRef @key("backendRef"),
+    pub percent: Option[Int],
+    pub fraction: Option[Fraction],
+}
+
+pub struct Fraction {
+    pub numerator: Int,
+    pub denominator: Option[Int],
+}
+
+pub struct Redirect {
+    pub scheme: Option[Str],
+    pub hostname: Option[Str],
+    pub path: Option[PathChange],
+    pub port: Option[Int],
+    pub status_code: Option[Int] @key("statusCode"),
+}
+
+pub struct Rewrite {
+    pub hostname: Option[Str],
+    pub path: Option[PathChange],
+}
+
+pub struct PathChange {
+    pub type: Str,
+    pub replace_full_path: Option[Str] @key("replaceFullPath"),
+    pub replace_prefix_match: Option[Str] @key("replacePrefixMatch"),
+}
+
+pub struct Cors {
+    pub allow_origins: Option[List[Str]] @key("allowOrigins"),
+    pub allow_credentials: Option[Bool] @key("allowCredentials"),
+    pub allow_methods: Option[List[Str]] @key("allowMethods"),
+    pub allow_headers: Option[List[Str]] @key("allowHeaders"),
+    pub expose_headers: Option[List[Str]] @key("exposeHeaders"),
+    pub max_age: Option[Int] @key("maxAge"),
+}
+
+pub struct ExtensionRef {
+    pub api_group: Str @key("group"),
+    pub kind: Str,
+    pub name: Str,
+}
+
+// The parents a route names, each with what its controller says. The list is
+// one value to Kubernetes, so whoever writes it writes the others' too.
+pub struct RouteStatus {
+    pub parents: List[ParentStatus],
+}
+
+pub struct ParentStatus {
+    pub parent_ref: ParentRef @key("parentRef"),
+    pub controller_name: Str @key("controllerName"),
+    pub conditions: Option[List[k8s.Condition]],
+}
+
+pub fn httproutes(namespace: Str = "") -> kube.Collection[HTTPRoute] {
+    kube.collection("{api_group()}/v1", "HTTPRoute", "httproutes", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
+// ---------- ReferenceGrant ----------
+
+pub struct ReferenceGrant {
+    pub api_version: Option[Str] @key("apiVersion"),
+    pub kind: Option[Str],
+    pub metadata: Option[k8s.ObjectMeta],
+    pub spec: ReferenceGrantSpec,
+}
+
+pub struct ReferenceGrantSpec {
+    pub from: List[GrantFrom],
+    pub to: List[GrantTo],
+}
+
+pub struct GrantFrom {
+    pub api_group: Str @key("group"),
+    pub kind: Str,
+    pub namespace: Str,
+}
+
+pub struct GrantTo {
+    pub api_group: Str @key("group"),
+    pub kind: Str,
+    pub name: Option[Str],
+}
+
+pub fn referencegrants() -> kube.Collection[ReferenceGrant] {
+    kube.collection("{api_group()}/v1beta1", "ReferenceGrant", "referencegrants", true, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
+// ---------- RateLimit ----------
+
+// At most `requests` in `per` from each client, with up to `burst` at once.
+pub struct RateLimit {
+    pub api_version: Option[Str] @key("apiVersion"),
+    pub kind: Option[Str],
+    pub metadata: Option[k8s.ObjectMeta],
+    pub spec: RateLimitSpec,
+}
+
+pub struct RateLimitSpec {
+    pub requests: Int,
+    pub per: Option[Str],
+    pub burst: Option[Int],
+    // whom a count is for: Address, Header, Claim or Everyone
+    pub by: Option[Str],
+    // the name of the header or the claim
+    pub name: Option[Str],
+}
+
+pub fn ratelimits(namespace: Str = "") -> kube.Collection[RateLimit] {
+    kube.collection("{own_group()}/v1", "RateLimit", "ratelimits", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
+// ---------- SignIn ----------
+
+// Only requests with a token from `issuer`, meant for one of `audiences`.
+pub struct SignIn {
+    pub api_version: Option[Str] @key("apiVersion"),
+    pub kind: Option[Str],
+    pub metadata: Option[k8s.ObjectMeta],
+    pub spec: SignInSpec,
+}
+
+pub struct SignInSpec {
+    pub issuer: Str,
+    pub audiences: List[Str],
+    // where the issuer's keys are, when its discovery document is not to say
+    pub keys_url: Option[Str] @key("keysUrl"),
+    // the keys themselves, a JSON Web Key Set
+    pub keys: Option[Str],
+    pub algorithms: Option[List[Str]],
+    // what a token must say
+    pub claims: Option[List[NeededClaim]],
+    // the claims that the backend gets as headers
+    pub headers: Option[List[ClaimHeader]],
+}
+
+pub struct NeededClaim {
+    pub name: Str,
+    pub values: List[Str],
+}
+
+pub struct ClaimHeader {
+    pub name: Str,
+    pub claim: Str,
+}
+
+pub fn signins(namespace: Str = "") -> kube.Collection[SignIn] {
+    kube.collection("{own_group()}/v1", "SignIn", "signins", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
+// ---------- of any of them ----------
+
+pub fn name_of(m: Option[k8s.ObjectMeta]) -> Str {
+    m?.name ?? ""
+}
+
+pub fn namespace_of(m: Option[k8s.ObjectMeta]) -> Str {
+    m?.namespace ?? ""
+}
+
+// `namespace/name`
+pub fn key_of(m: Option[k8s.ObjectMeta]) -> Str {
+    "{namespace_of(m)}/{name_of(m)}"
+}
+
+// A duration of the Gateway API, such as "10s", "1h30m" or "500ms".
+pub fn duration(s: Str) -> Option[Int[ms]] {
+    let bs = s.to_bytes()
+    let mut total = 0
+    let mut i = 0
+    let mut parts = 0
+    while i < bs.len() {
+        let mut n = 0
+        let start = i
+        while i < bs.len() && bs[i] >= 48 && bs[i] <= 57 {
+            if i - start >= 5 { return None }
+            n = n * 10 + bs[i] - 48
+            i = i + 1
+        }
+        let mut end = i
+        while end < bs.len() && bs[end] >= 97 { end = end + 1 }
+        let unit = match s.slice(i, end) {
+            "h" => 3600000,
+            "m" => 60000,
+            "s" => 1000,
+            "ms" => 1,
+            _ => { return None },
+        }
+        if i == start || parts == 4 { return None }
+        total = total + n * unit
+        parts = parts + 1
+        i = end
+    }
+    if parts == 0 { None } else { Some(total.with_unit(ms)) }
+}
+
+test "durations" {
+    assert_eq(duration("10s"), Some(10s))
+    assert_eq(duration("1h30m"), Some(90min))
+    assert_eq(duration("500ms"), Some(500ms))
+    assert_eq(duration("0s"), Some(0ms))
+    for bad in ["", "10", "s", "1.5s", "-1s", "1d"] {
+        assert_eq((bad, duration(bad)), (bad, None))
+    }
+}

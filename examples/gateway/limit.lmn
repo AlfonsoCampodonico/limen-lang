@@ -1,0 +1,91 @@
+// Rate limits. A client may ask `requests` times in `per`, spread out, and up
+// to `burst` times at once. What is kept of a client is one number: when its
+// allowance would be full again if it asked no more. Each proxy counts by
+// itself, so with three of them a client may get three times as much.
+use api
+
+// Counts one request of `client`: None lets it through, and Some is how long it
+// has to wait before the next one is.
+pub fn limiter(s: api.RateLimitSpec, clock: Clock) -> fn(Str) -> Option[Int[ms]] {
+    let per = (api.duration(s.per ?? "1s") ?? 1s).max(1ms)
+    // in microseconds: 5,000 a second are one in 200
+    let each = (per.value() * 1000 / s.requests.max(1)).max(1)
+    let room = each * (s.burst ?? s.requests).max(1)
+    // many small maps, for an `update` copies the one it changes
+    let shards: List[Shared[Map[Str, Int]]] = list_of(1024)
+    |client| {
+        let now = clock.now_ms().value() * 1000
+        let wait = atomic(0)
+        let _ = shards[place(client)].update(|m| {
+            let full = (m.get(client) ?? 0).max(now) + each
+            let mut m = m
+            if full - now > room {
+                wait.set(full - now - room)
+            } else {
+                if m.len() >= 16 {
+                    for (k, v) in m.entries() {
+                        if v <= now { m.remove(k) }
+                    }
+                }
+                m[client] = full
+            }
+            m
+        })
+        if wait.get() == 0 { None } else { Some(((wait.get() + 999) / 1000).with_unit(ms)) }
+    }
+}
+
+fn list_of(n: Int) -> List[Shared[Map[Str, Int]]] {
+    let mut out: List[Shared[Map[Str, Int]]] = []
+    while out.len() < n {
+        let m: Shared[Map[Str, Int]] = shared(map())
+        out.push(m)
+    }
+    out
+}
+
+fn place(client: Str) -> Int {
+    let mut h = 5381
+    for b in client.bytes() { h = h *% 33 ^ b }
+    (h ^ (h >> 17)) & 1023
+}
+
+// Whose count an address is on: itself, and for IPv6 the network of its 64
+// first bits, any address of which one client can take.
+pub fn address(client: Str) -> Str {
+    if !client.starts_with("[") {
+        return client.slice(0, client.last_index_of(":") ?? client.len())
+    }
+    let ip = client.slice(1, client.index_of("]") ?? client.len())
+    let (before, after) = match ip.index_of("::") {
+        Some(i) => (ip.slice(0, i), ip.slice(i + 2, ip.len())),
+        None => (ip, ""),
+    }
+    let words = |s: Str| if s == "" { [] } else { s.split(":") }
+    let mut all = words(before)
+    if ip.contains("::") {
+        let tail = words(after)
+        while all.len() + tail.len() < 8 { all.push("0") }
+        all = all + tail
+    }
+    all.take(4).join(":")
+}
+
+test "a burst, then a steady rate" (clock: virtual Clock) {
+    let ask = limiter(api.RateLimitSpec { requests: 2, per: Some("1s"), burst: Some(3), by: None, name: None }, clock)
+    let four = [1, 2, 3, 4].map(|_| ask("a"))
+    assert_eq([four[0], four[1], four[2], four[3]], [None, None, None, Some(500ms)])
+    assert_eq(ask("b"), None)
+    clock.sleep(500ms)
+    assert_eq(ask("a"), None)
+    assert_eq(ask("a"), Some(500ms))
+    clock.sleep(10s)
+    assert_eq([ask("a"), ask("a"), ask("a"), ask("a")], [None, None, None, Some(500ms)])
+}
+
+test "whose count an address is on" {
+    assert_eq(address("10.0.0.7:4242"), "10.0.0.7")
+    assert_eq(address("[2001:db8:1:2:3:4:5:6]:80"), "2001:db8:1:2")
+    assert_eq(address("[2001:db8::7]:80"), "2001:db8:0:0")
+    assert_eq(address("[::1]:80"), "0:0:0:0")
+}
