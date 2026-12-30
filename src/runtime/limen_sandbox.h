@@ -629,6 +629,13 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   if (s->picks) w_sb_put(&b, W_SB_PICKED);
   w_sb_subpath(&b, cert_dir);
   if (cert_file) { w_sb_put(&b, " (literal "); w_sb_str(&b, cert_file); w_sb_put(&b, ")"); }
+#ifdef LIMEN_TOOL
+  /* getcwd, and with it a relative path, reads the working directory itself
+     (the names in it, not what they hold) */
+  char *here = getcwd(NULL, 0), *at = w_sb_real(here);
+  if (at) { w_sb_put(&b, " (literal "); w_sb_str(&b, at); w_sb_put(&b, ")"); }
+  free(here); free(at);
+#endif
   if (s->exec) {
     /* a started program runs in our directory, and a shell lists the
        directories above it to learn its path: those directories themselves
@@ -1155,6 +1162,8 @@ static void w_fs_at_free(WFsAt *at) {
 
 #if defined(__linux__)
 #define W_FS_DIRFLAGS (O_PATH | O_DIRECTORY | O_CLOEXEC)   /* search permission is enough */
+#elif defined(__APPLE__) && defined(O_SEARCH)
+#define W_FS_DIRFLAGS (O_SEARCH | O_DIRECTORY | O_CLOEXEC) /* the same: the sandbox refuses to read the directories above a grant */
 #else
 #define W_FS_DIRFLAGS (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
 #endif

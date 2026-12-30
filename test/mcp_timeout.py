@@ -31,8 +31,9 @@ def below(table, root):
 
 
 def program_in(seen):
-    """Whether the program itself ran, not only what builds it."""
-    return any("/program" in what.split(" ")[0] for what in seen.values())
+    """Whether the program itself ran, not only what builds it. (macOS's ps
+    says `(program)` when it cannot read the arguments of a process.)"""
+    return any("/program" in what.split(" ")[0] or what == "(program)" for what in seen.values())
 
 
 def call(tool, source, timeout, interrupt=False):
