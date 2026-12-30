@@ -11,16 +11,34 @@ type Name = Str where len 8..=20, matches `[a-z]+`
 type Word = Str where len ..<10
 
 @derive(shape)
-pub struct Item { pub port: Port @tag("about=Where it listens"), pub name: Name @tag("about=Its name"), pub w: Option[Word], pub s: Small }
+pub struct Item {
+    pub port: Port @tag("about=Where it listens"),
+    pub name: Name @tag("about=Its name"),
+    pub w: Option[Word],
+    pub s: Small,
+}
 
 @derive(shape)
-pub enum Ev { One(Port), Two(Str, Port), Three }
+pub enum Ev {
+    One(Port),
+    Two(Str, Port),
+    Three,
+}
 
 @derive(shape)
-pub struct New { pub items: List[Item], pub by: Map[Str, Port], pub ev: Option[Ev], pub t: (Port, Int8), pub id: Option[Port] @tag("api.string") }
+pub struct New {
+    pub items: List[Item],
+    pub by: Map[Str, Port],
+    pub ev: Option[Ev],
+    pub t: (Port, Int8),
+    pub id: Option[Port] @tag("api.string"),
+}
 
 @derive(shape)
-pub struct Q { pub port: Option[Port], pub ports: List[Port] }
+pub struct Q {
+    pub port: Option[Port],
+    pub ports: List[Port],
+}
 
 fn rs() -> List[api.Route] {
     [
