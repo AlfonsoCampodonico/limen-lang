@@ -1,0 +1,24 @@
+{
+  "width": 1280,
+  "height": 720,
+  "fps": 30,
+  "pictures": [
+    { "name": "talk", "clips": [
+      { "file": "intro.mp4", "to": 4 },
+      { "file": "talk.mp4", "from": 12.5, "to": 40, "sound": { "fade_in": 0.05, "fade_out": 0.05 } },
+      { "file": "talk.mp4", "from": 55, "to": 70, "picture": { "fit": "cover", "fade_out": 1 }, "sound": { "fade_out": 1 } }
+    ] },
+    { "name": "logo", "clips": [
+      { "file": "logo.png", "at": 4, "to": 10, "picture": { "box": { "x": 0.8, "y": 0.05, "width": 0.15, "height": 0.15 }, "opacity": 0.8, "fade_in": 0.5 } }
+    ] }
+  ],
+  "sounds": [
+    { "name": "music", "duck": true, "volume": 0.4, "clips": [
+      { "file": "song.mp3", "to": 46.5, "sound": { "fade_in": 1, "fade_out": 3 } }
+    ] }
+  ],
+  "titles": [
+    { "text": "Limen in ten minutes", "at": 0.5, "length": 3, "y": 0.8, "back": "#000000a0", "fade_in": 0.3, "fade_out": 0.3 }
+  ],
+  "captions": { "file": "talk.srt" }
+}
