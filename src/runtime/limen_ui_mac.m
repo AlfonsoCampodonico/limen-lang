@@ -2347,7 +2347,7 @@ static char ui_style, ui_made;   // of a control: its style, and when it came
       LimenTab *t = (LimenTab *)v;
       t.seen = (flags & 1) != 0;
       t.title.stringValue = text;
-      t.toolTip = text;
+      t.toolTip = text.length ? text : f[i + 9];   // one that the program draws has its name there
       t.needsDisplay = YES;
       t.frame = r;
       continue;
@@ -4632,8 +4632,9 @@ static void ui_win_end(LimenWin *w) {
 - (BOOL)isAccessibilityElement { return YES; }
 - (NSAccessibilityRole)accessibilityRole { return NSAccessibilityRadioButtonRole; }
 - (NSAccessibilitySubrole)accessibilitySubrole { return NSAccessibilityTabButtonSubrole; }
-- (NSString *)accessibilityLabel { return self.title.stringValue; }
+- (NSString *)accessibilityLabel { return self.title.stringValue.length ? self.title.stringValue : self.toolTip; }
 - (id)accessibilityValue { return @(self.seen); }
+- (NSArray<NSAccessibilityCustomAction *> *)accessibilityCustomActions { return @[[[NSAccessibilityCustomAction alloc] initWithName:@"Close Tab" handler:^BOOL { [self close:nil]; return YES; }]]; }
 - (BOOL)accessibilityPerformPress { [self go]; return YES; }
 @end
 @interface LimenStrip : NSView

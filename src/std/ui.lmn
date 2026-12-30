@@ -486,7 +486,8 @@ pub struct Control {
     pub height: Float,
     // what is on it, or what it does in words where it has a picture alone
     pub text: Str,
-    // what a field shows while there is no text
+    // what a field shows while there is no text, and what a tab is called that
+    // has none
     pub hint: Str,
     pub icon: Option[Icon],
     // the text is shown beside the picture too
