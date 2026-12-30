@@ -25,11 +25,33 @@ use hash
 use http
 use url
 
-// One end of a WebSocket.
+// One end of a WebSocket. Tasks may use it at once: one receives, and any
+// send, each message whole.
 pub struct Socket {
     conn: Conn,
     // a client's randomness for masking; a server does not mask
     rand: Option[Rand],
+    // writes frames, one task at a time: a pong of the one that receives
+    // must not meet a message that another sends
+    write: fn(Str) -> Result[(), IoError],
+    // what the server sent right behind its handshake
+    early: Str,
+    protocol: Str,
+}
+
+fn socket(conn: Conn, rand: Option[Rand], early: Str = "", protocol: Str = "") -> Socket {
+    let turn: Chan[()] = channel(1)
+    let write = |frames: Str| {
+        turn.send(())
+        defer turn.recv()
+        conn.write(frames)
+    }
+    Socket { conn, rand, write, early, protocol }
+}
+
+// The protocol both ends agreed on, "" for none.
+pub fn protocol(self: Socket) -> Str {
+    self.protocol
 }
 
 // A message.
@@ -51,16 +73,21 @@ pub fn is_upgrade(r: http.Request) -> Bool {
 
 // Answer the upgrade request `r` on `conn` (from `http.serve_stream`) and
 // return the server's end of the WebSocket. A request that is not a
-// WebSocket upgrade is answered with 400 and is an Err.
-pub fn accept(r: http.Request, conn: Conn) -> Result[Socket, IoError] {
+// WebSocket upgrade is answered with 400 and is an Err. Of the `protocols`
+// the server speaks, the first that the client offers is the one they use
+// (`ws.protocol()`); a client that offers none of them gets "".
+pub fn accept(r: http.Request, conn: Conn, protocols: List[Str] = []) -> Result[Socket, IoError] {
     let key = r.header("sec-websocket-key") ?? ""
     let version = r.header("sec-websocket-version") ?? ""
     if !is_upgrade(r) || key == "" || version != "13" {
         let _ = http.write_response(conn, http.text(400, "a WebSocket upgrade request is needed here\n"))
         return Err(Failed("websocket: not an upgrade request"))
     }
-    conn.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key(key)}\r\n\r\n")?
-    Ok(Socket { conn, rand: None })
+    let offered = r.headers.filter(|h| h.name.to_lower() == "sec-websocket-protocol").flat_map(|h| h.value.split(",")).map(|p| p.trim())
+    let protocol = protocols.find(|p| offered.contains(p)) ?? ""
+    let chosen = if protocol == "" { "" } else { "Sec-WebSocket-Protocol: {protocol}\r\n" }
+    conn.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key(key)}\r\n{chosen}\r\n")?
+    Ok(socket(conn, None, protocol: protocol))
 }
 
 // The Sec-WebSocket-Accept for a Sec-WebSocket-Key.
@@ -69,58 +96,76 @@ pub fn accept_key(key: Str) -> Str {
 }
 
 // Connect to a WebSocket server at `address`, `ws://host:port/path` or
-// `wss://...` (over TLS, its certificate checked).
-pub fn connect(net: Net, rand: Rand, address: Str) -> Result[Socket, IoError] {
+// `wss://...` (over TLS, its certificate checked). `headers` go with the
+// request, such as an `Authorization`. `protocols` are those this end speaks,
+// the best first; the server picks one (`ws.protocol()`) or none.
+pub fn connect(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [], protocols: List[Str] = []) -> Result[Socket, IoError] {
+    match open(net, rand, address, headers, protocols)? {
+        Opened(ws) => Ok(ws),
+        Refused(r) => Err(Failed("websocket: the server answered {r.status} {http.reason(r.status)}, not 101")),
+    }
+}
+
+// What came of asking a server for a WebSocket.
+pub enum Answer {
+    Opened(Socket),
+    // the server's response, when it is not the 101 that opens one
+    Refused(http.Response),
+}
+
+// `connect`, for a client to which it matters why the server refused: its
+// response is not an Err but `Refused`, with the first 64 KB of its body.
+pub fn open(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [], protocols: List[Str] = []) -> Result[Answer, IoError] {
     let u = match url.parse(address) {
         Ok(u) => u,
         Err(e) => {
             return Err(Failed("websocket: {e}"))
         },
     }
-    let tls = u.scheme == "wss"
-    if !tls && u.scheme != "ws" {
+    if u.scheme != "wss" && u.scheme != "ws" {
         return Err(Failed("websocket: the address starts with ws:// or wss://, not {u.scheme}://"))
     }
     let host = if u.host.contains(":") { "[{u.host}]" } else { u.host }
-    let port = u.port ?? (if tls { 443 } else { 80 })
-    let conn = if tls { net.connect_tls("{host}:{port}")? } else { net.connect("{host}:{port}")? }
+    let port = match u.port {
+        Some(p) => ":{p}",
+        None => "",
+    }
     let path = (if u.path == "" { "/" } else { u.path }) + (if u.query == "" { "" } else { "?" + u.query })
     let key = base64.encode(rand.bytes(16))
-    let shown_host = if (tls && port == 443) || (!tls && port == 80) { host } else { "{host}:{port}" }
-    conn.write("GET {path} HTTP/1.1\r\nHost: {shown_host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")?
-    // the response's head, up to the blank line; nothing follows it until
-    // this end speaks
-    let mut head = ""
-    while !head.contains("\r\n\r\n") {
-        let more = conn.read()?
-        if more == "" {
-            conn.close()
-            return Err(Closed("websocket: the server closed the connection during the handshake"))
-        }
-        head = head + more
-        if head.len() > 65536 {
-            conn.close()
-            return Err(Failed("websocket: the server's handshake is too long"))
-        }
+    let head = |name: Str, value: Str| http.Header { name, value }
+    let mut asked = [head("Upgrade", "websocket"), head("Connection", "Upgrade"), head("Sec-WebSocket-Key", key), head("Sec-WebSocket-Version", "13")]
+    if !protocols.is_empty() {
+        asked.push(head("Sec-WebSocket-Protocol", protocols.join(", ")))
     }
-    let lines = head.split("\r\n")
-    let status = lines[0].split(" ")
-    if status.len() < 2 || status[1] != "101" {
-        conn.close()
-        return Err(Failed("websocket: the server answered `{lines[0]}`, not 101"))
+    let server = http.upstream(net, "{if u.scheme == "wss" { "https" } else { "http" }}://{host}{port}")?
+    let mut x = server.open("GET", path, asked + headers)?
+    let r = match x.head() {
+        Ok(r) => r,
+        Err(e) => {
+            x.end()
+            return Err(e)
+        },
     }
-    let mut accepted = ""
-    for line in lines.skip(1) {
-        let i = line.index_of(":") ?? -1
-        if i > 0 && line.slice(0, i).trim().to_lower() == "sec-websocket-accept" {
-            accepted = line.slice(i + 1, line.len()).trim()
+    if r.status != 101 {
+        let mut body = ""
+        while body.len() < 65536 && let Ok(more) = x.read() && more != "" {
+            body = body + more
         }
+        x.end()
+        server.close_idle()
+        return Ok(Refused({ r with body: body.slice(0, 65536.min(body.len())) }))
     }
-    if accepted != accept_key(key) {
+    let (conn, early) = x.take()
+    if (r.header("sec-websocket-accept") ?? "").trim() != accept_key(key) {
         conn.close()
         return Err(Failed("websocket: the server's Sec-WebSocket-Accept does not match"))
     }
-    Ok(Socket { conn, rand: Some(rand) })
+    let protocol = (r.header("sec-websocket-protocol") ?? "").trim()
+    if protocol != "" && !protocols.contains(protocol) {
+        conn.close()
+        return Err(Failed("websocket: the server chose the protocol `{protocol}`, which was not offered"))
+    }
+    Ok(Opened(socket(conn, Some(rand), early, protocol)))
 }
 
 // ---------- sending ----------
@@ -150,10 +195,17 @@ pub fn close(self: Socket, code: Int = 1000, reason: Str = "") -> Result[(), IoE
     self.frame(8, payload)
 }
 
+// End the connection at once, without the word that `close` sends and waits
+// to be answered: for an other end that may no longer read. A task that is
+// sending gets an error.
+pub fn cut(self: Socket) {
+    self.conn.close()
+}
+
 fn frame(self: Socket, opcode: Int, payload: Bytes) -> Result[(), IoError] {
     let mut out = bytes([])
     put_frame(mut out, self.rand, opcode, payload)
-    self.conn.write(out.to_str())
+    (self.write)(out.to_str())
 }
 
 // Append a frame to `out`, masked when there is a `rand` to mask it with.
@@ -242,6 +294,57 @@ fn fold_frames[T](ws: Socket, stop: Option[Chan[()]], init: T, f: fn(T, Message)
         }
     }
     Ok(acc)
+}
+
+// The messages of a WebSocket one at a time, for a program that asks for the
+// next when it wants it:
+//
+//   let mut m = websocket.messages(ws)
+//   while let Some(Text(t)) = m.next()? {
+//       ...
+//   }
+//
+// One task receives; others may send on `ws` meanwhile.
+pub struct Messages {
+    ws: Socket,
+    r: Arriving,
+    max: Int,
+    over: Bool,
+}
+
+pub fn messages(ws: Socket, max: Int = 16_777_216) -> Messages {
+    Messages { ws, r: arriving(ws), max, over: false }
+}
+
+// Wait for the next message, as `fold_messages` hands them on: pings are
+// answered on the way, and a `Close` is answered and is the last. None once
+// the connection has closed.
+pub fn next(mut self: Messages) -> Result[Option[Message], IoError] {
+    while !self.over {
+        match self.r.next(self.max) {
+            Whole(m) => { return Ok(Some(m)) },
+            Ping(p) => self.ws.frame(10, p)?,
+            Closing(p) => {
+                self.over = true
+                let _ = self.ws.frame(8, p.slice(0, 2.min(p.len())))
+                self.ws.conn.close()
+                return Ok(Some(closed_by(p)))
+            },
+            TooBig => {
+                self.over = true
+                return too_big(self.ws, self.max)
+            },
+            Broken(code, why) => {
+                self.over = true
+                return broken(self.ws, code, why)
+            },
+            More => {
+                let mut never = None
+                self.over = !read_more(self.ws, mut never, mut self.r)?
+            },
+        }
+    }
+    Ok(None)
 }
 
 fn too_big[T](ws: Socket, max: Int) -> Result[T, IoError] {
@@ -383,7 +486,7 @@ fn write(mut self: Replies, ws: Socket) -> Result[(), IoError] {
     }
     let text = self.out.to_str()
     self.out = bytes([])
-    ws.conn.write(text)
+    (ws.write)(text)
 }
 
 // `fold_messages` for a server that stops cleanly: when `stop` closes (or
@@ -416,7 +519,7 @@ struct Arriving {
 }
 
 fn arriving(ws: Socket) -> Arriving {
-    Arriving { buf: bytes([]), at: 0, masked: ws.rand.is_none(), kind: 0, parts: [], size: 0 }
+    Arriving { buf: ws.early.to_bytes(), at: 0, masked: ws.rand.is_none(), kind: 0, parts: [], size: 0 }
 }
 
 enum Next {

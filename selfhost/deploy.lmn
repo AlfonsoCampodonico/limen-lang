@@ -5,6 +5,8 @@
 //
 //     deploy/kustomization.yaml       the user's, written once
 //     deploy/base/                    written each time
+//     deploy/chart/                   a Helm chart (chart.lmn), once `--helm`
+//                                     has made it
 //     deploy/NAME.oci.tar             the image, for a cluster without a registry
 //
 // Without a flag it changes nothing outside the project. `--push` sends the
@@ -13,6 +15,7 @@
 // name. `--check` writes nothing and fails when deploy/base is not what it
 // would write.
 use ast
+use chart
 use cluster
 use diag
 use disk
@@ -32,10 +35,12 @@ pub struct Options {
     pub context: Str,
     // whether to apply without asking
     pub yes: Bool,
+    // whether to make deploy/chart, which is kept up to date from then on
+    pub helm: Bool,
 }
 
 pub fn options(args: List[Str]) -> Result[Options, Str] {
-    let mut o = Options { file: "", check: false, push: false, apply: false, context: "", yes: false }
+    let mut o = Options { file: "", check: false, push: false, apply: false, context: "", yes: false, helm: false }
     let mut i = 0
     while i < args.len() {
         match args[i] {
@@ -43,6 +48,7 @@ pub fn options(args: List[Str]) -> Result[Options, Str] {
             "--push" => { o.push = true },
             "--apply" => { o.apply = true },
             "--yes" => { o.yes = true },
+            "--helm" => { o.helm = true },
             "--context" => {
                 i = i + 1
                 o.context = args.get(i) ?? ""
@@ -127,6 +133,9 @@ struct Written {
     name: Str,
     files: List[(Str, Str)],
     notes: List[Str],
+    plan: manifests.Plan,
+    // those of `files` that are the user's, as they wrote them
+    included: List[(Str, Str)],
 }
 
 // `sources` are the files spans are of.
@@ -139,18 +148,20 @@ fn yaml(self: Project, file: Str, asked: roles.Asked, sources: List[diag.Source]
     }
     // (the standard library's own come with what it does with them)
     let reads = asked.reads.filter(|r| !diag.path_of(sources, r.1.file).starts_with("<")).map(|r| r.0).distinct()
-    let plan = manifests.Plan { name, deploy: d, grants: self.grants(), in_cluster: asked.in_cluster, webhooks: asked.webhooks, reads, rules: asked.rules, own: asked.own, leases: asked.leases }
+    let plan = manifests.Plan { name, deploy: d, grants: self.grants(), in_cluster: asked.in_cluster, webhooks: asked.webhooks, reads, rules: asked.rules, own: asked.own, leases: asked.leases, helm: false }
     let made = manifests.make(plan)?
     let mut files = made.files
+    let mut included: List[(Str, Str)] = []
     for path in d.include {
         let short = paths.basename(path)
         if files.any(|f| f.0 == short) || short == "kustomization.yaml" || !(short.ends_with(".yaml") || short.ends_with(".yml")) {
             return Err("[deploy] include: `{path}` cannot be deploy/base/{short}: give it another name, that ends in .yaml")
         }
         let text = self.fs.read(self.at(path)).map_error(|e| "[deploy] include: cannot read {paths.concat(self.dir, path)}: {e.message()}")?
+        included.push((short, text))
         files.push((short, "# Copied by `limen deploy` from {path}, which is the one to edit.\n" + text))
     }
-    Ok(Written { name, files, notes: made.notes })
+    Ok(Written { name, files, notes: made.notes, plan, included })
 }
 
 // The line in kustomization.yaml that says which image, as `had` has it, if
@@ -182,9 +193,13 @@ fn deployed(self: Project, o: Options, asked: roles.Asked, sources: List[diag.So
     let had = self.fs.read(self.at("deploy/base/kustomization.yaml")) ?? ""
     let kept = image_line(had, to.text())
     let base = |image: Str| w.files + [("kustomization.yaml", manifests.kustomization(w.name, w.files.map(|f| f.0), to.text(), image))]
+    // the chart goes by the name of its directory in it
+    let had_chart = self.fs.read(self.at("deploy/chart/Chart.yaml"))
+    let helm = o.helm || had_chart.is_ok()
+    let charted = |image: Str| if helm { chart.make({ w.plan with helm: true }, w.included, to.text(), image, had_chart ?? "") } else { Ok(chart.Chart { files: [], notes: [] }) }
     let dev = if to.tag == "" { "newTag: dev" } else { "newTag: " + diag.jstr(to.tag) }
     if o.check {
-        return self.checked(base(kept ?? dev))
+        return self.checked(base(kept ?? dev), (charted(kept ?? dev)?).files)
     }
     if o.push && d.image == "" {
         return Err("--push needs to know where the image goes: `image = \"ghcr.io/you/{w.name}\"` in [deploy]")
@@ -219,15 +234,10 @@ fn deployed(self: Project, o: Options, asked: roles.Asked, sources: List[diag.So
 
     // the YAML
     let files = base(line)
-    for f in self.fs.list(self.at("deploy/base")) ?? [] {
-        let path = "deploy/base/" + f
-        if !files.any(|x| x.0 == f) && manifests.written(self.fs.read(self.at(path)) ?? "") {
-            let _ = self.fs.remove(self.at(path))
-        }
-    }
-    for (f, text) in files {
-        self.write("deploy/base/" + f, text)?
-        self.out.print("wrote   {paths.concat(self.dir, "deploy/base/" + f)}")
+    self.replaced("deploy/base", files)?
+    let of_chart = charted(line)?
+    if helm {
+        self.replaced("deploy/chart", of_chart.files)?
     }
     let own = "deploy/kustomization.yaml"
     let space = if d.namespace == "" { "default" } else { d.namespace }
@@ -247,7 +257,8 @@ fn deployed(self: Project, o: Options, asked: roles.Asked, sources: List[diag.So
     }}, and limen.toml {space}"]
     } else { [] }
     let old = if line.starts_with("digest: ") && line != "digest: " + image.digest { ["deploy/base still names the image pushed before, not this one: --push sends it"] } else { [] }
-    for n in w.notes + note + more + old {
+    let theirs_too = if o.helm && theirs.is_ok() && theirs != Ok(manifests.first(space)) { ["what {own} changes is not in deploy/chart: its values.yaml has what an installation can change"] } else { [] }
+    for n in w.notes + note + more + old + of_chart.notes + theirs_too {
         self.out.print("note    " + n)
     }
     if o.apply { self.applied(o, w.name, space) } else { Ok(()) }
@@ -259,22 +270,45 @@ fn megabytes(n: Int) -> Str {
     "{tenths / 10}.{tenths % 10} MB"
 }
 
-fn checked(self: Project, files: List[(Str, Str)]) -> Result[(), Str] {
-    let mut wrong: List[Str] = []
-    for (f, text) in files {
-        match self.fs.read(self.at("deploy/base/" + f)) {
-            Ok(t) if t == text => {},
-            Ok(_) => wrong.push("deploy/base/{f} is out of date"),
-            Err(_) => wrong.push("deploy/base/{f} is not there"),
-        }
+// The directory `dir` with `files`: what this wrote there before and is not
+// among them goes.
+fn replaced(self: Project, dir: Str, files: List[(Str, Str)]) -> Result[(), Str] {
+    for f in self.left_over(dir, files) {
+        let _ = self.fs.remove(self.at(f))
     }
-    for f in self.fs.list(self.at("deploy/base")) ?? [] {
-        if !files.any(|x| x.0 == f) && manifests.written(self.fs.read(self.at("deploy/base/" + f)) ?? "") {
-            wrong.push("deploy/base/{f} is no longer needed")
+    for (f, text) in files {
+        self.write("{dir}/{f}", text)?
+        self.out.print("wrote   {paths.concat(self.dir, "{dir}/{f}")}")
+    }
+    Ok(())
+}
+
+// The files in `dir`, and the templates of a chart there, that this wrote
+// and that are not among `files`.
+fn left_over(self: Project, dir: Str, files: List[(Str, Str)]) -> List[Str] {
+    let there = (self.fs.list(self.at(dir)) ?? []) + (self.fs.list(self.at(dir + "/templates")) ?? []).map(|f| "templates/" + f)
+    there.filter(|f| !files.any(|x| x.0 == f) && manifests.written(self.fs.read(self.at("{dir}/{f}")) ?? "")).map(|f| "{dir}/{f}")
+}
+
+fn checked(self: Project, base: List[(Str, Str)], charted: List[(Str, Str)]) -> Result[(), Str] {
+    let mut wrong: List[Str] = []
+    for (dir, files) in [("deploy/base", base), ("deploy/chart", charted)] {
+        if files.is_empty() {
+            continue
+        }
+        for (f, text) in files {
+            match self.fs.read(self.at("{dir}/{f}")) {
+                Ok(t) if t == text => {},
+                Ok(_) => wrong.push("{dir}/{f} is out of date"),
+                Err(_) => wrong.push("{dir}/{f} is not there"),
+            }
+        }
+        for f in self.left_over(dir, files) {
+            wrong.push("{f} is no longer needed")
         }
     }
     if wrong.is_empty() {
-        self.out.print("deploy/base is up to date")
+        self.out.print(if charted.is_empty() { "deploy/base is up to date" } else { "deploy/base and deploy/chart are up to date" })
         return Ok(())
     }
     Err(wrong.join("\nlimen: ") + "\nlimen: `limen deploy` writes it again")

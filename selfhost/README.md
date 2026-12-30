@@ -77,7 +77,7 @@ gives the same C.
 | `registry.lmn`, `pkgcmds.lmn` | `search`, `add` and `index`; `update`, `remove` and `deps` |
 | `schemagen.lmn`, `cbind.lmn`, `cdecl.lmn`, `cpre.lmn`, `svdgen.lmn` | `limen gen` from a schema, a C header or a chip's SVD file |
 | `watch.lmn` | `limen run --watch` |
-| `deploy.lmn`, `cluster.lmn`, `oci.lmn`, `manifests.lmn`, `roles.lmn` | `limen deploy`: the command, the `[deploy]` tables, the image and registries, the YAML, and the role from the program's calls |
+| `deploy.lmn`, `cluster.lmn`, `oci.lmn`, `manifests.lmn`, `chart.lmn`, `roles.lmn` | `limen deploy`: the command, the `[deploy]` tables, the image and registries, the YAML, the Helm chart, and the role from the program's calls |
 | `stamp.lmn`, `identity.lmn` | what a command said of a program, kept until one of its inputs changes |
 
 `identity.lmn` lists every `.lmn` file of this directory, since a digest of

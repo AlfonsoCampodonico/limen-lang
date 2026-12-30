@@ -57,8 +57,6 @@ For Kubernetes:
 
 - Operators and `limen deploy` run on a real EKS or GKE cluster.
 - gRPC health checks, reflection, compression and load balancing.
-- Running a command in a pod and forwarding a port, from `kube`.
-- A Helm chart from `limen deploy`.
 
 The rest:
 
@@ -397,8 +395,10 @@ kubeconfig.
   API over Postgres, also with what runs it in a cluster.
 - `limen deploy` (done): the image and the YAML of a program from its grants,
   with a network policy and, for an operator, the role its calls need; `--push`,
-  `--apply` and `--check`. The host rules for Cilium, GKE and EKS Auto Mode were
-  checked against their definitions, not yet on such a cluster.
+  `--apply` and `--check`. `--helm` adds a Helm chart (done), whose values have
+  what an installation changes and not what the program may do. The host rules
+  for Cilium, GKE and EKS Auto Mode were checked against their definitions, not
+  yet on such a cluster.
 - A work queue (done): `kube.work` takes the keys of what changed on a
   channel and hands them to worker tasks, a burst as one call, a key to one
   worker at a time, with exponential backoff for `Retry` and a delay for
@@ -440,6 +440,11 @@ kubeconfig.
   10 MB. On nodes that hand out memory 2 MB at a time (transparent huge pages
   set to `always`, as on Debian) it took 40 MB until it was told not to use
   them (`MIMALLOC_ALLOW_THP=0`). The images `limen deploy` makes say so too.
+- In a pod (done): `k.exec` runs a command and gives its output and exit code,
+  `k.start` gives it while it runs, in a terminal if need be, and `k.connect`
+  and `k.forward` reach a pod's port, all over WebSockets, with the role that
+  `limen deploy` writes for them. `kube.fake` answers the commands of a test.
+  Tried on k3s 1.34.
 - A `net` grant for a Service in any namespace. Done: `net=*.svc:15999` is
   every name that ends in `.svc`, and `net=*:15001` one port of any host, for
   pods, which are reached by address. The Vitess operator has these in place of
