@@ -1558,6 +1558,7 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 @property NSPoint last, aside;        // where the pointer was, and the menu goes
 @property NSTimer *held;              // while the button is down
 @property NSTimeInterval moved;
+@property NSArray<NSString *> *takenBy;   // the box at its corner that moves the window: how wide and tall
 - (void)focus;
 - (void)shown;
 - (void)pressed:(NSString *)key with:(NSEvent *)e;
@@ -2012,11 +2013,18 @@ static NSDictionary *ui_writing(LimenEditor *t);
 // ---------- the pointer
 
 - (NSPoint)place:(NSEvent *)e { return [self convertPoint:e.locationInWindow fromView:nil]; }
+// up in the place of the title bar a press is the canvas's all the same
+- (BOOL)mouseDownCanMoveWindow { return NO; }
 - (void)mouseDown:(NSEvent *)e {
   if (self.off) return;
   if (e.modifierFlags & NSEventModifierFlagControl) { [self rightMouseDown:e]; return; }
   // one that is off passes a press on
   for (NSView *v in self.controls.allValues) if (NSPointInRect([self place:e], v.frame)) return;
+  if (self.takenBy && NSPointInRect([self place:e], NSMakeRect(0, 0, self.takenBy[0].doubleValue, self.takenBy[1].doubleValue))) {
+    // as the title bar it is in the place of
+    if (e.clickCount == 2) [self.window performZoom:nil]; else [self.window performWindowDragWithEvent:e];
+    return;
+  }
   [self focus];
   [self tell];
   self.last = [self place:e];
@@ -4524,6 +4532,8 @@ static void ui_show(LimenWin *w, LimenUi *u) {
   ui_settle();
   NSView *page = w.page, *v = u.outer;
   BOOL sized = u.kind == 'v' || ui_writes(u);
+  // one that goes up to the window's top, in the place of its bar
+  BOOL tops = u.kind == 'v' && ((LimenCanvas *)u.inner).takenBy && !w.tools.count && !w.places;
   if (!w.shown) {
     // with a toolbar, though it has nothing in it, the title bar is the tall one
     NSArray<NSString *> *tools = w.tools ?: @[], *places = w.places;
@@ -4540,8 +4550,14 @@ static void ui_show(LimenWin *w, LimenUi *u) {
       ui_side(w, w.at, places);   // and the toolbar
       if (w.naming) ui_christen(w, w.naming);
     } else {
-      w.tools = nil;
-      ui_tools(w, tools);
+      if (tops) {
+        w.window.styleMask |= NSWindowStyleMaskFullSizeContentView;
+        w.window.titlebarAppearsTransparent = YES;
+        w.window.titleVisibility = NSWindowTitleHidden;
+      } else {
+        w.tools = nil;
+        ui_tools(w, tools);
+      }
     }
     // a window grows by its toolbar, but not where the sidebar goes up beside
     // it (a canvas has a size of its own, below)
@@ -4565,7 +4581,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
     if (!NSEqualSizes([w.window contentRectForFrameRect:w.window.frame].size, big)) [w.window setContentSize:big];
     if (!w.ident) [w.window center];
   }
-  w.under_strip = [v.topAnchor constraintEqualToAnchor:safe.topAnchor constant:room];
+  w.under_strip = [v.topAnchor constraintEqualToAnchor:tops ? page.topAnchor : safe.topAnchor constant:room];
   ui_strip(w);
   [NSLayoutConstraint activateConstraints:@[
     w.under_strip,
@@ -4648,6 +4664,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       if (u.kind == 'e') { ui_write(u, [f subarrayWithRange:NSMakeRange(3, f.count - 3)], f[2].longLongValue < u.seq); break; }
       [(LimenCanvas *)u.inner place:[f subarrayWithRange:NSMakeRange(3, f.count - 3)] late:f[2].longLongValue < u.seq]; break;
     case 'x': [(LimenCanvas *)u.inner controls:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
+    case 'l': ((LimenCanvas *)u.inner).takenBy = f.count > 3 ? [f subarrayWithRange:NSMakeRange(2, 2)] : nil; break;
     case 'J': ui_tint(u, f[3].UTF8String, f[2].longLongValue < u.typed); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
     case 'U': ui_pop(u, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]); break;

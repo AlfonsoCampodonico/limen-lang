@@ -413,12 +413,19 @@ pub struct Board {
     // the platform's own buttons and tabs over the drawing, each with an `id`
     // of its own on the board
     pub controls: List[Control],
+    // on macOS, for a canvas alone in a window without a toolbar or a sidebar:
+    // it goes up to the window's top, under the buttons that close it and in
+    // the place of its title. The window is taken by a box in its top left
+    // corner, so wide and tall, where the canvas hears no press: the buttons
+    // are in the first 78 by 28 points of it. Whether there is one is asked as
+    // the window first shows it; elsewhere it changes nothing
+    pub taken_by: Option[(Float, Float)],
     ..
 }
 
 // One without a field: `{ ui.board(shapes) with edit: Some(e) }` has one.
 pub fn board(shapes: List[Shape]) -> Board {
-    Board { shapes: shapes, edit: None, grips: [], controls: [] }
+    Board { shapes: shapes, edit: None, grips: [], controls: [], taken_by: None }
 }
 
 // A button or a tab of the platform's over a Board's drawing. A press is the
@@ -934,6 +941,8 @@ struct Face {
     edit: Option[Edit],
     grips: List[Str],
     controls: List[Str],
+    // how wide and tall what its window is taken by is, or nothing
+    taken_by: List[Str],
     // an editor's text as the program last had it, and its colours
     wrote: Str,
     inks: Str,
@@ -943,7 +952,7 @@ struct Face {
 }
 
 fn plain(kind: Str) -> Face {
-    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, grips: [], controls: [], wrote: "", inks: "", asks: "" }
+    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, grips: [], controls: [], taken_by: [], wrote: "", inks: "", asks: "" }
 }
 
 fn kind[M](n: Node[M]) -> Str {
@@ -1002,7 +1011,7 @@ fn face[M](n: Node[M]) -> Face {
         Drawing(d, s) => { own with text: s, data: traced(d) },
         Clickable(d, s, _) => { own with text: s, data: traced(d), value: 1 },
         // it has no size of its own: it takes the room there is
-        Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grips: b.grips.flat_map(|g| ["{near(g.0)}", "{near(g.1)}", "{near(g.2)}", "{near(g.3)}"]), controls: b.controls.flat_map(|c| controlled(c)), grow: true },
+        Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grips: b.grips.flat_map(|g| ["{near(g.0)}", "{near(g.1)}", "{near(g.2)}", "{near(g.3)}"]), controls: b.controls.flat_map(|c| controlled(c)), taken_by: b.taken_by.map(|t| ["{near(t.0)}", "{near(t.1)}"]) ?? [], grow: true },
         Editor(d, s, _) | Page(d, s, _, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)), wrote: d.text, inks: tinted(d) },
     }
 }
@@ -1260,6 +1269,9 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     }
     if a.controls != b.controls {
         op(mut o, ["x", "{id}"] + b.controls)
+    }
+    if a.taken_by != b.taken_by {
+        op(mut o, ["l", "{id}"] + b.taken_by)
     }
     // before the field, which comes with it
     let strip = b.edit.map(|e| e.strip) ?? []
