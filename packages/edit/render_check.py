@@ -178,14 +178,14 @@ def ducks():
     ok("music gets quieter under a voice, and comes back", near(a[0], b[0]) and a[1] < b[1] * 0.4 and near(a[2], b[2], 0.05), (a, b))
 
 
-def together():
+def together(kind):
     # a click and a white picture at the same moment of the file
-    render({"width": 320, "height": 180, "pictures": [{"clips": [{"file": "flash.mp4", "at": 0.7, "from": 1.3, "to": 4}, {"file": "flash.mp4", "from": 1.9, "to": 3}]}]}, "sync.mp4")
-    fr, x = frames("sync.mp4", 320, 180), sound("sync.mp4")
+    render({"width": 320, "height": 180, "pictures": [{"clips": [{"file": "flash." + kind, "at": 0.7, "from": 1.3, "to": 4}, {"file": "flash." + kind, "from": 1.9, "to": 3}]}]}, f"sync-{kind}.mp4")
+    fr, x = frames(f"sync-{kind}.mp4", 320, 180), sound(f"sync-{kind}.mp4")
     seen = [i / 30 for i in range(1, len(fr)) if fr[i][9000] > 126 and fr[i - 1][9000] <= 126]
     loud = [i for i in range(len(x)) if abs(x[i]) > 0.25]
     heard = [i / RATE for k, i in enumerate(loud) if k == 0 or i - loud[k - 1] > RATE / 4]
-    ok("picture and sound stay together", len(seen) == len(heard) == 2 and all(abs(a - b) < 0.02 for a, b in zip(seen, heard)), (seen, heard))
+    ok(f"picture and sound of .{kind} stay together", len(seen) == len(heard) == 2 and all(abs(a - b) < 0.02 for a, b in zip(seen, heard)), (seen, heard))
 
 
 def words():
@@ -218,6 +218,15 @@ def odd_files():
     ok("red stays red", all(abs(a - b) < 3 for t in (0.5, 1.5) for a, b in zip(pix(t), (63, 102, 240))), (pix(0.5), pix(1.5)))
 
 
+def hdr():
+    """The white of HLG video, 75% of its range, is close to the usual white."""
+    ff("-f", "lavfi", "-i", "color=white:s=640x360:d=1,format=yuv420p10le,geq=lum=721:cb=512:cr=512,setparams=range=tv:color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc",
+       "-c:v", "libx264", "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc", "hlg.mp4")
+    r = render({"width": 640, "height": 360, "pictures": [{"clips": [{"file": "hlg.mp4"}]}]}, "sdr.mp4")
+    white = frames("sdr.mp4", 640, 360)[10][9000]
+    ok("the white of HDR video is white" + (" (without zscale)" if "note:" in r.stderr else ""), white > 175, (white, r.stderr[-200:]))
+
+
 def refused():
     r = render({"pictures": [{"clips": [{"file": "none.mp4"}]}]}, "no.mp4", False)
     ok("a file that is not there", r.returncode == 1 and "none.mp4" in r.stderr and not os.path.exists("no.mp4"), r.stderr)
@@ -247,12 +256,14 @@ jobs = [
 with ThreadPoolExecutor() as pool:
     list(pool.map(lambda j: j(), jobs))
     ff("-i", "a.mp4", "-c", "copy", "a.ts")
+    ff("-i", "flash.mp4", "-c", "copy", "flash.ts")
+    ff("-i", "flash.mp4", "-c", "copy", "flash.mkv")
     ff("-display_rotation", "90", "-i", "a.mp4", "-c", "copy", "turned.mp4")
     ff("-i", "a.mp4", "-t", "2", "-c:v", "libx264", "-c:a", "copy", "g1.ts")
     ff("-i", "a.mp4", "-t", "2", "-vf", "scale=320:180", "-output_ts_offset", "2", "-c:v", "libx264", "-c:a", "copy", "g2.ts")
     with open("grows.ts", "wb") as f:
         f.write(open("g1.ts", "rb").read() + open("g2.ts", "rb").read())
-    tests = [lambda: cuts(30, "30.mp4"), lambda: cuts(29.97, "2997.mp4"), lambda: cuts(24, "24.mkv"), lambda: cuts(60, "60.mov"), lambda: cuts(25, "25.webm"), many, layers, sounds, ducks, together, words, odd_files, refused, joined]
+    tests = [lambda: cuts(30, "30.mp4"), lambda: cuts(29.97, "2997.mp4"), lambda: cuts(24, "24.mkv"), lambda: cuts(60, "60.mov"), lambda: cuts(25, "25.webm"), many, layers, sounds, ducks, lambda: together("mp4"), lambda: together("ts"), lambda: together("mkv"), hdr, words, odd_files, refused, joined]
 
     def attempt(t):
         try:

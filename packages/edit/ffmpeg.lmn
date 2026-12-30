@@ -43,8 +43,11 @@ struct Source {
     // one can see through parts of it
     clear: Bool,
     color: Color,
-    // the file's own time when it begins: a broadcast seldom starts at 0
+    // when its picture begins, or its sound when it has no picture, in the
+    // file's own time: a broadcast seldom starts at 0
     origin: Float,
+    // when the first of its streams begins, from which ffmpeg counts a seek
+    starts: Float,
     // a stream without an index, where a seek lands later than it should
     loose: Bool,
     // pictures a second, 0.0 when it doesn't say
@@ -132,8 +135,9 @@ fn read_probe(path: Str, text: Str) -> Result[Source, Str] {
         Some(_) => picture,
         None => sound,
     }.flat_map(|s| number(s, "start_time")) ?? 0.0
+    let starts = number(format, "start_time") ?? 0.0
     let origin = if begins > 0.0 { begins } else { 0.0 }
-    let seconds = if still { 0.0 } else { (number(format, "duration") ?? 0.0) + (number(format, "start_time") ?? 0.0) - origin }
+    let seconds = if still { 0.0 } else { (number(format, "duration") ?? 0.0) + starts - origin }
     if !still && seconds <= 0.0 { return Err("it doesn't say how long it is") }
     let (width, height) = match picture {
         Some(p) => shown_size(p),
@@ -170,7 +174,7 @@ fn read_probe(path: Str, text: Str) -> Result[Source, Str] {
         Some(s) => (number(s, "channels") ?? 2.0).to_int().max(1),
         None => 0,
     }
-    Ok(Source { path, media: edit.Media { seconds, width, height, still, channels }, picture: index(picture), sound: index(sound), clear, color, origin, loose: kind == "mpegts" || kind == "mpeg", fps })
+    Ok(Source { path, media: edit.Media { seconds, width, height, still, channels }, picture: index(picture), sound: index(sound), clear, color, origin, starts, loose: kind == "mpegts" || kind == "mpeg", fps })
 }
 
 // Upright, and with square pixels.
@@ -321,18 +325,24 @@ fn tags() -> Str {
     "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 }
 
-// Reads a file from the last whole picture before `from`: what is earlier
-// has negative times, which the filters cut off exactly. Were ffmpeg to cut,
-// the picture that shows at `from`, but began before it, would be lost.
+// Reads a file from the last whole picture before `from`, which the filters
+// cut to the moment. Were ffmpeg to cut, the picture that shows at `from`, but
+// began before it, would be lost. The times stay the file's own (`-copyts`):
+// versions of ffmpeg differ in how they move those of a broadcast.
 fn input(s: Source, from: Float, only: Str) -> List[Str] {
-    let seek = if s.media.still { [] } else { ["-noaccurate_seek", "-seek_timestamp", "1", "-ss", plain(from - early(s, from) + s.origin)] }
+    let seek = if s.media.still { [] } else { ["-noaccurate_seek", "-ss", plain(from - early(s, from) + s.origin - s.starts)] }
     // a file whose size changes in the middle goes on through the same filters
     seek + [only, "-reinit_filter", "0", "-i", "file:{s.path}"]
 }
 
-// How much earlier than `from` it is read, for the filters to take off.
+// How much earlier than `from` to begin, where a seek lands late.
 fn early(s: Source, from: Float) -> Float {
     if !s.loose { 0.0 } else if from < 5.0 { from } else { 5.0 }
+}
+
+// Moves `from` to 0; what is earlier is cut off after this.
+fn zero(s: Source, from: Float) -> Str {
+    "setpts=PTS-{plain(from + s.origin)}/TB"
 }
 
 // The input of a shot, and the filters that make its frames of it.
@@ -349,10 +359,9 @@ fn shot_plan(e: edit.Edit, shot: Shot, number: Int, tone_map: Bool) -> (List[Str
     let unread = if still < fade_in { 0 } else { still }
     let count = shot.to - shot.first - unread
     let from = c.from + edit.seconds(e.fps, unread)
-    let before = early(s, from)
     let at = edit.spot(e, p, s.media.width, s.media.height)
     let box = edit.box_spot(e, p)
-    let mut fs = if before > 0.0 && !s.media.still { ["setpts=PTS-{plain(before)}/TB"] } else { [] }
+    let mut fs = if s.media.still { [] } else { [zero(s, from)] }
     fs.push("fps={rate_text(e.fps)}:start_time=0:round=near")
     if s.color == Bright && tone_map {
         fs.push("zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:param=0.5:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
@@ -452,8 +461,7 @@ fn sound_filters(e: edit.Edit, t: edit.Track, c: edit.Clip, s: Source) -> Str {
     let (first, after) = c.frames(e.fps)
     let start = edit.sample(e.fps, first)
     let n = edit.sample(e.fps, after) - start
-    let before = early(s, c.from)
-    let mut fs = if before > 0.0 { ["asetpts=PTS-{plain(before)}/TB"] } else { [] }
+    let mut fs = ["a" + zero(s, c.from)]
     fs.push("atrim=start=0,aresample=48000:async=1:first_pts=0")
     // ffmpeg would make one channel 3 dB quieter
     fs.push(if s.media.channels == 1 { "aformat=sample_fmts=fltp,pan=stereo|c0=c0|c1=c0" } else { "aformat=sample_fmts=fltp:channel_layouts=stereo" })
@@ -729,7 +737,7 @@ pub fn render(
     }
     if !picture && !has_sound { return Err(Wrong(["there is no sound in it"])) }
     let graph = (base.graph + heard.graph).join(";\n")
-    let mut args = ["-v", "error", "-nostdin", "-y", "-progress", "pipe:1", "-stats_period", "0.25"] + base.inputs + heard.inputs + beside
+    let mut args = ["-v", "error", "-nostdin", "-y", "-copyts", "-progress", "pipe:1", "-stats_period", "0.25"] + base.inputs + heard.inputs + beside
     if graph != "" {
         // Its input is taken by the pictures of the parts, and Linux has no
         // longer argument.
@@ -788,7 +796,7 @@ fn raw_input(e: edit.Edit) -> List[Str] {
 fn make_parts(exec: Exec, parts: List[(Int, Int)], to: Process, old: Bool, plan: fn(Int, Int) -> Plan) -> Result[(), Failure] {
     for (from, after) in parts {
         let p = plan(from, after)
-        let args = ["-v", "error", "-nostdin"] + p.inputs + script(old) + ["-map", "[v]", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
+        let args = ["-v", "error", "-nostdin", "-copyts"] + p.inputs + script(old) + ["-map", "[v]", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
         let part = exec.start("ffmpeg", args).map_error(program)?
         let _ = part.write(p.graph.join(";\n"))
         part.close_input()
