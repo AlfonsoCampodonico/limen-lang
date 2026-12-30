@@ -1,0 +1,757 @@
+// What each file of a program says to the others, declaration by
+// declaration, and which declarations each names: from these, what a
+// development build's units and the shared parts depend on, so that an edit
+// to a type makes again the units that can hold a value of it and no other's.
+//
+// A file is split into regions, each a declaration (`scan`): its tokens but
+// for the body of a function without type parameters, the names it declares,
+// and those it says. A unit's code can only have a value of a type that some
+// name in its files leads to, through the declarations: a function's
+// parameters and result, a type's fields, its methods' own. So a unit is made
+// from its files and from every region reached that way (`Graph.context`).
+// What can be reached without its name is not left to this:
+//   - a variant written alone means what the program's enums say (`Variants`);
+//   - a unit of measure, a method on a built-in type or one of the standard
+//     library, and what the scan has no name for are `loose`: everything
+//     that reaches their file by its `use`s depends on them.
+// A file of the standard library is the compiler's own, so it is one region
+// that never changes.
+use hash
+use identity
+use lexer
+use naming
+use wrapping
+
+// A declaration of a file.
+pub struct Region {
+    // what it declares, an enum's variants too; none makes it loose
+    pub names: List[Str],
+    // an enum's variants, each `Enum.Variant`
+    pub variants: List[Str],
+    // the type a method is on, as written, `Point` or `geo.Point`; or ""
+    pub on: Str,
+    // a digest of its tokens, and one of them with the lines a generic
+    // function's are at, which its instances say when they panic
+    pub digest: Str,
+    pub lined: Str,
+    // what it names: the file's own (`Point`), other modules' (`geo.Point`),
+    // and words that may be a variant
+    pub says: List[Str],
+}
+
+// What a file says to the rest of the program, and what it says of the rest.
+pub struct Declared {
+    // whether it can't be parsed without its bodies (limen.lazy_refused)
+    pub refused: Bool,
+    // a digest of its `use` lines, and one of all it declares
+    pub uses: Str,
+    pub whole: Str,
+    pub regions: List[Region],
+    // what it names of others anywhere in it, bodies too
+    pub says: List[Str],
+}
+
+// An item of a file as `scan` is told of it: where its name is, the name
+// ("" for a unit of measure's), and an enum's variants.
+pub struct Named {
+    pub lo: Int,
+    pub name: Str,
+    pub variants: List[Str],
+}
+
+// Where in a file its functions are, by the bytes they are at.
+pub struct Spots {
+    pub items: List[Named],
+    // the bodies of the functions without type parameters
+    pub bodies: List[(Int, Int)],
+    // the declarations whose lines the code of other units may say, and the
+    // generic functions, whose instances' code does
+    pub foreign: List[(Int, Int)],
+    pub generic: List[(Int, Int)],
+}
+
+// A digest of `text`, 128 bits in hex: two multiplicative hashes of its
+// 8-byte words, much quicker than md5 in Limen, for telling one file's
+// text from another's (not against anyone making two the same).
+pub fn text_id(text: Str) -> Str {
+    let b = text.to_bytes()
+    let n = b.len()
+    let mut h1 = 0x2545f4914f6cdd1d ^ n
+    let mut h2 = 0x6c62272e07bb0142 ^ (n * 31)
+    let whole = n - n % 8
+    let mut i = 0
+    while i < whole {
+        let w = b.u64_le(i).to_int()
+        h1 = wrapping.mul(h1 ^ w, 0x100000001b3)
+        h2 = wrapping.mul(h2 ^ w, 0x5851f42d4c957f2d) ^ (h2 >> 29)
+        i = i + 8
+    }
+    while i < n {
+        h1 = wrapping.mul(h1 ^ b[i], 0x100000001b3)
+        h2 = wrapping.mul(h2 ^ b[i], 0x5851f42d4c957f2d) ^ (h2 >> 29)
+        i = i + 1
+    }
+    identity.hex64(h1) + identity.hex64(h2)
+}
+
+// ---------- a file's regions ----------
+
+// The words a list of tokens has, into `out`: those that `keep` takes, and
+// what it names of the modules used as `uses`, `module.name` (a tagged string
+// calls its module's `tag`). False when the source inside a string does not
+// lex.
+fn words_in(toks: List[lexer.Token], uses: Map[Str, Bool], keep: fn(Str) -> Bool, mut out: Map[Str, Bool]) -> Bool {
+    let mut ok = true
+    for i in 0..<toks.len() {
+        match toks[i].kind {
+            Ident(m) => {
+                if uses.contains(m) && i + 1 < toks.len() {
+                    match toks[i + 1].kind {
+                        Symbol(".") if i + 2 < toks.len() => {
+                            if let Ident(x) = toks[i + 2].kind {
+                                out[m + "." + x] = true
+                            }
+                        },
+                        StrLit(_) => {
+                            out[m + ".tag"] = true
+                        },
+                        _ => {},
+                    }
+                }
+                if keep(m) {
+                    out[m] = true
+                }
+            },
+            StrLit(parts) => {
+                for p in parts {
+                    if let Interp(code, _) = p {
+                        match lexer.lex(code) {
+                            Ok(ts) => {
+                                ok = words_in(ts, uses, keep, mut out) && ok
+                            },
+                            Err(_) => {
+                                ok = false
+                            },
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    ok
+}
+
+// The words with a capital that mean something in every program. An enum of
+// the program may still have a variant of one's name (Graph.odd).
+fn common() -> List[Str] {
+    ["Int", "Float", "Bool", "Str", "Bytes", "List", "Map", "Option", "Result", "Some", "None", "Ok", "Err"]
+}
+
+fn is_common(w: Str) -> Bool {
+    match w {
+        "Int" | "Float" | "Bool" | "Str" | "Bytes" | "List" | "Map" | "Option" | "Result" | "Some" | "None" | "Ok" | "Err" => true,
+        _ => false,
+    }
+}
+
+// Whether `w` may be a variant written alone (parser.is_upper).
+fn maybe_variant(w: Str) -> Bool {
+    let c = w.slice(0, 1)
+    c >= "A" && c <= "Z" && !is_common(w)
+}
+
+// Whether the token at `j` begins a declaration where one may.
+fn begins(toks: List[lexer.Token], j: Int) -> Bool {
+    match toks[j].kind {
+        Keyword(w) => ["fn", "struct", "enum", "interface", "pub", "use"].contains(w),
+        Symbol(s) => s == "@",
+        Ident(w) => ["type", "bits", "device", "chip", "unit", "foreign", "test", "bench", "fuzz"].contains(w) && j + 1 < toks.len() && match toks[j + 1].kind {
+            Ident(_) | StrLit(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+// The type a method is on, as written, when the tokens of a region are a
+// function's whose first parameter is `self`.
+fn method_on(toks: List[lexer.Token]) -> Str {
+    let Some(at) = toks.with_index().find(|t| t.1.kind == Keyword("fn")).map(|t| t.0) else {
+        return ""
+    }
+    // `fn name[T](mut self: geo.Point[T]`
+    let mut j = at
+    while j < toks.len() && toks[j].kind != Symbol("(") {
+        j = j + 1
+    }
+    j = j + 1
+    if j < toks.len() && toks[j].kind == Keyword("mut") {
+        j = j + 1
+    }
+    if j + 2 >= toks.len() || toks[j].kind != Ident("self") || toks[j + 1].kind != Symbol(":") {
+        return ""
+    }
+    match toks[j + 2].kind {
+        Ident(a) => if j + 4 < toks.len() && toks[j + 3].kind == Symbol(".") {
+            match toks[j + 4].kind {
+                Ident(b) => a + "." + b,
+                _ => "?",
+            }
+        } else { a },
+        _ => "?",
+    }
+}
+
+// A file that does not lex: its text is all there is to say of it.
+fn unread(text: Str) -> Declared {
+    let d = hash.md5_hex(text.to_bytes())
+    Declared { refused: true, uses: d, whole: d, regions: [Region { names: [], variants: [], on: "", digest: d, lined: d, says: [] }], says: [] }
+}
+
+struct Open {
+    lo: Int,
+    use_line: Bool,
+    test: Bool,
+    toks: List[lexer.Token],
+    text: List[Str],
+    lined: List[Str],
+}
+
+// The file `text`, whose functions and types are at `at`, and which uses the
+// modules `uses`. `std`: it is one of the standard library's. `refuses`: a
+// name then the symbol after it that keep the file from being parsed without
+// its bodies.
+pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, refuses: fn(Str, Str) -> Bool) -> Declared {
+    let n = text.len()
+    let Ok((toks, _)) = lexer.lex_comments(text) else {
+        return unread(text)
+    }
+    let mut used: Map[Str, Bool] = map()
+    for u in uses {
+        used[u] = true
+    }
+    let mut says: Map[Str, Bool] = map()
+    let mut refused = !words_in(toks, used, maybe_variant, mut says)
+    let mut before = ""
+    for t in toks {
+        let sym = match t.kind {
+            Symbol(x) => x,
+            _ => "",
+        }
+        if (sym == "(" || sym == ".") && before != "" && refuses(before, sym) {
+            refused = true
+        }
+        before = match t.kind {
+            Ident(x) => x,
+            _ => "",
+        }
+    }
+    if std {
+        let variants = at.items.flat_map(|i| i.variants.map(|v| i.name + "." + v))
+        let all = says.keys().sort()
+        return Declared { refused, uses: "", whole: "", regions: [Region { names: ["*"], variants, on: "", digest: "", lined: "", says: all }], says: all }
+    }
+    let opens = split(text, toks.filter(|t| t.lo < n), at)
+    // the names in each
+    let items = at.items.sort_by(|i| i.lo)
+    let mut named: List[(List[Str], List[Str])] = []
+    let mut own: Map[Str, Bool] = map()
+    let mut i = 0
+    for (j, o) in opens.with_index() {
+        let end = if j + 1 < opens.len() { opens[j + 1].lo } else { n }
+        let mut names: List[Str] = []
+        let mut variants: List[Str] = []
+        let mut loose = false
+        while i < items.len() && items[i].lo < end {
+            let it = items[i]
+            i = i + 1
+            if it.lo < o.lo {
+                continue
+            }
+            loose = loose || it.name == ""
+            names = names + [it.name] + it.variants
+            variants = variants + it.variants.map(|v| it.name + "." + v)
+        }
+        let names = if loose { [] } else { names.distinct() }
+        if !o.use_line && !o.test {
+            for x in names {
+                own[x] = true
+            }
+        }
+        named.push((names, variants))
+    }
+    let keep = |w: Str| own.contains(w) || maybe_variant(w)
+    let mut regions: List[Region] = []
+    let mut lines: List[Str] = []
+    for (o, (names, variants)) in opens.zip(named) {
+        if o.use_line {
+            lines.push(o.text.join(""))
+            continue
+        }
+        // (no other module can name a test)
+        if o.test {
+            continue
+        }
+        let mut words: Map[Str, Bool] = map()
+        if !words_in(o.toks, used, keep, mut words) {
+            refused = true
+        }
+        let digest = text_id(o.text.join(""))
+        let lined = if o.lined.len() == o.text.len() { digest } else { text_id(o.lined.join("")) }
+        regions.push(Region { names, variants, on: method_on(o.toks), digest, lined, says: words.keys().sort() })
+    }
+    let whole = text_id(regions.map(|r| r.names.join(" ") + "\0" + r.digest).join("\0"))
+    Declared { refused, uses: text_id(lines.join("\n")), whole, regions, says: says.keys().sort() }
+}
+
+// The tokens of a file by declaration: one begins at the first token of a
+// line, outside brackets, that a declaration can begin with. An attribute is
+// of the one after it. A word this does not know leaves a declaration in the
+// region before it, which then has both names.
+fn split(text: Str, toks: List[lexer.Token], at: Spots) -> List[Open] {
+    let spans = at.bodies.filter(|s| 0 <= s.0 && s.0 < s.1 && s.1 <= text.len()).sort_by(|s| s.0)
+    let placed = at.foreign.sort_by(|s| s.0)
+    let generic = at.generic.sort_by(|s| s.0)
+    let bs = if placed.is_empty() && generic.is_empty() { [] } else { text.bytes() }
+    let mut out: List[Open] = []
+    let mut depth = 0
+    let mut after_at = false
+    let mut si = 0
+    let mut pi = 0
+    let mut gi = 0
+    let mut line = 1
+    let mut counted = 0
+    for (j, t) in toks.with_index() {
+        while si < spans.len() && spans[si].1 <= t.lo {
+            si = si + 1
+        }
+        if si < spans.len() && spans[si].0 <= t.lo && !out.is_empty() {
+            // inside a body: its opening brace stands for it
+            if t.lo == spans[si].0 {
+                let k = out.len() - 1
+                out[k].text.push(" \{}")
+                out[k].lined.push(" \{}")
+            }
+            continue
+        }
+        if out.is_empty() || depth == 0 && t.nl && begins(toks, j) {
+            if out.is_empty() || !after_at {
+                let word = |k: Int| if k < toks.len() {
+                    match toks[k].kind {
+                        Keyword(w) | Ident(w) => w,
+                        _ => "",
+                    }
+                } else { "" }
+                let what = if word(j) == "pub" { word(j + 1) } else { word(j) }
+                out.push(Open { lo: t.lo, use_line: what == "use", test: ["test", "bench", "fuzz"].contains(what), toks: [], text: [], lined: [] })
+            }
+            after_at = t.kind == Symbol("@")
+        }
+        match t.kind {
+            Symbol("(" | "[" | "\{") => {
+                depth = depth + 1
+            },
+            Symbol(")" | "]" | "\}") => {
+                depth = (depth - 1).max(0)
+            },
+            _ => {},
+        }
+        let k = out.len() - 1
+        // (a file's first token begins no line, unless something is above it)
+        let begins_line = t.nl || out[k].toks.is_empty()
+        out[k].toks.push(t)
+        let tok = (if begins_line { "\n" } else { " " }) + text.slice(t.lo, t.hi)
+        out[k].text.push(tok)
+        out[k].lined.push(tok)
+        while pi < placed.len() && placed[pi].1 <= t.lo {
+            pi = pi + 1
+        }
+        while gi < generic.len() && generic[gi].1 <= t.lo {
+            gi = gi + 1
+        }
+        let in_placed = pi < placed.len() && placed[pi].0 <= t.lo
+        let in_generic = gi < generic.len() && generic[gi].0 <= t.lo
+        if in_placed || in_generic {
+            while counted < t.lo {
+                if bs[counted] == 10 {
+                    line = line + 1
+                }
+                counted = counted + 1
+            }
+            if in_placed {
+                out[k].text.push("@{line}")
+            }
+            out[k].lined.push("@{line}")
+        }
+    }
+    out
+}
+
+// ---------- as words of a record ----------
+
+// A file's `Declared` as words of a record (limen.dev_load), and back. A
+// region is its lists, words with spaces between, and `;` between those.
+pub fn words(d: Declared) -> Str {
+    let one = |r: Region| [r.digest, if r.lined == r.digest { "" } else { r.lined }, r.on, r.names.join(" "), r.variants.join(" "), r.says.join(" ")].join(";")
+    ([if d.refused { "1" } else { "0" }, d.uses, d.whole, d.says.join(" ")] + d.regions.map(one)).join("\t")
+}
+
+pub fn of_words(words: List[Str]) -> Option[Declared] {
+    let [refused, uses, whole, says, ..rest] = words else {
+        return None
+    }
+    let list = |s: Str| if s == "" { [] } else { s.split(" ") }
+    let mut regions: List[Region] = []
+    for r in rest {
+        let [digest, lined, on, names, variants, said] = r.split(";") else {
+            return None
+        }
+        regions.push(Region { digest, lined: if lined == "" { digest } else { lined }, on, names: list(names), variants: list(variants), says: list(said) })
+    }
+    Some(Declared { refused: refused == "1", uses, whole, regions, says: list(says) })
+}
+
+// Whether the regions of a file are what they were, lines and all.
+pub fn same(a: Declared, b: Declared) -> Bool {
+    a.regions.len() == b.regions.len() && a.regions.zip(b.regions).all(|x| x.0.lined == x.1.lined && x.0.digest == x.1.digest && x.0.names == x.1.names)
+}
+
+// ---------- the program's ----------
+
+// A module's file: its name in the program, whether it is the standard
+// library's, the modules it uses (by which name, and their files), and what
+// it declares.
+pub struct File {
+    pub file: Int,
+    pub name: Str,
+    pub std: Bool,
+    pub uses: List[(Str, Int)],
+    pub declared: Declared,
+}
+
+struct Node {
+    file: Int,
+    region: Int,
+}
+
+// The regions of a program's modules and what each leads to. `lined`: with
+// the lines generic functions are at.
+pub struct Graph {
+    files: Map[Int, File],
+    by_module: Map[Str, Int],
+    nodes: List[Node],
+    first: Map[Int, Int],
+    names: Map[Int, Map[Str, List[Int]]],
+    // the regions with a variant, and the enums that have it
+    variants: Map[Str, List[(Int, Str)]],
+    // a type's methods in other files, by its region
+    more: Map[Int, List[Int]],
+    // the loose regions, by file, and the files each file reaches one of
+    loose: Map[Int, List[Int]],
+    // the variants named as something common is
+    odd: Str,
+    lined: Bool,
+    order: Map[Int, Int],
+    low: Map[Int, Int],
+    stack: List[Int],
+    out: Map[Int, Str],
+}
+
+pub fn graph(files: List[File], lined: Bool) -> Graph {
+    let mut g = Graph { files: map(), by_module: map(), nodes: [], first: map(), names: map(), variants: map(), more: map(), loose: map(), odd: "", lined, order: map(), low: map(), stack: [], out: map() }
+    for f in files {
+        g.files[f.file] = f
+        g.by_module[f.name] = f.file
+        g.first[f.file] = g.nodes.len()
+        let mut names: Map[Str, List[Int]] = map()
+        for (k, r) in f.declared.regions.with_index() {
+            let at = g.nodes.len()
+            g.nodes.push(Node { file: f.file, region: k })
+            if !f.std {
+                for x in r.names {
+                    if names.contains(x) {
+                        names[x].push(at)
+                    } else {
+                        names[x] = [at]
+                    }
+                }
+            }
+            for v in r.variants {
+                let dot = v.index_of(".") ?? 0
+                let name = v.slice(dot + 1, v.len())
+                let en = (if f.name == "" { "" } else { f.name + "." }) + v.slice(0, dot)
+                if g.variants.contains(name) {
+                    g.variants[name].push((at, en))
+                } else {
+                    g.variants[name] = [(at, en)]
+                }
+            }
+        }
+        g.names[f.file] = names
+    }
+    g.odd = common().filter(|w| g.variants.contains(w)).map(|w| w + " " + g.variants[w].map(|v| v.1).sort().join(" ")).join("\0")
+    let mut loose: Map[Int, List[Int]] = map()
+    for f in files.filter(|f| !f.std) {
+        for (k, r) in f.declared.regions.with_index() {
+            let at = g.first[f.file] + k
+            let types = if r.on == "" { [] } else { g.named(f.file, r.on) }
+            if r.names.is_empty() || r.on != "" && types.is_empty() {
+                loose[f.file] = (loose.get(f.file) ?? []) + [at]
+            }
+            for t in types {
+                if t != at {
+                    g.more[t] = (g.more.get(t) ?? []) + [at]
+                }
+            }
+        }
+    }
+    g.loose = g.reaching(loose)
+    g
+}
+
+// For each file, the regions `of` has for the files it reaches by its uses.
+fn reaching(self: Graph, of: Map[Int, List[Int]]) -> Map[Int, List[Int]] {
+    let mut out: Map[Int, List[Int]] = map()
+    if of.is_empty() {
+        return out
+    }
+    let mut users: Map[Int, List[Int]] = map()
+    for f in self.files.values() {
+        for u in f.uses {
+            if users.contains(u.1) {
+                users[u.1].push(f.file)
+            } else {
+                users[u.1] = [f.file]
+            }
+        }
+    }
+    for (k, nodes) in of.entries() {
+        let mut seen: Map[Int, Bool] = map()
+        let mut next = [k]
+        while let Some(x) = next.pop() {
+            if !seen.contains(x) {
+                seen[x] = true
+                out[x] = (out.get(x) ?? []) + nodes
+                for u in users.get(x) ?? [] {
+                    next.push(u)
+                }
+            }
+        }
+    }
+    out
+}
+
+// The regions the file `k` names by `word`, `Point` or `geo.Point`; not the
+// standard library's.
+fn named(self: Graph, k: Int, word: Str) -> List[Int] {
+    match word.index_of(".") {
+        None => match self.names.get(k) {
+            Some(m) => m.get(word) ?? [],
+            None => [],
+        },
+        Some(dot) => {
+            let m = word.slice(0, dot)
+            match self.files.get(k).flat_map(|f| f.uses.find(|u| u.0 == m)) {
+                Some(u) => match self.names.get(u.1) {
+                    Some(there) => there.get(word.slice(dot + 1, word.len())) ?? [],
+                    None => [],
+                },
+                None => [],
+            }
+        },
+    }
+}
+
+// What the variant `v` written alone in the file `k` may be: its enums'
+// regions, and what to say of them in a digest (checker.variant_scope: the
+// file's own come first, then the prelude's, then any other module's).
+fn variant(self: Graph, k: Int, v: Str) -> (List[Int], Str) {
+    let Some(all) = self.variants.get(v) else {
+        return ([], "")
+    }
+    let many = if all.len() > 1 { "+" } else { "" }
+    if all.any(|x| self.nodes[x.0].file == k) {
+        return ([], v + many)
+    }
+    let f = self.files[k]
+    // (the standard library's code has no value of the program's enums)
+    let near = if f.std { [] } else if all.len() == 1 { all } else { all.filter(|x| f.uses.any(|u| u.1 == self.nodes[x.0].file)) }
+    (near.map(|x| x.0), v + " " + all.map(|x| x.1).sort().join(" "))
+}
+
+// What the words `says` of the file `k` lead to, into `out`, and what else a
+// digest has to say of them.
+fn follow(self: Graph, k: Int, says: List[Str], mut out: Map[Int, Bool]) -> List[Str] {
+    let mut also: List[Str] = []
+    let f = self.files[k]
+    for w in says {
+        match w.index_of(".") {
+            Some(dot) => {
+                let m = w.slice(0, dot)
+                if let Some(u) = f.uses.find(|u| u.0 == m) && let Some(to) = self.files.get(u.1) {
+                    if to.std {
+                        out[self.first[u.1]] = true
+                    } else {
+                        for x in self.names[u.1].get(w.slice(dot + 1, w.len())) ?? [] {
+                            out[x] = true
+                        }
+                    }
+                }
+            },
+            None => {
+                if !f.std {
+                    for x in self.names[k].get(w) ?? [] {
+                        out[x] = true
+                    }
+                }
+                if maybe_variant(w) {
+                    let (xs, what) = self.variant(k, w)
+                    for x in xs {
+                        out[x] = true
+                    }
+                    if what != "" {
+                        also.push(what)
+                    }
+                }
+            },
+        }
+    }
+    also
+}
+
+// Regions that lead to each other are found together (Tarjan's strongly
+// connected components) and share a digest, of what they are and of all they
+// lead to.
+fn visit(mut self: Graph, at: Int) {
+    let order = self.order.len()
+    self.order[at] = order
+    self.low[at] = order
+    self.stack.push(at)
+    let to = self.leads(at).0
+    for o in to {
+        if !self.order.contains(o) {
+            self.visit(o)
+            self.low[at] = self.low[at].min(self.low[o])
+        } else if !self.out.contains(o) {
+            self.low[at] = self.low[at].min(self.order[o])
+        }
+    }
+    if self.low[at] != order {
+        return
+    }
+    let mut first = self.stack.len() - 1
+    while self.stack[first] != at {
+        first = first - 1
+    }
+    let together = self.stack.skip(first)
+    self.stack.truncate(first)
+    let mut beyond: Map[Str, Bool] = map()
+    let mut own: List[Str] = []
+    for m in together {
+        let (ends, what) = self.leads(m)
+        own.push(what)
+        for o in ends {
+            if let Some(d) = self.out.get(o) {
+                beyond[d] = true
+            }
+        }
+    }
+    let d = text_id((own.sort() + beyond.keys().sort()).join("\0"))
+    for m in together {
+        self.out[m] = d
+    }
+}
+
+// The regions `at` leads to, and what it is itself.
+fn leads(self: Graph, at: Int) -> (List[Int], Str) {
+    let n = self.nodes[at]
+    let f = self.files[n.file]
+    let r = f.declared.regions[n.region]
+    let mut to: Map[Int, Bool] = map()
+    let also = self.follow(n.file, r.says, mut to)
+    for m in self.more.get(at) ?? [] {
+        to[m] = true
+    }
+    (to.keys(), "{f.name}\0{r.names.join(" ")}\0{if self.lined { r.lined } else { r.digest }}\0{also.join("\0")}")
+}
+
+fn digests(mut self: Graph, to: Map[Int, Bool], also: List[Str]) -> Str {
+    let mut ds: Map[Str, Bool] = map()
+    for x in to.keys() {
+        if !self.order.contains(x) {
+            self.visit(x)
+        }
+        ds[self.out[x]] = true
+    }
+    text_id((ds.keys().sort() + also + [self.odd]).join("\0"))
+}
+
+// What the code of the file `k` depends on outside it: a digest of every
+// region it can reach by what it names.
+pub fn context(mut self: Graph, k: Int) -> Str {
+    let mut to: Map[Int, Bool] = map()
+    let also = self.follow(k, self.files[k].declared.says, mut to)
+    for x in self.loose.get(k) ?? [] {
+        to[x] = true
+    }
+    self.digests(to, also)
+}
+
+// What the instances of functions and types with these names (qualified as
+// the program has them, `geo.Point`) are made from.
+pub fn context_of(mut self: Graph, names: List[Str]) -> Str {
+    let mut to: Map[Int, Bool] = map()
+    for n in names {
+        let m = naming.module_of(n)
+        let base = if m == "" { n } else { n.slice(m.len() + 1, n.len()) }
+        if let Some(k) = self.by_module.get(m) {
+            for x in self.names[k].get(base) ?? [] {
+                to[x] = true
+            }
+        }
+    }
+    for xs in self.loose.values() {
+        for x in xs {
+            to[x] = true
+        }
+    }
+    self.digests(to, [])
+}
+
+// A digest of every region.
+pub fn all(self: Graph) -> Str {
+    text_id(self.nodes.map(|n| {
+        let r = self.files[n.file].declared.regions[n.region]
+        if self.lined { r.lined } else { r.digest }
+    }).join("\0"))
+}
+
+// The enums that have each variant (env.Cx.owners), as they are now that
+// files declare `now` instead of `was` (by module name).
+pub fn owners_now(owners: List[(Str, List[Str])], changed: List[(Str, Declared, Declared)]) -> List[(Str, List[Str])] {
+    let mut at: Map[Str, List[Str]] = map()
+    for (v, enums) in owners {
+        at[v] = enums
+    }
+    for (module, was, now) in changed {
+        let all = |d: Declared| d.regions.flat_map(|r| r.variants)
+        let (old, new) = (all(was), all(now))
+        if old == new {
+            continue
+        }
+        let part = |v: Str| {
+            let dot = v.index_of(".") ?? 0
+            (v.slice(dot + 1, v.len()), (if module == "" { "" } else { module + "." }) + v.slice(0, dot))
+        }
+        for v in old.filter(|v| !new.contains(v)) {
+            let (name, en) = part(v)
+            at[name] = (at.get(name) ?? []).filter(|e| e != en)
+        }
+        for v in new.filter(|v| !old.contains(v)) {
+            let (name, en) = part(v)
+            at[name] = (at.get(name) ?? []) + [en]
+        }
+    }
+    at.entries().filter(|e| !e.1.is_empty())
+}

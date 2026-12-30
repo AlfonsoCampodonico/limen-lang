@@ -1,0 +1,5 @@
+use shop
+
+pub fn of(s: shop.Shop) -> Int {
+    s.n * 3
+}
