@@ -1,0 +1,41 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "pdf-package-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/pdf/check.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "16 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "pdf-package-file-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/pdf/file.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "pdf-package-example-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/pdf/example.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    }
+  ]
+}

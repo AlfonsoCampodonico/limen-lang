@@ -1,0 +1,854 @@
+// From text to glyphs: which glyph each character gets beside its
+// neighbours, and where it goes. Kerning, ligatures, accents, and the forms
+// of Arabic letters come from the font's own tables (GSUB and GPOS, or the
+// older `kern`).
+//
+// Scripts whose letters change places (Devanagari and the others of India,
+// Burmese, Khmer) need more than this: `unready` says so.
+use bidi
+use font
+use unicode
+
+// A glyph to draw, from left to right. `text` is what it stands for: empty
+// for the second glyph of a character that has two.
+pub struct Glyph {
+    pub id: Int,
+    pub text: Str,
+    pub advance: Int,
+    pub dx: Int,
+    pub dy: Int,
+    // whether it belongs to the letter it stands on, or says nothing itself
+    pub mark: Bool,
+}
+
+// A glyph being worked on. `kind` is 1 for a letter, 2 for a ligature, 3 for a
+// mark. `form` is the bit of the form an Arabic letter takes. `whole` and
+// `part` say which ligature a mark came into, and beside which part.
+struct Item {
+    id: Int,
+    text: Str,
+    kind: Int,
+    form: Int,
+    hidden: Bool,
+    whole: Int,
+    part: Int,
+    parts: Int,
+    advance: Int,
+    dx: Int,
+    dy: Int,
+    // the glyph a mark sits on; -1 for none
+    on: Int,
+}
+
+struct Lookup {
+    kind: Int,
+    flag: Int,
+    marks: Int,
+    subs: List[Int],
+    mask: Int,
+}
+
+// What a font does to one script: the lookups in order, in stages.
+pub struct Plan {
+    script: Str,
+    changes: List[List[Lookup]],
+    places: List[Lookup],
+    kern: Int,
+}
+
+// ---- characters ----
+
+// Which letters of Arabic and its kin join: the ranges that join on both
+// sides, then those that join only the letter before.
+@const
+fn both() -> List[(Int, Int)] {
+    ranges("620 626 628 62a-62e 633-63f 641-647 649-64a 66e-66f 678-687 69a-6bf 6c1-6c2 6cc 6ce 6d0-6d1 6fa-6fc 6ff 712-714 71a-71d 71f-727 729 72b 72d-72e 74e-758 75c-76a 76d-770 772 775-777 77a-77f 7ca-7ea 841-845 848 84a-853 855 860 862-865 868 886 889-88d 88f 8a0-8a9 8af-8b0 8b3-8b8 8ba-8c8 1e900-1e943 640 7fa 883-885 200d")
+}
+
+@const
+fn before() -> List[(Int, Int)] {
+    ranges("622-625 627 629 62f-632 648 671-673 675-677 688-699 6c0 6c3-6cb 6cd 6cf 6d2-6d3 6d5 6ee-6ef 710 715-719 71e 728 72a 72c 72f 74d 759-75b 76b-76c 771 773-774 778-779 840 846-847 849 854 856-858 867 869-86a 870-882 88e 8aa-8ac 8ae 8b1-8b2 8b9")
+}
+
+fn ranges(s: Str) -> List[(Int, Int)] {
+    let mut out: List[(Int, Int)] = []
+    for r in s.split(" ") {
+        let ends = r.split("-").map(|x| hex(x))
+        out.push((ends[0], ends[ends.len() - 1]))
+    }
+    out.sort()
+}
+
+fn hex(s: Str) -> Int {
+    let mut x = 0
+    for b in s.bytes() {
+        x = x * 16 + (if b < 58 { b - 48 } else { b - 87 })
+    }
+    x
+}
+
+fn within(rs: List[(Int, Int)], c: Int) -> Bool {
+    let i = rs.partition_point(|r| r.1 < c)
+    i < rs.len() && rs[i].0 <= c
+}
+
+// A mark, which sits on the letter before it.
+pub fn mark(c: Int) -> Bool {
+    c >= 0x300 && bidi.kind(c) == bidi.NSM
+}
+
+// What has no ink and is not looked for in a font: joiners, marks of
+// direction, choices of a variant, control characters.
+pub fn unseen(c: Int) -> Bool {
+    c < 32 || c >= 127 && c < 160 || c == 0xad || c == 0x61c || c >= 0x200b && c <= 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x206f || c >= 0xfe00 && c <= 0xfe0f || c == 0xfeff || c >= 0xe0000 && c <= 0xe0fff
+}
+
+// The script of a character that this package cannot set, if it is of one.
+pub fn unready(c: Int) -> Option[Str] {
+    if c < 0x900 || c > 0xabff && c < 0x11000 { return None }
+    if c <= 0xdff {
+        let names = ["Devanagari", "Bengali", "Gurmukhi", "Gujarati", "Oriya", "Tamil", "Telugu", "Kannada", "Malayalam", "Sinhala"]
+        return Some(names[(c - 0x900) / 128])
+    }
+    if c >= 0xf00 && c <= 0xfff { return Some("Tibetan") }
+    if c >= 0x1000 && c <= 0x109f { return Some("Burmese") }
+    if c >= 0x1780 && c <= 0x17ff { return Some("Khmer") }
+    if c >= 0x1900 && c <= 0x1caf || c >= 0xa800 && c <= 0xa8ff || c >= 0xa980 && c <= 0xa9ff || c >= 0xaa00 && c <= 0xaaff || c >= 0xabc0 && c <= 0xabff || c >= 0x11000 && c <= 0x11fff { return Some("an Indic script") }
+    None
+}
+
+// The name OpenType has for the script of a character, "" for one that any
+// script uses, such as a digit.
+pub fn script(c: Int) -> Str {
+    if c < 0x41 { return "" }
+    if c < 0x2b0 {
+        return if c | 32 >= 97 && c | 32 <= 122 || c >= 0xc0 && c != 0xd7 && c != 0xf7 { "latn" } else { "" }
+    }
+    if c < 0x370 { return "" }
+    if c < 0x400 { return "grek" }
+    if c < 0x530 { return "cyrl" }
+    if c < 0x590 { return "armn" }
+    if c < 0x600 { return "hebr" }
+    if c < 0x700 { return "arab" }
+    if c < 0x750 { return "syrc" }
+    if c < 0x780 { return "arab" }
+    if c < 0x7c0 { return "thaa" }
+    if c < 0x800 { return "nko " }
+    if c >= 0x860 && c < 0x900 { return "arab" }
+    if c >= 0xe00 && c < 0xe80 { return "thai" }
+    if c >= 0xe80 && c < 0xf00 { return "lao " }
+    if c >= 0x10a0 && c < 0x1100 { return "geor" }
+    if c >= 0x1100 && c < 0x1200 || c >= 0xac00 && c < 0xd800 { return "hang" }
+    if c >= 0x1e00 && c < 0x1f00 { return "latn" }
+    if c >= 0x1f00 && c < 0x2000 { return "grek" }
+    if c >= 0x3040 && c < 0x3100 { return "kana" }
+    if c >= 0x3400 && c < 0xa000 || c >= 0xf900 && c < 0xfb00 || c >= 0x20000 && c < 0x40000 { return "hani" }
+    if c >= 0xfb1d && c < 0xfb50 { return "hebr" }
+    if c >= 0xfb50 && c < 0xfe00 || c >= 0xfe70 && c < 0xfeff { return "arab" }
+    ""
+}
+
+// The other half of a bracket, which text from right to left shows.
+fn mirrored(c: Int) -> Int {
+    match c {
+        40 => 41,
+        41 => 40,
+        60 => 62,
+        62 => 60,
+        91 => 93,
+        93 => 91,
+        123 => 125,
+        125 => 123,
+        171 => 0xbb,
+        187 => 0xab,
+        8249 => 0x203a,
+        8250 => 0x2039,
+        8804 => 0x2265,
+        8805 => 0x2264,
+        _ => c,
+    }
+}
+
+// ---- the font's tables ----
+
+// Where a glyph is in a coverage table; -1 when it is not.
+fn covered(d: Bytes, at: Int, id: Int) -> Int {
+    let n = font.u16(d, at + 2)
+    let mut lo = 0
+    let mut hi = n
+    if font.u16(d, at) == 1 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if font.u16(d, at + 4 + 2 * mid) < id { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < n && font.u16(d, at + 4 + 2 * lo) == id { lo } else { -1 }
+    } else {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if font.u16(d, at + 6 + 6 * mid) < id { lo = mid + 1 } else { hi = mid }
+        }
+        let r = at + 4 + 6 * lo
+        if lo < n && font.u16(d, r) <= id { font.u16(d, r + 4) + id - font.u16(d, r) } else { -1 }
+    }
+}
+
+fn class_of(d: Bytes, at: Int, id: Int) -> Int {
+    if at == 0 { return 0 }
+    if font.u16(d, at) == 1 {
+        let i = id - font.u16(d, at + 2)
+        return if i >= 0 && i < font.u16(d, at + 4) { font.u16(d, at + 6 + 2 * i) } else { 0 }
+    }
+    let n = font.u16(d, at + 2)
+    let mut lo = 0
+    let mut hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if font.u16(d, at + 6 + 6 * mid) < id { lo = mid + 1 } else { hi = mid }
+    }
+    let r = at + 4 + 6 * lo
+    if lo < n && font.u16(d, r) <= id { font.u16(d, r + 4) } else { 0 }
+}
+
+// The lookup at `index` of GSUB or GPOS, the table at `at`.
+fn lookup(f: font.Font, at: Int, index: Int, mask: Int) -> Lookup {
+    let d = f.data
+    let list = at + font.u16(d, at + 8)
+    let l = list + font.u16(d, list + 2 + 2 * index)
+    let mut kind = font.u16(d, l)
+    let flag = font.u16(d, l + 2)
+    // no font has as many; a damaged one can say so
+    let n = font.u16(d, l + 4).min(1000)
+    let mut subs = (0..<n).map(|i| l + font.u16(d, l + 6 + 2 * i))
+    let wrapper = if at == f.gsub { 7 } else { 9 }
+    if kind == wrapper && n > 0 {
+        kind = font.u16(d, subs[0] + 2)
+        subs = subs.map(|s| s + font.u32(d, s + 4))
+    }
+    let sets = if f.gdef > 0 && font.u16(d, f.gdef + 2) >= 2 { font.u16(d, f.gdef + 12) } else { 0 }
+    let marks = if flag & 16 != 0 && sets > 0 {
+        f.gdef + sets + font.u32(d, f.gdef + sets + 4 + 4 * font.u16(d, l + 6 + 2 * n))
+    } else {
+        0
+    }
+    Lookup { kind, flag, marks, subs, mask }
+}
+
+// The numbers of the lookups that the features `tags` name for a script,
+// each with the bit of the first feature that names it.
+fn lookups_of(f: font.Font, at: Int, script: Str, tags: List[(Str, Int)]) -> List[Lookup] {
+    let d = f.data
+    if at == 0 { return [] }
+    let scripts = at + font.u16(d, at + 4)
+    let mut sys = 0
+    let mut rank = 0
+    for i in 0..<font.u16(d, scripts) {
+        let r = scripts + 2 + 6 * i
+        let tag = d.slice(r, r + 4).to_str()
+        let worth = if tag == script { 3 } else if tag == "DFLT" { 2 } else if tag == "latn" { 1 } else { 0 }
+        if worth > rank {
+            let s = scripts + font.u16(d, r + 4)
+            if font.u16(d, s) > 0 {
+                rank = worth
+                sys = s + font.u16(d, s)
+            }
+        }
+    }
+    if sys == 0 { return [] }
+    let features = at + font.u16(d, at + 6)
+    let mut picked: Map[Int, Int] = map()
+    let must = font.u16(d, sys + 2)
+    let mut indexes = (0..<font.u16(d, sys + 4)).map(|i| font.u16(d, sys + 6 + 2 * i))
+    if must != 0xffff { indexes.push(must) }
+    for i in indexes {
+        let r = features + 2 + 6 * i
+        let tag = d.slice(r, r + 4).to_str()
+        let mask = if i == must { Some(0) } else { tags.find(|t| t.0 == tag)?.1 }
+        if let Some(m) = mask {
+            let from = features + font.u16(d, r + 4)
+            for k in 0..<font.u16(d, from + 2) { picked[font.u16(d, from + 4 + 2 * k)] = m }
+        }
+    }
+    let all = picked.entries().sort().take(1000).map(|p| lookup(f, at, p.0, p.1))
+    // more than any font needs is damage, and would take minutes
+    if all.sum_by(|l| l.subs.len()) > 5000 { [] } else { all }
+}
+
+// What `f` does to a script (`script` above).
+pub fn plan(f: font.Font, script: Str) -> Plan {
+    let joins = joining(script)
+    let mut stages = [[("ccmp", 0), ("locl", 0)]]
+    if joins {
+        for (i, tag) in ["isol", "fina", "medi", "init"].with_index() { stages.push([(tag, 1 << i)]) }
+        stages.push([("rlig", 0)])
+    }
+    stages.push([("rlig", 0), ("calt", 0), ("liga", 0), ("clig", 0), ("rclt", 0)].skip(if joins { 1 } else { 0 }))
+    let places = lookups_of(f, f.gpos, script, [("kern", 0), ("mark", 0), ("mkmk", 0), ("dist", 0), ("abvm", 0), ("blwm", 0)])
+    Plan {
+        script,
+        changes: stages.map(|s| lookups_of(f, f.gsub, script, s)).filter(|s| !s.is_empty()),
+        places,
+        kern: if places.any(|l| l.kind == 2) { 0 } else { old_kern(f) },
+    }
+}
+
+fn joining(script: Str) -> Bool {
+    script == "arab" || script == "syrc" || script == "nko "
+}
+
+// The pairs of the `kern` table, where it has them in the usual form.
+fn old_kern(f: font.Font) -> Int {
+    if f.kern == 0 || font.u16(f.data, f.kern) != 0 { return 0 }
+    let mut at = f.kern + 4
+    for _ in 0..<font.u16(f.data, f.kern + 2) {
+        if font.u16(f.data, at + 4) & 0xff07 == 1 { return at + 6 }
+        at = at + font.u16(f.data, at + 2)
+    }
+    0
+}
+
+fn kern_of(d: Bytes, at: Int, a: Int, b: Int) -> Int {
+    let want = a << 16 | b
+    let mut lo = 0
+    let mut hi = font.u16(d, at)
+    let n = hi
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if font.u32(d, at + 8 + 6 * mid) < want { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < n && font.u32(d, at + 8 + 6 * lo) == want { font.i16(d, at + 12 + 6 * lo) } else { 0 }
+}
+
+// ---- walking over glyphs ----
+
+// Whether a lookup passes over this glyph as if it were not there.
+fn skipped(f: font.Font, l: Lookup, x: Item) -> Bool {
+    if l.flag & 0xff1e == 0 { return false }
+    if x.kind == 1 { return l.flag & 2 != 0 }
+    if x.kind == 2 { return l.flag & 4 != 0 }
+    if x.kind != 3 { return false }
+    if l.flag & 8 != 0 { return true }
+    if l.flag & 16 != 0 { return covered(f.data, l.marks, x.id) < 0 }
+    let class = l.flag >> 8
+    let table = font.u16(f.data, f.gdef + 10)
+    class != 0 && (table == 0 || class_of(f.data, f.gdef + table, x.id) != class)
+}
+
+// The next glyph that `l` sees from `i`, one way or the other; -1 for none.
+fn beside(f: font.Font, l: Lookup, xs: List[Item], i: Int, step: Int) -> Int {
+    let mut k = i + step
+    while k >= 0 && k < xs.len() {
+        if !skipped(f, l, xs[k]) { return k }
+        k = k + step
+    }
+    -1
+}
+
+// How a rule names a glyph: by its number, its class, or a coverage table.
+enum By {
+    Number,
+    Class(Int),
+    Coverage(Int),
+}
+
+fn same(d: Bytes, by: By, want: Int, id: Int) -> Bool {
+    match by {
+        Number => id == want,
+        Class(at) => class_of(d, at, id) == want,
+        Coverage(base) => covered(d, base + want, id) >= 0,
+    }
+}
+
+// The places of `count` glyphs that a rule names from `at` on, going from `i`.
+fn matched(f: font.Font, l: Lookup, xs: List[Item], i: Int, step: Int, by: By, at: Int, count: Int) -> Option[List[Int]] {
+    let mut out: List[Int] = []
+    let mut k = i
+    for n in 0..<count {
+        k = beside(f, l, xs, k, step)
+        if k < 0 || !same(f.data, by, font.u16(f.data, at + 2 * n), xs[k].id) { return None }
+        out.push(k)
+    }
+    Some(out)
+}
+
+// A rule that holds at some place: the glyphs it is about, and where the
+// lookups to use on them are listed.
+struct Hit {
+    places: List[Int],
+    list: Int,
+    count: Int,
+}
+
+// The rule of a contextual lookup that holds at `i`.
+fn context(f: font.Font, l: Lookup, sub: Int, xs: List[Item], i: Int, chain: Bool) -> Option[Hit] {
+    let d = f.data
+    let form = font.u16(d, sub)
+    if form == 3 {
+        let by = Coverage(sub)
+        if chain {
+            let back = font.u16(d, sub + 2)
+            let input = sub + 4 + 2 * back
+            let n = font.u16(d, input)
+            let ahead = input + 2 + 2 * n
+            let m = font.u16(d, ahead)
+            if n == 0 || covered(d, sub + font.u16(d, input + 2), xs[i].id) < 0 { return None }
+            let rest = matched(f, l, xs, i, 1, by, input + 4, n - 1)?
+            matched(f, l, xs, i, -1, by, sub + 4, back)?
+            matched(f, l, xs, rest.last() ?? i, 1, by, ahead + 2, m)?
+            let list = ahead + 2 + 2 * m
+            return Some(Hit { places: [i] + rest, list: list + 2, count: font.u16(d, list) })
+        }
+        let n = font.u16(d, sub + 2)
+        if n == 0 || covered(d, sub + font.u16(d, sub + 6), xs[i].id) < 0 { return None }
+        let rest = matched(f, l, xs, i, 1, by, sub + 8, n - 1)?
+        return Some(Hit { places: [i] + rest, list: sub + 6 + 2 * n, count: font.u16(d, sub + 4) })
+    }
+    let c = covered(d, sub + font.u16(d, sub + 2), xs[i].id)
+    if c < 0 || form != 1 && form != 2 { return None }
+    let classes = |k: Int| if form == 1 { Number } else { Class(sub + font.u16(d, sub + 4 + 2 * k)) }
+    let sets = if form == 1 { sub + 4 } else if chain { sub + 10 } else { sub + 6 }
+    let which = if form == 1 { c } else {
+        class_of(d, sub + font.u16(d, sub + (if chain { 6 } else { 4 })), xs[i].id)
+    }
+    if which >= font.u16(d, sets) { return None }
+    let place = font.u16(d, sets + 2 + 2 * which)
+    if place == 0 { return None }
+    let set = sub + place
+    for r in 0..<font.u16(d, set) {
+        let hit = rule(f, l, set + font.u16(d, set + 2 + 2 * r), xs, i, chain, classes)
+        if hit.is_some() { return hit }
+    }
+    None
+}
+
+fn rule(f: font.Font, l: Lookup, at: Int, xs: List[Item], i: Int, chain: Bool, by: fn(Int) -> By) -> Option[Hit] {
+    let d = f.data
+    if !chain {
+        let n = font.u16(d, at)
+        let rest = matched(f, l, xs, i, 1, by(0), at + 4, n - 1)?
+        return Some(Hit { places: [i] + rest, list: at + 2 + 2 * n, count: font.u16(d, at + 2) })
+    }
+    let back = font.u16(d, at)
+    let input = at + 2 + 2 * back
+    let n = font.u16(d, input)
+    let ahead = input + 2 * n
+    let m = font.u16(d, ahead)
+    let rest = matched(f, l, xs, i, 1, by(1), input + 2, n - 1)?
+    matched(f, l, xs, i, -1, by(0), at + 2, back)?
+    matched(f, l, xs, rest.last() ?? i, 1, by(2), ahead + 2, m)?
+    let list = ahead + 2 + 2 * m
+    Some(Hit { places: [i] + rest, list: list + 2, count: font.u16(d, list) })
+}
+
+// ---- changing glyphs ----
+
+fn kind_of(f: font.Font, id: Int, usual: Int) -> Int {
+    let table = if f.gdef > 0 { font.u16(f.data, f.gdef + 4) } else { 0 }
+    if table == 0 { usual } else { class_of(f.data, f.gdef + table, id) }
+}
+
+// Uses `l` on the glyph at `i`. What comes back is where to go on, or -1 when
+// nothing in it is about this glyph.
+fn change(f: font.Font, l: Lookup, mut xs: List[Item], i: Int, nested: Int) -> Int {
+    let d = f.data
+    let id = xs[i].id
+    for sub in l.subs {
+        if l.kind == 5 || l.kind == 6 {
+            if let Some(h) = context(f, l, sub, xs, i, l.kind == 6) {
+                return nest(f, f.gsub, h, mut xs, nested, change)
+            }
+            continue
+        }
+        let c = covered(d, sub + font.u16(d, sub + 2), id)
+        if c < 0 { continue }
+        if l.kind == 1 {
+            let new = if font.u16(d, sub) == 1 { (id + font.i16(d, sub + 4)) & 65535 } else { font.u16(d, sub + 6 + 2 * c) }
+            xs[i].id = new
+            xs[i].kind = kind_of(f, new, xs[i].kind)
+            return i + 1
+        }
+        if l.kind == 2 {
+            let set = sub + font.u16(d, sub + 6 + 2 * c)
+            let n = font.u16(d, set)
+            if xs.len() + n > 10000 { return i + 1 }
+            let old = xs[i]
+            let new = (0..<n).map(|k| {
+                let to = font.u16(d, set + 2 + 2 * k)
+                { old with id: to, text: if k == 0 { old.text } else { "" }, kind: kind_of(f, to, old.kind) }
+            })
+            xs = xs.take(i) + new + xs.skip(i + 1)
+            return i + n
+        }
+        if l.kind == 4 {
+            let set = sub + font.u16(d, sub + 6 + 2 * c)
+            for k in 0..<font.u16(d, set) {
+                let lig = set + font.u16(d, set + 2 + 2 * k)
+                let n = font.u16(d, lig + 2)
+                if n == 0 { continue }
+                if let Some(rest) = matched(f, l, xs, i, 1, Number, lig + 4, n - 1) {
+                    join(f, mut xs, [i] + rest, font.u16(d, lig))
+                    return i + 1
+                }
+            }
+        }
+    }
+    -1
+}
+
+// Puts one glyph in the place of several; marks between them stay, and
+// remember which part they were beside.
+fn join(f: font.Font, mut xs: List[Item], places: List[Int], id: Int) {
+    let i = places[0]
+    let mut text = ""
+    let mut parts = 0
+    for p in places {
+        text = text + xs[p].text
+        parts = parts + xs[p].parts
+    }
+    let all_marks = places.all(|p| xs[p].kind == 3)
+    let whole = if all_marks { xs[i].whole } else { i + 1 }
+    let mut out = xs.take(i)
+    let part = xs[i].part
+    out.push({ xs[i] with id, text, whole, part: if all_marks { part } else { 0 }, parts, kind: kind_of(f, id, if all_marks { 3 } else { 2 }) })
+    let mut met = xs[i].parts
+    let mut next = 1
+    let mut k = i + 1
+    while k < xs.len() {
+        if next < places.len() && k == places[next] {
+            met = met + xs[k].parts
+            next = next + 1
+        } else if !all_marks && xs[k].kind == 3 && (next < places.len() || k == places[places.len() - 1] + 1 || out[out.len() - 1].whole == whole && out[out.len() - 1].kind == 3) {
+            out.push({ xs[k] with whole, part: met })
+        } else {
+            out.push(xs[k])
+        }
+        k = k + 1
+    }
+    xs = out
+}
+
+// Uses the lookups that a contextual rule lists.
+fn nest(f: font.Font, table: Int, h: Hit, mut xs: List[Item], nested: Int, use_on: fn(font.Font, Lookup, mut List[Item], Int, Int) -> Int) -> Int {
+    let mut places = h.places
+    let mut end = places[places.len() - 1] + 1
+    // limits that only a damaged font meets
+    if nested > 4 { return end }
+    for r in 0..<h.count.min(64) {
+        let which = font.u16(f.data, h.list + 4 * r)
+        if which >= places.len() || places[which] >= xs.len() { continue }
+        let l = lookup(f, table, font.u16(f.data, h.list + 4 * r + 2), 0)
+        let was = xs.len()
+        use_on(f, l, mut xs, places[which], nested + 1)
+        let grew = xs.len() - was
+        if grew != 0 {
+            end = end + grew
+            for k in which + 1..<places.len() { places[k] = (places[k] + grew).max(places[which]) }
+        }
+    }
+    end.max(h.places[0] + 1)
+}
+
+// ---- placing glyphs ----
+
+fn bits(x: Int) -> Int {
+    let mut n = 0
+    for i in 0..<16 { n = n + (x >> i & 1) }
+    n
+}
+
+// Moves a glyph by a value record: which of its numbers are there is `form`.
+fn move_by(d: Bytes, mut x: Item, at: Int, form: Int) {
+    let mut p = at
+    for bit in 0..<4 {
+        if form >> bit & 1 == 0 { continue }
+        let v = font.i16(d, p)
+        p = p + 2
+        if bit == 0 { x.dx = x.dx + v } else if bit == 1 { x.dy = x.dy + v } else if bit == 2 { x.advance = x.advance + v }
+    }
+}
+
+fn place(f: font.Font, l: Lookup, mut xs: List[Item], i: Int, nested: Int) -> Int {
+    let d = f.data
+    let id = xs[i].id
+    for sub in l.subs {
+        if l.kind == 7 || l.kind == 8 {
+            if let Some(h) = context(f, l, sub, xs, i, l.kind == 8) {
+                return nest(f, f.gpos, h, mut xs, nested, place)
+            }
+            continue
+        }
+        let c = covered(d, sub + font.u16(d, sub + 2), id)
+        if c < 0 { continue }
+        if l.kind == 1 {
+            let form = font.u16(d, sub + 4)
+            let at = if font.u16(d, sub) == 1 { sub + 6 } else { sub + 8 + c * 2 * bits(form) }
+            move_by(d, mut xs[i], at, form)
+            return i + 1
+        }
+        if l.kind == 2 {
+            let k = beside(f, l, xs, i, 1)
+            if k < 0 { return -1 }
+            let one = font.u16(d, sub + 4)
+            let two = font.u16(d, sub + 6)
+            let size = 2 * (bits(one) + bits(two))
+            let at = if font.u16(d, sub) == 1 {
+                pair_at(d, sub + font.u16(d, sub + 10 + 2 * c), size + 2, xs[k].id)
+            } else {
+                let a = class_of(d, sub + font.u16(d, sub + 8), id)
+                let b = class_of(d, sub + font.u16(d, sub + 10), xs[k].id)
+                let m = font.u16(d, sub + 14)
+                if a < font.u16(d, sub + 12) && b < m { sub + 16 + (a * m + b) * size } else { 0 }
+            }
+            if at == 0 { continue }
+            move_by(d, mut xs[i], at, one)
+            move_by(d, mut xs[k], at + 2 * bits(one), two)
+            return if two != 0 { k + 1 } else { k }
+        }
+        if l.kind >= 4 && l.kind <= 6 && attach(f, l, sub, mut xs, i, c) { return i + 1 }
+    }
+    -1
+}
+
+// The values for the pair with `id` in a set of pairs; 0 when there is none.
+fn pair_at(d: Bytes, set: Int, size: Int, id: Int) -> Int {
+    let n = font.u16(d, set)
+    let mut lo = 0
+    let mut hi = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if font.u16(d, set + 2 + mid * size) < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < n && font.u16(d, set + 2 + lo * size) == id { set + 4 + lo * size } else { 0 }
+}
+
+// Puts a mark on the letter, the ligature or the mark before it.
+fn attach(f: font.Font, l: Lookup, sub: Int, mut xs: List[Item], i: Int, c: Int) -> Bool {
+    let d = f.data
+    let mut k = i - 1
+    if l.kind == 6 {
+        k = beside(f, l, xs, i, -1)
+        if k < 0 || xs[k].kind != 3 { return false }
+        // both on one letter, or on one part of a ligature
+        if xs[k].whole != xs[i].whole || xs[i].whole > 0 && xs[k].part != xs[i].part { return false }
+    } else {
+        while k >= 0 && (xs[k].kind == 3 || xs[k].hidden) { k = k - 1 }
+        if k < 0 { return false }
+    }
+    let base = covered(d, sub + font.u16(d, sub + 4), xs[k].id)
+    if base < 0 { return false }
+    let classes = font.u16(d, sub + 6)
+    let marks = sub + font.u16(d, sub + 8)
+    let bases = sub + font.u16(d, sub + 10)
+    let class = font.u16(d, marks + 2 + 4 * c)
+    let own = marks + font.u16(d, marks + 4 + 4 * c)
+    let mut table = bases
+    let mut at = bases + 2 + 2 * (base * classes + class)
+    if l.kind == 5 {
+        table = bases + font.u16(d, bases + 2 + 2 * base)
+        let n = font.u16(d, table)
+        if n == 0 { return false }
+        let part = if xs[i].whole > 0 && xs[i].whole == xs[k].whole && xs[i].part > 0 { xs[i].part.min(n) } else { n }
+        at = table + 2 + 2 * ((part - 1) * classes + class)
+    }
+    if font.u16(d, at) == 0 { return false }
+    let on = table + font.u16(d, at)
+    xs[i].on = k
+    xs[i].dx = font.i16(d, on + 2) - font.i16(d, own + 2)
+    xs[i].dy = font.i16(d, on + 4) - font.i16(d, own + 4)
+    true
+}
+
+// ---- the whole ----
+
+// The glyphs of `s`, a piece of one script and one direction, all of whose
+// characters `f` has (`unseen` ones aside).
+pub fn shape(f: font.Font, p: Plan, s: Str, backwards: Bool) -> List[Glyph] {
+    let mut xs = items(f, p, s, backwards)
+    for stage in p.changes {
+        for l in stage {
+            let mut i = 0
+            while i < xs.len() {
+                let x = xs[i]
+                let next = if (l.mask == 0 || l.mask & x.form != 0) && !skipped(f, l, x) { change(f, l, mut xs, i, 0) } else { -1 }
+                i = if next < 0 { i + 1 } else { next }
+            }
+        }
+    }
+    for i in 0..<xs.len() {
+        xs[i].advance = if xs[i].hidden { 0 } else { f.advance(xs[i].id) }
+    }
+    for l in p.places {
+        let mut i = 0
+        while i < xs.len() {
+            let next = if skipped(f, l, xs[i]) { -1 } else { place(f, l, mut xs, i, 0) }
+            i = if next < 0 { i + 1 } else { next.max(i + 1) }
+        }
+    }
+    if p.kern > 0 {
+        for i in 1..<xs.len() { xs[i - 1].advance = xs[i - 1].advance + kern_of(f.data, p.kern, xs[i - 1].id, xs[i].id) }
+    }
+    settle(mut xs, backwards)
+    let mut out: List[Glyph] = []
+    for k in 0..<xs.len() {
+        let x = xs[if backwards { xs.len() - 1 - k } else { k }]
+        if !x.hidden { out.push(Glyph { id: x.id, text: x.text, advance: x.advance, dx: x.dx, dy: x.dy, mark: x.kind == 3 || x.text == "" }) }
+    }
+    out
+}
+
+// Marks take no room, and go where the glyph they sit on is.
+fn settle(mut xs: List[Item], backwards: Bool) {
+    for i in 0..<xs.len() {
+        let wide = xs[i].advance
+        if xs[i].kind == 3 { xs[i].advance = 0 }
+        let on = xs[i].on
+        if on < 0 {
+            if xs[i].kind != 3 { continue }
+            // a font that does not say where: over the letter before
+            if wide > 0 && !backwards { xs[i].dx = xs[i].dx - wide }
+            continue
+        }
+        let mut between = 0
+        if backwards {
+            for k in on + 1..<i + 1 { between = between + xs[k].advance }
+        } else {
+            for k in on..<i { between = between - xs[k].advance }
+        }
+        xs[i].dx = xs[i].dx + xs[on].dx + between
+        xs[i].dy = xs[i].dy + xs[on].dy
+    }
+}
+
+fn items(f: font.Font, p: Plan, s: Str, backwards: Bool) -> List[Item] {
+    let mut plain = true
+    for b in s.to_bytes().to_list() {
+        if b >= 0xcc { plain = false }
+    }
+    let mut cs = unicode.code_points(if plain { s } else { unicode.nfc(s) })
+    if !plain {
+        if p.script == "thai" || p.script == "lao " { cs = sara_am(cs) }
+        if p.script == "arab" || p.script == "hebr" { sort_marks(mut cs) }
+    }
+    // a letter with an accent that the font has only as two characters
+    if cs.any(|c| c >= 0xc0 && f.glyph(c) == 0) {
+        cs = cs.flat_map(|c| if f.glyph(c) == 0 && has(f, c) { unicode.code_points(unicode.nfd(c.to_char())) } else { [c] })
+    }
+    let mut xs: List[Item] = []
+    for c in cs {
+        let other = if backwards { mirrored(c) } else { c }
+        let m = f.glyph(other)
+        let hidden = unseen(c)
+        let id = if hidden {
+            if f.glyph(c) > 0 { f.glyph(c) } else { 0xffff }
+        } else if m > 0 { m } else { f.glyph(c) }
+        let usual = if c >= 0x300 && mark(c) { 3 } else { 1 }
+        let kind = if hidden { 0 } else { kind_of(f, id, usual) }
+        xs.push(Item { id, text: c.to_char(), kind, form: 0, hidden, whole: 0, part: 0, parts: 1, advance: 0, dx: 0, dy: 0, on: -1 })
+    }
+    if joining(p.script) { forms(mut xs, cs) }
+    if p.script == "thai" || p.script == "lao " { say_am(mut xs, cs) }
+    xs
+}
+
+// Copied text has SARA AM again, not the ring and the AA it is drawn with.
+fn say_am(mut xs: List[Item], cs: List[Int]) {
+    let mut ring = -1
+    for (i, c) in cs.with_index() {
+        if c == 0xe4d || c == 0xecd {
+            ring = i
+        } else if ring >= 0 && !over(c) {
+            if c == 0xe32 || c == 0xeb2 {
+                xs[ring].text = ""
+                xs[i].text = (c + 1).to_char()
+            }
+            ring = -1
+        }
+    }
+}
+
+// Whether the font can show a character, as it is or as a letter and marks.
+pub fn has(f: font.Font, c: Int) -> Bool {
+    if f.glyph(c) > 0 { return true }
+    if c < 0xc0 { return false }
+    let parts = unicode.code_points(unicode.nfd(c.to_char()))
+    parts.len() > 1 && parts.all(|p| f.glyph(p) > 0)
+}
+
+// Fonts expect the marks of one letter in the order they go on it, which is
+// not the order Unicode gives them: the dot in a Hebrew letter before its
+// vowel, and Arabic's doubling sign before its vowel.
+fn turn_of(c: Int) -> Int {
+    if c >= 0x5b0 && c <= 0x5bf { return [22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 14, 24, 12, 25, 0, 13][c - 0x5b0] }
+    if c >= 0x64b && c <= 0x652 { return [28, 29, 30, 31, 32, 33, 27, 34][c - 0x64b] }
+    if c >= 0x618 && c <= 0x61a { return c - 0x618 + 31 }
+    if c >= 0x8f0 && c <= 0x8f2 { return c - 0x8f0 + 28 }
+    match c {
+        1473 => 10,
+        1474 => 11,
+        1479 => 21,
+        64286 => 26,
+        1621 | 1763 => 25,
+        1620 | 1624 | 1756 | 1767 | 1768 => 26,
+        1648 => 35,
+        _ => if mark(c) { 99 } else { 0 },
+    }
+}
+
+fn sort_marks(mut cs: List[Int]) {
+    for i in 1..<cs.len() {
+        let c = cs[i]
+        let t = turn_of(c)
+        if t == 0 { continue }
+        let mut k = i
+        while k > 0 && turn_of(cs[k - 1]) > t {
+            cs[k] = cs[k - 1]
+            k = k - 1
+        }
+        cs[k] = c
+    }
+}
+
+// Which form each letter takes: 1 alone, 2 last, 4 in the middle, 8 first.
+fn forms(mut xs: List[Item], cs: List[Int]) {
+    // the letter before, if it reaches out to the next one
+    let mut from = -1
+    for i in 0..<xs.len() {
+        let c = cs[i]
+        if mark(c) || c != 0x200c && c != 0x200d && unseen(c) { continue }
+        let two = within(both(), c)
+        let one = within(before(), c)
+        if from >= 0 && (two || one) {
+            xs[from].form = if xs[from].form == 2 { 4 } else { 8 }
+            xs[i].form = 2
+        } else {
+            xs[i].form = 1
+        }
+        from = if two { i } else { -1 }
+    }
+}
+
+// Thai and Lao vowels and tones that stand over a letter.
+fn over(c: Int) -> Bool {
+    let n = if c >= 0xe80 { c - 0x80 } else { c }
+    n == 0xe31 || n >= 0xe34 && n <= 0xe37 || n >= 0xe47 && n <= 0xe4e || c == 0xebb
+}
+
+// Thai's SARA AM is a ring over the letter, under any tone, and then AA.
+fn sara_am(cs: List[Int]) -> List[Int] {
+    let mut out: List[Int] = []
+    for c in cs {
+        if c != 0xe33 && c != 0xeb3 {
+            out.push(c)
+            continue
+        }
+        let ring = c + 0x1a
+        let mut tones: List[Int] = []
+        while let Some(t) = out.last() && over(t) {
+            tones.push(t)
+            out.pop()
+        }
+        out.push(ring)
+        for t in tones.reverse() { out.push(t) }
+        out.push(c - 1)
+    }
+    out
+}

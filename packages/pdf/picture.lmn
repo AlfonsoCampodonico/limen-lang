@@ -1,0 +1,203 @@
+// Pictures as a PDF holds them. A JPEG and most PNGs go in as they are,
+// without being decoded, so they cost no time and lose nothing.
+use compress
+
+pub struct Picture {
+    // as it is seen, after the turn a camera's note asks for
+    pub width: Int,
+    pub height: Int,
+    pub data: Bytes,
+    // what the PDF says of the data, and of the see-through parts
+    pub entries: Str,
+    pub alpha: Option[Bytes],
+    pub stored: (Int, Int),
+    // how a camera held it: 1 is upright (EXIF's numbers)
+    pub turn: Int,
+}
+
+// The picture in a JPEG or PNG file.
+pub fn read(data: Bytes) -> Result[Picture, Str] {
+    if data.len() > 3 && data[0] == 255 && data[1] == 216 { return jpeg(data) }
+    if data.slice(0, 8) == bytes([137, 80, 78, 71, 13, 10, 26, 10]) { return png(data) }
+    Err("pdf: the picture is not a JPEG or a PNG")
+}
+
+// A picture from its pixels: 4 bytes each, red, green, blue and alpha (255 is
+// solid), in rows from the top.
+pub fn pixels(width: Int, height: Int, rgba: Bytes) -> Result[Picture, Str] {
+    if width < 1 || height < 1 || width > 65535 || height > 65535 || rgba.len() != width * height * 4 {
+        return Err("pdf: a picture of {width} by {height} pixels takes {width * height * 4} bytes, not {rgba.len()}")
+    }
+    let n = width * height
+    let mut colors: Bytes = bytes([])
+    let mut alpha: Bytes = bytes([])
+    colors.reserve(3 * n)
+    alpha.reserve(n)
+    let mut solid = true
+    for i in 0..<n {
+        colors.push(rgba[4 * i])
+        colors.push(rgba[4 * i + 1])
+        colors.push(rgba[4 * i + 2])
+        let a = rgba[4 * i + 3]
+        alpha.push(a)
+        if a < 255 { solid = false }
+    }
+    Ok(Picture {
+        width,
+        height,
+        data: compress.zlib(colors, 6),
+        entries: "/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/FlateDecode",
+        alpha: if solid { None } else { Some(compress.zlib(alpha, 6)) },
+        stored: (width, height),
+        turn: 1,
+    })
+}
+
+fn u16(d: Bytes, at: Int) -> Int {
+    if at < 0 || at + 2 > d.len() { 0 } else { d.u16_be(at).to_int() }
+}
+
+fn u32(d: Bytes, at: Int) -> Int {
+    if at < 0 || at + 4 > d.len() { 0 } else { d.u32_be(at).to_int() }
+}
+
+fn jpeg(d: Bytes) -> Result[Picture, Str] {
+    let mut at = 2
+    let mut turn = 1
+    let mut adobe = false
+    while at + 4 <= d.len() {
+        if d[at] != 255 { return Err("pdf: the JPEG is damaged") }
+        let kind = d[at + 1]
+        if kind == 255 {
+            at = at + 1
+            continue
+        }
+        let size = u16(d, at + 2)
+        if kind == 0xe1 && d.slice(at + 4, at + 8).to_str() == "Exif" { turn = orientation(d, at + 10) }
+        if kind == 0xee && d.slice(at + 4, at + 9).to_str() == "Adobe" { adobe = true }
+        if kind >= 0xc0 && kind <= 0xcf && kind != 0xc4 && kind != 0xc8 && kind != 0xcc {
+            if kind > 0xc2 { return Err("pdf: a JPEG of a kind that PDF does not read (lossless or arithmetic)") }
+            let h = u16(d, at + 5)
+            let w = u16(d, at + 7)
+            let parts = if at + 9 < d.len() { d[at + 9] } else { 0 }
+            if w == 0 || h == 0 || d[at + 4] != 8 { return Err("pdf: the JPEG is damaged") }
+            let space = match parts {
+                1 => "/DeviceGray",
+                3 => "/DeviceRGB",
+                // Adobe's programs write the four inks upside down
+                4 => if adobe { "/DeviceCMYK/Decode[1 0 1 0 1 0 1 0]" } else { "/DeviceCMYK" },
+                _ => { return Err("pdf: a JPEG of {parts} colors") },
+            }
+            let lies = turn >= 5
+            return Ok(Picture {
+                width: if lies { h } else { w },
+                height: if lies { w } else { h },
+                data: d,
+                entries: "/ColorSpace{space}/BitsPerComponent 8/Filter/DCTDecode",
+                alpha: None,
+                stored: (w, h),
+                turn,
+            })
+        }
+        at = at + 2 + size.max(2)
+    }
+    Err("pdf: the JPEG is cut off")
+}
+
+// The turn in a camera's notes, which are a small TIFF file at `at`.
+fn orientation(d: Bytes, at: Int) -> Int {
+    let little = d.slice(at, at + 2).to_str() == "II"
+    let two = |p: Int| if little { u16(d, p) >> 8 | (u16(d, p) & 255) << 8 } else { u16(d, p) }
+    let four = |p: Int| if little { two(p) | two(p + 2) << 16 } else { u32(d, p) }
+    let list = at + four(at + 4)
+    for i in 0..<two(list) {
+        let r = list + 2 + 12 * i
+        if two(r) == 0x112 {
+            let t = two(r + 8)
+            return if t >= 1 && t <= 8 { t } else { 1 }
+        }
+    }
+    1
+}
+
+fn png(d: Bytes) -> Result[Picture, Str] {
+    let w = u32(d, 16)
+    let h = u32(d, 20)
+    if d.len() < 33 || w == 0 || h == 0 || w > 65535 || h > 65535 { return Err("pdf: the PNG is damaged") }
+    let bits = d[24]
+    let kind = d[25]
+    let decode = "decode it with the `image` package, and hand its pixels to `pdf.pixels`"
+    if d[28] != 0 { return Err("pdf: an interlaced PNG: {decode}") }
+    if kind != 0 && kind != 2 && kind != 3 { return Err("pdf: a PNG with transparency: {decode}") }
+    let mut palette = ""
+    let mut mask = ""
+    let mut data: Bytes = bytes([])
+    let mut at = 33
+    let mut ended = false
+    while at + 12 <= d.len() && !ended {
+        let size = u32(d, at)
+        let name = d.slice(at + 4, at + 8).to_str()
+        let from = at + 8
+        if from + size + 4 > d.len() { return Err("pdf: the PNG is cut off") }
+        match name {
+            "PLTE" => { palette = hexes(d.slice(from, from + size)) },
+            "tRNS" => {
+                if kind == 3 {
+                    let clear = (0..<size).filter(|i| d[from + i] < 255)
+                    if clear.len() == 1 && d[from + clear[0]] == 0 {
+                        mask = "/Mask[{clear[0]} {clear[0]}]"
+                    } else if !clear.is_empty() {
+                        return Err("pdf: a PNG with transparency: {decode}")
+                    }
+                } else {
+                    mask = "/Mask[{(0..<size / 2).map(|i| u16(d, from + 2 * i)).map(|v| "{v} {v}").join(" ")}]"
+                }
+            },
+            "IDAT" => data.push_all(d.slice(from, from + size)),
+            "IEND" => { ended = true },
+            _ => {},
+        }
+        at = from + size + 4
+    }
+    if data.is_empty() || kind == 3 && palette == "" { return Err("pdf: the PNG is cut off") }
+    let colors = if kind == 2 { 3 } else { 1 }
+    let space = match kind {
+        0 => "/DeviceGray",
+        2 => "/DeviceRGB",
+        _ => "[/Indexed/DeviceRGB {palette.len() / 6 - 1}<{palette}>]",
+    }
+    Ok(Picture {
+        width: w,
+        height: h,
+        data,
+        entries: "/ColorSpace{space}/BitsPerComponent {bits}/Filter/FlateDecode/DecodeParms<</Predictor 15/Colors {colors}/BitsPerComponent {bits}/Columns {w}>>{mask}",
+        alpha: None,
+        stored: (w, h),
+        turn: 1,
+    })
+}
+
+fn hexes(b: Bytes) -> Str {
+    let digits = "0123456789abcdef".to_bytes()
+    let mut out: Bytes = bytes([])
+    for x in b.to_list() {
+        out.push(digits[x >> 4])
+        out.push(digits[x & 15])
+    }
+    out.to_str()
+}
+
+// The matrix that puts the picture upright in the square from (0, 0) to
+// (1, 1): PDF draws every picture in that square.
+pub fn upright(turn: Int) -> List[Float] {
+    match turn {
+        2 => [-1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+        3 => [-1.0, 0.0, 0.0, -1.0, 1.0, 1.0],
+        4 => [1.0, 0.0, 0.0, -1.0, 0.0, 1.0],
+        5 => [0.0, -1.0, -1.0, 0.0, 1.0, 1.0],
+        6 => [0.0, -1.0, 1.0, 0.0, 0.0, 1.0],
+        7 => [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+        8 => [0.0, 1.0, -1.0, 0.0, 1.0, 0.0],
+        _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    }
+}

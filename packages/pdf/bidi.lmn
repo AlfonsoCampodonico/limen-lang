@@ -1,0 +1,600 @@
+// Which way each part of a text is read, by Unicode's rules for text of both
+// directions (UAX #9, Unicode 17.0.0). A level is how deep a part is in others:
+// even ones are read from left to right, odd ones from right to left.
+//
+// `bidi_check.lmn` runs Unicode's own tests of it.
+
+// What a character is to these rules, in the names they have there.
+pub enum Kind {
+    L,
+    R,
+    AL,
+    EN,
+    ES,
+    ET,
+    AN,
+    CS,
+    NSM,
+    BN,
+    B,
+    S,
+    WS,
+    ON,
+    LRE,
+    LRO,
+    RLE,
+    RLO,
+    PDF,
+    LRI,
+    RLI,
+    FSI,
+    PDI,
+}
+
+@const
+fn kinds() -> List[Kind] {
+    [L, R, AL, EN, ES, ET, AN, CS, NSM, BN, B, S, WS, ON, LRE, LRO, RLE, RLO, PDF, LRI, RLI, FSI, PDI]
+}
+
+// The kinds of all characters in order: a letter for each stretch of the same
+// one, "A" the first above, and how many there are, in hex.
+fn stretches() -> Str {
+    [
+        "J9L1K1L1M1K1JeK3L1M1N2F3N5E1H1E1H2DaH1N6A1aN6A1aN4J6K1J1aH1N1F4N4A1N2J1N2F2D2N1A1N3D1A1N5A17N1A1fN1A1c1N2A7NeA2NeA5N9A1N11I70A4N2A8N1A5N2A1N1A6eN1A8c",
+        "I7A100N1A2N2F1B1I2dB1I1B1I2B1I2B1I1B38G6N2C1F2C1H1C1N2IbC30I15GaF1G2C3I1C65I7G1N1I6C2I2N1I4C2DaC17I1C1eI1bC5bIbCfB2bI9B2N4B3I1B18I4B1I9B1I3B1I5B2bI3B4",
+        "C30G2C5I9C2aI18G1I20A37I1A1I1A4I8A4I1A3I7AaI2A1dI1A3aI1A4I4A8I1A14I2AeF2A7F1A2I1A2I2A39I1A4I2A4I2A2I3A3I1A1eI2A3I1AbI2A39I1A4I5A1I2A4I1A14I2AdF1A8I6A1",
+        "I1A3aI1A2I1A1I4A8I1A7I2AbI2A1eI1A3dI1AcI1A25N6F1N1A5I1A3I1A37I1A1I3A5I3A1I4A7I2AbI2A14N7A2I1A3aI1AfI2A14I2A1cI2A39I2A4I4A8I1A14I2A1dI1A48I1A7I3A1I1A5a",
+        "I1A2I7A4F1A7I8A62I1A2I9AbI7A49I2A1bI1A1I1A1I1N4A33IeA1I5A1I2A5IbA1I24A9I1A66I4A1I6A1I2A2I2A19I2A4I3A10I4AdI1A2I2A6I1AfI1A2bfI3A30NaA66N1A27fM1A1aN2A75",
+        "I3A1dI2A1eI2A1eI2A40I2A1I7A8I1A2IbA7F1A1I1A12NaA6NbI3J1I1A75I2A22I1A76I3A4I2A9I1A6I3A4N1A3N2A98N22A17I2A2I1A3aI1A1I7A1I1A1I1A2I8A6IaA2I1A30I2eA2IcA14",
+        "I4A30I1A1I5A1I1A5I1A28I9AcI2A20I4A2I2A1I3A38I1A1I2A3I1A1I3A3aI8A2I2A98I3A1IdA1I7A4I1A6I1A3I2Ac6I40A1bdN1A1N3AbN3AdN3AdN3AdN2A1MbJ3A1B1N18M1K1O1Q1S1P1",
+        "R1H1F5NfH1N1aM1J6T1U1V1W1J6D1A3D6E2N3A1DaE2N3A11F30I21AfN2A1N4A1N2AaN1A1N3A5N6A1N1A1N1A1N1A4F1AbN2A4N5A5N4A2N10A29N3A4N82E1F1N122A45N1aA1N94A16NbA15",
+        "N28D14A4eN1c2A1N153A100N274A2N8aAe5N6A4I3A7N7A7fI1A60I20N5eA22N1aA1N59AcNd6A1aN10M1N4A3N19A9I4A2N1A5N2A5N3A59I2N2A3N1A5aN1Ac4N26A9N1A2dN2A31N10A1cN3",
+        "A32NfAcN4Aa7N4A63N2A1fN1A19c0N40A5690N37A146N3A5fI4N1IaN2A1eI2A50I2AeN22A66N1A79I1A3I1A4I1A19I2A1N4I1AbF2A3aN4A4cI2A1aI12AdI1A26I8A19IbA2eI3A30I1A2I4",
+        "A2I2A27I1A43I6A2I2A2I2AcI1A8I1A2fI1A33I1A1I3A2I2A5I2A1I1A2aI2A8I1A73N2A79I1A2I1A4I1A4f2fB1I1BaE1B26C73N10C16bN12C40N2C36N8J20CdN3I10NaA6I10N20H1N1H1A1",
+        "N1H1N9F1N2E2N3A1N1F2N1A4C8fJ1A1N2F3N5E1H1E1H2DaH1N6A1aN6A1aNbA7aF2N3F2A1N7A1J9N5J2A101N1A3eN4dA3NdA3N1A5cI1Ae2I1D1bA7aI5A485B11fN1Be1I3B1I2B5I4B28I3B4",
+        "I1Ba5I2B52N7B1c0C24I4C8GaC6GaB1fI5N1Bf1G1fB2cI2B13C10N9C21I6B30C16IbC1fB12I4B7aA1I1A36IfAbN14AaI1A2I2AaI3A31I4A2I2A7I1A3dI3A24I5A1I8A3eI1AcI2A34I9AaI4",
+        "A2I1A5fI3A2I1A1I2A6I1A2I1A9dI1A3I8A15I2A39I2A3I1A25I7A3I5A46I6AdI1A1I1A1I1AeI2A55I8A2I3A1I1A17I1A54I6A1I1A4I2A1I2AeeI4A6I2A1I2A1bI2A55I8A2I1A1I2A1fNd",
+        "A3eI1A1I1A2I6A1I1A65I1A1I1A2I4A1I5A103I9A1I2A100I2A1I1A4I1A90I4A2I2A4I1A20I6A2I2A28I6A2I4A8I1A9I6A2I3A2eIdA1I2Ac6I1A1I3A1I1Ac9I7A1I6A54I16A2I7A1I2A1I2",
+        "A7aI6A3I1A1I2A1I7A1I1A48I2A3I1A1I1A15bI2AbI2A34I5A5I1A1I1A17I1A7aN8F4N11A144eI1A6IfA2cc8IcA3I3A9c0I5A3bI7A418I1A3fI4A4fN1A1I1A4cb8I2A1J4Af5cNd6A1aDaN3",
+        "A3N1b4A6N17AfN11AfI2eA2I17A220I3A9J8I8A2I7A1eI4A3bN2A15N42I3N1AbaN57A36aN1A19N1A1fN1A19N1A1fN1A19N1A1fN1A19N1A1fN1A19N1AaD32A200I37A4I32A8I1AeI1A16I5",
+        "A1IfA550I7A1I11A2I7A1I2A1I5A64I1Aa0I7A177I1A3dI4AfF1A1ecI4AfeI2Af3I1A2I1A7I2A5I1A10aBd0I7B6dI7B325C50B40C50Bb0Cf0N2CeB100N2cA4N64AcNfA2NfA1NfA1N25AaDb",
+        "N5A1fN1A3aN6A3dN1Ab2N6A9aN3d9A3N11A3NdA3NdaA6NcA4N1AfNcA4N38A8NaA6N28A8N1eA2NcA4N2AeN9A27N158A8NeA2NdA3NbA3N39A1N1A4N10A2NcA4NaA7N93A1N5cDaN1A403J2",
+        "AfffeJ2AfffeJ2AfffeJ2AfffeJ2AfffeJ2AfffeJ2AfffeJ2AfffeJ2AfffeJ2AfffeJ2AfffeJ2AfffeJ102If0Je10AeffeJ2AfffeJ2AfffeJ2",
+    ].join("")
+}
+
+// Where each stretch starts, times 32, and its kind's number.
+@const
+fn starts() -> List[Int] {
+    let mut out: List[Int] = []
+    let mut at = 0
+    let mut n = 0
+    for b in stretches().bytes() {
+        if b >= 65 && b <= 90 {
+            at = at + n
+            n = 0
+            out.push(at * 32 + b - 65)
+        } else {
+            n = n * 16 + (if b >= 97 { b - 87 } else { b - 48 })
+        }
+    }
+    out
+}
+
+pub fn kind(c: Int) -> Kind {
+    let all = starts()
+    kinds()[all[all.partition_point(|s| s <= c * 32 + 31) - 1] & 31]
+}
+
+// Each bracket that opens and the one that closes it.
+fn pairs() -> Str {
+    [
+        "28 29 5b 5d 7b 7d f3a f3b f3c f3d 169b 169c 2045 2046 207d 207e 208d 208e 2308 2309 230a 230b 2329 232a 2768 2769 276a 276b 276c 276d 276e 276f 2770 ",
+        "2771 2772 2773 2774 2775 27c5 27c6 27e6 27e7 27e8 27e9 27ea 27eb 27ec 27ed 27ee 27ef 2983 2984 2985 2986 2987 2988 2989 298a 298b 298c 298d 2990 298f ",
+        "298e 2991 2992 2993 2994 2995 2996 2997 2998 29d8 29d9 29da 29db 29fc 29fd 2e22 2e23 2e24 2e25 2e26 2e27 2e28 2e29 2e55 2e56 2e57 2e58 2e59 2e5a 2e5b ",
+        "2e5c 3008 3009 300a 300b 300c 300d 300e 300f 3010 3011 3014 3015 3016 3017 3018 3019 301a 301b fe59 fe5a fe5b fe5c fe5d fe5e ff08 ff09 ff3b ff3d ff5b ",
+        "ff5d ff5f ff60 ff62 ff63 ",
+    ].join("")
+}
+
+// Each bracket, times 2 and one more when it closes, and what opens it.
+@const
+fn brackets() -> List[(Int, Int)] {
+    let mut out: List[(Int, Int)] = []
+    let mut n = 0
+    let mut open = 0
+    let mut closes = 0
+    for b in pairs().bytes() {
+        if b != 32 {
+            n = n * 16 + (if b >= 97 { b - 87 } else { b - 48 })
+            continue
+        }
+        if closes == 0 { open = n }
+        // two that Unicode has twice
+        out.push((n * 2 + closes, if open == 0x2329 { 0x3008 } else { open }))
+        closes = 1 - closes
+        n = 0
+    }
+    out.sort()
+}
+
+// What opens the bracket `c`, and whether that is itself.
+fn bracket(c: Int) -> Option[(Int, Bool)] {
+    let all = brackets()
+    let (b, open) = all.get(all.partition_point(|b| b.0 < c * 2))?
+    if b / 2 == c { Some((open, b & 1 == 0)) } else { None }
+}
+
+// True when a text may have a part that is read from right to left. Most have
+// none, and this is all they cost.
+pub fn needed(s: Str) -> Bool {
+    let b = s.to_bytes()
+    for i in 0..<b.len() {
+        let c = b[i]
+        // Hebrew starts at D6 90, and the marks that turn a text are at E2 80
+        // AA and E2 81 A6
+        if c >= 0xd6 && c < 0xe0 {
+            return true
+        }
+        if c == 0xe0 && b.get(i + 1) ?? 0 < 0xa4 {
+            return true
+        }
+        if c == 0xe2 && ((b.get(i + 1) == Some(0x80) && ((b.get(i + 2) ?? 0) >= 0xaa || b.get(i + 2) == Some(0x8f))) || (b.get(i + 1) == Some(0x81) && (b.get(i + 2) ?? 0) >= 0xa6)) {
+            return true
+        }
+        if c == 0xef && (b.get(i + 1) ?? 0) >= 0xac {
+            return true
+        }
+        if c == 0xf0 && (b.get(i + 1) == Some(0x90) || b.get(i + 1) == Some(0x9e)) {
+            return true
+        }
+    }
+    false
+}
+
+fn starts_isolate(k: Kind) -> Bool {
+    k == LRI || k == RLI || k == FSI
+}
+
+// Rules X9: these are as good as not there.
+fn gone(k: Kind) -> Bool {
+    k == LRE || k == LRO || k == RLE || k == RLO || k == PDF || k == BN
+}
+
+// Rules P2 and P3: the direction of the first letter from `i` that is not in an
+// isolate. `None` where there is none, also when `inside` one it ends first.
+fn first_strong(ks: List[Kind], i: Int, inside: Bool) -> Option[Int] {
+    let mut deep = 0
+    for k in i..<ks.len() {
+        let c = ks[k]
+        if starts_isolate(c) {
+            deep = deep + 1
+        } else if c == PDI {
+            if deep == 0 && inside {
+                return None
+            }
+            deep = (deep - 1).max(0)
+        } else if deep == 0 && (c == L || c == R || c == AL) {
+            return Some(if c == L { 0 } else { 1 })
+        }
+    }
+    None
+}
+
+// The level of a paragraph of these characters, by its first letter.
+pub fn level(cs: List[Int]) -> Int {
+    first_strong(cs.map(|c| kind(c)), 0, false) ?? 0
+}
+
+fn odd(l: Int) -> Bool {
+    l & 1 == 1
+}
+
+fn way(l: Int) -> Kind {
+    if odd(l) { R } else { L }
+}
+
+// Each character's level in a paragraph of level `base`. What rule X9 takes out
+// has the level of what is before it. `cs` are the characters, for brackets.
+pub fn levels(cs: List[Int], ks: List[Kind], base: Int) -> List[Int] {
+    let n = ks.len()
+    let mut kind = ks
+    let mut lv: List[Int] = []
+    // X1 to X8: the levels the text asks for itself
+    let mut stack: List[(Int, Option[Kind], Bool)] = [(base, None, false)]
+    let mut over_isolates = 0
+    let mut over = 0
+    let mut isolates = 0
+    // where each isolate ends and starts
+    let mut other: List[Int] = []
+    for _ in 0..<n { other.push(-1) }
+    let mut opened: List[Int] = []
+    for i in 0..<n {
+        if starts_isolate(ks[i]) {
+            opened.push(i)
+        } else if ks[i] == PDI && opened.len() > 0 {
+            let o = opened[opened.len() - 1]
+            opened.truncate(opened.len() - 1)
+            other[o] = i
+            other[i] = o
+        } else if ks[i] == B {
+            opened = []
+        }
+    }
+    for i in 0..<n {
+        let k = ks[i]
+        let (now, forced, _) = stack[stack.len() - 1]
+        match k {
+            RLE | LRE | RLO | LRO => {
+                lv.push(now)
+                let to = if k == RLE || k == RLO { (now + 1) | 1 } else { (now + 2) & -2 }
+                if to <= 125 && over_isolates == 0 && over == 0 {
+                    stack.push((to, if k == RLO { Some(R) } else if k == LRO { Some(L) } else { None }, false))
+                } else if over_isolates == 0 {
+                    over = over + 1
+                }
+            },
+            RLI | LRI | FSI => {
+                lv.push(now)
+                if let Some(f) = forced { kind[i] = f }
+                let right = k == RLI || (k == FSI && first_strong(ks, i + 1, true) == Some(1))
+                let to = if right { (now + 1) | 1 } else { (now + 2) & -2 }
+                if to <= 125 && over_isolates == 0 && over == 0 {
+                    isolates = isolates + 1
+                    stack.push((to, None, true))
+                } else {
+                    over_isolates = over_isolates + 1
+                }
+            },
+            PDI => {
+                if over_isolates > 0 {
+                    over_isolates = over_isolates - 1
+                } else if isolates > 0 {
+                    over = 0
+                    while !stack[stack.len() - 1].2 { stack.truncate(stack.len() - 1) }
+                    stack.truncate(stack.len() - 1)
+                    isolates = isolates - 1
+                }
+                let (now, forced, _) = stack[stack.len() - 1]
+                lv.push(now)
+                if let Some(f) = forced { kind[i] = f }
+            },
+            PDF => {
+                lv.push(now)
+                if over_isolates == 0 {
+                    if over > 0 {
+                        over = over - 1
+                    } else if !stack[stack.len() - 1].2 && stack.len() >= 2 {
+                        stack.truncate(stack.len() - 1)
+                    }
+                }
+            },
+            B => {
+                lv.push(base)
+                stack = [(base, None, false)]
+                over_isolates = 0
+                over = 0
+                isolates = 0
+            },
+            BN => lv.push(now),
+            _ => {
+                lv.push(now)
+                if let Some(f) = forced { kind[i] = f }
+            },
+        }
+    }
+    // X10: the stretches of one level, joined where an isolate parts them
+    let mut run_from: List[Int] = []
+    let mut run_end: List[Int] = []
+    let mut run_at: List[Int] = []
+    let mut before = -1
+    for i in 0..<n {
+        run_at.push(-1)
+        if gone(ks[i]) {
+            continue
+        }
+        if before < 0 || lv[before] != lv[i] {
+            run_from.push(i)
+            run_end.push(i + 1)
+        }
+        run_end[run_end.len() - 1] = i + 1
+        run_at[i] = run_from.len() - 1
+        before = i
+    }
+    let was = lv
+    for r in 0..<run_from.len() {
+        let first = run_from[r]
+        if ks[first] == PDI && other[first] >= 0 {
+            // it is part of the one its isolate started in
+            continue
+        }
+        let mut seq: List[Int] = []
+        let mut k = r
+        while true {
+            for i in run_from[k]..<run_end[k] {
+                if !gone(ks[i]) { seq.push(i) }
+            }
+            let last = seq[seq.len() - 1]
+            if starts_isolate(ks[last]) && other[last] >= 0 && run_at[other[last]] != k { k = run_at[other[last]] } else { break }
+        }
+        // what is on its two sides
+        let l = was[first]
+        let mut i = first - 1
+        while i >= 0 && gone(ks[i]) { i = i - 1 }
+        let left = if i < 0 { base } else { was[i] }
+        let last = seq[seq.len() - 1]
+        i = last + 1
+        while i < n && gone(ks[i]) { i = i + 1 }
+        let right = if i >= n || starts_isolate(ks[last]) { base } else { was[i] }
+        resolve(cs, mut kind, mut lv, seq, l, way(l.max(left)), way(l.max(right)))
+    }
+    // L1: what parts columns, and the spaces before it, are the paragraph's
+    let mut trail = true
+    let mut i = n - 1
+    while i >= 0 {
+        let k = ks[i]
+        if k == B || k == S {
+            trail = true
+            lv[i] = base
+        } else if k == WS || starts_isolate(k) || k == PDI {
+            if trail { lv[i] = base }
+        } else if !gone(k) {
+            trail = false
+        } else if trail {
+            lv[i] = base
+        }
+        i = i - 1
+    }
+    let mut at = base
+    for i in 0..<n {
+        if gone(ks[i]) { lv[i] = at } else { at = lv[i] }
+    }
+    lv
+}
+
+// R, and numbers, which stand in a text as R does.
+fn strong(k: Kind) -> Option[Kind] {
+    match k {
+        L => Some(L),
+        R | AL | EN | AN => Some(R),
+        _ => None,
+    }
+}
+
+fn neutral(k: Kind) -> Bool {
+    match k {
+        B | S | WS | ON | LRI | RLI | FSI | PDI => true,
+        _ => false,
+    }
+}
+
+// Rules W1 to I2 for one sequence of characters, `seq`, all of level `l`;
+// `left` and `right` are the directions it has on its sides.
+fn resolve(cs: List[Int], mut kind: List[Kind], mut lv: List[Int], seq: List[Int], l: Int, left: Kind, right: Kind) {
+    let n = seq.len()
+    // W1: marks are what they are on
+    let mut before = left
+    let mut original: List[Kind] = []
+    for i in seq {
+        original.push(kind[i])
+        if kind[i] == NSM {
+            kind[i] = if starts_isolate(before) || before == PDI { ON } else { before }
+        }
+        before = kind[i]
+    }
+    // W2, W3 and W7: numbers after Arabic, and after what is read from the left
+    let mut last = left
+    for i in seq {
+        match kind[i] {
+            EN if last == AL => { kind[i] = AN },
+            R | L | AL => { last = kind[i] },
+            _ => {},
+        }
+        if kind[i] == AL { kind[i] = R }
+    }
+    // W4: a sign between two numbers
+    for j in 1..<(n - 1).max(1) {
+        let (a, k, b) = (kind[seq[j - 1]], kind[seq[j]], kind[seq[j + 1]])
+        if a == b && ((a == EN && (k == ES || k == CS)) || (a == AN && k == CS)) { kind[seq[j]] = a }
+    }
+    // W5 and W6: signs beside a number, and those left over
+    let mut j = 0
+    while j < n {
+        if kind[seq[j]] != ET {
+            j = j + 1
+            continue
+        }
+        let mut end = j
+        while end < n && kind[seq[end]] == ET { end = end + 1 }
+        let numbers = (j > 0 && kind[seq[j - 1]] == EN) || (end < n && kind[seq[end]] == EN)
+        for k in j..<end {
+            kind[seq[k]] = if numbers { EN } else { ON }
+        }
+        j = end
+    }
+    last = left
+    for i in seq {
+        match kind[i] {
+            ES | CS => { kind[i] = ON },
+            R | L => { last = kind[i] },
+            EN if last == L => { kind[i] = L },
+            _ => {},
+        }
+    }
+    // N0: both of a pair of brackets go with what is in them
+    let mine = way(l)
+    let mut open: List[(Int, Int)] = []
+    let mut found: List[(Int, Int)] = []
+    for j in 0..<n {
+        if kind[seq[j]] != ON {
+            continue
+        }
+        if let Some((o, opens)) = bracket(cs[seq[j]]) {
+            if opens {
+                if open.len() == 63 {
+                    found = []
+                    break
+                }
+                open.push((o, j))
+            } else {
+                let mut k = open.len() - 1
+                while k >= 0 && open[k].0 != o { k = k - 1 }
+                if k >= 0 {
+                    found.push((open[k].1, j))
+                    open.truncate(k)
+                }
+            }
+        }
+    }
+    found = found.sort()
+    for (a, b) in found {
+        let mut same = false
+        let mut others = false
+        for j in a + 1..<b {
+            if let Some(k) = strong(kind[seq[j]]) {
+                if k == mine { same = true } else { others = true }
+            }
+        }
+        let mut to: Option[Kind] = None
+        if same {
+            to = Some(mine)
+        } else if others {
+            // what is before them decides
+            let mut k = a - 1
+            while k >= 0 && strong(kind[seq[k]]).is_none() { k = k - 1 }
+            let outside = if k >= 0 { strong(kind[seq[k]]) ?? left } else { left }
+            to = Some(if outside == mine { mine } else { way(l + 1) })
+        }
+        if let Some(k) = to {
+            for x in [a, b] {
+                kind[seq[x]] = k
+                // and the marks on them
+                let mut y = x + 1
+                while y < n && original[y] == NSM {
+                    kind[seq[y]] = k
+                    y = y + 1
+                }
+            }
+        }
+    }
+    // N1 and N2: what is between two of the same direction has it, else the level's
+    j = 0
+    while j < n {
+        if !neutral(kind[seq[j]]) {
+            j = j + 1
+            continue
+        }
+        let mut end = j
+        while end < n && neutral(kind[seq[end]]) { end = end + 1 }
+        let a = if j > 0 { strong(kind[seq[j - 1]]) ?? left } else { left }
+        let b = if end < n { strong(kind[seq[end]]) ?? right } else { right }
+        for k in j..<end {
+            kind[seq[k]] = if a == b { a } else { mine }
+        }
+        j = end
+    }
+    // I1 and I2
+    for i in seq {
+        lv[i] = l + (match kind[i] {
+            L => if odd(l) { 1 } else { 0 },
+            R => if odd(l) { 0 } else { 1 },
+            _ => if odd(l) { 1 } else { 2 },
+        })
+    }
+}
+
+// A part of a text of one level, from byte `from` to `to`.
+pub struct Run {
+    pub from: Int,
+    pub to: Int,
+    pub level: Int,
+}
+
+// The parts of one paragraph, in the order they are read, and its own level:
+// the first letter's, or `usual` where there is none.
+pub fn runs(s: Str, usual: Int) -> (List[Run], Int) {
+    let bs = s.to_bytes()
+    if !needed(s) && (0..<bs.len()).any(|i| bs[i] | 32 >= 97 && bs[i] | 32 <= 122) {
+        return ([Run { from: 0, to: s.len(), level: 0 }], 0)
+    }
+    let mut cs: List[Int] = []
+    let mut ks: List[Kind] = []
+    let mut at: List[Int] = []
+    let mut i = 0
+    while i < bs.len() {
+        let b = bs[i]
+        let n = if b < 0xc0 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+        let mut c = if n == 1 { b } else { b & (0x3f >> (n - 1)) }
+        for k in 1..<n { c = c << 6 | ((bs.get(i + k) ?? 0) & 63) }
+        at.push(i)
+        cs.push(c)
+        ks.push(kind(c))
+        i = i + n
+    }
+    let base = first_strong(ks, 0, false) ?? usual
+    let lv = levels(cs, ks, base)
+    let mut out: List[Run] = []
+    for k in 0..<lv.len() {
+        let end = at.get(k + 1) ?? bs.len()
+        let last = out.len() - 1
+        if last >= 0 && out[last].level == lv[k] { out[last].to = end } else { out.push(Run { from: at[k], to: end, level: lv[k] }) }
+    }
+    (out, base)
+}
+
+// Rule L2: the places of things of these levels, from left to right.
+pub fn order(lv: List[Int]) -> List[Int] {
+    let mut at: List[Int] = []
+    let mut top = 0
+    for i in 0..<lv.len() {
+        at.push(i)
+        top = top.max(lv[i])
+    }
+    while top > 0 {
+        let mut i = 0
+        while i < at.len() {
+            if lv[at[i]] < top {
+                i = i + 1
+                continue
+            }
+            let from = i
+            while i < at.len() && lv[at[i]] >= top { i = i + 1 }
+            let mut a = from
+            let mut b = i - 1
+            while a < b {
+                let x = at[a]
+                at[a] = at[b]
+                at[b] = x
+                a = a + 1
+                b = b - 1
+            }
+        }
+        top = top - 1
+    }
+    at
+}
+
+// ---- tests ----
+
+fn levels_of(s: Str) -> Str {
+    let (rs, base) = runs(s, 0)
+    "{base}: " + rs.map(|r| "{s.slice(r.from, r.to)}={r.level}").join("|")
+}
+
+test "the first letter says which way a paragraph goes" {
+    assert_eq(levels_of("abc \u{5d0}\u{5d1}, x"), "0: abc =0|\u{5d0}\u{5d1}=1|, x=0")
+    assert_eq(levels_of("(\u{5d0}\u{5d1}) abc 12"), "1: (\u{5d0}\u{5d1}) =1|abc 12=2")
+    assert_eq(levels_of("12 \u{627}\u{628} 34%"), "1: 12=2| \u{627}\u{628} =1|34=2|%=1")
+    assert_eq(runs("12.", 1).1, 1)
+}
+
+test "most texts need none of this" {
+    for s in ["", "plain", "caf\u{e9} \u{416}\u{3a9} \u{65e5}\u{672c} \u{1f44d} \u{2026}\u{2019}"] { assert(!needed(s)) }
+    for s in ["\u{5d0}", "a\u{627}", "\u{8a0}", "\u{202e}x", "\u{2067}x", "\u{200f}", "\u{fb2a}", "\u{fe8e}", "\u{1e900}"] { assert(needed(s)) }
+}
+
+test "marks and brackets go with their letters" {
+    assert_eq(levels_of("a (\u{5d0}\u{5b0}) b"), "0: a (=0|\u{5d0}\u{5b0}=1|) b=0")
+    assert_eq(levels_of("\u{5d0} (b) \u{5d1}"), "1: \u{5d0} (=1|b=2|) \u{5d1}=1")
+    assert_eq(order([0, 1, 1, 2, 1, 0]), [0, 4, 3, 2, 1, 5])
+}

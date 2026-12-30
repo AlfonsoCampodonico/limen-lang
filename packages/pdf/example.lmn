@@ -1,0 +1,96 @@
+// An invoice as a PDF. Run it, and open invoice.pdf:
+//
+//     limen run example.lmn --grant fs=.
+use format
+use pdf
+use sans
+
+struct Item {
+    name: Str,
+    note: Str,
+    hours: Int,
+    cents: Int,
+}
+
+fn money(cents: Int) -> Str {
+    "€{format.thousands(cents / 100)}.{format.zero_pad(cents % 100, 2)}"
+}
+
+fn invoice(number: Int, customer: List[Str], items: List[Item]) -> Result[Bytes, Str] {
+    let gray = 0x6b7280
+    let blue = 0x1d4ed8
+    let net = items.sum_by(|i| i.hours * i.cents)
+    let tax = net * 21 / 100
+    let sum = |name: Str, cents: Int| pdf.row(["", "", name, money(cents)])
+
+    pdf.document(sans.family())
+        .title("Invoice {number}")
+        .author("Northwind Studio")
+        .footer(|p| [
+        pdf.beside([
+            pdf.part([pdf.text("Northwind Studio, Carrer de Mallorca 401, Barcelona")]),
+            pdf.part([pdf.text("Page {p.number} of {p.count}").right()], share: 0.4),
+        ]).size(8.0).color(gray),
+    ])
+        .write([
+        pdf.beside([
+            pdf.part([
+                pdf.drawing(36.0, 36.0, [
+                    pdf.rect(0.0, 0.0, 36.0, 36.0, round: 8.0).fill(blue),
+                    pdf.path([(10.0, 26.0), (10.0, 10.0), (26.0, 26.0), (26.0, 10.0)]).line(0xffffff, width: 3.5),
+                ], alt: "Northwind Studio"),
+                pdf.text("Northwind Studio").bold().size(12.0),
+            ]),
+            pdf.part([
+                pdf.heading("Invoice {number}").color(blue),
+                pdf.text("Issued 30 December 2026\nDue 29 January 2027").color(gray),
+            ]),
+        ]),
+        pdf.space(24.0),
+        pdf.text("BILLED TO").bold().size(8.0).color(gray),
+        pdf.space(2.0),
+        pdf.text(customer.join("\n")),
+        pdf.space(20.0),
+        pdf.table(
+            [pdf.column("Work").share(1.0), pdf.column("Hours").right(), pdf.column("Rate").right(), pdf.column("Amount").right()],
+            items.map(|i| pdf.cells([
+                pdf.cell([pdf.text(i.name).bold(), pdf.text(i.note).color(gray).size(9.0)]),
+                pdf.cell([pdf.text("{i.hours}")]),
+                pdf.cell([pdf.text(money(i.cents))]),
+                pdf.cell([pdf.text(money(i.hours * i.cents))]),
+            ])) + [
+                sum("Net", net).color(gray),
+                sum("VAT 21%", tax).color(gray),
+                sum("Total", net + tax).bold().size(12.0),
+            ],
+        ),
+        pdf.space(20.0),
+        pdf.box([
+            pdf.text("How to pay").bold(),
+            pdf.rich([
+                pdf.span("By transfer to "),
+                pdf.span("ES91 2100 0418 4502 0005 1332").bold(),
+                pdf.span(" with the number {number}, or by card at "),
+                pdf.link("pay.example.com/{number}", "https://pay.example.com/{number}"),
+                pdf.span("."),
+            ]),
+        ], fill: 0xf3f4f6),
+    ])
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let file = invoice(1042, ["Λευκάδα Ταξίδια Α.Ε.", "Οδός Ερμού 12", "105 63 Αθήνα, Greece"], [
+        Item { name: "Web shop", note: "Product pages, basket and search", hours: 46, cents: 8500 },
+        Item { name: "Payments", note: "Cards and transfers, with receipts by mail", hours: 18, cents: 8500 },
+        Item { name: "Kubernetes operator", note: "Backups every night, and a restore that is tried each week", hours: 27, cents: 9500 },
+        Item { name: "Review", note: "", hours: 4, cents: 11000 },
+    ])?
+    root.fs.write("invoice.pdf", file.to_str())?
+    root.stdout.print("invoice.pdf, {file.len()} bytes")
+    Ok(())
+}
+
+test "an invoice" {
+    let Ok(file) = invoice(1, ["Ana"], [Item { name: "Work", note: "", hours: 1, cents: 100 }]) else { panic("no invoice") }
+    assert(file.to_str().starts_with("%PDF-1.7"))
+}

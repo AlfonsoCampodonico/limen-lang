@@ -1,0 +1,5 @@
+[package]
+name = "pdf"
+description = "PDFs such as invoices and reports from blocks: text in any font, tables, pictures, page numbers"
+limen = "0.9.28"
+modules = ["sans"]

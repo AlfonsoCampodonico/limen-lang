@@ -609,6 +609,11 @@ of it breaks code, so it can land in a 1.x.
   output, with resources, prompts and questions to the person. It passes the
   protocol's conformance suite for 2026-07-28. Left for later: news of
   changed lists and resources, the extension for tasks, and a client.
+- PDFs, done: the package `pdf` (`packages/pdf`) writes invoices and reports
+  from blocks, in pure Limen: tables over pages, any TrueType or OpenType
+  font, Arabic and Hebrew, pictures, links, and tags for screen readers. Left
+  for later: the scripts of India, Burmese and Khmer, and PDF/A with an
+  electronic invoice inside.
 - `bits` types, done: an integer whose bits have names, for registers,
   packet headers and flags (SPEC.md section 4). Fields say where they are,
   so there is no layout to guess, and bits without a name survive a change.

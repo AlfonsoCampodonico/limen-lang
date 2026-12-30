@@ -1,0 +1,1929 @@
+// PDFs such as invoices and reports, made from blocks: texts, tables,
+// pictures, boxes. The package breaks lines and pages, repeats a table's
+// header on each, and numbers them. Pure functions, written in Limen: a
+// program needs no grant, no browser and no C library to use it.
+//
+//     use pdf
+//     use pdf/sans
+//
+//     let doc = pdf.document(sans.family()).title("Invoice 1042")
+//     let file = doc.write([
+//         pdf.heading("Invoice 1042"),
+//         pdf.text("Due on 14 January 2027."),
+//         pdf.table([pdf.column("Item"), pdf.column("Price").right()], [
+//             pdf.row(["Hosting", "$20.00"]),
+//             pdf.row(["Total", "$20.00"]).bold(),
+//         ]),
+//     ])?
+//
+// Lengths are in points, 72 to an inch; `pdf.mm(20.0)` is 20 millimetres.
+// Colors are numbers as on the web, 0x1d4ed8.
+use bidi
+use file
+use font
+use picture
+use shape
+use time
+use unicode
+
+// ---- what a document is made of ----
+
+pub enum Align {
+    // where reading starts: left, or right for Arabic and Hebrew
+    Start,
+    Left,
+    Center,
+    Right,
+    // to both sides, except a paragraph's last line
+    Both,
+}
+
+// How something looks; what is not said is as in what is around it.
+struct Look {
+    size: Float,
+    color: Int,
+    bold: Option[Bool],
+    italic: Option[Bool],
+    underline: Option[Bool],
+    align: Option[Align],
+}
+
+fn plain() -> Look {
+    Look { size: 0.0, color: -1, bold: None, italic: None, underline: None, align: None }
+}
+
+// A part of a page. The functions below make them, and its methods say how it
+// looks: `pdf.text("Late").bold().color(0xb91c1c)`.
+pub struct Block {
+    look: Look,
+    what: What,
+}
+
+enum What {
+    Text(List[Span]),
+    Heading(Str, Int),
+    Space(Float),
+    Rule(Float),
+    Picture(picture.Picture, Float, Str),
+    Table(List[Column], List[Row], Lines),
+    Beside(List[Part], Float),
+    Items(List[List[Block]], Bool),
+    Box(List[Block], Frame),
+    Group(List[Block]),
+    Keep(List[Block]),
+    Break,
+    Drawing(Float, Float, List[Shape], Str),
+}
+
+// A part of a text that looks different.
+pub struct Span {
+    look: Look,
+    text: Str,
+    link: Str,
+}
+
+// A text, whose lines are broken where they have to be; `\n` starts a line.
+pub fn text(s: Str) -> Block {
+    make(Text([span(s)]))
+}
+
+// A text of parts that look different.
+pub fn rich(spans: List[Span]) -> Block {
+    make(Text(spans))
+}
+
+pub fn span(s: Str) -> Span {
+    Span { look: plain(), text: s, link: "" }
+}
+
+// A part of a text that opens `url` when it is clicked.
+pub fn link(s: Str, url: Str) -> Span {
+    Span { look: { plain() with color: 0x1d4ed8 }, text: s, link: url }
+}
+
+// A title, which stays with what follows it and is listed in the reader's
+// sidebar. Level 1 is the largest, 6 the smallest.
+pub fn heading(s: Str, level: Int = 1) -> Block {
+    make(Heading(s, level.max(1).min(6)))
+}
+
+// Room between two blocks, in place of what a document puts there.
+pub fn space(points: Float) -> Block {
+    make(Space(points))
+}
+
+// A line across.
+pub fn rule(width: Float = 0.75) -> Block {
+    { make(Rule(width)) with look: { plain() with color: 0xd1d5db } }
+}
+
+// A picture `width` points wide (0 is as wide as there is room), for a JPEG
+// or PNG file; `alt` says what it shows, for those who cannot see it.
+pub fn image(data: Bytes, width: Float = 0.0, alt: Str = "") -> Result[Block, Str] {
+    Ok(make(Picture(picture.read(data)?, width, alt)))
+}
+
+// A picture from its pixels, 4 bytes each: red, green, blue and alpha, in
+// rows from the top.
+pub fn pixels(across: Int, down: Int, rgba: Bytes, width: Float = 0.0, alt: Str = "") -> Result[Block, Str] {
+    Ok(make(Picture(picture.pixels(across, down, rgba)?, width, alt)))
+}
+
+// Blocks side by side, each as wide as its share.
+pub fn beside(parts: List[Part], gap: Float = 16.0) -> Block {
+    make(Beside(parts, gap))
+}
+
+pub struct Part {
+    share: Float,
+    blocks: List[Block],
+}
+
+pub fn part(blocks: List[Block], share: Float = 1.0) -> Part {
+    Part { share, blocks }
+}
+
+// A list with a dot before each item, or its number.
+pub fn bullets(items: List[Str]) -> Block {
+    make(Items(items.map(|s| [text(s)]), false))
+}
+
+pub fn numbered(items: List[Str]) -> Block {
+    make(Items(items.map(|s| [text(s)]), true))
+}
+
+// A list whose items are blocks of any kind, lists too.
+pub fn items(items: List[List[Block]], numbered: Bool = false) -> Block {
+    make(Items(items, numbered))
+}
+
+struct Frame {
+    fill: Int,
+    line: Int,
+    pad: Float,
+}
+
+// Blocks in a box, filled with a color, with a line around it, or both.
+pub fn box(blocks: List[Block], fill: Int = -1, line: Int = -1, pad: Float = 10.0) -> Block {
+    make(Box(blocks, Frame { fill, line, pad }))
+}
+
+// Blocks as one, to say how they all look.
+pub fn stack(blocks: List[Block]) -> Block {
+    make(Group(blocks))
+}
+
+// Blocks that stay on one page, if one page can hold them.
+pub fn keep(blocks: List[Block]) -> Block {
+    make(Keep(blocks))
+}
+
+pub fn page_break() -> Block {
+    make(Break)
+}
+
+fn make(what: What) -> Block {
+    Block { look: plain(), what }
+}
+
+pub fn size(self: Block, points: Float) -> Block { { self with look: { self.look with size: points } } }
+
+pub fn color(self: Block, c: Int) -> Block { { self with look: { self.look with color: c } } }
+
+pub fn bold(self: Block, on: Bool = true) -> Block { { self with look: { self.look with bold: Some(on) } } }
+
+pub fn italic(self: Block, on: Bool = true) -> Block { { self with look: { self.look with italic: Some(on) } } }
+
+pub fn align(self: Block, a: Align) -> Block { { self with look: { self.look with align: Some(a) } } }
+
+pub fn right(self: Block) -> Block { self.align(Right) }
+
+pub fn center(self: Block) -> Block { self.align(Center) }
+
+pub fn size(self: Span, points: Float) -> Span { { self with look: { self.look with size: points } } }
+
+pub fn color(self: Span, c: Int) -> Span { { self with look: { self.look with color: c } } }
+
+pub fn bold(self: Span, on: Bool = true) -> Span { { self with look: { self.look with bold: Some(on) } } }
+
+pub fn italic(self: Span, on: Bool = true) -> Span { { self with look: { self.look with italic: Some(on) } } }
+
+pub fn underline(self: Span, on: Bool = true) -> Span { { self with look: { self.look with underline: Some(on) } } }
+
+// ---- tables ----
+
+pub struct Column {
+    title: Str,
+    wide: Float,
+    share: Float,
+    align: Option[Align],
+}
+
+// A table's column. It is as wide as what is in it needs, unless `width` or
+// `share` says so; a title of "" on every column leaves the header out.
+pub fn column(title: Str) -> Column {
+    Column { title, wide: 0.0, share: 0.0, align: None }
+}
+
+pub fn width(self: Column, points: Float) -> Column { { self with wide: points } }
+
+// A share of the room that the other columns leave.
+pub fn share(self: Column, parts: Float) -> Column { { self with share: parts } }
+
+pub fn align(self: Column, a: Align) -> Column { { self with align: Some(a) } }
+
+pub fn right(self: Column) -> Column { self.align(Right) }
+
+pub fn center(self: Column) -> Column { self.align(Center) }
+
+pub struct Row {
+    cells: List[Cell],
+    look: Look,
+    fill: Int,
+}
+
+pub struct Cell {
+    blocks: List[Block],
+    span: Int,
+}
+
+// A row of texts, one for each column.
+pub fn row(texts: List[Str]) -> Row {
+    cells(texts.map(|t| cell([text(t)])))
+}
+
+// A row whose cells hold any blocks.
+pub fn cells(cells: List[Cell]) -> Row {
+    Row { cells, look: plain(), fill: -1 }
+}
+
+pub fn cell(blocks: List[Block], span: Int = 1) -> Cell {
+    Cell { blocks, span: span.max(1) }
+}
+
+pub fn bold(self: Row, on: Bool = true) -> Row { { self with look: { self.look with bold: Some(on) } } }
+
+pub fn color(self: Row, c: Int) -> Row { { self with look: { self.look with color: c } } }
+
+pub fn size(self: Row, points: Float) -> Row { { self with look: { self.look with size: points } } }
+
+pub fn fill(self: Row, c: Int) -> Row { { self with fill: c } }
+
+struct Lines {
+    line: Int,
+    stripe: Int,
+    pad: Float,
+}
+
+// A table. Its header is on every page it goes on to. `line` is the color of
+// the lines between rows (-1 for none), and `stripe` that of every other row.
+pub fn table(columns: List[Column], rows: List[Row], line: Int = 0xe5e7eb, stripe: Int = -1, pad: Float = 5.0) -> Block {
+    make(Table(columns, rows, Lines { line, stripe, pad }))
+}
+
+// ---- drawings ----
+
+// A shape of a drawing. Its places are measured from the drawing's top left.
+pub struct Shape {
+    form: Form,
+    fill: Int,
+    line: Int,
+    width: Float,
+}
+
+enum Form {
+    Way(List[(Float, Float)], Bool),
+    Rect(Float, Float, Float, Float, Float),
+    Oval(Float, Float, Float, Float),
+    Label(Float, Float, Str, Look),
+}
+
+// Shapes on `width` by `height` points; `alt` says what they show.
+pub fn drawing(width: Float, height: Float, shapes: List[Shape], alt: Str = "") -> Block {
+    make(Drawing(width, height, shapes, alt))
+}
+
+// Lines from point to point.
+pub fn path(points: List[(Float, Float)], closed: Bool = false) -> Shape {
+    Shape { form: Way(points, closed), fill: -1, line: if closed { -1 } else { 0 }, width: 1.0 }
+}
+
+pub fn rect(x: Float, y: Float, width: Float, height: Float, round: Float = 0.0) -> Shape {
+    Shape { form: Rect(x, y, width, height, round), fill: 0, line: -1, width: 1.0 }
+}
+
+// A circle, or an ellipse when `ry` says how high it is.
+pub fn circle(x: Float, y: Float, r: Float, ry: Float = 0.0) -> Shape {
+    Shape { form: Oval(x, y, r, if ry > 0.0 { ry } else { r }), fill: 0, line: -1, width: 1.0 }
+}
+
+// A line of text whose baseline is at `y`: from `x` on, or with `align` to
+// the left of it or on both sides.
+pub fn label(x: Float, y: Float, s: Str, size: Float = 8.0) -> Shape {
+    Shape { form: Label(x, y, s, { plain() with size: size }), fill: -1, line: -1, width: 0.0 }
+}
+
+pub fn fill(self: Shape, c: Int) -> Shape {
+    match self.form {
+        Label(x, y, s, look) => { self with form: Label(x, y, s, { look with color: c }) },
+        _ => { self with fill: c },
+    }
+}
+
+pub fn line(self: Shape, c: Int, width: Float = 1.0) -> Shape { { self with line: c, width } }
+
+pub fn align(self: Shape, a: Align) -> Shape {
+    match self.form {
+        Label(x, y, s, look) => { self with form: Label(x, y, s, { look with align: Some(a) }) },
+        _ => self,
+    }
+}
+
+pub fn bold(self: Shape) -> Shape {
+    match self.form {
+        Label(x, y, s, look) => { self with form: Label(x, y, s, { look with bold: Some(true) }) },
+        _ => self,
+    }
+}
+
+pub fn mm(x: Float) -> Float { x * 72.0 / 25.4 }
+
+// ---- fonts ----
+
+// The fonts of a document: one, or one for each way it is written. A bold or
+// slanted text without a font of its own is made from the first.
+pub struct Family {
+    regular: font.Font,
+    bold: Option[font.Font],
+    italic: Option[font.Font],
+    bold_italic: Option[font.Font],
+    more: List[font.Font],
+}
+
+pub fn family(regular: font.Font) -> Family {
+    Family { regular, bold: None, italic: None, bold_italic: None, more: [] }
+}
+
+pub fn bold(self: Family, f: font.Font) -> Family { { self with bold: Some(f) } }
+
+pub fn italic(self: Family, f: font.Font) -> Family { { self with italic: Some(f) } }
+
+pub fn bold_italic(self: Family, f: font.Font) -> Family { { self with bold_italic: Some(f) } }
+
+// Another font, for the characters that those before it have not.
+pub fn or(self: Family, f: font.Font) -> Family { { self with more: self.more + [f] } }
+
+// The font in a .ttf or .otf file, or the one at `index` of a .ttc collection.
+// Read it once and use it for every document.
+pub fn font(data: Bytes, index: Int = 0) -> Result[font.Font, Str] {
+    font.read(data, index)
+}
+
+// ---- documents ----
+
+pub struct Document {
+    family: Family,
+    title: Str,
+    author: Str,
+    subject: Str,
+    lang: Str,
+    created: Option[Int[ms]],
+    width: Float,
+    height: Float,
+    margin: Float,
+    size: Float,
+    leading: Float,
+    gap: Float,
+    color: Int,
+    missing: Str,
+    tagged: Bool,
+    header: fn(Page) -> List[Block],
+    footer: fn(Page) -> List[Block],
+}
+
+// What a header or a footer is told: `"{p.number} of {p.count}"`.
+pub struct Page {
+    pub number: Int,
+    pub count: Int,
+}
+
+// A document on A4 paper, with text of 10 points.
+pub fn document(family: Family) -> Document {
+    Document {
+        family,
+        title: "",
+        author: "",
+        subject: "",
+        lang: "en",
+        created: None,
+        width: 595.28,
+        height: 841.89,
+        margin: 56.0,
+        size: 10.0,
+        leading: 1.4,
+        gap: 8.0,
+        color: 0x111827,
+        missing: "",
+        tagged: true,
+        header: |_| [],
+        footer: |_| [],
+    }
+}
+
+pub fn title(self: Document, s: Str) -> Document { { self with title: s } }
+
+pub fn author(self: Document, s: Str) -> Document { { self with author: s } }
+
+pub fn subject(self: Document, s: Str) -> Document { { self with subject: s } }
+
+// The language, as on the web: "es", "pt-BR".
+pub fn lang(self: Document, s: Str) -> Document { { self with lang: s } }
+
+// When it was made. Without it, the same blocks give the same bytes.
+pub fn created(self: Document, at: Int[ms]) -> Document { { self with created: Some(at) } }
+
+pub fn paper(self: Document, width: Float, height: Float) -> Document { { self with width, height } }
+
+pub fn letter(self: Document) -> Document { self.paper(612.0, 792.0) }
+
+pub fn landscape(self: Document) -> Document {
+    if self.width < self.height { self.paper(self.height, self.width) } else { self }
+}
+
+pub fn margin(self: Document, points: Float) -> Document { { self with margin: points } }
+
+// The size of text, how far apart lines are as a part of it, and its color.
+pub fn size(self: Document, points: Float) -> Document { { self with size: points } }
+
+pub fn leading(self: Document, times: Float) -> Document { { self with leading: times } }
+
+pub fn color(self: Document, c: Int) -> Document { { self with color: c } }
+
+// The room between two blocks.
+pub fn gap(self: Document, points: Float) -> Document { { self with gap: points } }
+
+// What to write for a character that no font has. Without it, `write` says
+// which character that is, since a bill with holes is worse than none.
+pub fn missing(self: Document, s: Str) -> Document { { self with missing: s } }
+
+// Whether the file says what each part is (a heading, a table's cell), for
+// readers aloud. It does unless this turns it off.
+pub fn tagged(self: Document, on: Bool) -> Document { { self with tagged: on } }
+
+// What is at the top and the bottom of each page.
+pub fn header(self: Document, f: fn(Page) -> List[Block]) -> Document { { self with header: f } }
+
+pub fn footer(self: Document, f: fn(Page) -> List[Block]) -> Document { { self with footer: f } }
+
+// ---- work in progress ----
+
+// How text looks here, with everything said.
+struct Style {
+    size: Float,
+    color: Int,
+    bold: Bool,
+    italic: Bool,
+    underline: Bool,
+    align: Align,
+    gap: Float,
+}
+
+fn over(self: Style, l: Look) -> Style {
+    Style {
+        size: if l.size > 0.0 { l.size } else { self.size },
+        color: if l.color >= 0 { l.color } else { self.color },
+        bold: l.bold ?? self.bold,
+        italic: l.italic ?? self.italic,
+        underline: l.underline ?? self.underline,
+        align: l.align ?? self.align,
+        gap: self.gap,
+    }
+}
+
+// A glyph of the document: its number there, how far the pen goes, how far it
+// would by itself, and how much it is moved, all in the font's units.
+struct Ink {
+    glyph: Int,
+    advance: Int,
+    natural: Int,
+    dx: Int,
+    dy: Int,
+}
+
+struct Shaped {
+    inks: List[Ink],
+    width: Int,
+}
+
+// A font and the glyphs of it that the document uses.
+struct Face {
+    font: font.Font,
+    ids: List[Int],
+    texts: List[Str],
+    places: Map[(Int, Str), Int],
+    plans: Map[Str, shape.Plan],
+    words: Map[(Str, Str, Bool), Shaped],
+}
+
+// A thing to draw, measured from the top left of what it is in.
+enum Mark {
+    Words(Words),
+    Fill(Float, Float, Float, Float, Int),
+    Lines(Str, Int, Int, Float, Float, Float),
+    Photo(Int, Float, Float, Float, Float),
+    Area(Float, Float, Float, Float, Str),
+    Goal(Str, Int),
+    Moved(Float, Float, List[Mark]),
+    Tagged(Int, List[Mark]),
+    Aside(List[Mark]),
+}
+
+struct Words {
+    x: Float,
+    y: Float,
+    face: Int,
+    size: Float,
+    color: Int,
+    // made bold or slanted from a font that is not
+    thick: Bool,
+    slant: Bool,
+    inks: List[Ink],
+}
+
+// A piece of a page that is not cut if a page has room for it: a line of
+// text, a row, a box.
+struct Strip {
+    height: Float,
+    marks: List[Mark],
+    // room only, which a page does not start with
+    blank: Bool,
+    // whether the next one has to be on the same page
+    held: Bool,
+    // the table's header to repeat above it on a new page, -1 for none
+    head: Int,
+    breaks: Bool,
+    // how to cut one that is higher than a page: the first part is to be as
+    // high as the function is told
+    split: Option[fn(Float) -> List[Strip]],
+}
+
+fn strip(height: Float, marks: List[Mark]) -> Strip {
+    Strip { height, marks, blank: false, held: false, head: -1, breaks: false, split: None }
+}
+
+fn blank(height: Float) -> Strip {
+    { strip(height, []) with blank: true }
+}
+
+// A part of the document for readers aloud.
+struct Node {
+    kind: Str,
+    parent: Int,
+    more: Str,
+    kids: List[Kid],
+}
+
+enum Kid {
+    Part(Int),
+    // on a page, the piece of this number
+    Piece(Int, Int),
+}
+
+struct Build {
+    faces: List[Face],
+    // the faces of plain, bold, italic and both; and those to try after
+    styles: List[Int],
+    more: List[Int],
+    missing: Str,
+    leading: Float,
+    tagged: Bool,
+    nodes: List[Node],
+    heads: List[Strip],
+    pictures: List[picture.Picture],
+}
+
+fn node(mut b: Build, kind: Str, parent: Int, more: Str = "") -> Int {
+    if !b.tagged { return 0 }
+    b.nodes.push(Node { kind, parent, more, kids: [] })
+    let n = b.nodes.len() - 1
+    b.nodes[parent].kids.push(Part(n))
+    n
+}
+
+// ---- text to lines ----
+
+// Glyphs of one font, style and direction that stay on one line.
+struct Piece {
+    inks: List[Ink],
+    width: Float,
+    span: Int,
+    face: Int,
+    level: Int,
+    space: Bool,
+    // whether a line may end after it, and whether that shows a hyphen
+    ends: Bool,
+    soft: Bool,
+}
+
+// The pieces of a line of the source, and the direction it is read in.
+struct Source {
+    pieces: List[Piece],
+    level: Int,
+}
+
+fn face_of(b: Build, s: Style, c: Int) -> Option[Int] {
+    let first = b.styles[(if s.bold { 1 } else { 0 }) + (if s.italic { 2 } else { 0 })]
+    if b.faces[first].font.glyph(c) > 0 { return Some(first) }
+    let plain = b.styles[0]
+    if b.faces[plain].font.glyph(c) > 0 { return Some(plain) }
+    let whole = b.more.find(|i| b.faces[i].font.glyph(c) > 0)
+    if whole.is_some() || c < 0xc0 { whole } else { ([first, plain] + b.more).find(|i| shape.has(b.faces[i].font, c)) }
+}
+
+fn cjk(c: Int) -> Bool {
+    c >= 0x2e80 && c <= 0x9fff || c >= 0xac00 && c <= 0xd7a3 || c >= 0xf900 && c <= 0xfaff || c >= 0xfe30 && c <= 0xfe4f || c >= 0xff00 && c <= 0xffef || c >= 0x20000 && c <= 0x3ffff
+}
+
+// Characters that do not start a line in Chinese and Japanese, and those that
+// do not end one.
+fn not_first(c: Int) -> Bool {
+    "\u{3001}\u{3002}\u{ff0c}\u{ff0e}\u{30fb}\u{ff1a}\u{ff1b}\u{ff1f}\u{ff01}\u{300d}\u{300f}\u{3011}\u{3009}\u{300b}\u{3015}\u{ff09}\u{ff3d}\u{ff5d}\u{3005}\u{30fc}\u{3041}\u{3043}\u{3045}\u{3047}\u{3049}\u{3063}\u{3083}\u{3085}\u{3087}\u{308e}\u{30a1}\u{30a3}\u{30a5}\u{30a7}\u{30a9}\u{30c3}\u{30e3}\u{30e5}\u{30e7}\u{30ee}\u{30f5}\u{30f6}\u{ff05}\u{2019}\u{201d}\u{2026},.!?:;)]\}%".contains(c.to_char())
+}
+
+fn not_last(c: Int) -> Bool {
+    "\u{300c}\u{300e}\u{3010}\u{3008}\u{300a}\u{3014}\u{ff08}\u{ff3b}\u{ff5b}\u{2018}\u{201c}\u{ffe5}\u{ff04}([\{$\u{a3}\u{a5}".contains(c.to_char())
+}
+
+// Whether a line may end between two characters.
+fn may_end(a: Int, c: Int) -> Bool {
+    if a == 0x200b { return true }
+    if a == 32 || a == 9 || a == 0x3000 || a >= 0x2000 && a <= 0x200a && a != 0x2007 { return c != 32 && c != 9 }
+    if shape.mark(c) || c == 0x200d || a == 0x200d || c == 0xa0 || a == 0xa0 || c == 0x202f || a == 0x202f || c == 0x2060 || a == 0x2060 { return false }
+    if a == 0xad { return true }
+    let letter = c | 32 >= 97 && c | 32 <= 122 || c >= 0xc0
+    // a hyphen between words, not a minus before a number
+    if a == 45 || a == 0x2010 || a == 0x2013 || a == 0x2014 { return letter }
+    if a == 47 { return letter }
+    if cjk(a) || cjk(c) { return !not_first(c) && !not_last(a) && c != 32 }
+    false
+}
+
+fn is_space(c: Int) -> Bool {
+    c == 32 || c == 9 || c == 0x3000 || c >= 0x2000 && c <= 0x200a
+}
+
+// Cuts a text into pieces and finds their glyphs.
+fn pieces(mut b: Build, spans: List[Span], base: Style) -> Result[List[Source], Str] {
+    let styles = spans.map(|s| base.over(s.look))
+    let mut out: List[Source] = []
+    // each line of the source: its text, and where each span begins in it
+    let mut line = ""
+    let mut starts: List[(Int, Int)] = []
+    for (i, s) in spans.with_index() {
+        let parts = s.text.replace("\r\n", "\n").split("\n")
+        for (k, p) in parts.with_index() {
+            if k > 0 {
+                out.push(source(mut b, line, starts, styles)?)
+                line = ""
+                starts = []
+            }
+            starts.push((line.len(), i))
+            line = line + p
+        }
+    }
+    out.push(source(mut b, line, starts, styles)?)
+    Ok(out)
+}
+
+fn source(mut b: Build, line: Str, starts: List[(Int, Int)], styles: List[Style]) -> Result[Source, Str] {
+    let (runs, level) = bidi.runs(line, 0)
+    let mut out: List[Piece] = []
+    let bs = line.to_bytes()
+    let mut at = 0
+    let mut run = 0
+    let mut next = 0
+    let mut span = if starts.is_empty() { 0 } else { starts[0].1 }
+    // the piece being gathered
+    let mut from = 0
+    let mut face = -1
+    let mut script = ""
+    let mut space = false
+    let mut was_run = 0
+    let mut was_span = span
+    let mut last = 0
+    let mut swaps = false
+    while at < bs.len() {
+        let c = decode(bs, at)
+        let n = if bs[at] < 0xc0 { 1 } else if bs[at] < 0xe0 { 2 } else if bs[at] < 0xf0 { 3 } else { 4 }
+        while run + 1 < runs.len() && at >= runs[run].to { run = run + 1 }
+        while next < starts.len() && starts[next].0 <= at {
+            span = starts[next].1
+            next = next + 1
+        }
+        if let Some(name) = shape.unready(c) {
+            return Err("pdf: cannot write {name} yet: \"{c.to_char()}\" in \"{begin_of(line)}\"")
+        }
+        let sp = is_space(c)
+        let quiet = shape.unseen(c) || shape.mark(c)
+        // what has no ink, and a mark, are in the font of what is before
+        let mut here = face
+        let mut lost = false
+        if c != 9 && !shape.unseen(c) && !(face >= 0 && shape.mark(c) && span == was_span && b.faces[face].font.glyph(c) > 0) {
+            match face_of(b, styles[span], c) {
+                Some(f) => { here = f },
+                None => {
+                    // a hyphen or a space of a special kind is as good as the usual one
+                    let as_usual = if sp || c == 0xa0 || c == 0x202f { 32 } else if c == 0x2010 || c == 0x2011 { 45 } else { 0 }
+                    if as_usual == 0 && b.missing == "" {
+                        return Err("pdf: no font has the character \"{c.to_char()}\" (U+{hex4(c)}), in \"{begin_of(line)}\"; add one that has with `family.or(font)`, or say what to write with `document.missing`")
+                    }
+                    here = b.styles[0]
+                    lost = true
+                },
+            }
+        }
+        if here < 0 || c == 9 {
+            here = if face >= 0 && span == was_span { face } else {
+                b.styles[(if styles[span].bold { 1 } else { 0 }) + (if styles[span].italic { 2 } else { 0 })]
+            }
+        }
+        let of = if quiet || sp { "" } else { shape.script(c) }
+        let ends = at > 0 && may_end(last, c)
+        let other = of != "" && script != "" && of != script
+        if at > from && (ends || run != was_run || span != was_span || here != face || sp != space || other) {
+            out.push(piece(mut b, line.slice(from, at), was_span, styles[was_span], face, script, runs[was_run].level, space, ends, last == 0xad, swaps)?)
+            from = at
+            script = ""
+            swaps = false
+        }
+        if of != "" { script = of }
+        if lost || c == 9 { swaps = true }
+        face = here
+        space = sp
+        was_run = run
+        was_span = span
+        last = c
+        at = at + n
+    }
+    if at > from {
+        out.push(piece(mut b, line.slice(from, at), was_span, styles[was_span], face, script, runs[was_run].level, space, false, false, swaps)?)
+    }
+    // an empty line is as high as its text would be
+    if out.is_empty() { out.push(Piece { inks: [], width: 0.0, span, face: b.styles[0], level, space: true, ends: false, soft: false }) }
+    Ok(Source { pieces: out, level })
+}
+
+fn begin_of(line: Str) -> Str {
+    let cs = line.chars()
+    if cs.len() > 40 { cs.take(40).join("") + "…" } else { line }
+}
+
+fn hex4(c: Int) -> Str {
+    let mut s = ""
+    let mut x = c
+    while x > 0 || s.len() < 4 {
+        s = "0123456789ABCDEF".slice(x & 15, (x & 15) + 1) + s
+        x = x >> 4
+    }
+    s
+}
+
+fn decode(bs: Bytes, at: Int) -> Int {
+    let a = bs[at]
+    if a < 128 { return a }
+    let n = if a < 0xe0 { 2 } else if a < 0xf0 { 3 } else { 4 }
+    if a < 0xc0 || at + n > bs.len() { return 0xfffd }
+    let mut x = a & (0x7f >> n)
+    for i in 1..<n { x = x << 6 | bs[at + i] & 63 }
+    x
+}
+
+fn piece(mut b: Build, s: Str, span: Int, style: Style, face: Int, script: Str, level: Int, space: Bool, ends: Bool, soft: Bool, swaps: Bool) -> Result[Piece, Str] {
+    let mut text = s
+    if swaps {
+        // characters that no font has, and tabs
+        text = ""
+        for c in s.chars() {
+            let p = file.point(c)
+            if shape.has(b.faces[face].font, p) || shape.unseen(p) && p != 9 {
+                text = text + c
+            } else if p == 9 {
+                text = text + "    "
+            } else if is_space(p) || p == 0xa0 || p == 0x202f {
+                text = text + " "
+            } else if p == 0x2010 || p == 0x2011 {
+                text = text + "-"
+            } else {
+                text = text + b.missing
+            }
+        }
+    }
+    let shaped = word(mut b.faces[face], text, script, level % 2 == 1)
+    let units = b.faces[face].font.units.to_float()
+    Ok(Piece { inks: shaped.inks, width: shaped.width.to_float() * style.size / units, span, face, level, space, ends, soft })
+}
+
+// The glyphs of a word, which is shaped once however often it is written.
+fn word(mut f: Face, s: Str, script: Str, backwards: Bool) -> Shaped {
+    let key = (s, script, backwards)
+    if let Some(w) = f.words.get(key) { return w }
+    let plan = match f.plans.get(script) {
+        Some(p) => p,
+        None => {
+            let p = shape.plan(f.font, script)
+            f.plans[script] = p
+            p
+        },
+    }
+    let mut inks: List[Ink] = []
+    let mut width = 0
+    for g in together(mut f.font, shape.shape(f.font, plan, s, backwards), backwards) {
+        let place = (g.id, g.text)
+        let glyph = match f.places.get(place) {
+            Some(n) => n,
+            None => {
+                let n = f.ids.len()
+                f.ids.push(g.id)
+                f.texts.push(g.text)
+                f.places[place] = n
+                n
+            },
+        }
+        inks.push(Ink { glyph, advance: g.advance, natural: f.font.advance(g.id), dx: g.dx, dy: g.dy })
+        width = width + g.advance
+    }
+    let w = Shaped { inks, width }
+    f.words[key] = w
+    w
+}
+
+// A letter and the marks on it as one glyph, where the font's outlines can be
+// put together. Whoever copies or searches the text then finds it whole;
+// readers see spaces, or marks on the wrong letter, where marks are apart.
+fn together(mut f: font.Font, glyphs: List[shape.Glyph], backwards: Bool) -> List[shape.Glyph] {
+    if f.cff || !glyphs.any(|g| g.mark) { return glyphs }
+    let mut out: List[shape.Glyph] = []
+    let mut from = 0
+    for i in 0..<glyphs.len() {
+        // read forwards, the marks come after their letter; backwards, before
+        let whole = i + 1 == glyphs.len() || (if backwards { !glyphs[i].mark } else { !glyphs[i + 1].mark })
+        if !whole { continue }
+        let part = glyphs.skip(from).take(i + 1 - from)
+        from = i + 1
+        let base = if backwards { part.len() - 1 } else { 0 }
+        if part.len() == 1 || part[base].mark {
+            for g in part { out.push(g) }
+            continue
+        }
+        let mut pen = 0
+        let mut places: List[(Int, Int, Int)] = []
+        for g in part {
+            places.push((g.id, pen + g.dx, g.dy))
+            pen = pen + g.advance
+        }
+        let (_, x, y) = places[base]
+        let texts = part.map(|g| g.text)
+        out.push(shape.Glyph {
+            id: f.combine(places.map(|p| (p.0, p.1 - x, p.2 - y)), part[base].id),
+            text: if backwards { texts.reverse() } else { texts }.join(""),
+            advance: pen,
+            dx: x,
+            dy: y,
+            mark: false,
+        })
+    }
+    out
+}
+
+// Fills lines of `width` with the pieces of a source line.
+fn fill_lines(b: Build, src: Source, styles: List[Style], width: Float) -> List[List[Piece]] {
+    let mut lines: List[List[Piece]] = []
+    let mut line: List[Piece] = []
+    let mut used = 0.0
+    let mut i = 0
+    let ps = src.pieces
+    let slack = 0.01
+    while i < ps.len() {
+        // what cannot be parted: up to a place where a line may end
+        let mut end = i
+        let mut need = 0.0
+        while true {
+            need = need + ps[end].width
+            if ps[end].ends || ps[end].space || end + 1 >= ps.len() || ps[end + 1].space { break }
+            end = end + 1
+        }
+        if ps[i].space {
+            line.push(ps[i])
+            used = used + ps[i].width
+            i = i + 1
+            continue
+        }
+        if used + need <= width + slack {
+            for k in i..<end + 1 { line.push(ps[k]) }
+            used = used + need
+            i = end + 1
+            continue
+        }
+        if line.any(|p| !p.space) {
+            lines.push(line)
+            line = []
+            used = 0.0
+            continue
+        }
+        // a word longer than a line is cut where the line ends
+        for k in i..<end + 1 {
+            let units = b.faces[ps[k].face].font.units.to_float() / styles[ps[k].span].size
+            let mut inks = if ps[k].level % 2 == 1 { ps[k].inks.reverse() } else { ps[k].inks }
+            let mut part: List[Ink] = []
+            let mut wide = 0.0
+            let push = |mut to: List[Piece], part: List[Ink], wide: Float| {
+                if !part.is_empty() {
+                    to.push({ ps[k] with inks: if ps[k].level % 2 == 1 { part.reverse() } else { part }, width: wide })
+                }
+            }
+            for ink in inks {
+                let w = ink.advance.to_float() / units
+                if used + w > width && w > 0.0 && used > 0.0 {
+                    push(mut line, part, wide)
+                    lines.push(line)
+                    line = []
+                    part = []
+                    wide = 0.0
+                    used = 0.0
+                }
+                part.push(ink)
+                wide = wide + w
+                used = used + w
+            }
+            push(mut line, part, wide)
+        }
+        i = end + 1
+    }
+    lines.push(line)
+    lines
+}
+
+struct Line {
+    height: Float,
+    marks: List[Mark],
+}
+
+// Puts the pieces of a line in their places.
+fn set_line(mut b: Build, whole: List[Piece], spans: List[Span], styles: List[Style], level: Int, align: Align, width: Float, last: Bool) -> Line {
+    let mut line = whole
+    let mut tail: List[Piece] = []
+    while let Some(p) = line.last() && p.space && line.len() > 1 {
+        line.pop()
+        tail.push(p)
+    }
+    // a word cut at a soft hyphen shows it
+    if !last && let Some(p) = line.last() && p.soft && b.faces[p.face].font.glyph(45) > 0 {
+        let h = word(mut b.faces[p.face], "-", "", false)
+        let more = h.width.to_float() * styles[p.span].size / b.faces[p.face].font.units.to_float()
+        line.push({ p with inks: h.inks, width: more, soft: false })
+    }
+    let mut above = 0.0
+    let mut below = 0.0
+    let mut used = 0.0
+    let mut spaces = 0
+    for p in line {
+        let f = b.faces[b.styles[0]].font
+        let size = styles[p.span].size
+        let em = size / f.units.to_float()
+        let extra = (size * b.leading - (f.ascent - f.descent).to_float() * em) / 2.0
+        above = above.max_of(f.ascent.to_float() * em + extra)
+        below = below.max_of(-f.descent.to_float() * em + extra)
+        used = used + p.width
+        if p.space { spaces = spaces + 1 }
+    }
+    let free = (width - used).max_of(0.0)
+    let backwards = level % 2 == 1
+    let to_both = align == Both && !last && spaces > 0
+    let mut x = match align {
+        Start => if backwards { free } else { 0.0 },
+        Left => 0.0,
+        Center => free / 2.0,
+        Right => free,
+        Both => if backwards && !to_both { free } else { 0.0 },
+    }
+    let more = if to_both { free / spaces.to_float() } else { 0.0 }
+    let places = if line.all(|p| p.level == 0) { 0..<line.len() } else { bidi.order(line.map(|p| p.level)) }
+    let mut marks: List[Mark] = []
+    let mut now: Option[Words] = None
+    let mut was = -1
+    let put = |mut ms: List[Mark], w: Option[Words]| {
+        if let Some(w) = w { ms.push(Words(w)) }
+    }
+    for i in places {
+        let p = line[i]
+        let s = styles[p.span]
+        let mut inks = p.inks
+        let mut wide = p.width
+        if p.space && more > 0.0 && !inks.is_empty() {
+            let k = inks.len() - 1
+            inks[k].advance = inks[k].advance + (more * b.faces[p.face].font.units.to_float() / s.size).to_int()
+            wide = wide + more
+        }
+        if s.underline { marks.push(Fill(x, above + s.size * 0.12, wide, s.size * 0.05, s.color)) }
+        if spans[p.span].link != "" { marks.push(Area(x, above - s.size, wide, s.size * 1.3, spans[p.span].link)) }
+        if let Some(w) = now && was == p.span && w.face == p.face {
+            now = Some({ w with inks: w.inks + inks })
+        } else {
+            put(mut marks, now)
+            now = Some(Words {
+                x,
+                y: above,
+                face: p.face,
+                size: s.size,
+                color: s.color,
+                thick: s.bold && p.face != b.styles[1] && p.face != b.styles[3] || s.bold && b.styles[1] == b.styles[0],
+                slant: s.italic && b.styles[2] == b.styles[0] || s.italic && b.more.contains(p.face),
+                inks,
+            })
+            was = p.span
+        }
+        x = x + wide
+    }
+    // the space that a line ended at is there for those who copy the text
+    if !backwards && !last && let Some(w) = now && let Some(p) = tail.last() && was == p.span && w.face == p.face {
+        now = Some({ w with inks: w.inks + p.inks.take(1) })
+    }
+    put(mut marks, now)
+    Line { height: above + below, marks }
+}
+
+fn max_of(self: Float, o: Float) -> Float {
+    if self < o { o } else { self }
+}
+
+fn min_of(self: Float, o: Float) -> Float {
+    if self < o { self } else { o }
+}
+
+// The strips of a text: its lines, of which the first two and the last two
+// stay together.
+fn lay_text(mut b: Build, spans: List[Span], st: Style, width: Float, tag: Int) -> Result[List[Strip], Str] {
+    let styles = spans.map(|s| st.over(s.look))
+    let mut out: List[Strip] = []
+    for src in pieces(mut b, spans, st)? {
+        let lines = fill_lines(b, src, styles, width)
+        for (i, l) in lines.with_index() {
+            let set = set_line(mut b, l, spans, styles, src.level, st.align, width, i == lines.len() - 1)
+            out.push(strip(set.height, [Tagged(tag, set.marks)]))
+        }
+    }
+    let n = out.len()
+    if n > 1 {
+        out[0].held = true
+        out[n - 2].held = true
+    }
+    Ok(out)
+}
+
+// ---- blocks to strips ----
+
+// The strips of `blocks` in a column of `width`; a strip is at most `limit`
+// high if it can be.
+fn lay(mut b: Build, blocks: List[Block], st: Style, width: Float, limit: Float, parent: Int) -> Result[List[Strip], Str] {
+    let mut out: List[Strip] = []
+    for (i, block) in blocks.with_index() {
+        let s = st.over(block.look)
+        if i > 0 && !roomy(block.what) && !roomy(blocks[i - 1].what) {
+            let more = if let Heading(_, level) = block.what && st.gap >= 4.0 {
+                st.gap * (if level < 3 { 1.5 } else { 1.0 })
+            } else { 0.0 }
+            if st.gap + more > 0.0 {
+                let held = out.last()?.held ?? false
+                out.push({ blank(st.gap + more) with held })
+            }
+        }
+        match block.what {
+            Text(spans) => {
+                // a text of nothing takes no room, as a note that is not there
+                if spans.all(|p| p.text == "") { continue }
+                let tag = node(mut b, "P", parent)
+                for x in lay_text(mut b, spans, s, width, tag)? { out.push(x) }
+            },
+            Heading(title, level) => {
+                let times = [2.0, 1.5, 1.2, 1.1, 1.0, 1.0][level - 1]
+                let look = { s with size: if block.look.size > 0.0 { s.size } else { s.size * times }, bold: block.look.bold ?? true }
+                let tag = node(mut b, "H{level}", parent)
+                let mut strips = lay_text(mut b, [span(title)], look, width, tag)?
+                for k in 0..<strips.len() { strips[k].held = true }
+                strips[0].marks = [Goal(title, level)] + strips[0].marks
+                for x in strips { out.push(x) }
+            },
+            Space(h) => out.push(blank(h)),
+            Break => out.push({ blank(0.0) with breaks: true }),
+            Rule(w) => out.push(strip(w, [Fill(0.0, 0.0, width, w, s.color)])),
+            Group(inner) => {
+                for x in lay(mut b, inner, s, width, limit, parent)? { out.push(x) }
+            },
+            Keep(inner) => {
+                let strips = lay(mut b, inner, s, width, limit, parent)?
+                out.push(whole(limit, |first, rest| cut([Side { x: 0.0, strips }], first, rest, 0.0)))
+            },
+            Picture(p, wanted, alt) => {
+                let mut w = if wanted > 0.0 { wanted.min_of(width) } else { width.min_of(p.width.to_float()) }
+                let mut h = w * p.height.to_float() / p.width.to_float()
+                if h > limit {
+                    w = w * limit / h
+                    h = limit
+                }
+                let x = beside_free(s.align, width - w)
+                let tag = node(mut b, "Figure", parent, "/Alt{file.text(alt)}")
+                let n = keep_picture(mut b, p)
+                out.push(strip(h, [Tagged(tag, [Photo(n, x, 0.0, w, h)])]))
+            },
+            Drawing(w, h, shapes, alt) => {
+                let tag = node(mut b, "Figure", parent, "/Alt{file.text(alt)}")
+                let mut marks: List[Mark] = []
+                for f in shapes { draw_shape(mut b, mut marks, f, s, h)? }
+                out.push(strip(h, [Tagged(tag, [Moved(beside_free(s.align, width - w), 0.0, marks)])]))
+            },
+            Box(inner, f) => {
+                let strips = lay(mut b, inner, s, width - 2.0 * f.pad, limit - 2.0 * f.pad, parent)?
+                out.push(whole(limit, |first, rest| framed(cut([Side { x: f.pad, strips }], first - 2.0 * f.pad, rest - 2.0 * f.pad, f.pad), f, width)))
+            },
+            Beside(parts, gap) => {
+                let mut total = 0.0
+                for p in parts { total = total + p.share }
+                let room = width - gap * (parts.len() - 1).max(0).to_float()
+                let mut x = 0.0
+                let mut sides: List[Side] = []
+                for p in parts {
+                    let w = room * p.share / (if total > 0.0 { total } else { 1.0 })
+                    sides.push(Side { x, strips: lay(mut b, p.blocks, s, w, limit, parent)? })
+                    x = x + w + gap
+                }
+                out.push(whole(limit, |first, rest| cut(sides, first, rest, 0.0)))
+            },
+            Items(items, numbered) => {
+                let list = node(mut b, "L", parent)
+                let indent = s.size * (if !numbered { 1.4 } else if items.len() < 10 { 1.8 } else { 2.4 })
+                let inner = { s with gap: s.gap * 0.4 }
+                for (k, own) in items.with_index() {
+                    if k > 0 { out.push(blank(s.gap * 0.4)) }
+                    let item = node(mut b, "LI", list)
+                    let mark = node(mut b, "Lbl", item)
+                    let sign = if numbered { "{k + 1}." } else { "\u{2022}" }
+                    let has = numbered || face_of(b, s, 0x2022).is_some()
+                    let signs = lay_text(mut b, [span(if has { sign } else { "-" })], { s with align: Start }, indent, mark)?
+                    let body = node(mut b, "LBody", item)
+                    for (n, c) in (lay(mut b, own, inner, width - indent, limit, body)?).with_index() {
+                        let marks = [Moved(indent, 0.0, c.marks)]
+                        out.push({ c with marks: if n == 0 && !signs.is_empty() { signs[0].marks + marks } else { marks } })
+                    }
+                }
+            },
+            Table(columns, rows, lines) => {
+                for x in lay_table(mut b, columns, rows, lines, s, width, limit, parent)? { out.push(x) }
+            },
+        }
+    }
+    Ok(out)
+}
+
+fn roomy(w: What) -> Bool {
+    match w {
+        Space(_) | Break => true,
+        _ => false,
+    }
+}
+
+fn beside_free(a: Align, free: Float) -> Float {
+    match a {
+        Center => free / 2.0,
+        Right => free,
+        _ => 0.0,
+    }
+}
+
+// Strips one under the other, `x` from the left.
+struct Side {
+    x: Float,
+    strips: List[Strip],
+}
+
+// What `make` makes as one strip, which knows how to be cut if it is higher
+// than `limit`. `make` is told how high the first part and the rest may be.
+fn whole(limit: Float, make: fn(Float, Float) -> List[Strip]) -> Strip {
+    let one = make(1e9, 1e9)[0]
+    if one.height <= limit + 0.01 { return one }
+    { one with split: Some(|first| make(first, limit)) }
+}
+
+// Strips with the fill and the lines of a box behind each.
+fn framed(strips: List[Strip], f: Frame, width: Float) -> List[Strip] {
+    strips.map(|c| {
+        let h = c.height
+        let mut marks: List[Mark] = []
+        if f.fill >= 0 { marks.push(Fill(0.0, 0.0, width, h, f.fill)) }
+        if f.line >= 0 { marks.push(Lines("{file.num(0.375)} {file.num(0.375)} {file.num(width - 0.75)} {file.num(h - 0.75)} re", -1, f.line, 0.75, 0.0, h)) }
+        { c with marks: [Aside(marks)] + c.marks }
+    })
+}
+
+// The parts of a strip that is higher than a page, when the first of them
+// fits in `room`.
+fn parts_of(s: Strip, room: Float, empty: Bool) -> Option[List[Strip]] {
+    let parts = s.split?(room)
+    if parts.len() > 1 && (empty || parts[0].height <= room + 0.01) { Some(parts.map(|p| { p with head: s.head })) } else { None }
+}
+
+// Sides beside one another as one strip, or as several when they are higher
+// than `first`, and then than `rest`.
+fn cut(all: List[Side], first: Float, rest: Float, pad: Float) -> List[Strip] {
+    let mut sides = all
+    let mut at = sides.map(|_| 0)
+    let mut out: List[Strip] = []
+    while true {
+        let limit = if out.is_empty() { first } else { rest }
+        let mut marks: List[Mark] = []
+        let mut height = 0.0
+        let mut more = false
+        for i in 0..<sides.len() {
+            let mut y = 0.0
+            let mut k = at[i]
+            while k < sides[i].strips.len() {
+                let s = sides[i].strips[k]
+                if s.blank && y == 0.0 && !out.is_empty() {
+                    k = k + 1
+                    continue
+                }
+                if y + s.height > limit + 0.01 {
+                    if let Some(parts) = parts_of(s, limit - y, y == 0.0) {
+                        sides[i].strips = sides[i].strips.take(k) + parts + sides[i].strips.skip(k + 1)
+                        continue
+                    }
+                    if y > 0.0 { break }
+                }
+                y = y + s.height
+                k = k + 1
+            }
+            // what has to be with the next one goes with it, if not all has to
+            if k < sides[i].strips.len() {
+                let mut back = k
+                while back > at[i] && sides[i].strips[back - 1].held { back = back - 1 }
+                if back > at[i] { k = back }
+            }
+            y = 0.0
+            for s in sides[i].strips.skip(at[i]).take(k - at[i]) {
+                if s.blank && y == 0.0 && !out.is_empty() { continue }
+                if !s.marks.is_empty() { marks.push(Moved(sides[i].x, y + pad, s.marks)) }
+                y = y + s.height
+            }
+            at[i] = k
+            if k < sides[i].strips.len() { more = true }
+            height = height.max_of(y)
+        }
+        out.push(strip(height + 2.0 * pad, marks))
+        if !more { break }
+    }
+    out
+}
+
+// How wide blocks are when no line is broken, and at least, for the widths of
+// a table's columns.
+fn widths(mut b: Build, blocks: List[Block], st: Style) -> Result[(Float, Float), Str] {
+    let mut most = 0.0
+    let mut least = 0.0
+    for block in blocks {
+        let s = st.over(block.look)
+        let (m, l) = match block.what {
+            Text(spans) => {
+                let mut m = 0.0
+                let mut l = 0.0
+                for src in pieces(mut b, spans, s)? {
+                    let mut whole = 0.0
+                    let mut word = 0.0
+                    for p in src.pieces {
+                        whole = whole + p.width
+                        word = if p.space { 0.0 } else { word + p.width }
+                        l = l.max_of(word)
+                        if p.ends { word = 0.0 }
+                    }
+                    m = m.max_of(whole)
+                }
+                (m, l)
+            },
+            Picture(p, w, _) => if w > 0.0 { (w, w) } else { (p.width.to_float(), 20.0) },
+            Drawing(w, _, _, _) => (w, w),
+            Group(inner) | Keep(inner) => widths(mut b, inner, s)?,
+            Box(inner, f) => {
+                let (m, l) = widths(mut b, inner, s)?
+                (m + 2.0 * f.pad, l + 2.0 * f.pad)
+            },
+            Space(_) | Break | Rule(_) => (0.0, 0.0),
+            _ => (200.0, 60.0),
+        }
+        most = most.max_of(m)
+        least = least.max_of(l)
+    }
+    Ok((most, least))
+}
+
+fn lay_table(mut b: Build, columns: List[Column], rows: List[Row], lines: Lines, st: Style, width: Float, limit: Float, parent: Int) -> Result[List[Strip], Str] {
+    let n = columns.len()
+    if n == 0 { return Err("pdf: a table without columns") }
+    for (i, r) in rows.with_index() {
+        let given = r.cells.map(|c| c.span).sum()
+        if given != n { return Err("pdf: row {i + 1} of a table has {given} cells, and the table {n} columns") }
+    }
+    let s = { st with gap: 2.0 }
+    let head = { s with bold: true }
+    let titled = columns.any(|c| c.title != "")
+    let side = lines.pad * 1.2
+    let wide = {
+        let mut most = columns.map(|_| 0.0)
+        let mut least = columns.map(|_| 0.0)
+        for (i, c) in columns.with_index() {
+            if c.wide > 0.0 || c.share > 0.0 { continue }
+            (most[i], least[i]) = widths(mut b, [text(c.title)], head)?
+        }
+        for r in rows {
+            let look = s.over(r.look)
+            let mut i = 0
+            for c in r.cells {
+                if c.span == 1 && columns[i].wide <= 0.0 && columns[i].share <= 0.0 {
+                    let (m, l) = widths(mut b, c.blocks, look)?
+                    most[i] = most[i].max_of(m)
+                    least[i] = least[i].max_of(l)
+                }
+                i = i + c.span
+            }
+        }
+        share_out(columns, most.map(|w| w + 2.0 * side), least.map(|w| w + 2.0 * side), width)
+    }
+    let table = node(mut b, "Table", parent)
+    let g = Grid { columns, wide, lines, width, side, tag: table }
+    let mut out: List[Strip] = []
+    let mut top = -1
+    let mut room = limit
+    if titled {
+        let titles = row(columns.map(|c| c.title))
+        let c = lay_row(mut b, g, titles, head, "TH", limit, -1, if lines.line >= 0 { darker(lines.line) } else { -1 }, 1.0)?
+        out.push({ c with held: true })
+        if out[0].height < limit / 2.0 {
+            b.heads.push(out[0])
+            top = b.heads.len() - 1
+            room = limit - out[0].height
+        }
+    }
+    for (i, r) in rows.with_index() {
+        let fill = if r.fill >= 0 { r.fill } else if i % 2 == 1 { lines.stripe } else { -1 }
+        let c = lay_row(mut b, g, r, s.over(r.look), "TD", room, fill, lines.line, 0.5)?
+        out.push({ c with head: top })
+    }
+    Ok(out)
+}
+
+struct Grid {
+    columns: List[Column],
+    wide: List[Float],
+    lines: Lines,
+    width: Float,
+    // the room at each side of a cell: two columns are twice that apart
+    side: Float,
+    tag: Int,
+}
+
+fn lay_row(mut b: Build, g: Grid, r: Row, st: Style, kind: Str, limit: Float, fill: Int, line: Int, thick: Float) -> Result[Strip, Str] {
+    let tr = node(mut b, "TR", g.tag)
+    // with no colors behind it, a table's text is flush with what is above
+    // and below it
+    let flush = fill < 0 && g.lines.stripe < 0
+    let pad = g.lines.pad
+    let mut sides: List[Side] = []
+    let mut x = 0.0
+    let mut i = 0
+    for c in r.cells {
+        let mut w = 0.0
+        for k in i..<i + c.span { w = w + g.wide[k] }
+        let more = if kind == "TH" { "/A<</O/Table/Scope/Column>>" } else if c.span > 1 { "/A<</O/Table/ColSpan {c.span}>>" } else { "" }
+        let tag = node(mut b, kind, tr, more)
+        let from = if i == 0 && flush { 0.0 } else { g.side }
+        let to = if i + c.span == g.columns.len() && flush { 0.0 } else { g.side }
+        let look = { st with align: g.columns[i].align ?? st.align }
+        sides.push(Side { x: x + from, strips: lay(mut b, c.blocks, look, w - from - to, limit - 2.0 * pad, tag)? })
+        x = x + w
+        i = i + c.span
+    }
+    Ok(whole(limit, |first, rest| cut(sides, first - 2.0 * pad, rest - 2.0 * pad, pad).map(|c| {
+        let mut under: List[Mark] = []
+        if fill >= 0 { under.push(Fill(0.0, 0.0, g.width, c.height, fill)) }
+        if line >= 0 { under.push(Fill(0.0, c.height - thick, g.width, thick, line)) }
+        { c with marks: [Aside(under)] + c.marks }
+    })))
+}
+
+// A color for the line under a header: that of the others, darker.
+fn darker(c: Int) -> Int {
+    let part = |x: Int| x * 6 / 10
+    part(c >> 16 & 255) << 16 | part(c >> 8 & 255) << 8 | part(c & 255)
+}
+
+// The widths of a table's columns: those given, then what each needs. Where
+// that is too much, columns that need no more than an even part of the room
+// get it, and the wide ones break their lines.
+fn share_out(columns: List[Column], most: List[Float], least: List[Float], width: Float) -> List[Float] {
+    let n = columns.len()
+    let mut out = columns.map(|c| c.wide)
+    let mut room = width
+    let mut shares = 0.0
+    let mut all_most = 0.0
+    let mut all_least = 0.0
+    for i in 0..<n {
+        room = room - columns[i].wide
+        if columns[i].wide > 0.0 { continue }
+        if columns[i].share > 0.0 {
+            shares = shares + columns[i].share
+        } else {
+            all_most = all_most + most[i]
+            all_least = all_least + least[i]
+        }
+    }
+    room = room.max_of(0.0)
+    let mut given = 0.0
+    let mut open = (0..<n).filter(|i| columns[i].wide <= 0.0 && columns[i].share <= 0.0)
+    while all_most > room && let Some(i) = open.find(|i| most[i] <= room / open.len().to_float() && room - most[i] >= all_least - least[i]) {
+        out[i] = most[i]
+        room = room - most[i]
+        all_most = all_most - most[i]
+        all_least = all_least - least[i]
+        open = open.filter(|j| j != i)
+    }
+    for i in open {
+        out[i] = if all_most <= room {
+            // what is left goes to the columns with shares, or to all
+            if shares > 0.0 { most[i] } else { most[i] + (room - all_most) * most[i] / all_most }
+        } else if all_least < room {
+            least[i] + (room - all_least) * (most[i] - least[i]) / (all_most - all_least)
+        } else {
+            room * least[i] / all_least
+        }
+        given = given + out[i]
+    }
+    for i in 0..<n {
+        if columns[i].wide <= 0.0 && columns[i].share > 0.0 { out[i] = (room - given).max_of(0.0) * columns[i].share / shares }
+    }
+    // widths that ask for more than there is get their part of it
+    let mut total = 0.0
+    for w in out { total = total + w }
+    if total > width + 0.01 { out.map(|w| w * width / total) } else { out }
+}
+
+fn keep_picture(mut b: Build, p: picture.Picture) -> Int {
+    for i in 0..<b.pictures.len() {
+        if b.pictures[i].stored == p.stored && b.pictures[i].turn == p.turn && b.pictures[i].data == p.data && b.pictures[i].alpha == p.alpha { return i }
+    }
+    b.pictures.push(p)
+    b.pictures.len() - 1
+}
+
+fn draw_shape(mut b: Build, mut marks: List[Mark], f: Shape, st: Style, height: Float) -> Result[(), Str] {
+    let num = file.num
+    let ops = match f.form {
+        Way(points, closed) => {
+            let mut s = points.with_index().map(|p| "{num(p.1.0)} {num(height - p.1.1)} {if p.0 == 0 { "m" } else { "l" }}").join(" ")
+            if closed { s + " h" } else { s }
+        },
+        Rect(x, y, w, h, r) => if r > 0.0 { rounded(x, height - y - h, w, h, r) } else { "{num(x)} {num(height - y - h)} {num(w)} {num(h)} re" },
+        Oval(x, y, rx, ry) => rounded(x - rx, height - y - ry, 2.0 * rx, 2.0 * ry, -1.0),
+        Label(x, y, s, look) => {
+            let style = st.over({ look with align: None })
+            let spans = [span(s)]
+            let mut wide = 0.0
+            for src in pieces(mut b, spans, style)? {
+                for p in src.pieces { wide = wide + p.width }
+            }
+            let line = lay_text(mut b, spans, { style with align: Left }, wide + 1.0, 0)?[0]
+            let left = match look.align ?? Start {
+                Center => x - wide / 2.0,
+                Right => x - wide,
+                _ => x,
+            }
+            for m in line.marks {
+                if let Tagged(_, inner) = m {
+                    for w in inner {
+                        if let Words(w) = w { marks.push(Words({ w with x: left + w.x, y })) }
+                    }
+                }
+            }
+            return Ok(())
+        },
+    }
+    if ops != "" { marks.push(Lines(ops, f.fill, f.line, f.width, 0.0, height)) }
+    Ok(())
+}
+
+// A rectangle whose corners are quarters of circles of `r`; -1 for an oval.
+fn rounded(x: Float, y: Float, w: Float, h: Float, r: Float) -> Str {
+    let rx = if r < 0.0 { w / 2.0 } else { r.min_of(w / 2.0).min_of(h / 2.0) }
+    let ry = if r < 0.0 { h / 2.0 } else { rx }
+    let kx = rx * 0.44771525
+    let ky = ry * 0.44771525
+    let p = |a: Float, b: Float| "{file.num(a)} {file.num(b)}"
+    let (far, t) = (x + w, y + h)
+    [
+        p(x + rx, y),
+        "m",
+        p(far - rx, y),
+        "l",
+        p(far - kx, y),
+        p(far, y + ky),
+        p(far, y + ry),
+        "c",
+        p(far, t - ry),
+        "l",
+        p(far, t - ky),
+        p(far - kx, t),
+        p(far - rx, t),
+        "c",
+        p(x + rx, t),
+        "l",
+        p(x + kx, t),
+        p(x, t - ky),
+        p(x, t - ry),
+        "c",
+        p(x, y + ry),
+        "l",
+        p(x, y + ky),
+        p(x + kx, y),
+        p(x + rx, y),
+        "c h",
+    ].join(" ")
+}
+
+// ---- pages ----
+
+struct Sheet {
+    ops: Bytes,
+    links: List[Str],
+    // the part of the document each tagged piece belongs to
+    pieces: List[Int],
+    color: Int,
+    aside: Bool,
+}
+
+// A heading and where it is, for the sidebar.
+struct Goal {
+    title: Str,
+    level: Int,
+    page: Int,
+    y: Float,
+}
+
+// Puts strips on pages of `room` height.
+fn paginate(b: Build, all: List[Strip], room: Float) -> List[List[Mark]] {
+    let mut strips = all
+    let mut pages: List[List[Mark]] = []
+    let mut page: List[Mark] = []
+    let mut y = 0.0
+    // up to where strips are known to fit on this page
+    let mut sure = 0
+    // whether nothing but a table's header is on this page
+    let mut fresh = true
+    let mut i = 0
+    while i < strips.len() {
+        let s = strips[i]
+        if y + s.height > room + 0.01 && let Some(parts) = parts_of(s, room - y, fresh) {
+            strips = parts + strips.skip(i + 1)
+            i = 0
+            sure = 0
+            continue
+        }
+        i = i + 1
+        if s.breaks {
+            pages.push(page)
+            page = []
+            y = 0.0
+            fresh = true
+            continue
+        }
+        if s.blank && y == 0.0 { continue }
+        let mut full = y + s.height > room + 0.01 && !fresh
+        if !full && i > sure && s.held {
+            let mut need = 0.0
+            let mut k = i - 1
+            while k < strips.len() {
+                // of what will be cut, a few lines are enough
+                need = need + (if strips[k].split.is_some() { 60.0 } else { strips[k].height })
+                if !strips[k].held { break }
+                k = k + 1
+            }
+            full = !fresh && y + need > room + 0.01 && need <= room
+            sure = k + 1
+        }
+        if full {
+            pages.push(page)
+            page = []
+            y = 0.0
+            fresh = true
+            if s.head >= 0 {
+                let h = b.heads[s.head]
+                // said once is enough for readers aloud
+                page.push(Aside(h.marks))
+                y = h.height
+            }
+            if s.blank { continue }
+            if s.split.is_some() {
+                i = i - 1
+                continue
+            }
+        }
+        fresh = false
+        if !s.marks.is_empty() { page.push(Moved(0.0, y, s.marks)) }
+        y = y + s.height
+    }
+    pages.push(page)
+    pages
+}
+
+fn say(mut o: Bytes, s: Str) { o.push_all(s.to_bytes()) }
+
+fn paint_color(c: Int) -> Str {
+    let part = |x: Int| file.num((x & 255).to_float() / 255.0)
+    "{part(c >> 16)} {part(c >> 8)} {part(c)}"
+}
+
+fn use_color(mut p: Sheet, c: Int) {
+    if p.color != c {
+        p.color = c
+        say(mut p.ops, "{paint_color(c)} rg\n")
+    }
+}
+
+// Draws marks at (`x`, `y`) from the top left of a page `height` high.
+fn paint(mut b: Build, mut p: Sheet, mut goals: List[Goal], marks: List[Mark], x: Float, y: Float, height: Float, page: Int) {
+    let num = file.num
+    for m in marks {
+        match m {
+            Moved(dx, dy, inner) => paint(mut b, mut p, mut goals, inner, x + dx, y + dy, height, page),
+            Aside(inner) => {
+                if inner.is_empty() { continue }
+                let was = p.aside
+                if !was && b.tagged { say(mut p.ops, "/Artifact BMC\n") }
+                p.aside = true
+                paint(mut b, mut p, mut goals, inner, x, y, height, page)
+                p.aside = was
+                if !was && b.tagged { say(mut p.ops, "EMC\n") }
+            },
+            Tagged(n, inner) => {
+                let on = b.tagged && !p.aside && n > 0
+                if on {
+                    let k = p.pieces.len()
+                    p.pieces.push(n)
+                    b.nodes[n].kids.push(Piece(page, k))
+                    let kind = b.nodes[n].kind
+                    say(mut p.ops, "/{kind}<</MCID {k}>>BDC\n")
+                }
+                paint(mut b, mut p, mut goals, inner, x, y, height, page)
+                if on { say(mut p.ops, "EMC\n") }
+            },
+            Fill(dx, dy, w, h, c) => {
+                let on = b.tagged && !p.aside && p.pieces.is_empty()
+                if on { say(mut p.ops, "/Artifact BMC\n") }
+                use_color(mut p, c)
+                say(mut p.ops, "{num(x + dx)} {num(height - y - dy - h)} {num(w)} {num(h)} re f\n")
+                if on { say(mut p.ops, "EMC\n") }
+            },
+            Lines(ops, fill, line, w, dx, h) => {
+                if fill >= 0 { use_color(mut p, fill) }
+                if line >= 0 { say(mut p.ops, "{paint_color(line)} RG {num(w)} w\n") }
+                let how = if fill >= 0 && line >= 0 { "B" } else if fill >= 0 { "f" } else if line >= 0 { "S" } else { "n" }
+                say(mut p.ops, "q 1 0 0 1 {num(x + dx)} {num(height - y - h)} cm {ops} {how} Q\n")
+            },
+            Photo(n, dx, dy, w, h) => {
+                let t = picture.upright(b.pictures[n].turn)
+                say(mut p.ops, "q {num(w)} 0 0 {num(h)} {num(x + dx)} {num(height - y - dy - h)} cm {t.map(num).join(" ")} cm /I{n} Do Q\n")
+            },
+            Area(dx, dy, w, h, url) => {
+                let top = height - y - dy
+                p.links.push("<</Type/Annot/Subtype/Link/Border[0 0 0]/Rect[{num(x + dx)} {num(top - h)} {num(x + dx + w)} {num(top)}]/A<</S/URI/URI{file.address(url)}>>>>")
+            },
+            Goal(title, level) => goals.push(Goal { title, level, page, y: height - y + 4.0 }),
+            Words(w) => paint_words(b, mut p, w, x + w.x, height - y - w.y),
+        }
+    }
+}
+
+fn paint_words(b: Build, mut p: Sheet, w: Words, x: Float, y: Float) {
+    if w.inks.is_empty() { return }
+    let num = file.num
+    use_color(mut p, w.color)
+    let units = b.faces[w.face].font.units.to_float()
+    let digits = "0123456789abcdef".to_bytes()
+    if w.thick { say(mut p.ops, "{paint_color(w.color)} RG {num(w.size * 0.03)} w ") }
+    say(mut p.ops, "BT /F{w.face} {num(w.size)} Tf{if w.thick { " 2 Tr" } else { "" }} 1 0 {if w.slant { "0.2" } else { "0" }} 1 {num(x)} {num(y)} Tm [")
+    let mut open = false
+    let mut rise = 0
+    // how far the pen is from where it should be
+    let mut off = 0
+    for i in w.inks {
+        if i.dy != rise {
+            if open { say(mut p.ops, ">") }
+            open = false
+            say(mut p.ops, "]TJ {num(i.dy.to_float() * w.size / units)} Ts [")
+            rise = i.dy
+        }
+        let move_by = off + i.dx
+        if move_by != 0 {
+            if open { say(mut p.ops, ">") }
+            open = false
+            say(mut p.ops, num(-move_by.to_float() * 1000.0 / units))
+        }
+        if !open { say(mut p.ops, "<") }
+        open = true
+        for shift in [12, 8, 4, 0] { p.ops.push(digits[i.glyph >> shift & 15]) }
+        off = i.advance - i.natural - i.dx
+    }
+    if open { say(mut p.ops, ">") }
+    say(mut p.ops, "]TJ{if rise != 0 { " 0 Ts" } else { "" }}{if w.thick { " 0 Tr" } else { "" }} ET\n")
+}
+
+// ---- the file ----
+
+fn start(doc: Document) -> Build {
+    let f = doc.family
+    let mut fonts = [f.regular]
+    let mut styles = [0, 0, 0, 0]
+    for (i, x) in [f.bold, f.italic, f.bold_italic].with_index() {
+        if let Some(x) = x {
+            styles[i + 1] = fonts.len()
+            fonts.push(x)
+        }
+    }
+    if styles[3] == 0 {
+        styles[3] = if styles[1] > 0 { styles[1] } else { styles[2] }
+    }
+    let more = fonts.len()
+    fonts = fonts + f.more
+    Build {
+        faces: fonts.map(|f| Face { font: f, ids: [0], texts: [""], places: map(), plans: map(), words: map() }),
+        styles,
+        more: more..<fonts.len(),
+        missing: doc.missing,
+        leading: doc.leading,
+        tagged: doc.tagged,
+        nodes: [Node { kind: "Document", parent: -1, more: "", kids: [] }],
+        heads: [],
+        pictures: [],
+    }
+}
+
+fn height_of(strips: List[Strip]) -> Float {
+    let mut h = 0.0
+    for s in strips { h = h + s.height }
+    h
+}
+
+// The PDF file of `blocks`, one under the other. What is wrong comes back as
+// a text: a character that no font has, a row with too few cells.
+pub fn write(self: Document, blocks: List[Block]) -> Result[Bytes, Str] {
+    let mut b = start(self)
+    let width = self.width - 2.0 * self.margin
+    let st = Style { size: self.size, color: self.color, bold: false, italic: false, underline: false, align: Start, gap: self.gap }
+    // a header and a footer live in the margins, which grow when they must
+    let edge = self.margin / 2.0
+    let first = Page { number: 1, count: 1 }
+    let above = height_of(lay(mut b, (self.header)(first), st, width, self.height, 0)?)
+    let below = height_of(lay(mut b, (self.footer)(first), st, width, self.height, 0)?)
+    let top = if above > 0.0 { self.margin.max_of(edge + above + self.gap * 1.5) } else { self.margin }
+    let bottom = if below > 0.0 { self.margin.max_of(edge + below + self.gap * 1.5) } else { self.margin }
+    let room = self.height - top - bottom
+    if width < 10.0 || room < 20.0 { return Err("pdf: the margins leave no room on the page") }
+    b.nodes = b.nodes.take(1)
+    b.nodes[0].kids = []
+    let strips = lay(mut b, blocks, st, width, room, 0)?
+    let pages = paginate(b, strips, room)
+
+    let mut out = file.new()
+    let root = out.number()
+    let tree = out.number()
+    let resources = out.number()
+    let mut goals: List[Goal] = []
+    let mut numbers: List[Int] = []
+    let mut owners: List[List[Int]] = []
+    for _ in pages { numbers.push(out.number()) }
+    let real = b.nodes.len()
+    for (i, marks) in pages.with_index() {
+        let at = Page { number: i + 1, count: pages.len() }
+        let mut p = Sheet { ops: bytes([]), links: [], pieces: [], color: -1, aside: false }
+        let tagged = b.tagged
+        b.tagged = false
+        let head = lay(mut b, (self.header)(at), st, width, self.height, 0)?
+        let foot = lay(mut b, (self.footer)(at), st, width, self.height, 0)?
+        b.tagged = tagged
+        let mut y = edge
+        for s in head {
+            paint(mut b, mut p, mut goals, [Aside(s.marks)], self.margin, y, self.height, i)
+            y = y + s.height
+        }
+        paint(mut b, mut p, mut goals, marks, self.margin, top, self.height, i)
+        y = self.height - edge - height_of(foot)
+        for s in foot {
+            paint(mut b, mut p, mut goals, [Aside(s.marks)], self.margin, y, self.height, i)
+            y = y + s.height
+        }
+        let content = out.add_stream("", p.ops)
+        let links = if p.links.is_empty() { "" } else { "/Annots[{p.links.join("")}]" }
+        let tags = if b.tagged { "/StructParents {i}/Tabs/S" } else { "" }
+        out.put(numbers[i], "<</Type/Page/Parent {tree} 0 R/MediaBox[0 0 {file.num(self.width)} {file.num(self.height)}]/Resources {resources} 0 R/Contents {content} 0 R{links}{tags}>>")
+        owners.push(p.pieces)
+    }
+    assert_eq(b.nodes.len(), real)
+    out.put(tree, "<</Type/Pages/Count {pages.len()}/Kids[{numbers.map(|n| "{n} 0 R").join(" ")}]>>")
+
+    let mut fonts = ""
+    for (i, f) in b.faces.with_index() {
+        if f.ids.len() < 2 { continue }
+        if f.ids.len() > 65535 { return Err("pdf: more than 65,535 glyphs of one font") }
+        let n = out.number()
+        out.put_font(n, f.font, f.ids, f.texts)
+        fonts = fonts + "/F{i} {n} 0 R"
+    }
+    let mut images = ""
+    for (i, p) in b.pictures.with_index() {
+        let size = "/Type/XObject/Subtype/Image/Width {p.stored.0}/Height {p.stored.1}"
+        let mask = match p.alpha {
+            Some(a) => "/SMask {out.add_stream("{size}/ColorSpace/DeviceGray/BitsPerComponent 8/Filter/FlateDecode", a, packed: true)} 0 R",
+            None => "",
+        }
+        images = images + "/I{i} {out.add_stream(size + p.entries + mask, p.data, packed: true)} 0 R"
+    }
+    out.put(resources, "<</Font<<{fonts}>>/XObject<<{images}>>>>")
+
+    let mut more = ""
+    if b.tagged {
+        let structure = put_structure(mut out, b, numbers, owners)
+        more = more + "/MarkInfo<</Marked true>>/StructTreeRoot {structure} 0 R"
+    }
+    if !goals.is_empty() { more = more + "/Outlines {put_goals(mut out, goals, numbers)} 0 R/PageMode/UseOutlines" }
+    if self.title != "" { more = more + "/ViewerPreferences<</DisplayDocTitle true>>" }
+    out.put(root, "<</Type/Catalog/Pages {tree} 0 R/Lang{file.text(self.lang)}{more}>>")
+    let mut info = "<</Producer(Limen)"
+    for (key, s) in [("Title", self.title), ("Author", self.author), ("Subject", self.subject)] {
+        if s != "" { info = info + "/{key}{file.text(s)}" }
+    }
+    if let Some(at) = self.created { info = info + "/CreationDate(D:{time.format(at, "%Y%m%d%H%M%S")}Z)" }
+    let about = out.add(info + ">>")
+    Ok(out.finish(root, about))
+}
+
+// Writes what each part of the document is, and which pieces of pages it has.
+fn put_structure(mut out: file.File, b: Build, pages: List[Int], owners: List[List[Int]]) -> Int {
+    let root = out.number()
+    let mut numbers: List[Int] = []
+    for _ in b.nodes { numbers.push(out.number()) }
+    for (i, n) in b.nodes.with_index() {
+        let kids = n.kids.map(|k| match k {
+            Part(m) => "{numbers[m]} 0 R",
+            Piece(page, id) => "<</Type/MCR/Pg {pages[page]} 0 R/MCID {id}>>",
+        }).join(" ")
+        let parent = if n.parent < 0 { root } else { numbers[n.parent] }
+        out.put(numbers[i], "<</Type/StructElem/S/{n.kind}/P {parent} 0 R{n.more}/K[{kids}]>>")
+    }
+    let mut lists = ""
+    for (i, of) in owners.with_index() { lists = lists + "{i}[{of.map(|n| "{numbers[n]} 0 R").join(" ")}]" }
+    let parents = out.add("<</Nums[{lists}]>>")
+    out.put(root, "<</Type/StructTreeRoot/K {numbers[0]} 0 R/ParentTree {parents} 0 R/ParentTreeNextKey {owners.len()}>>")
+    root
+}
+
+// Writes the headings as the sidebar's tree.
+fn put_goals(mut out: file.File, goals: List[Goal], pages: List[Int]) -> Int {
+    let root = out.number()
+    let mut numbers: List[Int] = []
+    for _ in goals { numbers.push(out.number()) }
+    // the heading each one is under: the last before it that is larger
+    let n = goals.len()
+    let mut parent = goals.map(|_| -1)
+    let mut kids = goals.map(|_| [0].take(0))
+    let mut tops: List[Int] = []
+    let mut open: List[Int] = []
+    for i in 0..<n {
+        while let Some(o) = open.last() && goals[o].level >= goals[i].level { open.pop() }
+        if let Some(o) = open.last() {
+            parent[i] = o
+            kids[o].push(i)
+        } else {
+            tops.push(i)
+        }
+        open.push(i)
+    }
+    let ends = |xs: List[Int]| if xs.is_empty() { "" } else { "/First {numbers[xs[0]]} 0 R/Last {numbers[xs[xs.len() - 1]]} 0 R/Count {xs.len()}" }
+    for list in [tops] + kids {
+        for (k, i) in list.with_index() {
+            let g = goals[i]
+            let up = if parent[i] < 0 { root } else { numbers[parent[i]] }
+            let before = if k > 0 { "/Prev {numbers[list[k - 1]]} 0 R" } else { "" }
+            let after = if k + 1 < list.len() { "/Next {numbers[list[k + 1]]} 0 R" } else { "" }
+            // an entry's own headings are folded away: a count below 0
+            let inner = ends(kids[i]).replace("/Count ", "/Count -")
+            out.put(numbers[i], "<</Title{file.text(g.title)}/Parent {up} 0 R{before}{after}{inner}/Dest[{pages[g.page]} 0 R/XYZ 0 {file.num(g.y)} null]>>")
+        }
+    }
+    out.put(root, "<</Type/Outlines{ends(tops)}>>")
+    root
+}

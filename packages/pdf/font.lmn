@@ -1,0 +1,800 @@
+// TrueType and OpenType fonts for PDF: reading one, and writing one that
+// holds only the glyphs a document uses. `shape.lmn` chooses the glyphs.
+//
+// A font is read where it lies in its file: nothing is unpacked, so a font of
+// 16 MB costs no more to open than a small one. A read outside the file gives
+// 0, so a damaged font gives wrong shapes and never a panic.
+
+pub struct Font {
+    // the PostScript name, as PDF wants it
+    pub name: Str,
+    // how many units an em has: what every measure below is in
+    pub units: Int,
+    pub ascent: Int,
+    pub descent: Int,
+    pub cap: Int,
+    pub box: List[Int],
+    pub italic: Bool,
+    pub angle: Int,
+    pub weight: Int,
+    pub fixed: Bool,
+    // whether the outlines are PostScript's (`CFF `), not TrueType's (`glyf`)
+    pub cff: Bool,
+    pub count: Int,
+    pub data: Bytes,
+    // where tables begin; 0 when the font has none
+    pub gdef: Int,
+    pub gsub: Int,
+    pub gpos: Int,
+    pub kern: Int,
+    head: (Int, Int),
+    hhea: (Int, Int),
+    maxp: (Int, Int),
+    hmtx: (Int, Int),
+    loca: (Int, Int),
+    glyf: (Int, Int),
+    outlines: (Int, Int),
+    hints: List[(Str, Int, Int)],
+    metrics: Int,
+    long: Bool,
+    chars: Int,
+    wide: Bool,
+    symbol: Bool,
+    // glyphs that `combine` made
+    made: List[Made],
+}
+
+struct Made {
+    parts: List[(Int, Int, Int)],
+    advance: Int,
+}
+
+// Glyphs that `combine` made have the numbers from 0x10000 on.
+
+// The number of a glyph that is others put together, each moved by its x and
+// y. Only TrueType outlines can be. It is as wide as the glyph `base`.
+pub fn combine(mut self: Font, parts: List[(Int, Int, Int)], base: Int) -> Int {
+    for (i, m) in self.made.with_index() {
+        if m.parts == parts { return 0x10000 + i }
+    }
+    self.made.push(Made { parts, advance: self.advance(base) })
+    0x10000 + self.made.len() - 1
+}
+
+// ---- numbers of the file ----
+
+pub fn u8(d: Bytes, at: Int) -> Int {
+    if at < 0 || at >= d.len() { 0 } else { d[at] }
+}
+
+pub fn u16(d: Bytes, at: Int) -> Int {
+    if at < 0 || at + 2 > d.len() { 0 } else { d.u16_be(at).to_int() }
+}
+
+pub fn i16(d: Bytes, at: Int) -> Int {
+    if at < 0 || at + 2 > d.len() { 0 } else { d.i16_be(at).to_int() }
+}
+
+pub fn u32(d: Bytes, at: Int) -> Int {
+    if at < 0 || at + 4 > d.len() { 0 } else { d.u32_be(at).to_int() }
+}
+
+fn put16(mut b: Bytes, x: Int) {
+    b.push(x >> 8 & 255)
+    b.push(x & 255)
+}
+
+fn put32(mut b: Bytes, x: Int) {
+    put16(mut b, x >> 16 & 65535)
+    put16(mut b, x & 65535)
+}
+
+// ---- reading ----
+
+// The font in a .ttf or .otf file, or the one at `index` of a .ttc collection.
+pub fn read(data: Bytes, index: Int = 0) -> Result[Font, Str] {
+    let kind = data.slice(0, 4).to_str()
+    if kind == "wOFF" || kind == "wOF2" {
+        return Err("pdf: a web font (WOFF) cannot be put in a PDF; use the .ttf or .otf file it was made from")
+    }
+    let start = if kind == "ttcf" {
+        let n = u32(data, 8)
+        if index < 0 || index >= n {
+            return Err("pdf: the collection has {n} fonts, and none at {index}")
+        }
+        u32(data, 12 + 4 * index)
+    } else {
+        0
+    }
+    let tag = u32(data, start)
+    if tag != 0x10000 && tag != 0x4f54544f && tag != 0x74727565 {
+        return Err("pdf: not a TrueType or OpenType font")
+    }
+    let mut tables: Map[Str, (Int, Int)] = map()
+    for i in 0..<u16(data, start + 4) {
+        let r = start + 12 + 16 * i
+        let at = u32(data, r + 8)
+        let size = u32(data, r + 12)
+        if at + size > data.len() { return Err("pdf: the font is cut off") }
+        tables[data.slice(r, r + 4).to_str()] = (at, size)
+    }
+    let table = |name: Str| tables.get(name) ?? (0, 0)
+    for (name, least) in [("head", 54), ("hhea", 36), ("maxp", 6), ("hmtx", 4), ("cmap", 4)] {
+        if table(name).1 < least {
+            return Err("pdf: the font has no `{name}` table")
+        }
+    }
+    let cff = tables.contains("CFF ")
+    if !cff && !(tables.contains("glyf") && tables.contains("loca")) {
+        return Err(if tables.contains("CFF2") {
+            "pdf: a variable font with CFF2 outlines; use a font of one weight"
+        } else {
+            "pdf: the font has no outlines, as a font of color pictures has not"
+        })
+    }
+    let head = table("head").0
+    let hhea = table("hhea").0
+    let os2 = table("OS/2").0
+    let post = table("post").0
+    let count = u16(data, table("maxp").0 + 4)
+    let units = u16(data, head + 18)
+    let metrics = u16(data, hhea + 34)
+    if units < 16 || count == 0 || metrics == 0 {
+        return Err("pdf: the font is damaged: it has no size, no glyphs or no widths")
+    }
+    let name = font_name(data, table("name").0)
+    // the maker's word on embedding: 2 alone is "not without leave"
+    if os2 > 0 && u16(data, os2 + 8) & 15 == 2 {
+        return Err("pdf: the licence of the font {name} does not allow embedding it")
+    }
+    let Some((chars, wide, symbol)) = find_chars(data, table("cmap").0) else {
+        return Err("pdf: the font {name} does not say which characters it has")
+    }
+    let mut ascent = i16(data, hhea + 4)
+    let mut descent = i16(data, hhea + 6)
+    if ascent == 0 && descent == 0 {
+        ascent = i16(data, os2 + 68)
+        descent = i16(data, os2 + 70)
+    }
+    let cap = if os2 > 0 && u16(data, os2) >= 2 { i16(data, os2 + 88) } else { 0 }
+    Ok(Font {
+        name,
+        units,
+        ascent,
+        descent: if descent > 0 { -descent } else { descent },
+        cap: if cap > 0 { cap } else { ascent * 7 / 10 },
+        box: [36, 38, 40, 42].map(|o| i16(data, head + o)),
+        italic: u16(data, head + 44) & 2 != 0,
+        angle: if post > 0 { i16(data, post + 4) } else { 0 },
+        weight: if os2 > 0 { u16(data, os2 + 4) } else { 400 },
+        fixed: post > 0 && u32(data, post + 12) != 0,
+        cff,
+        count,
+        data,
+        gdef: table("GDEF").0,
+        gsub: table("GSUB").0,
+        gpos: table("GPOS").0,
+        kern: table("kern").0,
+        head: table("head"),
+        hhea: table("hhea"),
+        maxp: table("maxp"),
+        hmtx: table("hmtx"),
+        loca: table("loca"),
+        glyf: table("glyf"),
+        outlines: table("CFF "),
+        hints: ["cvt ", "fpgm", "prep"].filter(|t| tables.contains(t)).map(|t| (t, table(t).0, table(t).1)),
+        metrics,
+        long: u16(data, head + 50) != 0,
+        chars,
+        wide,
+        symbol,
+        made: [],
+    })
+}
+
+fn font_name(d: Bytes, at: Int) -> Str {
+    let mut name = ""
+    if at > 0 {
+        let texts = at + u16(d, at + 4)
+        for i in 0..<u16(d, at + 2) {
+            let r = at + 6 + 12 * i
+            if u16(d, r + 6) == 6 && name == "" {
+                let from = texts + u16(d, r + 10)
+                for k in 0..<u16(d, r + 8) {
+                    // in UTF-16 every other byte of such a name is 0
+                    let c = u8(d, from + k)
+                    if c > 32 && c < 127 && !"[]()\{\}<>/%#".contains(c.to_char()) { name = name + c.to_char() }
+                }
+            }
+        }
+    }
+    if name == "" { "Font" } else { name.slice(0, 63) }
+}
+
+// The table from characters to glyphs: where it is, whether it holds all of
+// Unicode (format 12), and whether its characters are symbols' (from U+F000).
+fn find_chars(d: Bytes, at: Int) -> Option[(Int, Bool, Bool)] {
+    let mut best = 0
+    let mut found = None
+    for i in 0..<u16(d, at + 2) {
+        let r = at + 4 + 8 * i
+        let platform = u16(d, r)
+        let encoding = u16(d, r + 2)
+        let sub = at + u32(d, r + 4)
+        let form = u16(d, sub)
+        let unicode = platform == 0 && encoding != 5 || platform == 3 && (encoding == 1 || encoding == 10)
+        let rank = if form == 12 && unicode { 3 } else if form == 4 && unicode { 2 } else if form == 4 && platform == 3 && encoding == 0 { 1 } else { 0 }
+        if rank > best {
+            best = rank
+            found = Some((sub, form == 12, rank == 1))
+        }
+    }
+    found
+}
+
+// The glyph of the character `c`; 0 when the font has none.
+pub fn glyph(self: Font, c: Int) -> Int {
+    let d = self.data
+    let at = self.chars
+    if self.wide {
+        let mut lo = 0
+        let mut hi = u32(d, at + 12)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let g = at + 16 + 12 * mid
+            if u32(d, g + 4) < c { lo = mid + 1 } else { hi = mid }
+        }
+        let g = at + 16 + 12 * lo
+        if lo < u32(d, at + 12) && u32(d, g) <= c {
+            return self.known(u32(d, g + 8) + c - u32(d, g))
+        }
+        return 0
+    }
+    if c > 65535 { return 0 }
+    let id = self.glyph_of_segments(c)
+    if id == 0 && self.symbol && c < 256 { self.glyph_of_segments(0xf000 + c) } else { id }
+}
+
+fn known(self: Font, id: Int) -> Int {
+    if id < self.count { id } else { 0 }
+}
+
+fn glyph_of_segments(self: Font, c: Int) -> Int {
+    let d = self.data
+    let at = self.chars
+    let twice = u16(d, at + 6)
+    let mut lo = 0
+    let mut hi = twice / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if u16(d, at + 14 + 2 * mid) < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo >= twice / 2 { return 0 }
+    let starts = at + 16 + twice + 2 * lo
+    let first = u16(d, starts)
+    if c < first { return 0 }
+    let delta = u16(d, starts + twice)
+    let place = starts + 2 * twice
+    let range = u16(d, place)
+    if range == 0 { return self.known((c + delta) & 65535) }
+    let id = u16(d, place + range + 2 * (c - first))
+    if id == 0 { 0 } else { self.known((id + delta) & 65535) }
+}
+
+// How far the glyph moves the pen.
+pub fn advance(self: Font, id: Int) -> Int {
+    if id >= 0x10000 { return self.made[id - 0x10000].advance }
+    u16(self.data, self.hmtx.0 + 4 * id.min(self.metrics - 1))
+}
+
+fn bearing(self: Font, id: Int) -> Int {
+    if id >= 0x10000 { return i16(self.written(self.made[id - 0x10000]), 2) }
+    if id < self.metrics {
+        i16(self.data, self.hmtx.0 + 4 * id + 2)
+    } else {
+        i16(self.data, self.hmtx.0 + 4 * self.metrics + 2 * (id - self.metrics))
+    }
+}
+
+// ---- a font of some glyphs ----
+
+// The font with only the glyphs `ids`, which are numbered from 0 in that
+// order: the first is to be 0, the box for what is missing. One may be there
+// more than once.
+pub fn subset(self: Font, ids: List[Int]) -> Bytes {
+    if self.cff { self.subset_cff(ids) } else { self.subset_glyf(ids) }
+}
+
+// Where the outline of a TrueType glyph is.
+fn outline(self: Font, id: Int) -> (Int, Int) {
+    if id >= self.count { return (0, 0) }
+    let d = self.data
+    let at = self.loca.0
+    let (from, to) = if self.long {
+        (u32(d, at + 4 * id), u32(d, at + 4 * id + 4))
+    } else {
+        (2 * u16(d, at + 2 * id), 2 * u16(d, at + 2 * id + 2))
+    }
+    if to <= from || to > self.glyf.1 { (0, 0) } else { (self.glyf.0 + from, self.glyf.0 + to) }
+}
+
+// The outline of a glyph that `combine` made: names of the others, and where
+// they go.
+fn written(self: Font, m: Made) -> Bytes {
+    let d = self.data
+    let mut box: List[Int] = []
+    let mut body: Bytes = bytes([])
+    let parts = m.parts.filter(|p| {
+        let (from, to) = self.outline(p.0)
+        to > from
+    })
+    for (k, (id, x, y)) in parts.with_index() {
+        let at = self.outline(id).0
+        let here = [i16(d, at + 2) + x, i16(d, at + 4) + y, i16(d, at + 6) + x, i16(d, at + 8) + y]
+        box = if box.is_empty() { here } else { [box[0].min(here[0]), box[1].min(here[1]), box[2].max(here[2]), box[3].max(here[3])] }
+        for n in [if k + 1 < parts.len() { 0x23 } else { 3 }, id, x, y] { put16(mut body, n) }
+    }
+    if parts.is_empty() { return body }
+    let mut out: Bytes = bytes([])
+    for n in [-1] + box { put16(mut out, n) }
+    out.push_all(body)
+    out
+}
+
+// Where the outline from `from` to `to` names other glyphs that it is made of.
+fn parts(d: Bytes, from: Int, to: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    if to - from < 12 || i16(d, from) >= 0 { return out }
+    let mut at = from + 10
+    let mut more = true
+    while more && at + 4 <= to {
+        let flags = u16(d, at)
+        out.push(at + 2 - from)
+        at = at + 4 + (if flags & 1 != 0 { 4 } else { 2 })
+        at = at + (if flags & 8 != 0 { 2 } else if flags & 64 != 0 { 4 } else if flags & 128 != 0 { 8 } else { 0 })
+        more = flags & 32 != 0
+    }
+    out
+}
+
+fn subset_glyf(self: Font, wanted: List[Int]) -> Bytes {
+    let d = self.data
+    let mut ids = wanted
+    let mut places: Map[Int, Int] = map()
+    for i in 0..<ids.len() {
+        if !places.contains(ids[i]) { places[ids[i]] = i }
+    }
+    let mut glyf: Bytes = bytes([])
+    let mut starts = [0]
+    let mut i = 0
+    while i < ids.len() {
+        let (from, to) = self.outline(ids[i])
+        let base = glyf.len()
+        let glyph = if ids[i] >= 0x10000 { self.written(self.made[ids[i] - 0x10000]) } else { d.slice(from, to) }
+        glyf.push_all(glyph)
+        for p in parts(glyph, 0, glyph.len()) {
+            let id = u16(glyph, p)
+            if !places.contains(id) {
+                places[id] = ids.len()
+                ids.push(id)
+            }
+            glyf.put_u16_be(base + p, places[id].to_uint16())
+        }
+        while glyf.len() % 4 != 0 { glyf.push(0) }
+        starts.push(glyf.len())
+        i = i + 1
+    }
+    let mut hmtx: Bytes = bytes([])
+    let mut loca: Bytes = bytes([])
+    for id in ids {
+        put16(mut hmtx, self.advance(id))
+        put16(mut hmtx, self.bearing(id))
+    }
+    for s in starts { put32(mut loca, s) }
+    let own = |t: (Int, Int)| d.slice(t.0, t.0 + t.1)
+    let mut head = own(self.head)
+    head.put_u32_be(8, 0.to_uint32())
+    head.put_u16_be(50, 1.to_uint16())
+    let mut hhea = own(self.hhea)
+    hhea.put_u16_be(34, ids.len().to_uint16())
+    let mut maxp = own(self.maxp)
+    maxp.put_u16_be(4, ids.len().to_uint16())
+    if !self.made.is_empty() && maxp.len() >= 32 {
+        // points, contours, parts and depth of glyphs made of others
+        let most = self.made.fold(1, |a, m| a.max(m.parts.len()))
+        for at in [6, 8] { maxp.put_u16_be(at + 4, (u16(maxp, at).max(u16(maxp, at + 4)) * most).min(65535).to_uint16()) }
+        maxp.put_u16_be(28, u16(maxp, 28).max(most).to_uint16())
+        maxp.put_u16_be(30, (u16(maxp, 30).max(1) + 1).to_uint16())
+    }
+    let mut tables = self.hints.map(|t| (t.0, d.slice(t.1, t.1 + t.2)))
+    tables = tables + [("glyf", glyf), ("head", head), ("hhea", hhea), ("hmtx", hmtx), ("loca", loca), ("maxp", maxp)]
+    file_of(tables.sort_by(|t| t.0))
+}
+
+fn file_of(tables: List[(Str, Bytes)]) -> Bytes {
+    let n = tables.len()
+    let mut power = 1
+    let mut log = 0
+    while power * 2 <= n {
+        power = power * 2
+        log = log + 1
+    }
+    let mut out: Bytes = bytes([])
+    put32(mut out, 0x10000)
+    for x in [n, power * 16, log, (n - power) * 16] { put16(mut out, x) }
+    let mut at = 12 + 16 * n
+    let mut head = 0
+    for (name, data) in tables {
+        if name == "head" { head = at }
+        out.push_all(name.to_bytes())
+        for x in [sum(data), at, data.len()] { put32(mut out, x) }
+        at = at + (data.len() + 3) / 4 * 4
+    }
+    for (_, data) in tables {
+        out.push_all(data)
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    out.put_u32_be(head + 8, ((0xb1b0afba - sum(out)) & 0xffffffff).to_uint32())
+    out
+}
+
+fn sum(b: Bytes) -> Int {
+    let mut s = 0
+    let mut i = 0
+    while i + 4 <= b.len() {
+        s = s + b.u32_be(i).to_int()
+        i = i + 4
+    }
+    let mut last = 0
+    for k in i..<b.len() { last = last | b[k] << (24 - 8 * (k - i)) }
+    (s + last) & 0xffffffff
+}
+
+// ---- PostScript outlines (CFF) ----
+
+// A list of byte strings in the file: how many, how wide its offsets are, and
+// where it begins and ends.
+struct Index {
+    count: Int,
+    size: Int,
+    at: Int,
+    end: Int,
+}
+
+fn index_at(d: Bytes, at: Int) -> Index {
+    let count = u16(d, at)
+    if count == 0 { return Index { count, size: 1, at, end: at + 2 } }
+    let size = u8(d, at + 2).max(1).min(4)
+    let empty = Index { count, size, at, end: 0 }
+    { empty with end: empty.offset(d, count) }
+}
+
+fn offset(self: Index, d: Bytes, i: Int) -> Int {
+    let mut x = 0
+    for k in 0..<self.size { x = x << 8 | u8(d, self.at + 3 + i * self.size + k) }
+    self.at + 2 + (self.count + 1) * self.size + x
+}
+
+fn item(self: Index, d: Bytes, i: Int) -> (Int, Int) {
+    if i < 0 || i >= self.count { return (0, 0) }
+    let from = self.offset(d, i)
+    let to = self.offset(d, i + 1)
+    if from > to || to > d.len() { (0, 0) } else { (from, to) }
+}
+
+fn put_index(mut out: Bytes, items: List[Bytes]) {
+    put16(mut out, items.len())
+    if items.is_empty() { return }
+    let mut total = 1
+    for x in items { total = total + x.len() }
+    let size = if total < 256 { 1 } else if total < 65536 { 2 } else if total < 16777216 { 3 } else { 4 }
+    out.push(size)
+    let mut at = 1
+    let put = |mut b: Bytes, x: Int| {
+        for k in 0..<size { b.push(x >> (8 * (size - 1 - k)) & 255) }
+    }
+    put(mut out, at)
+    for x in items {
+        at = at + x.len()
+        put(mut out, at)
+    }
+    for x in items { out.push_all(x) }
+}
+
+// What a dictionary says: each operator (12 x is 1200 + x) with its numbers,
+// and with their bytes, to write them again as they were.
+struct Entry {
+    op: Int,
+    values: List[Int],
+    raw: Bytes,
+}
+
+fn dict(d: Bytes, from: Int, to: Int) -> List[Entry] {
+    let mut out: List[Entry] = []
+    let mut values: List[Int] = []
+    let mut start = from
+    let mut at = from
+    while at < to {
+        let b = u8(d, at)
+        if b <= 21 {
+            let long = b == 12
+            out.push(Entry { op: if long { 1200 + u8(d, at + 1) } else { b }, values, raw: d.slice(start, at) })
+            values = []
+            at = at + (if long { 2 } else { 1 })
+            start = at
+        } else if b == 28 {
+            values.push(i16(d, at + 1))
+            at = at + 3
+        } else if b == 29 {
+            values.push(u32(d, at + 1).to_int32().to_int())
+            at = at + 5
+        } else if b == 30 {
+            // a real number: no offset is one, so its value does not matter
+            values.push(0)
+            at = at + 1
+            while at < to && u8(d, at) & 15 != 15 && u8(d, at) >> 4 != 15 { at = at + 1 }
+            at = at + 1
+        } else if b >= 32 && b <= 246 {
+            values.push(b - 139)
+            at = at + 1
+        } else if b >= 247 && b <= 250 {
+            values.push((b - 247) * 256 + u8(d, at + 1) + 108)
+            at = at + 2
+        } else if b >= 251 && b <= 254 {
+            values.push(-(b - 251) * 256 - u8(d, at + 1) - 108)
+            at = at + 2
+        } else {
+            at = at + 1
+        }
+    }
+    out
+}
+
+fn entry(es: List[Entry], op: Int) -> Option[Entry] {
+    es.find(|e| e.op == op)
+}
+
+fn first_of(es: List[Entry], op: Int) -> Int {
+    entry(es, op)?.values.get(0) ?? 0
+}
+
+// An operator with whole numbers, each in 5 bytes, so that an offset can be
+// written before it is known.
+fn put_op(mut out: Bytes, op: Int, values: List[Int]) {
+    for v in values {
+        out.push(29)
+        put32(mut out, v & 0xffffffff)
+    }
+    put_operator(mut out, op)
+}
+
+fn put_operator(mut out: Bytes, op: Int) {
+    if op >= 1200 {
+        out.push(12)
+        out.push(op - 1200)
+    } else {
+        out.push(op)
+    }
+}
+
+// The subroutines that glyphs call, found by reading the glyphs.
+struct Calls {
+    global: Map[Int, ()],
+    local: Map[Int, ()],
+    // numbers waiting, the last one, and how many stems there have been
+    depth: Int,
+    last: Int,
+    stems: Int,
+    done: Bool,
+}
+
+fn bias(n: Int) -> Int {
+    if n < 1240 { 107 } else if n < 33900 { 1131 } else { 32768 }
+}
+
+fn follow(d: Bytes, from: Int, to: Int, global: Index, local: Index, mut c: Calls, nested: Int) {
+    let mut at = from
+    while at < to && !c.done {
+        let b = u8(d, at)
+        at = at + 1
+        if b >= 32 || b == 28 {
+            c.depth = c.depth + 1
+            if b == 28 {
+                c.last = i16(d, at)
+                at = at + 2
+            } else if b <= 246 {
+                c.last = b - 139
+            } else if b <= 250 {
+                c.last = (b - 247) * 256 + u8(d, at) + 108
+                at = at + 1
+            } else if b <= 254 {
+                c.last = -(b - 251) * 256 - u8(d, at) - 108
+                at = at + 1
+            } else {
+                at = at + 4
+            }
+        } else if b == 10 || b == 29 {
+            let subs = if b == 10 { local } else { global }
+            let n = c.last + bias(subs.count)
+            c.depth = c.depth - 1
+            if n >= 0 && n < subs.count && nested < 10 {
+                if b == 10 { c.local[n] = () } else { c.global[n] = () }
+                let (f, t) = subs.item(d, n)
+                follow(d, f, t, global, local, mut c, nested + 1)
+            }
+        } else if b == 11 {
+            return
+        } else if b == 14 {
+            c.done = true
+        } else if b == 12 {
+            let op = u8(d, at)
+            at = at + 1
+            if op >= 34 { c.depth = 0 }
+        } else {
+            if b == 1 || b == 3 || b == 18 || b == 23 || b == 19 || b == 20 {
+                c.stems = c.stems + c.depth / 2
+            }
+            if b == 19 || b == 20 { at = at + (c.stems + 7) / 8 }
+            c.depth = 0
+        }
+    }
+}
+
+// Which font of a CFF font of several (one for Latin, one for kana) a glyph
+// is in.
+fn font_of(d: Bytes, at: Int, id: Int) -> Int {
+    if at == 0 { return 0 }
+    if u8(d, at) == 0 { return u8(d, at + 1 + id) }
+    let mut lo = 0
+    let mut hi = u16(d, at + 1)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if u16(d, at + 3 + 3 * mid) <= id { lo = mid + 1 } else { hi = mid }
+    }
+    u8(d, at + 3 + 3 * (lo - 1) + 2)
+}
+
+// The subroutines in their old places, and the ones no glyph calls empty.
+fn kept(d: Bytes, subs: Index, used: Map[Int, ()]) -> List[Bytes] {
+    let mut last = 0
+    for k in used.keys() { last = last.max(k + 1) }
+    // the count decides how calls are numbered, so it stays in its class
+    let n = if subs.count < 1240 { last } else if subs.count < 33900 { last.max(1240) } else { last.max(33900) }
+    (0..<n).map(|i| if used.contains(i) {
+        let (f, t) = subs.item(d, i)
+        d.slice(f, t)
+    } else {
+        bytes([])
+    })
+}
+
+// Always written as a font whose glyphs have numbers and no names, which is
+// what a PDF's font of many characters is.
+fn subset_cff(self: Font, ids: List[Int]) -> Bytes {
+    let (base, size) = self.outlines
+    let d = self.data.slice(base, base + size)
+    let names = index_at(d, u8(d, 2))
+    let tops = index_at(d, names.end)
+    let strings = index_at(d, tops.end)
+    let global = index_at(d, strings.end)
+    let (from, to) = tops.item(d, 0)
+    let top = dict(d, from, to)
+    let glyphs = index_at(d, first_of(top, 17))
+    let several = entry(top, 1230).is_some()
+    let which = if several { first_of(top, 1237) } else { 0 }
+    let fonts = if several {
+        let list = index_at(d, first_of(top, 1236))
+        // a damaged file may have none
+        (0..<list.count.max(1)).map(|i| {
+            let (f, t) = if list.count > 0 { list.item(d, i) } else { (0, 0) }
+            dict(d, f, t)
+        })
+    } else {
+        [top]
+    }
+    // the fonts that are used, in the order they are met
+    let mut order: List[Int] = []
+    let mut chosen: List[Int] = []
+    let mut calls = Calls { global: map(), local: map(), depth: 0, last: 0, stems: 0, done: false }
+    let mut locals: List[Map[Int, ()]] = []
+    let mut lists: List[Index] = []
+    let mut items: List[Bytes] = []
+    for id in ids {
+        let f = font_of(d, which, id).min(fonts.len() - 1)
+        let mut k = order.place_of(f)
+        if k < 0 {
+            k = order.len()
+            order.push(f)
+            locals.push(map())
+            let private = entry(fonts[f], 18)?.values ?? []
+            let at = private.get(1) ?? 0
+            let subs = first_of(dict(d, at, at + (private.get(0) ?? 0)), 19)
+            lists.push(if subs > 0 { index_at(d, at + subs) } else { Index { count: 0, size: 1, at: 0, end: 0 } })
+        }
+        chosen.push(k)
+        let (f0, t0) = glyphs.item(d, id)
+        items.push(d.slice(f0, t0))
+        calls.local = locals[k]
+        locals[k] = map()
+        calls.depth = 0
+        calls.stems = 0
+        calls.done = false
+        follow(d, f0, t0, global, lists[k], mut calls, 0)
+        locals[k] = calls.local
+    }
+
+    let mut out = bytes([1, 0, 4, 4])
+    put_index(mut out, [self.name.to_bytes()])
+    // the dictionary at the top is as long whatever its offsets are, so it is
+    // written twice: first to see where the rest goes
+    let mut own_strings: Bytes = bytes([])
+    put_index(mut own_strings, ["Adobe".to_bytes(), "Identity".to_bytes()])
+    let mut globals: Bytes = bytes([])
+    put_index(mut globals, kept(d, global, calls.global))
+    let top_with = |charset: Int, choice: Int, outlines: Int, list: Int| {
+        let mut t: Bytes = bytes([])
+        put_op(mut t, 1230, [391, 392, 0])
+        for op in [5, 1207] {
+            if let Some(e) = entry(top, op) {
+                t.push_all(e.raw)
+                put_operator(mut t, op)
+            }
+        }
+        put_op(mut t, 1234, [ids.len()])
+        put_op(mut t, 15, [charset])
+        put_op(mut t, 1237, [choice])
+        put_op(mut t, 17, [outlines])
+        put_op(mut t, 1236, [list])
+        let mut x: Bytes = bytes([])
+        put_index(mut x, [t])
+        x
+    }
+    let charset = out.len() + top_with(0, 0, 0, 0).len() + own_strings.len() + globals.len()
+    let mut body = bytes([2])
+    put16(mut body, 1)
+    put16(mut body, (ids.len() - 2).max(0))
+    if ids.len() < 2 { body = bytes([0]) }
+    let choice = charset + body.len()
+    body.push(0)
+    for k in chosen { body.push(k) }
+    let outlines = charset + body.len()
+    put_index(mut body, items)
+    // each font's own numbers, with its subroutines right after them
+    let mut dicts: List[Bytes] = []
+    for k in 0..<order.len() {
+        let private = entry(fonts[order[k]], 18)?.values ?? []
+        let at = private.get(1) ?? 0
+        let mut p: Bytes = bytes([])
+        for e in dict(d, at, at + (private.get(0) ?? 0)) {
+            if e.op != 19 {
+                p.push_all(e.raw)
+                put_operator(mut p, e.op)
+            }
+        }
+        let subs = kept(d, lists[k], locals[k])
+        if !subs.is_empty() { put_op(mut p, 19, [p.len() + 6]) }
+        let mut one: Bytes = bytes([])
+        if several && let Some(e) = entry(fonts[order[k]], 1207) {
+            one.push_all(e.raw)
+            put_operator(mut one, 1207)
+        }
+        put_op(mut one, 18, [p.len(), charset + body.len()])
+        dicts.push(one)
+        body.push_all(p)
+        if !subs.is_empty() { put_index(mut body, subs) }
+    }
+    let list = charset + body.len()
+    put_index(mut body, dicts)
+    out.push_all(top_with(charset, choice, outlines, list))
+    out.push_all(own_strings)
+    out.push_all(globals)
+    out.push_all(body)
+    out
+}
+
+fn place_of(self: List[Int], x: Int) -> Int {
+    for i in 0..<self.len() {
+        if self[i] == x { return i }
+    }
+    -1
+}

@@ -1,0 +1,215 @@
+// The parts a PDF file is made of: numbered objects, written once each, and
+// the list of where they are. Objects are packed together and compressed (PDF
+// 1.5's object streams), so that a long table's many small ones cost little.
+use compress
+use font
+use hash
+
+pub struct File {
+    out: Bytes,
+    // object n is at place n - 1: (1, where it begins) or (2, its pack, its
+    // place in the pack)
+    places: List[(Int, Int, Int)],
+    pack: List[(Int, Str)],
+}
+
+pub fn new() -> File {
+    // the second line holds bytes above 127, which say "not a text file"
+    File { out: "%PDF-1.7\n%".to_bytes() + bytes([226, 227, 207, 211, 10]), places: [], pack: [] }
+}
+
+// The number of a new object, to name before it is written.
+pub fn number(mut self: File) -> Int {
+    self.places.push((0, 0, 0))
+    self.places.len()
+}
+
+// Writes the object `n`.
+pub fn put(mut self: File, n: Int, body: Str) {
+    self.pack.push((n, body))
+    if self.pack.len() == 200 { self.close_pack() }
+}
+
+pub fn add(mut self: File, body: Str) -> Int {
+    let n = self.number()
+    self.put(n, body)
+    n
+}
+
+// Writes the object `n`, which holds `data`; `entries` say what it is, and
+// `packed` that it is compressed already, in a way they name.
+pub fn stream(mut self: File, n: Int, entries: Str, data: Bytes, packed: Bool = false) {
+    self.places[n - 1] = (1, self.out.len(), 0)
+    let body = if packed { data } else { compress.zlib(data, 6) }
+    let filter = if packed { "" } else { "/Filter/FlateDecode" }
+    self.out.push_all("{n} 0 obj\n<<{entries}{filter}/Length {body.len()}>>\nstream\n".to_bytes())
+    self.out.push_all(body)
+    self.out.push_all("\nendstream\nendobj\n".to_bytes())
+}
+
+pub fn add_stream(mut self: File, entries: Str, data: Bytes, packed: Bool = false) -> Int {
+    let n = self.number()
+    self.stream(n, entries, data, packed)
+    n
+}
+
+fn close_pack(mut self: File) {
+    if self.pack.is_empty() { return }
+    let n = self.number()
+    let mut first = ""
+    let mut rest = ""
+    for (i, (of, body)) in self.pack.with_index() {
+        self.places[of - 1] = (2, n, i)
+        first = first + "{of} {rest.len()} "
+        rest = rest + body + "\n"
+    }
+    let count = self.pack.len()
+    self.pack = []
+    self.stream(n, "/Type/ObjStm/N {count}/First {first.len()}", (first + rest).to_bytes())
+}
+
+// The whole file, whose first object is `root`.
+pub fn finish(mut self: File, root: Int, info: Int) -> Bytes {
+    self.close_pack()
+    let n = self.number()
+    let at = self.out.len()
+    self.places[n - 1] = (1, at, 0)
+    let mut table = bytes([0, 0, 0, 0, 0, 255, 255])
+    for (kind, a, b) in self.places {
+        for x in [kind, a >> 24 & 255, a >> 16 & 255, a >> 8 & 255, a & 255, b >> 8 & 255, b & 255] { table.push(x) }
+    }
+    // the same document has the same bytes, its name for itself too
+    let id = hash.sha256(self.out).slice(0, 16)
+    self.stream(n, "/Type/XRef/Size {n + 1}/W[1 4 2]/Root {root} 0 R/Info {info} 0 R/ID[<{hash.hex(id)}><{hash.hex(id)}>]", table)
+    self.out.push_all("startxref\n{at}\n%%EOF\n".to_bytes())
+    self.out
+}
+
+// ---- how values are written ----
+
+// A number with at most three decimals.
+pub fn num(x: Float) -> Str {
+    let n = if x < 0.0 { x * 1000.0 - 0.5 } else { x * 1000.0 + 0.5 }.to_int()
+    let sign = if n < 0 { "-" } else { "" }
+    let a = n.abs()
+    let whole = a / 1000
+    let part = a % 1000
+    if part == 0 { return "{sign}{whole}" }
+    if part % 100 == 0 { return "{sign}{whole}.{part / 100}" }
+    if part % 10 == 0 { return "{sign}{whole}.{two(part / 10)}" }
+    "{sign}{whole}.{part / 100}{two(part % 100)}"
+}
+
+fn two(n: Int) -> Str {
+    if n < 10 { "0{n}" } else { "{n}" }
+}
+
+// A text for people, such as a title.
+pub fn text(s: Str) -> Str {
+    let mut plain = true
+    for b in s.bytes() {
+        if b < 32 || b > 126 { plain = false }
+    }
+    if plain { return "(" + escaped(s) + ")" }
+    "<feff" + utf16(s) + ">"
+}
+
+// Bytes that a program reads, such as an address on the web: ASCII only.
+pub fn address(s: Str) -> Str {
+    let mut out: Bytes = bytes([])
+    for b in s.bytes() {
+        if b <= 32 || b > 126 {
+            out.push_all("%".to_bytes() + hash.hex(bytes([b])).to_upper().to_bytes())
+        } else {
+            out.push(b)
+        }
+    }
+    "(" + escaped(out.to_str()) + ")"
+}
+
+fn escaped(s: Str) -> Str {
+    s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+}
+
+pub fn utf16(s: Str) -> Str {
+    let mut out: Bytes = bytes([])
+    for c in s.chars() {
+        let p = point(c)
+        let units = if p < 65536 { [p] } else { [0xd800 + ((p - 65536) >> 10), 0xdc00 + ((p - 65536) & 1023)] }
+        for u in units {
+            out.push(u >> 8)
+            out.push(u & 255)
+        }
+    }
+    hash.hex(out)
+}
+
+// The code point of one character.
+pub fn point(c: Str) -> Int {
+    let b = c.to_bytes()
+    let n = b.len()
+    if n == 0 { return 0 }
+    if b[0] < 128 { return b[0] }
+    if n == 1 { return 0xfffd }
+    let mut x = b[0] & (if n == 2 { 31 } else if n == 3 { 15 } else { 7 })
+    for i in 1..<n { x = x << 6 | b[i] & 63 }
+    x
+}
+
+// ---- fonts ----
+
+// Writes the font `f` with the glyphs `ids`, whose texts are `texts`, as the
+// object `n`. A glyph's number in the document is its place in `ids`.
+pub fn put_font(mut self: File, n: Int, f: font.Font, ids: List[Int], texts: List[Str]) {
+    let data = f.subset(ids)
+    let name = tag(data) + "+" + f.name
+    let embedded = if f.cff {
+        self.add_stream("/Subtype/CIDFontType0C", data)
+    } else {
+        self.add_stream("/Length1 {data.len()}", data)
+    }
+    let scale = |x: Int| num(x.to_float() * 1000.0 / f.units.to_float())
+    let flags = 4 | (if f.fixed { 1 } else { 0 }) | (if f.italic { 64 } else { 0 })
+    let stem = 50 + f.weight * f.weight / 4000
+    let key = if f.cff { "FontFile3" } else { "FontFile2" }
+    let descriptor = self.add("<</Type/FontDescriptor/FontName/{name}/Flags {flags}/FontBBox[{f.box.map(scale).join(" ")}]/ItalicAngle {f.angle}/Ascent {scale(f.ascent)}/Descent {scale(f.descent)}/CapHeight {scale(f.cap)}/StemV {stem}/{key} {embedded} 0 R>>")
+    let widths = ids.map(|id| scale(f.advance(id))).join(" ")
+    let kind = if f.cff { "/Subtype/CIDFontType0" } else { "/Subtype/CIDFontType2/CIDToGIDMap/Identity" }
+    let inner = self.add("<</Type/Font{kind}/BaseFont/{name}/CIDSystemInfo<</Registry(Adobe)/Ordering(Identity)/Supplement 0>>/FontDescriptor {descriptor} 0 R/DW 1000/W[0[{widths}]]>>")
+    let map = self.add_stream("", meanings(texts))
+    self.put(n, "<</Type/Font/Subtype/Type0/BaseFont/{name}{if f.cff { "-Identity-H" } else { "" }}/Encoding/Identity-H/DescendantFonts[{inner} 0 R]/ToUnicode {map} 0 R>>")
+}
+
+// Six letters that name a font of some glyphs apart from others of its name.
+fn tag(data: Bytes) -> Str {
+    let mut x = compress.crc32(data)
+    let mut s = ""
+    for _ in 0..<6 {
+        s = s + (65 + x % 26).to_char()
+        x = x / 26
+    }
+    s
+}
+
+// What each glyph says, for copying and searching text.
+fn meanings(texts: List[Str]) -> Bytes {
+    let mut lines: List[Str] = []
+    for (i, t) in texts.with_index() {
+        // most readers take 0 as a glyph that says nothing, and one that is not
+        // listed as the character of its number
+        if i > 0 { lines.push("<{hash.hex(bytes([i >> 8, i & 255]))}> <{if t == "" { "0000" } else { utf16(t) }}>") }
+    }
+    let mut out = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry(Adobe)/Ordering(UCS)/Supplement 0>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <ffff>\nendcodespacerange\n"
+    for part in lines.chunks(100) { out = out + "{part.len()} beginbfchar\n{part.join("\n")}\nendbfchar\n" }
+    (out + "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n").to_bytes()
+}
+
+test "numbers are short" {
+    assert_eq([0.0, 1.0, -1.5, 0.25, 12.345, 0.0004, -0.0004, 100.05, 3.007].map(num), ["0", "1", "-1.5", "0.25", "12.345", "0", "0", "100.05", "3.007"])
+}
+
+test "texts" {
+    assert_eq(text("a (b) \\"), "(a \\(b\\) \\\\)")
+    assert_eq(text("\u{e9}\u{1f600}"), "<feff00e9d83dde00>")
+    assert_eq(address("https://a.b/\u{e9} (x)"), "(https://a.b/%C3%A9%20\\(x\\))")
+}

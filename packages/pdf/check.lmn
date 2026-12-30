@@ -1,0 +1,334 @@
+// Tests of the package. They read a file back as readers do: its streams
+// unpacked, and its glyphs turned into letters by the maps that are there for
+// copying text.
+use compress
+use font
+use pdf
+use sans
+use shape
+
+// What is written at some place of a page, from its left and its bottom.
+struct Run {
+    page: Int,
+    x: Float,
+    y: Float,
+    size: Float,
+    face: Str,
+    text: Str,
+}
+
+struct Read {
+    // all of the file, unpacked
+    all: Str,
+    runs: List[Run],
+}
+
+fn between(s: Str, from: Str, to: Str) -> Str {
+    let Some(i) = s.index_of(from) else { return "" }
+    let rest = s.slice(i + from.len(), s.len())
+    rest.slice(0, rest.index_of(to) ?? rest.len())
+}
+
+fn hex(s: Str) -> Int {
+    s.bytes().fold(0, |n, b| n * 16 + (if b >= 97 { b - 87 } else { b - 48 }))
+}
+
+fn letters(utf16: Str) -> Str {
+    let mut out = ""
+    let mut high = 0
+    for i in 0..<utf16.len() / 4 {
+        let u = hex(utf16.slice(4 * i, 4 * i + 4))
+        if u >= 0xd800 && u < 0xdc00 {
+            high = u
+        } else if u >= 0xdc00 && u < 0xe000 {
+            out = out + (0x10000 + ((high - 0xd800) << 10) + (u - 0xdc00)).to_char()
+        } else if u > 0 {
+            out = out + u.to_char()
+        }
+    }
+    out
+}
+
+fn read(file: Bytes) -> Read {
+    let mut streams: List[Str] = []
+    let mut all = ""
+    for (i, part) in file.to_str().split("stream\n").with_index() {
+        // "...>>", "stream", data, "end", "stream", "endobj ..."
+        if i % 2 == 0 {
+            all = all + part
+        } else {
+            let data = compress.unzlib(part.slice(0, part.len() - 4).to_bytes(), 100000000).map(|b| b.to_str()) ?? ""
+            streams.push(data)
+            all = all + data
+        }
+    }
+    let maps = streams.filter(|s| s.contains("begincmap")).map(|s| {
+        let mut m: Map[Str, Str] = map()
+        for line in s.lines() {
+            let (code, to) = (between(line, "<", ">"), between(line, "> <", ">"))
+            if code.len() == 4 && line.starts_with("<") { m[code] = letters(to) }
+        }
+        m
+    })
+    let faces = between(all, "/Font<<", ">>").split("/F").skip(1).map(|s| s.slice(0, s.index_of(" ") ?? 0))
+    let mut runs: List[Run] = []
+    let mut page = 0
+    for s in streams {
+        // a page's drawing is what has no other known beginning
+        if s.contains("begincmap") || s.contains("/Type/") || s.starts_with("\u{0}") { continue }
+        let words = s.split("BT /F").skip(1)
+        if words.is_empty() { continue }
+        page = page + 1
+        for w in words {
+            let head = between(w, "", " Tm").split(" ")
+            let face = head[0]
+            let mut text = ""
+            for part in w.slice(0, w.index_of(" ET") ?? 0).split("<").skip(1) {
+                let codes = part.slice(0, part.index_of(">") ?? 0)
+                for i in 0..<codes.len() / 4 { text = text + (maps[faces.position(face)].get(codes.slice(4 * i, 4 * i + 4)) ?? "?") }
+            }
+            runs.push(Run {
+                page,
+                x: head[head.len() - 2].parse_float() ?? -1.0,
+                y: head[head.len() - 1].parse_float() ?? -1.0,
+                size: head[1].parse_float() ?? 0.0,
+                face,
+                text,
+            })
+        }
+    }
+    Read { all, runs }
+}
+
+fn position(self: List[Str], s: Str) -> Int {
+    for (i, x) in self.with_index() {
+        if x == s { return i }
+    }
+    0
+}
+
+fn written(blocks: List[pdf.Block]) -> Read {
+    match pdf.document(sans.family()).write(blocks) {
+        Ok(b) => read(b),
+        Err(e) => panic(e),
+    }
+}
+
+fn texts(r: Read) -> List[Str] { r.runs.map(|x| x.text) }
+
+fn pages(r: Read) -> Int { r.runs.last()?.page ?? 0 }
+
+test "text comes back" {
+    let r = written([pdf.text("Office: ñandú, Ελλάδα, Привет, €5 (no.)")])
+    assert_eq(texts(r), ["Office: ñandú, Ελλάδα, Привет, €5 (no.)"])
+    // an accent that comes by itself is part of its letter
+    assert_eq(texts(written([pdf.text("e\u{301} q\u{303}")])), ["é q\u{303}"])
+    assert_eq(texts(written([pdf.text("one\ntwo\n\nthree")])), ["one", "two", "three"])
+    assert_eq(texts(written([pdf.text("")])), [])
+}
+
+test "lines are filled and none is lost" {
+    let words = (0..<400).map(|i| "word{i}")
+    let r = written([pdf.text(words.join(" ")).size(11.0)])
+    assert_eq(texts(r).join("").split(" ").len(), 400)
+    assert_eq(texts(r).join(""), words.join(" "))
+    assert(r.runs.all(|x| x.x == 56.0 && x.size == 11.0))
+    assert(r.runs.windows(2).all(|w| w[1].y < w[0].y))
+    // a word wider than the page is cut
+    let long = written([pdf.text("a".to_bytes().to_list().flat_map(|c| (0..<300).map(|_| c.to_char())).join(""))])
+    assert_eq(texts(long).join("").len(), 300)
+    assert(long.runs.len() > 1)
+}
+
+test "where text stands" {
+    let r = written([pdf.text("left"), pdf.text("right").right(), pdf.text("center").center()])
+    assert_eq(r.runs[0].x, 56.0)
+    assert(r.runs[1].x > 500.0)
+    assert(r.runs[2].x > 270.0 && r.runs[2].x < 300.0)
+}
+
+test "a table goes over pages with its header" {
+    let rows = (0..<120).map(|i| pdf.row(["row {i}", "{i * 7}.00"]))
+    let r = written([pdf.table([pdf.column("Name"), pdf.column("Sum").right()], rows)])
+    assert(pages(r) >= 3)
+    assert_eq(texts(r).filter(|t| t == "Name").len(), pages(r))
+    assert_eq(texts(r).filter(|t| t.starts_with("row ")), (0..<120).map(|i| "row {i}"))
+    // the header is the first on its page, and a row is in one place
+    for p in 1..<pages(r) + 1 { assert_eq(r.runs.find(|x| x.page == p)?.text, Some("Name")) }
+    for i in 0..<120 {
+        let name = r.runs.find(|x| x.text == "row {i}")
+        let sum = r.runs.find(|x| x.text == "{i * 7}.00")
+        assert_eq(name?.page, sum?.page)
+        assert_eq(name?.y, sum?.y)
+    }
+}
+
+test "a cell higher than a page is cut, and nothing is lost" {
+    let lines = (0..<200).map(|i| "line{i}")
+    let r = written([pdf.table([pdf.column("A"), pdf.column("B")], [pdf.row([lines.join("\n"), "beside"])])])
+    assert(pages(r) >= 3)
+    assert_eq(texts(r).filter(|t| t.starts_with("line")), lines)
+}
+
+test "a narrow column is not broken for a wide one" {
+    let wide = (0..<60).map(|_| "many words").join(" ")
+    let r = written([pdf.table([pdf.column(""), pdf.column(""), pdf.column("").width(80.0)], [pdf.row(["Name 512", wide, "x"])])])
+    assert(texts(r).contains("Name 512"))
+    assert_eq(r.runs.find(|x| x.text == "x")?.x, Some(595.28 - 56.0 - 80.0 + 6.0))
+}
+
+test "a heading is not left at the end of a page" {
+    for n in 40..<52 {
+        let mut blocks = (0..<n).map(|i| pdf.text("{i}"))
+        blocks = [pdf.stack(blocks), pdf.heading("Next"), pdf.text("after it")]
+        let r = written(blocks)
+        assert_eq(r.runs.find(|x| x.text == "Next")?.page, r.runs.find(|x| x.text == "after it")?.page)
+    }
+}
+
+test "a box higher than a page begins where it stands" {
+    let lines = (0..<90).map(|i| pdf.text("line {i}"))
+    let r = written([pdf.heading("Above"), pdf.box(lines + [pdf.heading("In it"), pdf.text("last")])])
+    assert_eq(texts(r), ["Above"] + (0..<90).map(|i| "line {i}") + ["In it", "last"])
+    assert_eq(r.runs[1].page, 1)
+    // one that fits on a page is not cut
+    let short = written([pdf.space(500.0), pdf.box((0..<15).map(|i| pdf.text("{i}")))])
+    assert_eq(pages(short), 1)
+    assert(texts(written([pdf.space(400.0), pdf.text("a"), pdf.keep((0..<20).map(|i| pdf.text("{i}")))])).len() == 21)
+    let kept = written([pdf.text("a"), pdf.space(500.0), pdf.keep((0..<20).map(|i| pdf.text("{i}")))])
+    assert(kept.runs.skip(1).all(|x| x.page == 2))
+}
+
+test "pages are counted" {
+    let doc = pdf.document(sans.family()).header(|p| [pdf.text("head {p.number}")]).footer(|p| [pdf.text("{p.number} of {p.count}")])
+    let Ok(file) = doc.write([pdf.text("a"), pdf.page_break(), pdf.text("b"), pdf.page_break(), pdf.text("c")]) else { panic("not written") }
+    let r = read(file)
+    assert_eq(texts(r), ["head 1", "a", "1 of 3", "head 2", "b", "2 of 3", "head 3", "c", "3 of 3"])
+    assert(r.all.contains("/Count 3"))
+}
+
+test "what is missing is said" {
+    let doc = pdf.document(sans.family())
+    let Err(e) = doc.write([pdf.text("price: 漢")]) else { panic("a hole") }
+    assert(e.contains("\"漢\" (U+6F22), in \"price: 漢\""))
+    let Ok(file) = doc.missing("?").write([pdf.text("price: 漢")]) else { panic("not written") }
+    assert_eq(texts(read(file)), ["price: ?"])
+    let Err(hindi) = doc.write([pdf.text("नमस्ते")]) else { panic("shaped") }
+    assert(hindi.contains("cannot write"))
+    let Err(row) = doc.write([pdf.table([pdf.column("A"), pdf.column("B")], [pdf.row(["1", "2", "3"])])]) else { panic("too many cells") }
+    assert(row.contains("cells"))
+}
+
+test "links, headings and tags" {
+    let blocks = [
+        pdf.heading("One"),
+        pdf.rich([pdf.span("see "), pdf.link("here", "https://example.com/?a=(1)")]),
+        pdf.heading("One and a half", level: 2),
+        pdf.heading("Two"),
+        pdf.pixels(1, 1, bytes([1, 2, 3, 255]), alt: "a dot") ?? pdf.space(0.0),
+    ]
+    let r = written(blocks)
+    assert(r.all.contains("/URI(https://example.com/?a=\\(1\\))"))
+    assert(r.all.contains("/Title(One and a half)"))
+    assert(r.all.contains("/S/H1") && r.all.contains("/S/H2") && r.all.contains("/Alt(a dot)"))
+    let Ok(file) = pdf.document(sans.family()).tagged(false).write(blocks) else { panic("not written") }
+    assert(!read(file).all.contains("/StructTreeRoot"))
+}
+
+test "the same document has the same bytes" {
+    let make = || pdf.document(sans.family()).title("T").created(1798588800000ms).write([pdf.heading("A"), pdf.text("b").bold().italic()])
+    let (Ok(a), Ok(b)) = (make(), make()) else { panic("not written") }
+    assert(a == b)
+    assert(read(a).all.contains("/CreationDate(D:20261230000000Z)"))
+}
+
+fn big(n: Int) -> Bytes { bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255]) }
+
+fn chunk(name: Str, data: Bytes) -> Bytes {
+    let body = name.to_bytes() + data
+    big(data.len()) + body + big(compress.crc32(body))
+}
+
+fn png(color: Int, rows: Bytes, more: Bytes) -> Bytes {
+    let start = bytes([137, 80, 78, 71, 13, 10, 26, 10])
+    start + chunk("IHDR", big(2) + big(2) + bytes([8, color, 0, 0, 0])) + more + chunk("IDAT", compress.zlib(rows, 6)) + chunk("IEND", bytes([]))
+}
+
+test "pictures" {
+    let Ok(rgb) = pdf.image(png(2, bytes([0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]), bytes([]))) else { panic("rgb") }
+    assert(written([rgb]).all.contains("/Width 2/Height 2/ColorSpace/DeviceRGB"))
+    let Ok(few) = pdf.image(png(3, bytes([0, 0, 1, 0, 1, 0]), chunk("PLTE", bytes([1, 2, 3, 4, 5, 6])))) else { panic("palette") }
+    assert(written([few]).all.contains("/Indexed/DeviceRGB 1"))
+    assert(pdf.image(png(6, bytes([]), bytes([]))).is_err())
+    assert(pdf.image("GIF89a".to_bytes()).is_err())
+    assert(pdf.pixels(2, 2, bytes([0, 0, 0, 0])).is_err())
+    let Ok(half) = pdf.pixels(1, 1, bytes([1, 2, 3, 128])) else { panic("pixels") }
+    assert(written([half]).all.contains("/SMask"))
+}
+
+test "files that are cut off are refused" {
+    let whole = embed_bytes("fonts/NotoSans-Italic.ttf")
+    for i in 0..<60 { assert(pdf.font(whole.slice(0, whole.len() * i / 60)).is_err()) }
+    let Err(e) = pdf.font("wOF2....".to_bytes()) else { panic("a web font") }
+    assert(e.contains("WOFF"))
+    let picture = png(2, bytes([0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]), bytes([]))
+    for i in 0..<picture.len() - 12 { assert(pdf.image(picture.slice(0, i)).is_err()) }
+}
+
+// What HarfBuzz makes of the same words with the same fonts: each glyph's
+// number, how far the pen goes, and where it is moved.
+test "words are shaped as HarfBuzz does it" {
+    shapes("latn", false, embed_bytes("fonts/NotoSans-Regular.ttf"), [
+        ("AVATo.", "34:599:0:0 55:560:0:0 34:569:0:0 53:486:0:0 80:605:0:0 15:268:0:0"),
+        ("ffi", "1366:946:0:0"),
+        ("e\u{323}\u{302}", "793:564:0:0"),
+        ("q\u{303}", "82:615:0:0 1968:0:1:0"),
+    ])
+    shapes("arab", true, embed_bytes("testdata/arabic.ttf"), [
+        ("السلام", "44:489:0:0 5:300:0:0 41:310:0:0 22:663:0:0 42:212:0:0 2:238:0:0"),
+        ("عليكم", "47:528:0:0 36:459:0:0 66:0:54:-17 9:360:0:0 40:245:0:0 27:505:0:0"),
+        ("فاتورة", "64:0:46:-294 51:408:0:0 18:386:0:0 53:468:0:0 64:0:49:-324 11:343:0:0 3:253:0:0 63:0:115:-227 31:420:0:0"),
+        ("مُحَمَّد", "17:474:0:0 69:0:107:-64 68:0:109:-186 48:413:0:0 69:0:200:-172 14:666:0:0 70:0:143:-196 49:456:0:0"),
+        ("لا", "4:300:0:0 43:218:0:0"),
+    ])
+    shapes("hebr", true, embed_bytes("testdata/hebrew.ttf"), [
+        ("שלום", "5:684:0:0 17:291:-10:0 8:522:0:0 12:730:0:0"),
+        ("בְּרֵאשִׁית", "15:685:0:0 20:275:-20:0 7:0:284:0 13:0:539:0 12:730:0:0 1:612:-20:0 16:0:268:0 10:523:0:0 11:0:167:0 4:0:101:0 3:547:-25:0"),
+    ])
+    shapes("thai", false, embed_bytes("testdata/thai.ttf"), [
+        ("น้ำ", "15:613:0:0 13:0:0:0 11:0:-29:0 17:406:0:0"),
+        ("ที่", "25:609:0:0 22:0:-3:0 6:0:-3:0"),
+        ("ปั่น", "16:605:0:0 8:0:-1:0 6:0:-188:-40 15:613:0:0"),
+    ])
+    shapes("hani", false, embed_bytes("testdata/japanese.otf"), [
+        ("請求書", "18:1000:0:0 15:1000:0:0 14:1000:0:0"),
+    ])
+}
+
+fn shapes(script: Str, backwards: Bool, data: Bytes, words: List[(Str, Str)]) {
+    let Ok(f) = font.read(data) else { panic("no font for {script}") }
+    let plan = shape.plan(f, script)
+    for (word, want) in words {
+        let got = shape.shape(f, plan, word, backwards).map(|g| "{g.id}:{g.advance}:{g.dx}:{g.dy}").join(" ")
+        assert_eq((word, got), (word, want))
+    }
+}
+
+test "Arabic, Hebrew, Thai and Japanese" {
+    let more = [embed_bytes("testdata/arabic.ttf"), embed_bytes("testdata/hebrew.ttf"), embed_bytes("testdata/thai.ttf"), embed_bytes("testdata/japanese.otf")]
+    let mut family = sans.family()
+    for data in more {
+        let Ok(f) = pdf.font(data) else { panic("a font is damaged") }
+        family = family.or(f)
+    }
+    let said = |s: Str| {
+        let Ok(file) = pdf.document(family).write([pdf.text(s)]) else { panic("not written: {s}") }
+        read(file)
+    }
+    assert_eq(texts(said("ใบแจ้งหนี้ น้ำ ที่ ปั่น")).join(""), "ใบแจ้งหนี้ น้ำ ที่ ปั่น")
+    assert_eq(texts(said("請求書番号：1042")), ["請求書番号：", "1042"])
+    // from the right, with the number and the name from the left. A letter's
+    // points are part of it.
+    let r = said("مُحَمَّد 1042 (Ana) שלום")
+    assert_eq(texts(r).filter(|t| t != " "), ["\u{5dd}\u{5d5}\u{5dc}\u{5e9}", " )Ana( 1042 ", "\u{62f}\u{645}\u{651}\u{64e}\u{62d}\u{64e}\u{645}\u{64f}"])
+}

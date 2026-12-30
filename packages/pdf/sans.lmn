@@ -1,0 +1,29 @@
+// Noto Sans, for documents without a font of their own: Latin, Greek and
+// Cyrillic letters, currencies and signs, in four styles of 250 KB. Only a
+// program that uses this module has them in it.
+//
+// The fonts are Noto Sans 2.015 without hints and without what those letters
+// do not need (fonts/README.md), under the SIL Open Font License.
+use font
+use pdf
+
+// All four styles.
+pub fn family() -> pdf.Family {
+    pdf.family(regular()).bold(bold()).italic(italic()).bold_italic(bold_italic())
+}
+
+pub fn regular() -> font.Font { opened(embed_bytes("fonts/NotoSans-Regular.ttf")) }
+
+pub fn bold() -> font.Font { opened(embed_bytes("fonts/NotoSans-Bold.ttf")) }
+
+pub fn italic() -> font.Font { opened(embed_bytes("fonts/NotoSans-Italic.ttf")) }
+
+pub fn bold_italic() -> font.Font { opened(embed_bytes("fonts/NotoSans-BoldItalic.ttf")) }
+
+// The files are part of the package, so one that can't be read is a bug here.
+fn opened(data: Bytes) -> font.Font {
+    match font.read(data) {
+        Ok(f) => f,
+        Err(e) => panic("the font in the package: {e}"),
+    }
+}
