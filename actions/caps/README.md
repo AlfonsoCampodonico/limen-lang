@@ -44,5 +44,5 @@ the summary of the run.
 
 The output `gains` is `true` when a permission is added.
 
-The same on your machine is `limen caps --diff main`. It needs git, and the
-Limen release after 0.9.28.
+The same on your machine is `limen caps --diff main`. It needs git, and
+Limen 0.9.29 or later.

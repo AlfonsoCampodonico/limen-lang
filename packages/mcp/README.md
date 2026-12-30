@@ -23,7 +23,7 @@ fn server(db: Db, report: fn(Str)) -> mcp.Server {
 
 `example.lmn` is a whole program: one API of todos for people, over HTTP, and for agents.
 
-It needs a Limen newer than 0.9.28. Copy this folder into your project. The program that uses the package says
+It needs Limen 0.9.29. Copy this folder into your project. The program that uses the package says
 what it may have: `listen` is for HTTP and the other two are for standard input and output, and the package needs all
 three whichever you use. It gets only what you then hand it:
 

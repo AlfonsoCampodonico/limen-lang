@@ -1,4 +1,4 @@
 [package]
 name = "mcp"
 description = "Model Context Protocol servers: functions and API routes as tools for AI agents, over HTTP or standard input and output"
-limen = "0.9.28"
+limen = "0.9.29"
