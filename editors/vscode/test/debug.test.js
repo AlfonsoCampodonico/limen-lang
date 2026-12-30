@@ -36,12 +36,20 @@ fn look(p: Point) -> Int {
     ages["bob"] = 50
     ages.remove("ann")
     let raw = "hey".to_bytes()
-    print_all(xs, tree, ages, raw) // stop here
+    print_all(xs, tree, ages, raw) + kept(label, square, some) // stop here
 }
 
 fn print_all(xs: List[Int], t: Tree, ages: Map[Str, Int], raw: Bytes) -> Int {
     let n = match t { Leaf => 0, Node(_, n, _) => n }
     xs[n - 5 + xs.len()] + ages.len() + raw.len()
+}
+
+// what is not used after the breakpoint is freed before it
+fn kept(label: Str, square: Shape, some: Option[Point]) -> Int {
+    match (square, some) {
+        (Square(n, _), Some(p)) => n + p.x + label.len(),
+        _ => 0,
+    }
 }
 
 fn main(root: Root) {
