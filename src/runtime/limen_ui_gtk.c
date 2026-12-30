@@ -525,6 +525,23 @@ static void sketch_exact(GtkWidget *w) {
   pango_context_set_round_glyph_positions(p, FALSE);
   cairo_font_options_destroy(o);
 }
+/* No sound nor film here yet: nothing makes a picture for one. */
+static void ui_film_shown(int64_t id) { (void)id; }
+int64_t limen_ui_speaker(int64_t rate, int64_t channels) { return -1; }
+int64_t limen_ui_speaker_play(int64_t id, const char *data, int64_t n) { return 0; }
+int64_t limen_ui_speaker_heard(int64_t id) { return 0; }
+void limen_ui_speaker_hold(int64_t id, int64_t yes) {}
+void limen_ui_speaker_loud(int64_t id, int64_t thousandths) {}
+void limen_ui_speaker_hush(int64_t id) {}
+void limen_ui_speaker_close(int64_t id) {}
+int64_t limen_ui_film_decoder(const char *codec, const char *setup, int64_t n, int64_t width, int64_t height) { return -1; }
+int64_t limen_ui_sound_decoder(const char *codec, const char *setup, int64_t n, int64_t rate, int64_t channels) { return -1; }
+int64_t limen_ui_sound_says(int64_t id, int64_t what) { return 0; }
+int64_t limen_ui_decode_film(int64_t id, const char *data, int64_t n) { return -1; }
+int64_t limen_ui_decode_sound(int64_t id, const char *data, int64_t n) { return -1; }
+void limen_ui_decoded(int64_t id, char *to, int64_t n) {}
+void limen_ui_decoder_reset(int64_t id) {}
+void limen_ui_decoder_close(int64_t id) {}
 static void sketch_marks(GtkWidget *w, const UiSketch *k, cairo_t *c) {
   sketch_exact(w);
   gboolean off = !gtk_widget_is_sensitive(w);

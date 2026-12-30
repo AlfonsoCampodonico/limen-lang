@@ -48,6 +48,23 @@ foreign "limen_ui" {
     blocking fn limen_ui_photo(from: Bytes, n: Int) -> Int
     fn limen_ui_photo_size(id: Int, tall: Int) -> Int
     fn limen_ui_photo_forget(id: Int)
+    fn limen_ui_film(width: Int, height: Int) -> Int
+    fn limen_ui_film_show(id: Int, from: Int)
+    blocking fn limen_ui_speaker(rate: Int, channels: Int) -> Int
+    blocking fn limen_ui_speaker_play(id: Int, from: Bytes, n: Int) -> Int
+    fn limen_ui_speaker_heard(id: Int) -> Int
+    blocking fn limen_ui_speaker_hold(id: Int, yes: Int)
+    fn limen_ui_speaker_loud(id: Int, thousandths: Int)
+    fn limen_ui_speaker_hush(id: Int)
+    blocking fn limen_ui_speaker_close(id: Int)
+    blocking fn limen_ui_film_decoder(codec: Str, setup: Bytes, n: Int, width: Int, height: Int) -> Int
+    blocking fn limen_ui_sound_decoder(codec: Str, setup: Bytes, n: Int, rate: Int, channels: Int) -> Int
+    fn limen_ui_sound_says(id: Int, what: Int) -> Int
+    blocking fn limen_ui_decode_film(id: Int, from: Bytes, n: Int) -> Int
+    blocking fn limen_ui_decode_sound(id: Int, from: Bytes, n: Int) -> Int
+    fn limen_ui_decoded(id: Int, mut to: Bytes, n: Int)
+    fn limen_ui_decoder_reset(id: Int)
+    fn limen_ui_decoder_close(id: Int)
     blocking fn limen_ui_pick(kind: Str, title: Str, name: Str, kinds: Str) -> Int
     blocking fn limen_ui_print(title: Str, from: Bytes, n: Int) -> Int
     fn limen_ui_file_kind(id: Int) -> Str
@@ -2324,7 +2341,9 @@ fn dense[M](n: Node[M]) -> Bool {
 // Both as they are sent: whether the lines are close, then the buttons.
 fn below[M](n: Node[M]) -> List[Str] {
     let ts = foot(n)
-    if ts.is_empty() && !dense(n) { [] } else { [if dense(n) { "1" } else { "" }] + sent(buttons(ts)) }
+    if ts.is_empty() && !dense(n) { [] } else {
+        [if dense(n) { "1" } else { "" }] + sent(buttons(ts))
+    }
 }
 
 // What is written over the sidebar: its text, hint, number, message and buttons.
@@ -2788,6 +2807,126 @@ pub fn no_photo(width: Float, height: Float) -> Photo { Photo { width: width, he
 
 // Give a photo's room back. Where it is still drawn there is nothing then.
 pub fn forget_photo(p: Photo) { limen_ui_photo_forget(p.id) }
+
+// ---------- sound and film ----------
+
+// A photo so large whose picture is another from one moment to the next. A
+// `Shot` shows it as any other; `show` gives it its next picture, and the
+// window shows that at once, with no view made for it. It has none at first.
+// On macOS that costs least where the film stands among a board's shapes
+// themselves, and one inside a `Picture` moves only when the board is drawn.
+pub fn film(ui: Ui, width: Float, height: Float) -> Result[Photo, IoError] {
+    granted(ui)?
+    Ok(Photo { width: width, height: height, id: limen_ui_film(width.to_int(), height.to_int()) })
+}
+
+// Give a film the picture of a photo, which has none any more. A program shows
+// each when it is due.
+pub fn show(film: Photo, next: Photo) { limen_ui_film_show(film.id, next.id) }
+
+// What sound is heard through.
+pub struct Speaker {
+    rate: Int,
+    channels: Int,
+    id: Int,
+}
+
+// One for sound of this rate, in moments a second, and of 1 or 2 channels.
+pub fn speaker(ui: Ui, rate: Int, channels: Int) -> Result[Speaker, IoError] {
+    granted(ui)?
+    let id = limen_ui_speaker(rate, channels)
+    if id < 0 { return Err(Failed("ui: there is nothing to play this sound with")) }
+    Ok(Speaker { rate: rate, channels: channels, id: id })
+}
+
+// Have more sound heard after what it has: numbers of 16 bits, little-endian,
+// one for each channel in turn. It takes half a second ahead, and waits while
+// it has more, so it belongs in a task. False once it is closed.
+pub fn play(self: Speaker, sound: Bytes) -> Bool { limen_ui_speaker_play(self.id, sound, sound.len()) != 0 }
+
+// How much of what it was given has been heard, in seconds: the clock that a
+// film's pictures go by. It stands still while there is nothing to hear.
+pub fn heard(self: Speaker) -> Float { limen_ui_speaker_heard(self.id).to_float() / 1000000.0 }
+
+// Stop it where it is, or have it go on.
+pub fn hold(self: Speaker, yes: Bool) {
+    limen_ui_speaker_hold(self.id, if yes { 1 } else { 0 })
+}
+
+// How loud it is, from 0.0 to 1.0, which it is at first.
+pub fn loud(self: Speaker, much: Float) { limen_ui_speaker_loud(self.id, (much * 1000.0).to_int()) }
+
+// Forget what was not heard yet, as when the user goes elsewhere in a film.
+// `heard` counts from 0.0 again.
+pub fn hush(self: Speaker) { limen_ui_speaker_hush(self.id) }
+
+pub fn close(self: Speaker) { limen_ui_speaker_close(self.id) }
+
+// What makes pictures of a film's pieces, with the system's own decoder.
+pub struct FilmDecoder {
+    id: Int,
+}
+
+// One for a film so coded, as web pages name it: "avc1.64001f", "hvc1.1",
+// "vp09.00.10", "av01"; and so large. `setup` is what the film's file says of
+// it: the `avcC`, `hvcC`, `vpcC` or `av1C` of an MP4 file. Err where the
+// system can't decode it.
+pub fn film_decoder(ui: Ui, codec: Str, setup: Bytes, width: Int, height: Int) -> Result[FilmDecoder, IoError] {
+    granted(ui)?
+    let id = limen_ui_film_decoder(codec, setup, setup.len(), width, height)
+    if id < 0 { return Err(Failed("ui: this system has no decoder for a film in {codec}")) }
+    Ok(FilmDecoder { id: id })
+}
+
+// The picture of the next piece, as an MP4 file has it, in the order they are
+// coded in, which may not be that in which they are shown; None for a piece
+// that shows nothing. It is for a film to `show`, or to forget.
+pub fn picture_of(self: FilmDecoder, piece: Bytes) -> Result[Option[Photo], IoError] {
+    let id = limen_ui_decode_film(self.id, piece, piece.len())
+    if id == -2 { return Ok(None) }
+    if id < 0 { return Err(Failed("ui: this piece of a film is broken")) }
+    let size = |tall: Int| limen_ui_photo_size(id, tall).to_float() / 1000.0
+    Ok(Some(Photo { width: size(0), height: size(1), id: id }))
+}
+
+pub fn close(self: FilmDecoder) { limen_ui_decoder_close(self.id) }
+
+// What makes sound of its pieces, with the system's own decoder.
+pub struct SoundDecoder {
+    // what it gives, for a speaker, which may not be what the file says
+    pub rate: Int,
+    pub channels: Int,
+    id: Int,
+}
+
+// One for sound so coded: "mp4a.40.2", which is AAC, "mp3", "opus" or "flac".
+// `setup` is what its file says of it: for AAC its AudioSpecificConfig, for
+// FLAC its STREAMINFO, and nothing for the others.
+pub fn sound_decoder(ui: Ui, codec: Str, setup: Bytes, rate: Int, channels: Int) -> Result[SoundDecoder, IoError] {
+    granted(ui)?
+    let id = limen_ui_sound_decoder(codec, setup, setup.len(), rate, channels)
+    if id < 0 { return Err(Failed("ui: this system has no decoder for sound in {codec}")) }
+    Ok(SoundDecoder { rate: limen_ui_sound_says(id, 0), channels: limen_ui_sound_says(id, 1), id: id })
+}
+
+// The sound of the next piece, as a `Speaker` takes it. The first may give
+// less than it lasts, or none.
+pub fn sound_of(self: SoundDecoder, piece: Bytes) -> Result[Bytes, IoError] {
+    let n = limen_ui_decode_sound(self.id, piece, piece.len())
+    if n < 0 { return Err(Failed("ui: this piece of a sound is broken")) }
+    let mut out = bytes_of(0, n)
+    if n > 0 { limen_ui_decoded(self.id, mut out, n) }
+    Ok(out)
+}
+
+// The next piece is from elsewhere in the sound.
+pub fn reset(self: SoundDecoder) { limen_ui_decoder_reset(self.id) }
+
+pub fn close(self: SoundDecoder) { limen_ui_decoder_close(self.id) }
+
+fn granted(ui: Ui) -> Result[(), IoError] {
+    if ui.allows("window") { Ok(()) } else { Err(Denied("ui: windows are not granted (--grant ui=window)")) }
+}
 
 // ---------- files the user picks ----------
 
