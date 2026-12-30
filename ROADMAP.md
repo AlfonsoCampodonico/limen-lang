@@ -44,7 +44,7 @@ For web services and small APIs:
 
 - Sign-in with Google, GitHub and OpenID Connect.
 - Sending mail.
-- Postgres `LISTEN`, `NOTIFY` and `COPY`.
+- Postgres `LISTEN`, `NOTIFY` and `COPY` (done, after 0.9.30).
 - API descriptions with the ranges of refined types, and errors that name
   the field (done, after 0.9.30).
 - A TypeScript client that updates each time the server is saved, with

@@ -93,9 +93,14 @@ run mysql localhost
 run redis 127.0.0.1
 run tls localhost
 run sessions 127.0.0.1
+<<<<<<< HEAD
 run schedule 127.0.0.1
 # `postgres.scratch`, and `migrate` in databases of its own, from `limen test`
 for name in scratch migrate; do
+=======
+# `postgres.scratch`, `migrate`, COPY and notifications, from `limen test`
+for name in scratch migrate copy notify; do
+>>>>>>> 62609bbd (postgres: COPY in and out, LISTEN and NOTIFY)
   mkdir -p "$out/$name" && cp "test/integration/$name.lmn" "$out/$name/main.lmn"
   if (cd "$out/$name" && TEST_POSTGRES="postgres://app:secret@127.0.0.1:$pg/app?sslmode=disable" "$limen" test main.lmn --grant "net=127.0.0.1:$pg" --grant env=TEST_POSTGRES) > "$out/$name.got" 2>&1; then
     echo "ok    $name"
