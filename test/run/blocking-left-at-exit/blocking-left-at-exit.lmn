@@ -4,15 +4,14 @@ use password
 use secret
 
 fn main(root: Root) {
-    // not `until root.clock.after(20ms)`: on a busy machine that can come
-    // before all have begun
-    let stop: Chan[()] = channel(1)
-    let cut = group g until stop.recv() {
+    let enough: Chan[()] = channel(1)
+    let cut = group g until enough.recv() {
         for _ in 0..<6 {
             g.go(|| password.check(None, secret.hide("x")))
         }
+        // only now, or a busy machine ends the group before all of them began
         root.clock.sleep(20ms)
-        stop.close()
+        enough.send(())
     }
     root.stdout.print("{cut.len()}")
 }
