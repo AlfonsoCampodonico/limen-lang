@@ -4,8 +4,9 @@
    its pixels than a page shows on the finest screen. */
 #import <ImageIO/ImageIO.h>
 enum { UI_PHOTO_MOST = 2560 };
-static void *ui_photo_hold(void *is) { return CGImageRetain((CGImageRef)is); }
-static void ui_photo_drop(void *is) { CGImageRelease((CGImageRef)is); }
+/* a CGImage, or a CVPixelBuffer when it is of a film (limen_ui_media.h) */
+static void *ui_photo_hold(void *is) { return (void *)CFRetain(is); }
+static void ui_photo_drop(void *is) { CFRelease(is); }
 int64_t limen_ui_photo(const char *data, int64_t n) {
   @autoreleasepool {
     NSData *d = [NSData dataWithBytes:data length:(NSUInteger)n];
@@ -32,6 +33,13 @@ int64_t limen_ui_photo(const char *data, int64_t n) {
 static void ui_photo_draw(CGContextRef g, const UiMark *m) {
   CGImageRef image = ui_photo_get(m->n);
   if (!image) return;
+  if (CFGetTypeID(image) == CVPixelBufferGetTypeID()) {
+    CVPixelBufferRef of = (CVPixelBufferRef)image;
+    image = NULL;
+    VTCreateCGImageFromCVPixelBuffer(of, NULL, &image);
+    CVPixelBufferRelease(of);
+    if (!image) return;
+  }
   CGContextSaveGState(g);
   CGContextSetInterpolationQuality(g, kCGInterpolationHigh);
   CGContextTranslateCTM(g, m->x, m->y + m->h);

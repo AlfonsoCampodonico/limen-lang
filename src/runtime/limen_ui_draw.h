@@ -146,7 +146,7 @@ static int ui_sketch_hit(const UiSketch *s, double width, double height, int gro
 /* The photos a program has read, by number, which is never used again. What one
    is is the platform's, as is having one more hold of it and one less, on any
    thread. */
-typedef struct { void *is; double w, h; } UiPhoto;
+typedef struct { void *is; double w, h; int film; } UiPhoto;
 static void *ui_photo_hold(void *is);
 static void ui_photo_drop(void *is);
 static UiPhoto *up_all;           /* under up_mu, with up_n */
@@ -157,7 +157,7 @@ static int64_t ui_photo_keep(void *is, double w, double h) {
   UiPhoto *more = realloc(up_all, sizeof *more * (size_t)(up_n + 1));
   if (!more) abort();
   up_all = more;
-  up_all[up_n] = (UiPhoto){ is, w, h };
+  up_all[up_n] = (UiPhoto){ is, w, h, 0 };
   int64_t id = up_n++;
   pthread_mutex_unlock(&up_mu);
   return id;
@@ -182,4 +182,34 @@ void limen_ui_photo_forget(int64_t id) {
   if (is) up_all[id].is = NULL;
   pthread_mutex_unlock(&up_mu);
   if (is) ui_photo_drop(is);
+}
+/* A film is a photo whose picture is another from one moment to the next. Each
+   backend has what it draws of one follow, in ui_film_shown. */
+static void ui_film_shown(int64_t id);
+static int ui_photo_films(int64_t id) {
+  pthread_mutex_lock(&up_mu);
+  int yes = id >= 0 && id < up_n && up_all[id].film;
+  pthread_mutex_unlock(&up_mu);
+  return yes;
+}
+int64_t limen_ui_film(int64_t w, int64_t h) {
+  int64_t id = ui_photo_keep(NULL, (double)w, (double)h);
+  pthread_mutex_lock(&up_mu);
+  up_all[id].film = 1;
+  pthread_mutex_unlock(&up_mu);
+  return id;
+}
+/* The picture of `from` is the film's now, and `from` has none any more. */
+void limen_ui_film_show(int64_t id, int64_t from) {
+  pthread_mutex_lock(&up_mu);
+  void *old = NULL;
+  int ok = id >= 0 && id < up_n && up_all[id].film && from >= 0 && from < up_n && from != id && up_all[from].is;
+  if (ok) {
+    old = up_all[id].is;
+    up_all[id].is = up_all[from].is;
+    up_all[from].is = NULL;
+  }
+  pthread_mutex_unlock(&up_mu);
+  if (old) ui_photo_drop(old);
+  if (ok) ui_film_shown(id);
 }

@@ -26,6 +26,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_look.h"
 #include "limen_ui_draw.h"
 #include "limen_ui_page.h"
+#include "limen_ui_media.h"
 #include "limen_ui_photo.h"
 #include "limen_ui_ink.h"
 #include "limen_ui_app.h"
@@ -1369,14 +1370,34 @@ typedef struct {
 }
 @property NSMutableArray<CALayer *> *plain;   // those of the boxes
 @property NSMutableArray<CALayer *> *made;    // those of the pieces, until they are in the layer
+@property NSMutableArray<CALayer *> *films;   // those of the films, each named by its photo's number
 @property CGFloat scale;
 - (void)show:(UiSketch *)k;
 - (void)forget;
 @end
 
 static BOOL sketch_pictures(const UiSketch *k) {
-  for (int i = 0; k && i < k->n; i++) if (k->marks[i].kind == 'p') return YES;
+  for (int i = 0; k && i < k->n; i++) if (k->marks[i].kind == 'p' || (k->marks[i].kind == 'i' && ui_photo_films(k->marks[i].n))) return YES;
   return NO;
+}
+// Those in sight, for a film's next picture, which goes into the film's layer
+// and has nothing drawn again.
+static NSHashTable<LimenGround *> *ui_grounds;
+static void ui_film_put(CALayer *l) {
+  CFTypeRef is = ui_photo_get(l.name.longLongValue);
+  if (!is) { l.contents = nil; return; }
+  IOSurfaceRef of = CFGetTypeID(is) == CVPixelBufferGetTypeID() ? CVPixelBufferGetIOSurface((CVPixelBufferRef)is) : NULL;
+  l.contents = of ? (__bridge id)of : (__bridge id)is;
+  ui_photo_drop((void *)is);
+}
+static void ui_film_shown(int64_t id) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    NSString *name = [NSString stringWithFormat:@"%lld", (long long)id];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (LimenGround *g in ui_grounds) for (CALayer *l in g.films) if ([l.name isEqualToString:name]) ui_film_put(l);
+    [CATransaction commit];
+  });
 }
 // Where a mark can draw, or more.
 static NSRect sketch_bounds(const UiMark *m) {
@@ -1427,6 +1448,9 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
   if (!(self = [super initWithFrame:NSZeroRect])) return nil;
   self.plain = [NSMutableArray array];
   self.made = [NSMutableArray array];
+  self.films = [NSMutableArray array];
+  if (!ui_grounds) ui_grounds = [NSHashTable weakObjectsHashTable];
+  [ui_grounds addObject:self];
   CALayer *l = [CALayer layer];
   l.geometryFlipped = YES;
   l.masksToBounds = YES;
@@ -1491,7 +1515,7 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
   for (int i = 0; i < count; i++) pieces[i].used = NO;
-  NSUInteger boxes = 0;
+  NSUInteger boxes = 0, films = 0;
   NSMutableArray<CALayer *> *order = [NSMutableArray array];   // from the bottom
   NSRect clips[32], clip = self.bounds;
   int deep = 0;
@@ -1520,6 +1544,20 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
       l = self.plain[boxes++];
       l.backgroundColor = sketch_color(m).CGColor;
       l.frame = all;
+    } else if (m->kind == 'i' && ui_photo_films(m->n)) {
+      NSRect seen = NSIntersectionRect(all, clip);
+      if (NSIsEmptyRect(seen)) continue;
+      if (films == self.films.count) {
+        l = [CALayer layer];
+        l.contentsScale = scale;
+        l.contentsGravity = kCAGravityResize;
+        [self.films addObject:l];
+      }
+      l = self.films[films++];
+      NSString *name = [NSString stringWithFormat:@"%d", m->n];
+      if (![l.name isEqualToString:name]) { l.name = name; ui_film_put(l); }
+      l.contentsRect = CGRectMake((NSMinX(seen) - NSMinX(all)) / NSWidth(all), (NSMinY(seen) - NSMinY(all)) / NSHeight(all), NSWidth(seen) / NSWidth(all), NSHeight(seen) / NSHeight(all));
+      l.frame = seen;
     } else {
       // on whole pixels, so that its image is shown as it was drawn
       double x0, y0, x1, y1;
@@ -1549,6 +1587,7 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
   if (![order isEqualToArray:self.layer.sublayers ?: @[]]) self.layer.sublayers = order;
   [self.made removeAllObjects];
   while (self.plain.count > boxes) [self.plain removeLastObject];
+  while (self.films.count > films) [self.films removeLastObject];
   int kept = 0;
   for (int i = 0; i < count; i++) {
     if (pieces[i].used) pieces[kept++] = pieces[i];
