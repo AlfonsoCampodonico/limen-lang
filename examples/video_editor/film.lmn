@@ -1,0 +1,262 @@
+// A film as it is edited: tracks of clips, and what can be done with them. All
+// places and lengths are in frames of the film, so nothing is ever between two.
+
+pub struct Clip {
+    pub id: Int,
+    pub file: Str,
+    // its place in the film, and where in the file it starts
+    pub at: Int,
+    pub from: Int,
+    pub len: Int,
+    // of its sound: 1.0 is as it was recorded
+    pub volume: Float,
+    pub fade_in: Int,
+    pub fade_out: Int,
+    pub mute: Bool,
+}
+
+pub fn end(self: Clip) -> Int { self.at + self.len }
+
+pub fn clip(file: Str, at: Int, from: Int, len: Int) -> Clip {
+    Clip { id: 0, file: file, at: at, from: from, len: len, volume: 1.0, fade_in: 0, fade_out: 0, mute: false }
+}
+
+pub struct Film {
+    pub width: Int,
+    pub height: Int,
+    pub fps: Float,
+    // from the bottom up. A track's clips are in order, and none is over another
+    pub pictures: List[List[Clip]],
+    pub sounds: List[List[Clip]],
+    // the last number that a clip was given
+    pub last: Int,
+}
+
+pub fn empty() -> Film { Film { width: 1920, height: 1080, fps: 30.0, pictures: [], sounds: [], last: 0 } }
+
+// A track: of the pictures or of the sounds, and which.
+pub struct Track {
+    pub sound: Bool,
+    pub nth: Int,
+}
+
+pub fn track(sound: Bool, nth: Int) -> Track { Track { sound: sound, nth: nth } }
+
+pub fn is_empty(self: Film) -> Bool { self.pictures.all(|t| t.is_empty()) && self.sounds.all(|t| t.is_empty()) }
+
+pub fn len(self: Film) -> Int { (self.pictures + self.sounds).flat_map(|t| t).fold(0, |n, c| n.max(c.end())) }
+
+pub fn seconds(self: Film, frames: Int) -> Float { frames.to_float() / self.fps }
+
+// The frame that is seen at a second.
+pub fn frame_at(self: Film, second: Float) -> Int { (second * self.fps + 0.01).to_int().max(0) }
+
+pub fn clips(self: Film, t: Track) -> List[Clip] {
+    if t.sound { self.sounds } else { self.pictures }.get(t.nth) ?? []
+}
+
+fn put_track(mut f: Film, t: Track, clips: List[Clip]) {
+    let mut all = if t.sound { f.sounds } else { f.pictures }
+    while all.len() <= t.nth { all.push([]) }
+    all[t.nth] = clips
+    // no empty ones at the end
+    while !all.is_empty() && all[all.len() - 1].is_empty() { all = all.take(all.len() - 1) }
+    if t.sound { f.sounds = all } else { f.pictures = all }
+}
+
+pub fn find(self: Film, id: Int) -> Option[(Track, Clip)] {
+    for (sound, all) in [(false, self.pictures), (true, self.sounds)] {
+        for (nth, t) in all.with_index() {
+            if let Some(c) = t.find(|c| c.id == id) { return Some((track(sound, nth), c)) }
+        }
+    }
+    None
+}
+
+// A track without what it has from one frame to another: clips lose an end, or
+// are cut in two, or go.
+fn cleared(mut f: Film, clips: List[Clip], from: Int, to: Int) -> List[Clip] {
+    let mut out: List[Clip] = []
+    for c in clips {
+        if c.end() <= from || c.at >= to {
+            out.push(c)
+            continue
+        }
+        if c.at < from { out.push({ c with len: from - c.at, fade_out: 0 }) }
+        if c.end() > to {
+            let mut id = c.id
+            if c.at < from {
+                f.last = f.last + 1
+                id = f.last
+            }
+            out.push({ c with id: id, at: to, from: c.from + to - c.at, len: c.end() - to, fade_in: 0 })
+        }
+    }
+    out
+}
+
+// Puts a clip on a track, over what is there, and gives its number.
+pub fn put(mut self: Film, t: Track, c: Clip) -> Int {
+    let mut c = c
+    if c.id == 0 {
+        self.last = self.last + 1
+        c.id = self.last
+    }
+    let rest = cleared(mut self, self.clips(t), c.at, c.end())
+    put_track(mut self, t, (rest + [c]).sort_by(|c| c.at))
+    c.id
+}
+
+pub fn remove(mut self: Film, id: Int) {
+    if let Some((t, _)) = self.find(id) { put_track(mut self, t, self.clips(t).filter(|c| c.id != id)) }
+}
+
+// Changes a clip where it stands.
+pub fn change(mut self: Film, id: Int, how: fn(Clip) -> Clip) {
+    if let Some((t, _)) = self.find(id) {
+        put_track(mut self, t, self.clips(t).map(|c| if c.id == id { how(c) } else { c }))
+    }
+}
+
+pub fn move_to(mut self: Film, id: Int, t: Track, at: Int) {
+    if let Some((was, c)) = self.find(id) {
+        if was == t && c.at == at.max(0) { return }
+        self.remove(id)
+        let _ = self.put(t, { c with at: at.max(0) })
+    }
+}
+
+// Moves the start or the end of a clip to a frame of the film; `whole` is how
+// many frames its file has. It stops at its file's ends and at its neighbours.
+pub fn trimmed(self: Film, id: Int, start: Bool, to: Int, whole: Int) -> Option[Clip] {
+    let (t, c) = self.find(id)?
+    let others = self.clips(t).filter(|o| o.id != id)
+    if start {
+        let least = others.filter(|o| o.end() <= c.at).fold(0, |n, o| n.max(o.end())).max(c.at - c.from)
+        let at = to.max(least).min(c.end() - 1)
+        let len = c.end() - at
+        Some({ c with at: at, from: c.from + at - c.at, len: len, fade_in: c.fade_in.min(len), fade_out: c.fade_out.min(len - c.fade_in.min(len)) })
+    } else {
+        let mut most = c.at + whole.max(c.from + 1) - c.from
+        for o in others {
+            if o.at >= c.end() { most = most.min(o.at) }
+        }
+        let len = to.min(most).max(c.at + 1) - c.at
+        Some({ c with len: len, fade_in: c.fade_in.min(len), fade_out: c.fade_out.min(len - c.fade_in.min(len)) })
+    }
+}
+
+// Cuts a clip in two at a frame of the film, and gives the second one's number.
+pub fn split(mut self: Film, id: Int, at: Int) -> Option[Int] {
+    let (t, c) = self.find(id)?
+    if at <= c.at || at >= c.end() { return None }
+    self.last = self.last + 1
+    let first = { c with len: at - c.at, fade_out: 0, fade_in: c.fade_in.min(at - c.at) }
+    let rest = { c with id: self.last, at: at, from: c.from + at - c.at, len: c.end() - at, fade_in: 0, fade_out: c.fade_out.min(c.end() - at) }
+    put_track(mut self, t, self.clips(t).flat_map(|x| if x.id == id { [first, rest] } else { [x] }))
+    Some(rest.id)
+}
+
+// Every clip that is at a frame.
+pub fn under(self: Film, at: Int) -> List[Int] {
+    (self.pictures + self.sounds).flat_map(|t| t.filter(|c| c.at < at && at < c.end()).map(|c| c.id))
+}
+
+// Takes a clip away and moves what comes after it on its track back, so that no
+// gap is left.
+pub fn close_up(mut self: Film, id: Int) {
+    if let Some((t, c)) = self.find(id) {
+        self.remove(id)
+        put_track(mut self, t, self.clips(t).map(|x| if x.at >= c.end() { { x with at: x.at - c.len } } else { x }))
+    }
+}
+
+// Puts the sound of a video on a track of its own, the first with room, so that
+// it can be cut and moved by itself. The video is silent then.
+pub fn detach(mut self: Film, id: Int) -> Option[Int] {
+    let (t, c) = self.find(id)?
+    if t.sound || c.mute { return None }
+    let mut nth = 0
+    while self.clips(track(true, nth)).any(|o| o.at < c.end() && c.at < o.end()) { nth = nth + 1 }
+    self.change(id, |c| { c with mute: true, fade_in: 0, fade_out: 0 })
+    Some(self.put(track(true, nth), { c with id: 0 }))
+}
+
+// The nearest of the places worth stopping at, when one is within `reach` frames
+// of either end of what is moved: the ends of the other clips, the playhead and
+// the start. It gives where the clip's start goes.
+pub fn snapped(self: Film, id: Int, at: Int, len: Int, playhead: Int, reach: Int) -> Int {
+    let mut best = at
+    let mut far = reach + 1
+    let ends = (self.pictures + self.sounds).flat_map(|t| t.filter(|c| c.id != id).flat_map(|c| [c.at, c.end()]))
+    for stop in [0, playhead] + ends {
+        for to in [stop, stop - len] {
+            if to >= 0 && (to - at).abs() < far {
+                far = (to - at).abs()
+                best = to
+            }
+        }
+    }
+    best
+}
+
+fn at_len(f: Film, t: Track) -> List[(Int, Int, Int)] { f.clips(t).map(|c| (c.at, c.from, c.len)) }
+
+fn sample() -> Film {
+    let mut f = empty()
+    f.put(track(false, 0), clip("a", 0, 10, 100))
+    f.put(track(false, 0), clip("b", 100, 0, 50))
+    f
+}
+
+test "a clip put over others cuts them" {
+    let mut f = sample()
+    let v = track(false, 0)
+    let id = f.put(v, clip("c", 40, 0, 20))
+    assert_eq(at_len(f, v), [(0, 10, 40), (40, 0, 20), (60, 70, 40), (100, 0, 50)])
+    // each has a number of its own
+    assert_eq(f.clips(v).map(|c| c.id).distinct().len(), 4)
+    f.move_to(id, v, 90)
+    assert_eq(at_len(f, v), [(0, 10, 40), (60, 70, 30), (90, 0, 20), (110, 10, 40)])
+    assert_eq(f.len(), 150)
+}
+
+test "a split loses nothing, and joins no frame twice" {
+    let mut f = sample()
+    let v = track(false, 0)
+    let second = f.split(1, 30)
+    assert(second.is_some())
+    assert_eq(at_len(f, v), [(0, 10, 30), (30, 40, 70), (100, 0, 50)])
+    assert_eq(f.split(1, 0), None)
+    assert_eq(f.split(1, 30), None)
+    f.close_up(1)
+    assert_eq(at_len(f, v), [(0, 40, 70), (70, 0, 50)])
+}
+
+test "a trim stops at the file's ends and at its neighbours" {
+    let f = sample()
+    let cut = |id: Int, start: Bool, to: Int| f.trimmed(id, start, to, 120).map(|c| (c.at, c.from, c.len))
+    assert_eq(cut(1, true, 20), Some((20, 30, 80)))
+    assert_eq(cut(1, false, 500), Some((0, 10, 100)))
+    assert_eq(cut(2, false, 500), Some((100, 0, 120)))
+    assert_eq(cut(2, true, 0), Some((100, 0, 50)))
+    assert_eq(cut(2, true, 900), Some((149, 49, 1)))
+}
+
+test "sound that is taken off a video finds a free track" {
+    let mut f = sample()
+    f.put(track(true, 0), clip("music", 20, 0, 40))
+    let id = f.detach(1)
+    assert_eq(f.find(id ?? 0).map(|x| (x.0, x.1.at, x.1.from, x.1.len)), Some((track(true, 1), 0, 10, 100)))
+    assert(f.find(1).map(|x| x.1.mute) ?? false)
+    assert_eq(f.detach(1), None)
+    f.remove(id ?? 0)
+    assert_eq(f.sounds.len(), 1)
+}
+
+test "what is moved stops at ends that are near" {
+    let f = sample()
+    assert_eq(f.snapped(2, 97, 50, 300, 5), 100)
+    assert_eq(f.snapped(2, 252, 50, 300, 5), 250)
+    assert_eq(f.snapped(2, 200, 50, 300, 5), 200)
+}
