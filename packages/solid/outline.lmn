@@ -1,0 +1,286 @@
+// Flat shapes to make solids from: a line around, and the holes in it.
+use cut
+use mesh
+use vec
+
+// Points in a list go counterclockwise around the shape and clockwise around
+// a hole.
+pub struct Outline {
+    around: List[(Float, Float)],
+    holes: List[List[(Float, Float)]],
+}
+
+// The shape with these corners, in either direction. Fewer than three
+// corners, or a line that meets itself, make no shape.
+pub fn from_points(points: List[(Float, Float)]) -> Result[Outline, Str] {
+    let mut ring: List[(Float, Float)] = []
+    for p in points {
+        if !vec.vec(p.0, p.1, 0.0).is_finite() {
+            return Err("a corner of the outline is not a number")
+        }
+        if ring.last() != Some(p) {
+            ring.push(p)
+        }
+    }
+    while ring.len() > 1 && ring.first() == ring.last() {
+        let _ = ring.pop()
+    }
+    if ring.len() < 3 {
+        return Err("an outline needs three corners")
+    }
+    for i in 0..<ring.len() {
+        let (a, b, c) = (ring[i], ring[(i + 1) % ring.len()], ring[(i + 2) % ring.len()])
+        let back = (b.0 - a.0) * (c.0 - b.0) + (b.1 - a.1) * (c.1 - b.1) < 0.0
+        if back && side(a, b, c) == 0.0 {
+            return Err("the outline turns back on itself at {b.0}, {b.1}")
+        }
+    }
+    if let Some((x, y)) = meet(ring, ring, true) {
+        return Err("the outline meets itself near {x}, {y}")
+    }
+    Ok(Outline { around: if turning(ring) > 0.0 { ring } else { ring.reverse() }, holes: [] })
+}
+
+// Twice the area, below zero when the points go clockwise.
+fn turning(ring: List[(Float, Float)]) -> Float {
+    let mut sum = 0.0
+    for i in 0..<ring.len() {
+        sum = sum + side(ring[0], ring[i], ring[(i + 1) % ring.len()])
+    }
+    sum
+}
+
+// Above zero when `c` is to the left of the line from `a` to `b`.
+fn side(a: (Float, Float), b: (Float, Float), c: (Float, Float)) -> Float {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+fn least(a: Float, b: Float) -> Float {
+    if a < b { a } else { b }
+}
+
+fn most(a: Float, b: Float) -> Float {
+    if a > b { a } else { b }
+}
+
+// Where a line of one ring touches one of the other. In one ring, neighbors
+// share a corner and don't count.
+fn meet(p: List[(Float, Float)], q: List[(Float, Float)], same: Bool) -> Option[(Float, Float)] {
+    // the lines of `q` from the left, to stop looking early
+    let mut lines: List[(Float, Int)] = []
+    let mut widest = 0.0
+    for j in 0..<q.len() {
+        let (c, d) = (q[j], q[(j + 1) % q.len()])
+        lines.push((least(c.0, d.0), j))
+        widest = most(widest, (c.0 - d.0).abs())
+    }
+    let lines = lines.sort()
+    for i in 0..<p.len() {
+        let (a, b) = (p[i], p[(i + 1) % p.len()])
+        let (x0, x1) = (least(a.0, b.0), most(a.0, b.0))
+        let (y0, y1) = (least(a.1, b.1), most(a.1, b.1))
+        let from = lines.partition_point(|l| l.0 < x0 - widest)
+        for k in from..<lines.len() {
+            let (x, j) = lines[k]
+            if x > x1 {
+                break
+            }
+            if same && (j <= i + 1 || (j + 1) % q.len() == i) {
+                continue
+            }
+            let (c, d) = (q[j], q[(j + 1) % q.len()])
+            if most(c.0, d.0) < x0 || least(c.1, d.1) > y1 || most(c.1, d.1) < y0 {
+                continue
+            }
+            let (s, t) = (side(a, b, c), side(a, b, d))
+            let (u, v) = (side(c, d, a), side(c, d, b))
+            if (s >= 0.0 && t <= 0.0 || s <= 0.0 && t >= 0.0) && (u >= 0.0 && v <= 0.0 || u <= 0.0 && v >= 0.0) {
+                return Some(c)
+            }
+        }
+    }
+    None
+}
+
+fn holds(ring: List[(Float, Float)], p: (Float, Float)) -> Bool {
+    let mut odd = false
+    for i in 0..<ring.len() {
+        let (a, b) = (ring[i], ring[(i + 1) % ring.len()])
+        if (a.1 > p.1) != (b.1 > p.1) && (side(a, b, p) > 0.0) == (b.1 > a.1) {
+            odd = !odd
+        }
+    }
+    odd
+}
+
+// The shape without `inner`, which must lie inside it and apart from its
+// edge and its other holes. Holes of `inner` itself are filled.
+pub fn hole(self: Outline, inner: Outline) -> Outline {
+    if !holds(self.around, inner.around[0]) || meet(self.around, inner.around, false).is_some() {
+        panic("a hole must lie inside the outline, apart from its edge")
+    }
+    for h in self.holes {
+        if holds(h, inner.around[0]) || holds(inner.around, h[0]) || meet(h, inner.around, false).is_some() {
+            panic("two holes of an outline meet")
+        }
+    }
+    { self with holes: self.holes + [inner.around.reverse()] }
+}
+
+fn each(self: Outline, f: fn((Float, Float)) -> (Float, Float)) -> Outline {
+    Outline { around: self.around.map(f), holes: self.holes.map(|h| h.map(f)) }
+}
+
+pub fn move(self: Outline, x: Float = 0.0, y: Float = 0.0) -> Outline {
+    self.each(|p| (p.0 + x, p.1 + y))
+}
+
+// Turned counterclockwise around 0, 0.
+pub fn turn(self: Outline, degrees: Float) -> Outline {
+    let (c, s) = vec.turn(degrees)
+    self.each(|p| (p.0 * c - p.1 * s, p.0 * s + p.1 * c))
+}
+
+pub fn scale(self: Outline, by: Float) -> Outline {
+    if !(by > 0.0) {
+        panic("an outline is scaled by a number above 0, not {by}")
+    }
+    self.each(|p| (p.0 * by, p.1 * by))
+}
+
+pub fn rings(self: Outline) -> List[List[(Float, Float)]] {
+    [self.around] + self.holes
+}
+
+// The shape in triangles, by the places its corners have in `rings()` one
+// after another.
+pub fn triangles(self: Outline) -> List[(Int, Int, Int)] {
+    let mut r = cut.rings()
+    let mut size = 0.0
+    let mut twin: List[Int] = []
+    for ring in self.rings() {
+        let first = r.x.len()
+        for (x, y) in ring {
+            let k = r.corner(x, y, r.x.len(), r.x.len())
+            // the edges around have no neighbor yet
+            twin.push(k)
+            size = most(size, most(x.abs(), y.abs()))
+        }
+        for i in 0..<ring.len() {
+            r.link(first + i, first + (i + 1) % ring.len())
+        }
+    }
+    let mut out = cut.Pieces { corners: [], edges: [], twin }
+    cut.face(mut out, r, size * 0.000000000001)
+    (0..<out.corners.len() / 3).map(|t| (out.corners[t * 3], out.corners[t * 3 + 1], out.corners[t * 3 + 2]))
+}
+
+// ---------- solids ----------
+
+// The outline pulled up along z. On the way it turns by `twist` degrees and
+// shrinks or grows to `top` times its size.
+pub fn extrude(o: Outline, height: Float, twist: Float, top: Float, slices: Int, paint: Int) -> Result[mesh.Mesh, mesh.Flaw] {
+    let rings = o.rings()
+    let mut points: List[vec.Vec] = []
+    let mut tris: List[(Int, Int, Int)] = []
+    let mut n = 0
+    for r in rings {
+        n = n + r.len()
+    }
+    for s in 0..<slices + 1 {
+        let part = s.to_float() / slices.to_float()
+        let z = if s == slices { height } else { height * part }
+        let k = if s == slices { top } else { 1.0 + (top - 1.0) * part }
+        let (cos, sin) = vec.turn(twist * part)
+        for r in rings {
+            for (x, y) in r {
+                points.push(vec.vec((x * cos - y * sin) * k, (x * sin + y * cos) * k, z))
+            }
+        }
+    }
+    // a top of no size is one point
+    let tip = |i: Int| if top == 0.0 && i >= n * slices { n * slices } else { i }
+    for s in 0..<slices {
+        let mut first = s * n
+        for r in rings {
+            for i in 0..<r.len() {
+                let a = first + i
+                let b = first + (i + 1) % r.len()
+                let c = tip(b + n)
+                let d = tip(a + n)
+                // the shorter diagonal bends less
+                if (points[c] - points[a]).length() <= (points[d] - points[b]).length() {
+                    tris.push((a, b, c))
+                    tris.push((a, c, d))
+                } else {
+                    tris.push((a, b, d))
+                    tris.push((b, c, d))
+                }
+            }
+            first = first + r.len()
+        }
+    }
+    for (a, b, c) in o.triangles() {
+        tris.push((a, c, b))
+        if top > 0.0 {
+            let up = slices * n
+            tris.push((a + up, b + up, c + up))
+        }
+    }
+    mesh.build(points, tris, paint)
+}
+
+// The outline turned around the z axis: x is the distance from it and y the
+// height.
+pub fn revolve(o: Outline, degrees: Float, steps: Int, paint: Int) -> Result[mesh.Mesh, mesh.Flaw] {
+    let whole = degrees >= 360.0
+    let rings = o.rings()
+    let mut n = 0
+    for r in rings {
+        n = n + r.len()
+    }
+    let mut points: List[vec.Vec] = []
+    for s in 0..<(if whole { steps } else { steps + 1 }) {
+        let (cos, sin) = vec.turn(degrees * s.to_float() / steps.to_float())
+        for r in rings {
+            for (x, y) in r {
+                points.push(vec.vec(x * cos, x * sin, y))
+            }
+        }
+    }
+    let mut on_axis: List[Bool] = []
+    for r in rings {
+        for p in r {
+            on_axis.push(p.0 == 0.0)
+        }
+    }
+    // a corner on the axis stays where it is
+    let place = |s: Int, i: Int| if on_axis[i] { i } else {
+        (if whole { s % steps } else { s }) * n + i
+    }
+    let mut tris: List[(Int, Int, Int)] = []
+    for s in 0..<steps {
+        let mut first = 0
+        for r in rings {
+            for i in 0..<r.len() {
+                let a = first + i
+                let b = first + (i + 1) % r.len()
+                let (p, q, u, v) = (place(s, a), place(s, b), place(s + 1, b), place(s + 1, a))
+                tris.push((p, u, q))
+                tris.push((p, v, u))
+            }
+            first = first + r.len()
+        }
+    }
+    if !whole {
+        for (a, b, c) in o.triangles() {
+            tris.push((place(0, a), place(0, b), place(0, c)))
+            tris.push((place(steps, a), place(steps, c), place(steps, b)))
+        }
+    }
+    mesh.build(points, tris, paint)
+}
+
+pub fn left_of_axis(self: Outline) -> Bool {
+    self.around.any(|p| p.0 < 0.0)
+}

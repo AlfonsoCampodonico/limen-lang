@@ -1,0 +1,459 @@
+// 3D models from code: shapes, joined and cut, to print or to show on the
+// web. All of it is Limen, with no C library and no capability.
+//
+//     let plate = solid.box(60.0, 40.0, 4.0)
+//     let hole = solid.cylinder(2.5, 10.0).move(z: -3.0)
+//     let part = plate - hole.move(x: 10.0, y: 10.0) - hole.move(x: 50.0, y: 30.0)
+//     fs.write("part.stl", part.stl().to_str())?
+//
+// Lengths are in millimetres, z is up and angles are in degrees. A solid is a
+// value: each function gives a new one. Its surface is always closed, however
+// many times it is cut, which is what a printer's program needs.
+//
+// A number that makes no shape (a negative radius, a NaN) is a mistake in the
+// program and panics. What a program reads from elsewhere comes in through
+// `outline` and `from_triangles`, which give an error instead.
+use hull
+use collections
+use file
+use join
+use mesh
+use outline
+use tidy
+use vec
+
+pub struct Solid {
+    mesh: mesh.Mesh,
+}
+
+pub type Outline = outline.Outline
+
+pub fn empty() -> Solid {
+    Solid { mesh: mesh.empty() }
+}
+
+fn positive(x: Float, what: Str) {
+    if !(x > 0.0 && x < 1.0e30) {
+        panic("{what} must be a number above 0, not {x}")
+    }
+}
+
+fn finite(xs: List[Float], what: Str) {
+    for x in xs {
+        if !(x.abs() < 1.0e30) {
+            panic("{what} can't be {x}")
+        }
+    }
+}
+
+fn round_enough(segments: Int) {
+    if segments < 3 {
+        panic("a round shape needs 3 segments or more, not {segments}")
+    }
+}
+
+fn describe(f: mesh.Flaw) -> Str {
+    match f {
+        Nothing => "it has no triangles",
+        Point(i) => "corner {i} is not a point",
+        Open(a, b) => "the edge from ({a.x}, {a.y}, {a.z}) to ({b.x}, {b.y}, {b.z}) does not have a triangle on each side",
+    }
+}
+
+fn made(r: Result[mesh.Mesh, mesh.Flaw]) -> Solid {
+    match r {
+        Ok(m) => Solid { mesh: m },
+        Err(f) => panic("no solid: {describe(f)}"),
+    }
+}
+
+// ---------- shapes ----------
+
+// A box with one corner at 0, 0, 0 and the others at x, y and z above it.
+pub fn box(x: Float, y: Float, z: Float) -> Solid {
+    extrude(rect(x, y), z)
+}
+
+// A box with round edges and corners.
+pub fn rounded_box(x: Float, y: Float, z: Float, radius: Float, segments: Int = 32) -> Solid {
+    positive(radius, "a radius")
+    if !(radius * 2.0 < x && radius * 2.0 < y && radius * 2.0 < z) {
+        panic("a radius of {radius} is too large for a box of {x} by {y} by {z}")
+    }
+    // four segments to a corner's quarter turn or more, so that the sides
+    // touch the box
+    let ball = sphere(radius, (segments.max(4) + 3) / 4 * 4)
+    let mut corners: List[Solid] = []
+    for i in [radius, x - radius] {
+        for j in [radius, y - radius] {
+            for k in [radius, z - radius] {
+                corners.push(ball.move(i, j, k))
+            }
+        }
+    }
+    hull(corners)
+}
+
+// A ball around 0, 0, 0.
+pub fn sphere(radius: Float, segments: Int = 64) -> Solid {
+    positive(radius, "a radius")
+    round_enough(segments)
+    let half = (segments / 2).max(2)
+    let mut points: List[(Float, Float)] = []
+    for i in 0..<half + 1 {
+        let (c, s) = vec.turn(180.0 * i.to_float() / half.to_float())
+        points.push((if i == half { 0.0 } else { s * radius }, -c * radius))
+    }
+    revolve(polygon(points), segments: segments)
+}
+
+// A cylinder that stands on 0, 0, 0.
+pub fn cylinder(radius: Float, height: Float, segments: Int = 64) -> Solid {
+    extrude(circle(radius, segments), height)
+}
+
+// A cone that stands on 0, 0, 0. `top` is its radius there: 0 for a point.
+pub fn cone(radius: Float, height: Float, top: Float = 0.0, segments: Int = 64) -> Solid {
+    positive(height, "a height")
+    finite([radius, top], "a radius")
+    if radius < 0.0 || top < 0.0 {
+        panic("a radius can't be below 0")
+    }
+    if radius >= top {
+        return extrude(circle(radius, segments), height, top: top / radius)
+    }
+    cone(top, height, radius, segments).mirror_z().move(z: height)
+}
+
+// A ring around z. `radius` goes from its middle to the middle of the tube.
+pub fn torus(radius: Float, tube: Float, segments: Int = 64) -> Solid {
+    if !(tube < radius) {
+        panic("the tube of a torus must be smaller than its radius")
+    }
+    revolve(circle(tube, segments.max(6) / 2).move(x: radius), segments: segments)
+}
+
+// The tightest solid without a dent around others, such as a rounded plate
+// around four cylinders.
+pub fn hull(solids: List[Solid]) -> Solid {
+    let mut points: List[vec.Vec] = []
+    let mut paint = -1
+    for s in solids {
+        points = points + s.mesh.points
+        if paint < 0 && !s.mesh.paint.is_empty() {
+            paint = s.mesh.paint[0]
+        }
+    }
+    match hull.hull(points, paint) {
+        Some(m) => cleaned(m),
+        None => empty(),
+    }
+}
+
+// A solid from triangles made elsewhere: each is three places in `points`,
+// counterclockwise seen from outside. An error unless they close.
+pub fn from_triangles(points: List[(Float, Float, Float)], triangles: List[(Int, Int, Int)]) -> Result[Solid, Str] {
+    match mesh.build(points.map(|p| vec.vec(p.0, p.1, p.2)), triangles, -1) {
+        Err(f) => Err(describe(f)),
+        Ok(m) => Ok(Solid { mesh: if m.volume() < 0.0 { flipped(m) } else { m } }),
+    }
+}
+
+// ---------- outlines ----------
+
+pub fn rect(x: Float, y: Float) -> Outline {
+    positive(x, "a length")
+    positive(y, "a length")
+    polygon([(0.0, 0.0), (x, 0.0), (x, y), (0.0, y)])
+}
+
+pub fn circle(radius: Float, segments: Int = 64) -> Outline {
+    positive(radius, "a radius")
+    round_enough(segments)
+    polygon((0..<segments).map(|i| polar(radius, 360.0 * i.to_float() / segments.to_float())))
+}
+
+// The point at this distance from 0, 0 and at this angle, counterclockwise
+// from x: for outlines such as stars and gears.
+pub fn polar(radius: Float, degrees: Float) -> (Float, Float) {
+    finite([radius, degrees], "a radius or an angle")
+    let (c, s) = vec.turn(degrees)
+    (c * radius, s * radius)
+}
+
+// The flat shape with these corners. Panics when `outline` gives an error.
+pub fn polygon(points: List[(Float, Float)]) -> Outline {
+    match outline.from_points(points) {
+        Ok(o) => o,
+        Err(e) => panic(e),
+    }
+}
+
+// The flat shape with these corners, or what is wrong with them: for points
+// that come from a file or a request.
+pub fn outline(points: List[(Float, Float)]) -> Result[Outline, Str] {
+    outline.from_points(points)
+}
+
+// Pulls an outline up from z = 0. On the way it can turn by `twist` degrees,
+// and shrink or grow to `top` times its size, down to a point with 0.
+// `slices` is in how many steps; a twist gets one for every 5 degrees.
+pub fn extrude(o: Outline, height: Float, twist: Float = 0.0, top: Float = 1.0, slices: Int = 0) -> Solid {
+    positive(height, "a height")
+    finite([twist, top], "a twist or a top")
+    if top < 0.0 {
+        panic("the top can't be below 0 times the size")
+    }
+    let steps = if slices > 0 { slices } else { (twist.abs() / 5.0).to_int() + 1 }
+    made(outline.extrude(o, height, twist, top, steps, -1))
+}
+
+// Turns an outline around the z axis: its x is the distance from the axis
+// and its y the height. `degrees` below 360 leave it open like a slice.
+pub fn revolve(o: Outline, degrees: Float = 360.0, segments: Int = 64) -> Solid {
+    positive(degrees, "an angle")
+    round_enough(segments)
+    if o.left_of_axis() {
+        panic("an outline to revolve can't go below x = 0")
+    }
+    // as many as cover the angle
+    let part = segments.to_float() * degrees / 360.0
+    let steps = if degrees >= 360.0 {
+        segments
+    } else if part.to_int().to_float() == part {
+        part.to_int()
+    } else {
+        part.to_int() + 1
+    }
+    made(outline.revolve(o, degrees, steps, -1))
+}
+
+// ---------- joining ----------
+
+fn cleaned(m: mesh.Mesh) -> Solid {
+    Solid { mesh: tidy.tidy(m, m.scale() * 0.000000001) }
+}
+
+// Whether there is room between the two.
+fn apart(a: mesh.Mesh, b: mesh.Mesh) -> Bool {
+    let (l, h) = a.bounds()
+    let (m, i) = b.bounds()
+    h.x < m.x || i.x < l.x || h.y < m.y || i.y < l.y || h.z < m.z || i.z < l.z
+}
+
+fn beside(a: mesh.Mesh, b: mesh.Mesh) -> mesh.Mesh {
+    let (n, e) = (a.points.len(), a.from.len())
+    mesh.Mesh {
+        points: a.points + b.points,
+        from: a.from + b.from.map(|v| v + n),
+        twin: a.twin + b.twin.map(|k| k + e),
+        normals: a.normals + b.normals,
+        paint: a.paint + b.paint,
+    }
+}
+
+// `a + b`: what is in either.
+pub fn add(self: Solid, o: Solid) -> Solid {
+    if apart(self.mesh, o.mesh) || self.is_empty() || o.is_empty() {
+        return Solid { mesh: beside(self.mesh, o.mesh) }
+    }
+    cleaned(join.join(self.mesh, o.mesh, join.How.Union))
+}
+
+// `a - b`: what is in `a` and not in `b`.
+pub fn sub(self: Solid, o: Solid) -> Solid {
+    if self.is_empty() || o.is_empty() || apart(self.mesh, o.mesh) {
+        return self
+    }
+    cleaned(join.join(self.mesh, o.mesh, join.How.Difference))
+}
+
+// What is in both.
+pub fn intersect(self: Solid, o: Solid) -> Solid {
+    if self.is_empty() || o.is_empty() || apart(self.mesh, o.mesh) {
+        return empty()
+    }
+    cleaned(join.join(self.mesh, o.mesh, join.How.Common))
+}
+
+// All of them as one. Much faster than adding many one after another.
+pub fn union(solids: List[Solid]) -> Solid {
+    // the smallest first, by their number of triangles
+    let mut all = solids
+    let mut order: collections.Heap[(Int, Int)] = collections.heap()
+    for (i, s) in solids.with_index() {
+        order.push((s.triangles(), i))
+    }
+    while order.len() > 1 {
+        if let (Some((_, i)), Some((_, j))) = (order.pop(), order.pop()) {
+            let both = all[i] + all[j]
+            all[i] = empty()
+            all[j] = empty()
+            order.push((both.triangles(), all.len()))
+            all.push(both)
+        }
+    }
+    match order.pop() {
+        Some((_, i)) => all[i],
+        None => empty(),
+    }
+}
+
+// ---------- moving ----------
+
+// Every point `p` goes to x * p.x + y * p.y + z * p.z + to.
+fn put(self: Solid, x: vec.Vec, y: vec.Vec, z: vec.Vec, to: vec.Vec) -> Solid {
+    let m = self.mesh
+    let inside_out = x.dot(y.cross(z)) < 0.0
+    // normals go by the matrix's cofactors
+    let (u, v, w) = (y.cross(z), z.cross(x), x.cross(y))
+    let sign = if inside_out { -1.0 } else { 1.0 }
+    let moved = { m with
+        points: m.points.map(|p| x * p.x + y * p.y + z * p.z + to),
+        normals: m.normals.map(|n| ((u * n.x + v * n.y + w * n.z) * sign).unit()),
+    }
+    Solid { mesh: if inside_out { reversed(moved) } else { moved } }
+}
+
+// The triangles' corners in the other order.
+fn reversed(m: mesh.Mesh) -> mesh.Mesh {
+    let other = |e: Int| e / 3 * 3 + 2 - e % 3
+    let edges = 0..<m.from.len()
+    { m with
+        from: edges.map(|e| m.from[e / 3 * 3 + (3 - e % 3) % 3]),
+        twin: edges.map(|e| other(m.twin[other(e)])),
+    }
+}
+
+fn flipped(m: mesh.Mesh) -> mesh.Mesh {
+    let r = reversed(m)
+    { r with normals: r.normals.map(|n| -n) }
+}
+
+fn right() -> vec.Vec { vec.vec(1.0, 0.0, 0.0) }
+
+fn back() -> vec.Vec { vec.vec(0.0, 1.0, 0.0) }
+
+fn up() -> vec.Vec { vec.vec(0.0, 0.0, 1.0) }
+
+fn origin() -> vec.Vec { vec.vec(0.0, 0.0, 0.0) }
+
+pub fn move(self: Solid, x: Float = 0.0, y: Float = 0.0, z: Float = 0.0) -> Solid {
+    finite([x, y, z], "a distance")
+    let to = vec.vec(x, y, z)
+    Solid { mesh: { self.mesh with points: self.mesh.points.map(|p| p + to) } }
+}
+
+// Turned around the x axis, then y, then z, each counterclockwise when the
+// axis points at you.
+pub fn turn(self: Solid, x: Float = 0.0, y: Float = 0.0, z: Float = 0.0) -> Solid {
+    finite([x, y, z], "an angle")
+    let (cx, sx) = vec.turn(x)
+    let (cy, sy) = vec.turn(y)
+    let (cz, sz) = vec.turn(z)
+    self.put(
+        vec.vec(cz * cy, sz * cy, -sy),
+        vec.vec(cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx),
+        vec.vec(cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx),
+        origin(),
+    )
+}
+
+pub fn scale(self: Solid, by: Float) -> Solid {
+    self.stretch(by, by, by)
+}
+
+pub fn stretch(self: Solid, x: Float = 1.0, y: Float = 1.0, z: Float = 1.0) -> Solid {
+    for k in [x, y, z] {
+        positive(k, "a scale")
+    }
+    self.put(right() * x, back() * y, up() * z, origin())
+}
+
+// Left and right swapped, as in a mirror that stands at x = 0.
+pub fn mirror_x(self: Solid) -> Solid {
+    self.put(-right(), back(), up(), origin())
+}
+
+pub fn mirror_y(self: Solid) -> Solid {
+    self.put(right(), -back(), up(), origin())
+}
+
+pub fn mirror_z(self: Solid) -> Solid {
+    self.put(right(), back(), -up(), origin())
+}
+
+// Moved so that the middle of its bounds is at 0, 0, 0.
+pub fn center(self: Solid) -> Solid {
+    let (lo, hi) = self.mesh.bounds()
+    let mid = (lo + hi) * -0.5
+    self.move(mid.x, mid.y, mid.z)
+}
+
+// In one color, 0xrrggbb, which a GLB file shows. Each part keeps its own
+// when it is joined with others, and a cut has the color of what cut it.
+pub fn color(self: Solid, rgb: Int) -> Solid {
+    if rgb < 0 || rgb > 0xffffff {
+        panic("a color goes from 0x000000 to 0xffffff")
+    }
+    Solid { mesh: { self.mesh with paint: self.mesh.paint.map(|_| rgb) } }
+}
+
+// ---------- measuring ----------
+
+pub fn is_empty(self: Solid) -> Bool {
+    self.mesh.from.is_empty()
+}
+
+pub fn triangles(self: Solid) -> Int {
+    self.mesh.count()
+}
+
+// In cubic millimetres.
+pub fn volume(self: Solid) -> Float {
+    self.mesh.volume()
+}
+
+// The surface, in square millimetres.
+pub fn area(self: Solid) -> Float {
+    self.mesh.area()
+}
+
+// The lowest and the highest x, y and z.
+pub fn bounds(self: Solid) -> ((Float, Float, Float), (Float, Float, Float)) {
+    let (lo, hi) = self.mesh.bounds()
+    ((lo.x, lo.y, lo.z), (hi.x, hi.y, hi.z))
+}
+
+// The surface as `from_triangles` takes it.
+pub fn surface(self: Solid) -> (List[(Float, Float, Float)], List[(Int, Int, Int)]) {
+    let m = self.mesh
+    (m.points.map(|p| (p.x, p.y, p.z)), (0..<m.count()).map(|t| (m.from[t * 3], m.from[t * 3 + 1], m.from[t * 3 + 2])))
+}
+
+// What is wrong with how the surface is put together, or "": never anything
+// but by a mistake in this package. Its tests ask.
+pub fn fault(self: Solid) -> Str {
+    self.mesh.fault()
+}
+
+// ---------- files ----------
+
+// A binary STL file, for printing. STL knows no colors and no units; programs
+// read it as millimetres.
+pub fn stl(self: Solid) -> Bytes {
+    file.stl(self.mesh)
+}
+
+// A GLB file, for the web and 3D programs.
+pub fn glb(self: Solid, crease: Float = 30.0) -> Bytes {
+    glb([("model", self)], crease)
+}
+
+// Several solids in one GLB file, each under its name. Edges sharper than
+// `crease` degrees show as edges; flatter ones look round.
+pub fn glb(models: List[(Str, Solid)], crease: Float = 30.0) -> Bytes {
+    let (limit, _) = vec.turn(if crease < 0.0 { 0.0 } else if crease > 180.0 { 180.0 } else { crease })
+    // glTF counts in metres
+    file.glb(models.map(|m| (m.0, m.1.mesh)), limit, 0.001)
+}

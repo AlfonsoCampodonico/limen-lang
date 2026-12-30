@@ -1,0 +1,36 @@
+# The VS Code extension: its grammar, and a program debugged through it with
+# the released Limen, by Ubuntu's LLDB and by Apple's.
+name: vscode
+on:
+  push:
+    paths: ["editors/vscode/**", ".github/workflows/vscode.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./actions/setup
+      - name: LLDB
+        if: runner.os == 'Linux'
+        run: (sudo apt-get update || true) && sudo apt-get install -y lldb
+      - name: Grammar
+        working-directory: editors/vscode
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm test
+      - name: Debugger
+        working-directory: editors/vscode
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then LLDB_DAP=$(xcrun -f lldb-dap); else LLDB_DAP=$(ls /usr/bin/lldb-dap* | sort -V | tail -1); fi
+          export LLDB_DAP
+          "$LLDB_DAP" --version || true
+          npm run test:debug
+      - name: Package
+        working-directory: editors/vscode
+        run: npm run package

@@ -63,10 +63,18 @@ package with no `description` in its limen.toml stays out.
 ## npm
 
 `limen-lang` on npm is the compiler and the Vite plugin in `npm/`, with a
-package for each platform beside it. After a release, from the same archives:
+package for each platform beside it. After a release, signed in with
+`npm login`:
 
 ```sh
-node npm/pack.mjs dist-release     # writes dist-npm/, and prints what to publish
+sh npm/publish.sh 0.9.0      # --dry-run after the version publishes nothing
 ```
 
-Run the `npm publish` commands it prints, in that order.
+It makes them (`npm/pack.mjs`) from the release's archives and from `npm/` as
+it is in the release's tag.
+
+## VS Code
+
+The extension in `editors/vscode` has a version of its own, in its
+`package.json`. `npm ci && npm run package` there writes `limen.vsix`, which
+is uploaded at https://marketplace.visualstudio.com/manage/publishers/limen-lang.
