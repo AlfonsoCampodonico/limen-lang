@@ -17,7 +17,8 @@
    and for a canvas, whose kind is v:
      cvN X Y press and let go    gvN X Y X2 Y2 drag    rvN X Y the other button
      uvN DX DY the wheel, uvN DX DY f fingers that leave the trackpad at so
-     many points a second, on Linux    tvN TEXT type in its field    ivN I choose line I
+     many points a second, on Linux    hvN X Y the pointer there, or hvN
+     outside    tvN TEXT type in its field    ivN I choose line I
      of the menu the other button brought up    nvN KEY a key, as Pressed has
      it, with S- for shift, A- for alt or C- for Ctrl or Command before it
      rKINDN the other button on a widget, rwN I on row I of a list    i I choose
@@ -39,8 +40,9 @@
      e Enter in the first field    p a picture, to UI_SHOT-0.png, UI_SHOT-1.png, ...
      q the close button; pN and qN are for the Nth window, 0 the first
    A file dialog is worked by UI_PICK, "PATH;PATH;...", one for each in turn:
-   the file to pick, or "" to cancel; also "yes" or "" for a
-   file that was dropped or pasted. A picture of it goes to UI_SHOT-pick.png. */
+   the file to pick, or "" to cancel; also "yes" or "" for a file that was
+   dropped or pasted, and on macOS where what is printed goes as a PDF. A
+   picture of it goes to UI_SHOT-pick.png. */
 #include "../../src/runtime/limen_ui_gtk.c"
 #include <fcntl.h>
 #include <stdio.h>
@@ -80,6 +82,7 @@ static void on_canvas(LimenCanvas *c, char step, char *text) {
       if (strchr(text, 'f')) on_glide(NULL, at[0], at[1], c);
       else ui_board_wheel(&c->board, at[0], at[1]);
       break;
+    case 'h': if (*text) on_over(NULL, at[0], at[1], c); else on_leave(NULL, c); break;
     case 't': {
       if (!c->text) { fprintf(stderr, "ui drive: no field for %s\n", text); break; }
       gtk_editable_delete_selection(GTK_EDITABLE(c->text));
@@ -445,6 +448,13 @@ static gboolean pick(gpointer data) {
   for (guint i = 0; i < g_list_model_get_n_items(all); i++) {
     GtkWidget *w = g_list_model_get_item(all, i);
     g_object_unref(w);
+    /* no printer here: that dialog is given up, whatever UI_PICK says */
+    if (strcmp(G_OBJECT_TYPE_NAME(w), "GtkPrintUnixDialog") == 0 && gtk_widget_get_mapped(w)) {
+      char *end = strchr(picks, ';');
+      picks = end ? end + 1 : picks + strlen(picks);
+      gtk_dialog_response(GTK_DIALOG(w), GTK_RESPONSE_CANCEL);
+      return G_SOURCE_CONTINUE;
+    }
     if ((!GTK_IS_FILE_CHOOSER(w) && !GTK_IS_MESSAGE_DIALOG(w)) || !gtk_widget_get_mapped(w)) continue;
     char *end = strchr(picks, ';');
     if (!seen) seen = g_get_monotonic_time();

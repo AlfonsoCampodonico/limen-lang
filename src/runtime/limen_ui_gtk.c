@@ -459,6 +459,11 @@ static void image_measure(GtkWidget *w, GtkOrientation o, int across, int *least
   *least = MIN(*natural, 32);   /* never quite gone from a window that is full */
   *b = *c = -1;
 }
+static int ui_is_dark(GtkWidget *w) {
+  gboolean dark = FALSE;
+  g_object_get(gtk_widget_get_settings(w), "gtk-application-prefer-dark-theme", &dark, NULL);
+  return dark ? 1 : 0;
+}
 G_GNUC_BEGIN_IGNORE_DEPRECATIONS   /* gtk_widget_get_color takes GTK 4.10, and the theme's other colours have no other way */
 static GdkRGBA sketch_color(GtkWidget *w, const UiMark *m) {
   static const guint32 own[] = { 0xe01b24, 0xff7800, 0xe5a50a, 0x2ec27e, 0x3584e4, 0x9141ac, 0x9a9996, 0xffffff, 0xd56199, 0x2190a4 };   /* UI_RED and on, GNOME's */
@@ -467,9 +472,7 @@ static GdkRGBA sketch_color(GtkWidget *w, const UiMark *m) {
   guint32 rgb = m->color >= 0 ? (guint32)m->color : m->color <= UI_RED && m->color >= UI_TEAL ? own[UI_RED - m->color] : own[4];
   it = (GdkRGBA){ (float)(rgb >> 16 & 255) / 255, (float)(rgb >> 8 & 255) / 255, (float)(rgb & 255) / 255, 1 };
   if (ui_has_ink(m->color)) {
-    gboolean dark = FALSE;
-    g_object_get(gtk_widget_get_settings(w), "gtk-application-prefer-dark-theme", &dark, NULL);
-    rgb = uk_own[-m->color][dark ? 1 : 0];
+    rgb = uk_own[-m->color][ui_is_dark(w)];
     it = (GdkRGBA){ (float)(rgb >> 16 & 255) / 255, (float)(rgb >> 8 & 255) / 255, (float)(rgb & 255) / 255, 1 };
   } else if (m->color == UI_PLAIN || m->color == UI_FAINT) {
     gtk_style_context_get_color(c, &it);
@@ -519,6 +522,18 @@ int64_t limen_ui_photo(const char *data, int64_t n) {
   if (!ok) { cairo_surface_destroy(is); return -1; }
   return ui_photo_keep(is, w, h);
 }
+/* Letters as wide as their font has them, not whole points: a program that puts
+   words of several colours in one line counts on it */
+static void sketch_exact(GtkWidget *w) {
+  PangoContext *p = gtk_widget_get_pango_context(w);
+  const cairo_font_options_t *had = pango_cairo_context_get_font_options(p);
+  if (had && cairo_font_options_get_hint_metrics(had) == CAIRO_HINT_METRICS_OFF && !pango_context_get_round_glyph_positions(p)) return;
+  cairo_font_options_t *o = had ? cairo_font_options_copy(had) : cairo_font_options_create();
+  cairo_font_options_set_hint_metrics(o, CAIRO_HINT_METRICS_OFF);
+  pango_cairo_context_set_font_options(p, o);
+  pango_context_set_round_glyph_positions(p, FALSE);
+  cairo_font_options_destroy(o);
+}
 /* No sound nor film here yet: nothing makes a picture for one. */
 static void ui_film_shown(int64_t id) { (void)id; }
 int64_t limen_ui_speaker(int64_t rate, int64_t channels) { return -1; }
@@ -536,18 +551,6 @@ int64_t limen_ui_decode_sound(int64_t id, const char *data, int64_t n) { return 
 void limen_ui_decoded(int64_t id, char *to, int64_t n) {}
 void limen_ui_decoder_reset(int64_t id) {}
 void limen_ui_decoder_close(int64_t id) {}
-/* Letters as wide as their font has them, not whole points: a program that puts
-   words of several colours in one line counts on it */
-static void sketch_exact(GtkWidget *w) {
-  PangoContext *p = gtk_widget_get_pango_context(w);
-  const cairo_font_options_t *had = pango_cairo_context_get_font_options(p);
-  if (had && cairo_font_options_get_hint_metrics(had) == CAIRO_HINT_METRICS_OFF && !pango_context_get_round_glyph_positions(p)) return;
-  cairo_font_options_t *o = had ? cairo_font_options_copy(had) : cairo_font_options_create();
-  cairo_font_options_set_hint_metrics(o, CAIRO_HINT_METRICS_OFF);
-  pango_cairo_context_set_font_options(p, o);
-  pango_context_set_round_glyph_positions(p, FALSE);
-  cairo_font_options_destroy(o);
-}
 static void sketch_marks(GtkWidget *w, const UiSketch *k, cairo_t *c) {
   sketch_exact(w);
   gboolean off = !gtk_widget_is_sensitive(w);
@@ -806,17 +809,19 @@ static void canvas_move(LimenCanvas *c, double x, double y) {
   c->moved = g_get_monotonic_time();
   ui_board_move(&c->board, x, y);
 }
+static gboolean canvas_within(LimenCanvas *c) { return c->lastx >= 0 && c->lasty >= 0 && c->lastx < gtk_widget_get_width(GTK_WIDGET(c)) && c->lasty < gtk_widget_get_height(GTK_WIDGET(c)); }
 static void canvas_up(LimenCanvas *c) {
   if (c->held) g_source_remove(c->held);
   c->held = 0;
   if (c->down) ui_board_at(&c->board, UI_UP, c->lastx, c->lasty);
   c->down = FALSE;
+  /* let go outside, where nothing says that it left */
+  if (!canvas_within(c)) ui_board_unhover(&c->board);
 }
 /* held still outside, it says where it is again and again */
 static gboolean canvas_held(gpointer p) {
   LimenCanvas *c = p;
-  gboolean in = c->lastx >= 0 && c->lasty >= 0 && c->lastx < gtk_widget_get_width(p) && c->lasty < gtk_widget_get_height(p);
-  if (!in && g_get_monotonic_time() - c->moved > 30000) ui_board_move(&c->board, c->lastx, c->lasty);
+  if (!canvas_within(c) && g_get_monotonic_time() - c->moved > 30000) ui_board_move(&c->board, c->lastx, c->lasty);
   return G_SOURCE_CONTINUE;
 }
 /* on one of its buttons or tabs, one that cannot be pressed too */
@@ -847,7 +852,15 @@ static void canvas_aside(LimenCanvas *c, double x, double y) {
   ui_board_at(&c->board, UI_ASIDE, x, y);
 }
 static void on_aside(GtkGestureClick *g, int times, double x, double y, gpointer p) { (void)g; (void)times; canvas_aside(p, x, y); }
-static void on_over(GtkEventControllerMotion *g, double x, double y, gpointer p) { (void)g; ((LimenCanvas *)p)->over_x = x; ((LimenCanvas *)p)->over_y = y; }
+static void on_over(GtkEventControllerMotion *g, double x, double y, gpointer p) {
+  (void)g;
+  LimenCanvas *c = p;
+  c->over_x = x;
+  c->over_y = y;
+  if (c->down) return;   /* which on_drag says */
+  if (on_control_at(c, x, y)) ui_board_unhover(&c->board); else ui_board_hover(&c->board, x, y);
+}
+static void on_leave(GtkEventControllerMotion *g, gpointer p) { (void)g; if (!((LimenCanvas *)p)->down) ui_board_unhover(&((LimenCanvas *)p)->board); }
 static gboolean on_wheel(GtkEventControllerScroll *g, double dx, double dy, gpointer p) {
   /* as far as GTK's own lists go for a step of the wheel, or for a trackpad */
   double by = pow(MAX(gtk_widget_get_height(p), 1), 2.0 / 3);
@@ -1049,6 +1062,7 @@ static void canvas_measure(GtkWidget *w, GtkOrientation o, int across, int *leas
   *least = *natural = o == GTK_ORIENTATION_HORIZONTAL ? 120 : 80;
   *b = *c = -1;
 }
+static void canvas_styled(LimenCanvas *c) { ui_board_style(&c->board, ui_is_dark(GTK_WIDGET(c))); }
 static void canvas_allocate(GtkWidget *w, int width, int height, int baseline) {
   (void)baseline;
   LimenCanvas *c = (LimenCanvas *)w;
@@ -1066,6 +1080,7 @@ static void canvas_allocate(GtkWidget *w, int width, int height, int baseline) {
     gtk_widget_size_allocate(k->w, &(GtkAllocation){ (int)k->x, (int)k->y, MAX((int)k->width, wide), MAX((int)k->height, tall) }, -1);
   }
   if (c->menu) gtk_popover_present(GTK_POPOVER(c->menu));
+  canvas_styled(c);
   ui_board_size(&c->board, width, height);
 }
 static void canvas_draw(GtkWidget *w, GtkSnapshot *snap) {
@@ -1108,6 +1123,7 @@ static void canvas_finalize(GObject *o) {
 }
 static void limen_canvas_init(LimenCanvas *c) {
   GtkWidget *w = GTK_WIDGET(c);
+  g_signal_connect_object(gtk_widget_get_settings(w), "notify::gtk-application-prefer-dark-theme", G_CALLBACK(canvas_styled), c, G_CONNECT_SWAPPED);
   gtk_widget_set_focusable(w, TRUE);
   gtk_widget_set_overflow(w, GTK_OVERFLOW_HIDDEN);
   GtkEventController *k = gtk_event_controller_key_new();
@@ -1134,6 +1150,7 @@ static void limen_canvas_init(LimenCanvas *c) {
   s = gtk_event_controller_motion_new();
   g_signal_connect(s, "enter", G_CALLBACK(on_over), c);
   g_signal_connect(s, "motion", G_CALLBACK(on_over), c);
+  g_signal_connect(s, "leave", G_CALLBACK(on_leave), c);
   gtk_widget_add_controller(w, s);
 }
 static void limen_canvas_class_init(LimenCanvasClass *k) {
@@ -3493,6 +3510,7 @@ static void ui_do(char **f, int n, const char *raw, size_t len) {
       canvas_place((LimenCanvas *)u->inner, f + 3, n - 3, atoll(f[2]) < u->seq); break;
     case 'x': canvas_controls((LimenCanvas *)u->inner, f + 2, n - 2); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u->inner)->board, atoll(f[2])); break;
+    case 'u': ui_board_hovers(&((LimenCanvas *)u->inner)->board, f[2][0] == '1'); break;
     case 'U': ui_pop((LimenCanvas *)u->inner, f + 2, (n - 2) / 4); break;
     case 'm': g_strlcpy(u->asks, f[2], sizeof u->asks); break;
     case 'E': gtk_widget_set_sensitive(u->outer, f[2][0] == '1'); break;
@@ -3833,6 +3851,37 @@ static void on_picked(GtkNativeDialog *d, int response, gpointer data) {
   g_clear_object(&f);
   g_object_unref(d);
 }
+#if GTK_CHECK_VERSION(4, 14, 0)
+static void on_printed(GObject *d, GAsyncResult *r, gpointer data) {
+  GError *e = NULL;
+  gboolean done = gtk_print_dialog_print_file_finish(GTK_PRINT_DIALOG(d), r, &e), none = e && g_error_matches(e, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED);
+  ui_files_picked(done ? "printed" : NULL, done || none ? NULL : e ? e->message : "it was not printed");
+  g_clear_error(&e);
+  g_file_delete(data, NULL, NULL);
+  g_object_unref(data);
+}
+static void ui_files_print(const UiAsk *a) {
+  GError *e = NULL;
+  GFileIOStream *s = NULL;
+  GFile *f = g_file_new_tmp("limen-XXXXXX.pdf", &s, &e);
+  if (!f || !g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(s)), a->data, a->size, NULL, NULL, &e) || !g_io_stream_close(G_IO_STREAM(s), NULL, &e)) {
+    ui_files_picked(NULL, e->message);
+    g_error_free(e);
+    if (f) { g_file_delete(f, NULL, NULL); g_object_unref(f); }
+    g_clear_object(&s);
+    return;
+  }
+  g_object_unref(s);
+  char *title = g_utf8_make_valid(a->title, -1);
+  GtkPrintDialog *d = gtk_print_dialog_new();
+  gtk_print_dialog_set_title(d, title);
+  gtk_print_dialog_print_file(d, NULL, NULL, f, NULL, on_printed, f);
+  g_object_unref(d);
+  g_free(title);
+}
+#else
+static void ui_files_print(const UiAsk *a) { (void)a; ui_files_picked(NULL, "printing takes GTK 4.14"); }
+#endif
 /* Whether the program may have files that the user is said to have given it:
    every one of them is named, and none with signs that turn its letters
    around. */
@@ -3873,6 +3922,7 @@ static void ui_files_let(const char *paths) {
 }
 static gboolean ui_files_dialog(gpointer data) {
   const UiAsk *a = data;
+  if (!ui_failed && a->kind == 'p') { ui_files_print(a); return G_SOURCE_REMOVE; }
   if (ui_failed) {
     ui_files_picked(NULL, "no display: a dialog needs a Wayland session (WAYLAND_DISPLAY and XDG_RUNTIME_DIR)");
     return G_SOURCE_REMOVE;

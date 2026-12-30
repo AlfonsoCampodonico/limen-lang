@@ -11,13 +11,18 @@
      8 FROM TO TEXT      the field's text, and what is selected in bytes
      9 ID   a control was pressed           10 ID   a tab is to close
      11 X Y where the pointer is, before a 6 when that is another place
-   The pointer and the wheel say more than a program can draw. So of 1, 3 and
-   6 there is one on its way at a time, with its number as the event's change;
-   what comes meanwhile is kept, the last place and the sum of the wheel's,
-   until the program has drawn what came of that one (the operation Y). */
-enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED, UI_OVER };
+     12 X Y it moved with no button down   13  it is no longer over the canvas
+     14 1   the platform's style is dark, or 14 0, light again
+     15     a screen reader looks for what is on it, for the first time
+     16 ID  a screen reader pressed one of its parts       17 ID   went to one
+   The pointer and the wheel say more than a program can draw. So of 1, 3, 6
+   and 12 there is one on its way at a time, with its number as the event's
+   change; what comes meanwhile is kept, the last place and the sum of the
+   wheel's, until the program has drawn what came of that one (the operation
+   Y). 12 and 13 are for a board that hovers alone (the operation u). */
+enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED, UI_OVER, UI_HOVERED, UI_UNHOVERED, UI_DARK, UI_LISTENED, UI_REACHED, UI_SOUGHT };
 enum { UI_SHIFT = 1, UI_ALT = 2, UI_COMMAND = 4 };
-typedef struct { int id; int64_t sent, heard; int sized, moved, over; double width, height, x, y, dx, dy, ox, oy; } UiBoard;
+typedef struct { int id; int64_t sent, heard; int sized, moved, over, hovers, hovered, inside, dark; double width, height, x, y, dx, dy, ox, oy, hx, hy; } UiBoard;
 
 static long long ui_mil(double x) { return x > -1e9 && x < 1e9 ? (long long)(x * 1000) : 0; }
 static void ui_board_say(UiBoard *b, int what, int64_t nth, double x, double y) {
@@ -35,6 +40,7 @@ static void ui_board_flush(UiBoard *b) {
     ui_board_say(b, UI_WHEEL, ++b->sent, x, y);
   }
   if (b->moved) { b->moved = 0; ui_board_say(b, UI_MOVED, ++b->sent, b->x, b->y); }
+  if (b->hovered) { b->hovered = 0; ui_board_say(b, UI_HOVERED, ++b->sent, b->hx, b->hy); }
 }
 static void ui_board_next(UiBoard *b) { if (b->heard >= b->sent) ui_board_flush(b); }
 static void ui_board_heard(UiBoard *b, int64_t nth) { b->heard = nth; ui_board_next(b); }
@@ -44,6 +50,14 @@ static void ui_board_size(UiBoard *b, double width, double height) {
   b->height = height;
   b->sized = 1;
   ui_board_next(b);
+}
+/* before the first size, so that a program can draw by it from the start; light
+   is what it takes for granted */
+static void ui_board_style(UiBoard *b, int dark) {
+  if (dark == b->dark) return;
+  b->dark = dark;
+  ui_board_flush(b);
+  ui_event(b->id, 0, UI_DARK, dark ? "1" : "0");
 }
 static void ui_board_move(UiBoard *b, double x, double y) { b->x = x; b->y = y; b->moved = 1; ui_board_next(b); }
 /* where the wheel that comes next turns */
@@ -57,6 +71,21 @@ static void ui_board_down(UiBoard *b, double x, double y, int times, int held) {
   ui_event(b->id, 0, UI_DOWN, s);
 }
 static void ui_board_at(UiBoard *b, int what, double x, double y) { ui_board_flush(b); ui_board_say(b, what, 0, x, y); }
+/* the pointer with no button down, over the drawing, or no longer */
+static void ui_board_hover(UiBoard *b, double x, double y) {
+  if (!b->hovers || (b->inside && x == b->hx && y == b->hy)) return;
+  b->hx = x;
+  b->hy = y;
+  b->inside = b->hovered = 1;
+  ui_board_next(b);
+}
+static void ui_board_unhover(UiBoard *b) {
+  if (!b->inside) return;
+  b->inside = b->hovered = 0;
+  ui_board_flush(b);
+  ui_event(b->id, 0, UI_UNHOVERED, "");
+}
+static void ui_board_hovers(UiBoard *b, int on) { b->hovers = on; if (!on) b->inside = b->hovered = 0; }
 static void ui_board_control(UiBoard *b, int what, int which) {
   char s[24];
   ui_board_flush(b);
@@ -67,6 +96,10 @@ static void ui_board_control(UiBoard *b, int what, int which) {
    (p, m, q, t or f), text, icon, 1 when on, 2 when off and 4 for both text
    and icon, and hint. */
 #define UI_CONTROL 10
+/* What a screen reader finds on it: its id, x, y, width, height, what it is
+   (p text, h heading, l link, b button, t box to tick, f field, i picture),
+   text, and what it holds: a field's text, or 1 for a box that is ticked. */
+#define UI_SPOKEN 8
 /* numbers, a space, and a text */
 static void ui_board_text(UiBoard *b, int what, int64_t seq, long long one, long long two, const char *text) {
   size_t n = strlen(text) + 64;
