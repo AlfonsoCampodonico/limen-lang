@@ -1,0 +1,44 @@
+// A small API over SQLite, kept busy with reads: GET /items/ID reads one of
+// 1,000 rows and answers with it as JSON. It listens on the address given as
+// its first argument and keeps its database in items.db.
+use http
+use json
+use sql
+
+struct Item {
+    id: Int,
+    name: Str,
+    price: Int,
+}
+
+struct Missing {
+    error: Str,
+}
+
+fn setup(db: sql.Db) -> Result[(), IoError] {
+    db.exec(sql"CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER NOT NULL)")?
+    db.exec(sql"DELETE FROM items")?
+    db.exec(sql"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) INSERT INTO items SELECT i, 'item ' || i, i * 7 FROM n")?
+    Ok(())
+}
+
+fn item(db: sql.Db, id: Int) -> Result[Option[Item], IoError] {
+    db.one(sql"SELECT id, name, price FROM items WHERE id = {id}")
+}
+
+fn answer(db: sql.Db, r: http.Request) -> http.Response {
+    let id = r.path.replace("/items/", "").parse_int() ?? 0
+    match item(db, id) {
+        Ok(Some(i)) => http.json(200, json.encode(i)),
+        Ok(None) => http.json(404, json.encode(Missing { error: "no such item" })),
+        Err(e) => http.json(500, json.encode(Missing { error: "the database failed" })),
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let addr = root.args().first() ?? "127.0.0.1:8080"
+    let db = sql.open(root.fs, "items.db")?
+    setup(db)?
+    let l = root.listen.on(addr)?
+    Err(http.serve_forever(l, |r| answer(db, r)))
+}

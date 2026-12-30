@@ -1,0 +1,7 @@
+#!/bin/sh
+# `zig` that makes a static program position-independent (static PIE), which
+# Unikraft's loader wants. Put this directory first on PATH; ZIG is the real one.
+[ "$1" = cc ] || exec "$ZIG" "$@"
+shift
+for a in "$@"; do case "$a" in -c|-E|-S) exec "$ZIG" cc -fPIE "$@";; esac; done
+exec "$ZIG" cc -fPIE -pie "$@"
