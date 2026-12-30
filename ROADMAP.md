@@ -30,8 +30,6 @@ Before 1.0:
   decided on 2026-12-30 (SPEC.md section 20). `ui` is out too, unless it
   leaves its experimental state first.
 - One commit with every test passing on Linux x86-64, Linux arm64 and macOS.
-- The book: Mac apps, HTTP requests and answers in pieces, and the packages
-  `image`, `pdf` and `mcp`.
 
 Getting Limen to people:
 
@@ -40,7 +38,6 @@ Getting Limen to people:
 - `limen-lang` on npm, with its Vite plugin.
 - The VS Code extension on the Marketplace, with debugging set up.
 - A GitHub action that installs Limen.
-- Short videos for the book.
 
 For web services and small APIs:
 
@@ -527,8 +524,8 @@ kubeconfig.
   Fs, Listen, Env, Exec and Foreign capabilities); `dev/release/wasm.sh`
   writes the two files a release adds. `eval` is only in the self-hosted
   compiler: the one deliberate exception to every change going into both
-  compilers. The book's `/play` page runs it in a worker. Left: the
-  short videos.
+  compilers. The book's `/play` page runs it in a worker. The
+  videos are six, drawn from the book's own examples (`make videos` there).
 
 Done when someone can install Limen, add a package and publish their own
 without reading anything but the book.
