@@ -42,14 +42,11 @@ Getting Limen to people:
 
 For web services and small APIs:
 
-- `http` serves a folder of files, with ETags and ranges.
 - Sign-in with Google, GitHub and OpenID Connect.
-- Rate limits for an `http` server.
 - Sending mail.
 - Postgres `LISTEN`, `NOTIFY` and `COPY`.
 - API descriptions with the ranges of refined types, and errors that name
   the field (done, after 0.9.30).
-- Compression for WebSockets, and Brotli or zstd for `http`.
 - A TypeScript client that updates each time the server is saved, with
   React and Vue helpers (done, after 0.9.30).
 

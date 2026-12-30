@@ -631,12 +631,13 @@ NOT_BOARD = ["blocking-left-at-exit", "cancel-checkpoints", "crypto-vectors", "p
 NOT_BOARD += """
     bytes-build-linear bytes-mutable cell-in-place chan-many-tasks clock-sleep deep-json
     deep-values deep-walks drop-long-chain every-native-closure-in-place
-    fill-cancel group-nested group-shared-captures group-until-stress json-encode-direct
+    fill-cancel group-nested group-shared-captures group-until-stress http-rate-limit json-encode-direct
     json-reader json-texts-again json-to-value-deep
     kube-work-many map-places mut-native-in-place mut-native-in-place-path
     output-order-limit proto-recursive refined-value sort-cancel
     sort-cancel-keeps sort-leads sort-pairs split-long
     std-arena-escapes std-arena-stops std-compress std-compress-level-from
+    std-compress-piece std-compress-zstd
     std-hash std-http-cors std-http-uploads std-otlp std-regex-depth std-supervisor std-trace-otlp
     tasks-many-ways text-append-many text-find toml-keys-again toml-parse-errors xc-long
     yaml-large yaml-nested-collection-keys yaml-stringify-edge

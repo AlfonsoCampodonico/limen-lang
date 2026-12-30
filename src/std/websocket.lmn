@@ -21,6 +21,7 @@
 // given) closes the connection with 1009. A client masks what it sends
 // with random keys from `Rand`, as the protocol requires.
 use base64
+use compress
 use hash
 use http
 use url
@@ -37,16 +38,18 @@ pub struct Socket {
     // what the server sent right behind its handshake
     early: Str,
     protocol: Str,
+    // whether both ends agreed to compress messages
+    packed: Bool,
 }
 
-fn socket(conn: Conn, rand: Option[Rand], early: Str = "", protocol: Str = "") -> Socket {
+fn socket(conn: Conn, rand: Option[Rand], early: Str = "", protocol: Str = "", packed: Bool = false) -> Socket {
     let turn: Chan[()] = channel(1)
     let write = |frames: Str| {
         turn.send(())
         defer turn.recv()
         conn.write(frames)
     }
-    Socket { conn, rand, write, early, protocol }
+    Socket { conn, rand, write, early, protocol, packed }
 }
 
 // The protocol both ends agreed on, "" for none.
@@ -76,7 +79,14 @@ pub fn is_upgrade(r: http.Request) -> Bool {
 // WebSocket upgrade is answered with 400 and is an Err. Of the `protocols`
 // the server speaks, the first that the client offers is the one they use
 // (`ws.protocol()`); a client that offers none of them gets "".
-pub fn accept(r: http.Request, conn: Conn, protocols: List[Str] = []) -> Result[Socket, IoError] {
+//
+// `compress` lets messages be compressed (permessage-deflate, RFC 7692) when
+// the client asks for it, as browsers do: JSON and other text of some hundred
+// bytes or more then takes a fraction of the room, and some processor time.
+// Each message is compressed by itself, so an open connection takes no memory
+// for it. As with `http.compressed`, leave it off where messages show a secret
+// beside what somebody else chose.
+pub fn accept(r: http.Request, conn: Conn, protocols: List[Str] = [], compress: Bool = false) -> Result[Socket, IoError] {
     let key = r.header("sec-websocket-key") ?? ""
     let version = r.header("sec-websocket-version") ?? ""
     if !is_upgrade(r) || key == "" || version != "13" {
@@ -86,8 +96,81 @@ pub fn accept(r: http.Request, conn: Conn, protocols: List[Str] = []) -> Result[
     let offered = r.headers.filter(|h| h.name.to_lower() == "sec-websocket-protocol").flat_map(|h| h.value.split(",")).map(|p| p.trim())
     let protocol = protocols.find(|p| offered.contains(p)) ?? ""
     let chosen = if protocol == "" { "" } else { "Sec-WebSocket-Protocol: {protocol}\r\n" }
-    conn.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key(key)}\r\n{chosen}\r\n")?
-    Ok(socket(conn, None, protocol: protocol))
+    let agreed = if compress { agree(r) } else { None }
+    let extension = match agreed {
+        Some(terms) => "Sec-WebSocket-Extensions: {terms}\r\n",
+        None => "",
+    }
+    conn.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key(key)}\r\n{chosen}{extension}\r\n")?
+    Ok(socket(conn, None, protocol: protocol, packed: agreed.is_some()))
+}
+
+// The terms to compress on, from those a client offers in
+// Sec-WebSocket-Extensions, the first of them that will do; None when none
+// does. Neither end looks back at the messages before.
+fn agree(r: http.Request) -> Option[Str] {
+    for h in r.headers {
+        if h.name.to_lower() == "sec-websocket-extensions" {
+            for offer in h.value.split(",") {
+                let words = offer.split(";").map(|w| w.trim().to_lower())
+                if words[0] != "permessage-deflate" {
+                    continue
+                }
+                let mut fits = true
+                let mut window = ""
+                let mut seen: List[Str] = []
+                for w in words.skip(1) {
+                    let (name, value) = parameter(w)
+                    if seen.contains(name) {
+                        fits = false
+                    }
+                    seen.push(name)
+                    match name {
+                        "client_no_context_takeover" | "server_no_context_takeover" => { fits = fits && value == "" },
+                        // it is for the client to look back less, if it likes
+                        "client_max_window_bits" => { fits = fits && (value == "" || window_bits(value)) },
+                        // this end looks back 32 KB, which is 15
+                        "server_max_window_bits" => {
+                            fits = fits && value == "15"
+                            window = "; server_max_window_bits=15"
+                        },
+                        _ => { fits = false },
+                    }
+                }
+                if fits {
+                    return Some("permessage-deflate; server_no_context_takeover; client_no_context_takeover{window}")
+                }
+            }
+        }
+    }
+    None
+}
+
+// `name=value`, the value perhaps in quotes; "" without one.
+fn parameter(w: Str) -> (Str, Str) {
+    match w.index_of("=") {
+        Some(i) => {
+            let v = w.slice(i + 1, w.len()).trim()
+            let quoted = v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"")
+            (w.slice(0, i).trim(), if quoted { v.slice(1, v.len() - 1) } else { v })
+        },
+        None => (w, ""),
+    }
+}
+
+fn window_bits(v: Str) -> Bool {
+    ["8", "9", "10", "11", "12", "13", "14", "15"].contains(v)
+}
+
+// Whether the server's answer to the offer that `connect` makes is one it may
+// give: with `server_no_context_takeover`, which was asked for, and nothing that
+// was not.
+fn agreed(terms: Str) -> Bool {
+    let words = terms.split(";").map(|w| w.trim().to_lower())
+    words[0] == "permessage-deflate" && words.contains("server_no_context_takeover") && words.skip(1).all(|w| {
+        let (name, value) = parameter(w)
+        name == "server_no_context_takeover" || name == "client_no_context_takeover" || name == "server_max_window_bits" && window_bits(value)
+    })
 }
 
 // The Sec-WebSocket-Accept for a Sec-WebSocket-Key.
@@ -98,9 +181,11 @@ pub fn accept_key(key: Str) -> Str {
 // Connect to a WebSocket server at `address`, `ws://host:port/path` or
 // `wss://...` (over TLS, its certificate checked). `headers` go with the
 // request, such as an `Authorization`. `protocols` are those this end speaks,
-// the best first; the server picks one (`ws.protocol()`) or none.
-pub fn connect(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [], protocols: List[Str] = []) -> Result[Socket, IoError] {
-    match open(net, rand, address, headers, protocols)? {
+// the best first; the server picks one (`ws.protocol()`) or none. `compress` asks
+// the server to have messages compressed, as for `accept`; it may answer that it
+// will not, and then they go as they are.
+pub fn connect(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [], protocols: List[Str] = [], compress: Bool = false) -> Result[Socket, IoError] {
+    match open(net, rand, address, headers, protocols, compress)? {
         Opened(ws) => Ok(ws),
         Refused(r) => Err(Failed("websocket: the server answered {r.status} {http.reason(r.status)}, not 101")),
     }
@@ -115,7 +200,7 @@ pub enum Answer {
 
 // `connect`, for a client to which it matters why the server refused: its
 // response is not an Err but `Refused`, with the first 64 KB of its body.
-pub fn open(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [], protocols: List[Str] = []) -> Result[Answer, IoError] {
+pub fn open(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [], protocols: List[Str] = [], compress: Bool = false) -> Result[Answer, IoError] {
     let u = match url.parse(address) {
         Ok(u) => u,
         Err(e) => {
@@ -136,6 +221,9 @@ pub fn open(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [],
     let mut asked = [head("Upgrade", "websocket"), head("Connection", "Upgrade"), head("Sec-WebSocket-Key", key), head("Sec-WebSocket-Version", "13")]
     if !protocols.is_empty() {
         asked.push(head("Sec-WebSocket-Protocol", protocols.join(", ")))
+    }
+    if compress {
+        asked.push(head("Sec-WebSocket-Extensions", "permessage-deflate; server_no_context_takeover; client_no_context_takeover"))
     }
     let server = http.upstream(net, "{if u.scheme == "wss" { "https" } else { "http" }}://{host}{port}")?
     let mut x = server.open("GET", path, asked + headers)?
@@ -165,19 +253,24 @@ pub fn open(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [],
         conn.close()
         return Err(Failed("websocket: the server chose the protocol `{protocol}`, which was not offered"))
     }
-    Ok(Opened(socket(conn, Some(rand), early, protocol)))
+    let terms = r.headers.filter(|h| h.name.to_lower() == "sec-websocket-extensions").map(|h| h.value.trim()).join(", ")
+    if terms != "" && !(compress && agreed(terms)) {
+        conn.close()
+        return Err(Failed("websocket: the server answered with extensions that were not asked for: {terms}"))
+    }
+    Ok(Opened(socket(conn, Some(rand), early, protocol, terms != "")))
 }
 
 // ---------- sending ----------
 
 // Send a text message.
 pub fn send(self: Socket, text: Str) -> Result[(), IoError] {
-    self.frame(1, text.to_bytes())
+    self.message(1, text.to_bytes())
 }
 
 // Send a binary message.
 pub fn send_bytes(self: Socket, data: Bytes) -> Result[(), IoError] {
-    self.frame(2, data)
+    self.message(2, data)
 }
 
 // Ask the other end to answer (it sends a pong, which `fold_messages`
@@ -202,10 +295,30 @@ pub fn cut(self: Socket) {
     self.conn.close()
 }
 
+fn message(self: Socket, opcode: Int, payload: Bytes) -> Result[(), IoError] {
+    let mut out = bytes([])
+    put_message(mut out, self.rand, self.packed, opcode, payload)
+    (self.write)(out.to_str())
+}
+
 fn frame(self: Socket, opcode: Int, payload: Bytes) -> Result[(), IoError] {
     let mut out = bytes([])
     put_frame(mut out, self.rand, opcode, payload)
     (self.write)(out.to_str())
+}
+
+// Append a message to `out`: compressed when both ends agreed to it and it gets
+// smaller, which the frame's second bit says.
+fn put_message(mut out: Bytes, rand: Option[Rand], packed: Bool, opcode: Int, payload: Bytes) {
+    if packed && payload.len() >= 128 {
+        let small = compress.deflate_piece(payload, 4)
+        // it ends in 00 00 ff ff, which is left out
+        let n = small.len() - 4
+        if n < payload.len() {
+            return put_frame(mut out, rand, opcode | 64, small.slice(0, n))
+        }
+    }
+    put_frame(mut out, rand, opcode, payload)
 }
 
 // Append a frame to `out`, masked when there is a `rand` to mask it with.
@@ -408,16 +521,17 @@ fn read_more(ws: Socket, mut watching: Option[Chan[()]], mut r: Arriving) -> Res
 pub struct Replies {
     out: Bytes,
     rand: Option[Rand],
+    packed: Bool,
 }
 
 // Send a text message.
 pub fn send(mut self: Replies, text: Str) {
-    put_frame(mut self.out, self.rand, 1, text.to_bytes())
+    put_message(mut self.out, self.rand, self.packed, 1, text.to_bytes())
 }
 
 // Send a binary message.
 pub fn send_bytes(mut self: Replies, data: Bytes) {
-    put_frame(mut self.out, self.rand, 2, data)
+    put_message(mut self.out, self.rand, self.packed, 2, data)
 }
 
 // `fold_messages` for a function that only answers, without waiting: `f`
@@ -443,7 +557,7 @@ pub fn answer_messages_until(ws: Socket, stop: Chan[()], f: fn(Message, mut Repl
 fn answer_frames(ws: Socket, stop: Option[Chan[()]], f: fn(Message, mut Replies), max: Int) -> Result[(), IoError] {
     let mut watching = stop
     let mut r = arriving(ws)
-    let mut to = Replies { out: bytes([]), rand: ws.rand }
+    let mut to = Replies { out: bytes([]), rand: ws.rand, packed: ws.packed }
     while true {
         match r.next(max) {
             Whole(m) => {
@@ -513,13 +627,15 @@ struct Arriving {
     at: Int,
     // whether the frames that come are masked: a client's are
     masked: Bool,
+    packed: Bool,  // whether messages may be compressed
+    small: Bool,  // the one under way is
     kind: Int,   // 0 when no message is under way
     parts: List[Bytes],
     size: Int,
 }
 
 fn arriving(ws: Socket) -> Arriving {
-    Arriving { buf: ws.early.to_bytes(), at: 0, masked: ws.rand.is_none(), kind: 0, parts: [], size: 0 }
+    Arriving { buf: ws.early.to_bytes(), at: 0, masked: ws.rand.is_none(), packed: ws.packed, small: false, kind: 0, parts: [], size: 0 }
 }
 
 enum Next {
@@ -549,7 +665,9 @@ fn next(mut self: Arriving, max: Int) -> Next {
         let masked = self.buf[at + 1] & 128 != 0
         let mut length = self.buf[at + 1] & 127
         let fin = first & 128 != 0
-        if first & 112 != 0 {
+        // the second bit is for the first frame of a compressed message
+        let small = first & 64 != 0
+        if first & 48 != 0 || small && !(self.packed && (opcode == 1 || opcode == 2)) {
             return Broken(1002, "a frame with reserved bits")
         }
         if masked != self.masked {
@@ -607,9 +725,10 @@ fn next(mut self: Arriving, max: Int) -> Next {
         }
         if opcode != 0 {
             if fin {
-                return whole(opcode, payload)
+                return whole(opcode, payload, small, max)
             }
             self.kind = opcode
+            self.small = small
         }
         self.parts.push(payload)
         self.size = self.size + length
@@ -626,13 +745,23 @@ fn next(mut self: Arriving, max: Int) -> Next {
             self.kind = 0
             self.parts = []
             self.size = 0
-            return whole(kind, all)
+            return whole(kind, all, self.small, max)
         }
     }
     More
 }
 
-fn whole(kind: Int, b: Bytes) -> Next {
+fn whole(kind: Int, sent: Bytes, small: Bool, max: Int) -> Next {
+    let mut b = sent
+    if small {
+        b.push_all(bytes([0, 0, 255, 255]))
+        b = match compress.inflate_piece(b, max) {
+            Ok(b) => b,
+            Err(e) => {
+                return if e.contains("larger than the maximum") { TooBig } else { Broken(1007, "a message that does not decompress") }
+            },
+        }
+    }
     if kind == 2 {
         return Whole(Binary(b))
     }

@@ -676,7 +676,7 @@ with open(os.path.join(std, "limen.toml"), "rb") as f:
 deps = manifest.get("dependencies", {})
 modules = sorted(f[:-4] for f in os.listdir(std) if f.endswith(".lmn") and f != "methods.lmn")
 ok("std-manifest-complete", sorted(deps) == modules, "listed %s, modules %s" % (sorted(deps), modules))
-for name, caps, why in [("http", ["net", "listen", "clock"], "server time limits"),
+for name, caps, why in [("http", ["net", "listen", "clock", "fs"], "server time limits, files to serve"),
                         ("sql", ["fs", "foreign=sqlite3"], "trusted with C"),
                         ("time", ["clock", "fs"], "within, load_zone"),
                         ("log", ["stdout", "stderr", "clock", "fs"], "to_file"),
