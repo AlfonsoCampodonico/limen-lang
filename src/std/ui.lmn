@@ -640,7 +640,7 @@ pub enum Place {
     // one that has others under it, and whether they are shown: with an arrow
     // before it, in the room of a step
     Fold(Bool, Place),
-    // one whose icon is in that ink
+    // one whose icon is in that ink, and in `Faint` its title too
     Inked(Ink, Place),
     // words over the places after it, which is no place to go. In a `Fold` it
     // is one to press, to show those places or not

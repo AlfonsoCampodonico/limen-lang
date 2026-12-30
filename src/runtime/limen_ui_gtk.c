@@ -280,10 +280,10 @@ static void place_set(GtkWidget *b, const char *icon, const char *text, const ch
   if (!bare) gtk_image_set_from_icon_name(GTK_IMAGE(image), strchr(icon, '=') ? "accessories-calculator-symbolic" : ui_icon(icon));
   UiMark end = { 0 };
   place_ink(note, tint && sscanf(tint, "%d %lf", &end.color, &end.much) == 2 ? &end : NULL);
-  if (ink && !bare) {
-    UiMark m = { 0 };
-    if (sscanf(ink, "%d %lf", &m.color, &m.much) == 2) place_ink(image, &m);
-  } else place_ink(image, NULL);
+  UiMark m = { 0 };
+  gboolean own = ink && !bare && sscanf(ink, "%d %lf", &m.color, &m.much) == 2;
+  place_ink(image, own ? &m : NULL);
+  place_ink(title, own && m.color == UI_FAINT && !over ? &m : NULL);   /* a faint icon's title is as faint */
   gtk_widget_set_margin_start(b, MAX(14 * steps - (is >= 3 ? 10 + UI_NEAR : 0), 0));
   gtk_label_set_text(GTK_LABEL(title), text);
   gtk_label_set_text(GTK_LABEL(note), said);
@@ -490,7 +490,8 @@ static void place_ink(GtkWidget *image, const UiMark *m) {
     g_object_set_data_full(G_OBJECT(image), "limen-ink", had, g_object_unref);
   }
   GdkRGBA c = { 0 };
-  if (m) c = sketch_color(image, m);
+  GtkWidget *around = gtk_widget_get_parent(image);   /* whose colour is not the one given here before: a faint one would fade each time */
+  if (m) c = sketch_color(around ? around : image, m);
   char *said = gdk_rgba_to_string(&c), *css = m ? g_strdup_printf("image, label { color: %s; }", said) : g_strdup("");
   gtk_css_provider_load_from_data(had, css, -1);
   g_free(css);
