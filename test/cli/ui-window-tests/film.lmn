@@ -1,0 +1,94 @@
+// Film and sound of the std `ui` module: without a decoder for either, and in
+// a window (test/ui.sh), where the pieces of film.mp4, whose places are written
+// out here, become ten pictures and a second of a tone.
+use ui
+
+struct App {
+    film: Option[ui.Photo],
+    said: Str,
+}
+
+enum Msg {
+    Has(ui.Photo),
+    Said(Str),
+}
+
+fn PICTURES() -> List[(Int, Int)] { [(48, 504), (552, 38), (659, 62), (1005, 74), (1273, 73), (1532, 551), (2327, 40), (2559, 66), (2817, 47), (3098, 51)] }
+
+fn SOUNDS() -> List[(Int, Int)] { [(590, 69), (721, 87), (808, 51), (859, 49), (908, 48), (956, 49), (1079, 46), (1125, 51), (1176, 48), (1224, 49), (1346, 45), (1391, 48), (1439, 45), (1484, 48), (2083, 48), (2131, 50), (2181, 51), (2232, 50), (2282, 45), (2367, 49), (2416, 46), (2462, 50), (2512, 47), (2625, 52), (2677, 47), (2724, 45), (2769, 48), (2864, 46), (2910, 45), (2955, 46), (3001, 49), (3050, 48), (3149, 49), (3198, 50), (3248, 49), (3297, 48), (3345, 47), (3392, 54), (3446, 46), (3492, 51), (3543, 51), (3594, 49), (3643, 55), (3698, 68), (3766, 5)] }
+
+fn view(a: App) -> ui.Node[Msg] {
+    let shapes = match a.film {
+        Some(f) => [ui.Box(0.0, 0.0, 260.0, 180.0, ui.Rgb(20, 20, 20)), ui.Shot(10.0, 10.0, 240.0, 160.0, f)],
+        None => [],
+    }
+    ui.Column([ui.Grow(ui.Canvas(ui.board(shapes), "The film", [], |_| Said(""))), ui.Label(a.said)])
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Has(f) => { a.film = Some(f) },
+        Said(s) => { a.said = a.said + s },
+    }
+}
+
+fn plays(desk: Ui, clock: Clock, inbox: Chan[Msg]) -> Result[Str, IoError] {
+    let file = embed_bytes("film.mp4")
+    let piece = |p: (Int, Int)| file.slice(p.0, p.0 + p.1)
+    let film = ui.film(desk, 48.0, 32.0)?
+    inbox.send(Has(film))
+    let pictures = ui.film_decoder(desk, "avc1.64000a", file.slice(4290, 4334), 48, 32)?
+    defer pictures.close()
+    let sounds = ui.sound_decoder(desk, "mp4a.40.2", file.slice(4978, 4983), 44100, 1)?
+    defer sounds.close()
+    let mut tone = bytes([])
+    for p in SOUNDS() { tone.push_all(sounds.sound_of(piece(p))?) }
+    let speaker = ui.speaker(desk, sounds.rate, sounds.channels)?
+    let mut shown = 0
+    let _ = group g {
+        g.go(|| {
+            let _ = speaker.play(tone)
+        })
+        for (i, p) in PICTURES().with_index() {
+            while speaker.heard() < i.to_float() / 10.0 { clock.sleep(5ms) }
+            if let Ok(Some(x)) = pictures.picture_of(piece(p)) {
+                shown = shown + 1
+                ui.show(film, x)
+            }
+        }
+        // it stands still while it is held
+        speaker.hold(true)
+        let at = speaker.heard()
+        clock.sleep(100ms)
+        let still = speaker.heard() - at < 0.03
+        speaker.hold(false)
+        speaker.hush()
+        let from = speaker.heard()
+        speaker.close()
+        inbox.send(Said("{still} {from < 0.1} {speaker.play(tone)} "))
+    }
+    Ok("{shown} pictures, {tone.len() / 2 / 4410} tenths of a second at {sounds.rate}")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let inbox: Chan[Msg] = channel(8)
+    let left: Shared[Str] = shared("")
+    let done: Chan[()] = channel(0)
+    let _ = group g until done.recv() {
+        g.go(|| inbox.send(Said(match plays(root.ui, root.clock, inbox) {
+            Ok(s) => s,
+            Err(e) => e.message(),
+        })))
+        if let Ok(a) = ui.run(root.ui, "Film", App { film: None, said: "" }, inbox, view, |mut a: App, m| step(mut a, m)) { left.set(a.said) }
+        done.close()
+    }
+    root.stdout.print(left.get())
+    Ok(())
+}
+
+test "a film's place" {
+    let mut t = ui.start(App { film: None, said: "" }, view, |mut a: App, m| step(mut a, m))
+    t.tell(Has(ui.no_photo(48.0, 32.0)))
+    t.tell(Said("10 pictures"))
+    assert(t.shows("10 pictures"))
+}

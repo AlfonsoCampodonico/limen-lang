@@ -88,6 +88,11 @@ M
     [ "$said" = "${way#*|}" ] || { echo "ui: the dropped file left $said"; exit 1; }
   done
 fi
+# a film and its sound, by the system's decoders, which Linux has none of here
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/film.lmn" "4000 q") || { echo "ui: the film failed"; exit 1; }
+if [ "$(uname -s)" = Darwin ]; then want="true true false 10 pictures, 10 tenths of a second at 44100"
+else want="ui: this system has no decoder for a film in avc1.64000a"; fi
+[ "$said" = "$want" ] || { echo "ui: the film left $said"; exit 1; }
 # screens over each other, of which the last is in the window, and a button to
 # go back: the program keeps the one that has no note yet
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/stack.lmn" "1000 ww0 1;1500 b2;2000 b0;2500 tf0 x;3000 b0;3500 q") || { echo "ui: the screens failed"; exit 1; }
