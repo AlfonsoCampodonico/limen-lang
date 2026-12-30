@@ -1,0 +1,8 @@
+[package]
+name = "mcp_conformance"
+
+[dependencies]
+mcp = { path = "../../../packages/mcp", caps = ["listen", "stdin", "stdout"] }
+
+[grants]
+listen = "127.0.0.1"

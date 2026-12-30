@@ -19,10 +19,11 @@
 // `json.encode` writes: a field that is `None` is left out. `openapi` says
 // the same to every other tool.
 //
-// Two tags on a field change it. `@tag("hidden")` keeps it here: it is not
+// Tags on a field change it. `@tag("hidden")` keeps it here: it is not
 // sent, not read, and in neither the client nor the description.
 // `@tag("api.string")`, on an integer, sends it as a string, since
-// JavaScript's numbers are exact only up to 2^53.
+// JavaScript's numbers are exact only up to 2^53. `@tag("about=...")` says
+// what it is for, in the description and in `json_schema`.
 use http
 use json
 use shape
@@ -67,8 +68,9 @@ pub fn int(self: Call, name: Str) -> Result[Int, Fault] {
     }
 }
 
-// Where a route's input comes from.
-enum Input {
+// What a route takes beside its path: nothing, a struct from the address's
+// query, or a JSON body.
+pub enum Input {
     Nothing,
     Query(shape.Type),
     Body(shape.Type),
@@ -76,15 +78,15 @@ enum Input {
 
 // A route, made with `get`, `query`, `post`, `put`, `patch` or `delete`.
 // `status` is that of an answer that went well: `{ api.post(...) with
-// status: 200 }`.
+// status: 200 }`. `output` is what the answer holds, None for one with no
+// body.
 pub struct Route {
     pub name: Str,
     pub method: Str,
     pub path: Str,
     pub status: Int,
-    input: Input,
-    // None when the answer has no body
-    output: Option[shape.Type],
+    pub input: Input,
+    pub output: Option[shape.Type],
     run: fn(http.Request, http.Params) -> Result[Str, Fail],
 }
 
@@ -226,6 +228,56 @@ fn fits[A](r: Result[A, Str]) -> Result[A, Fault] {
 }
 
 // ---------- shapes and JSON ----------
+
+// What turns a `T` into the JSON that a route sends it as, tags and all, for
+// values that go another way: `let written = api.encoder(shape.of())`. It is
+// made once for a type and then used for each value. A type with no JSON
+// form panics here.
+pub fn encoder[T](s: shape.Of[T]) -> fn(T) -> Str {
+    check(shape.name(s.ty), s.ty)
+    writer_of(s)
+}
+
+// What reads an `A` as a route reads its body: another value is an error
+// that says what does not fit, and where.
+pub fn decoder[A](s: shape.Of[A]) -> fn(json.Value) -> Result[A, Str] {
+    check(shape.name(s.ty), s.ty)
+    let one = reads(s.ty, map())
+    |v| match one(v) {
+        Ok(v) => fits((s.from)(v)).map_error(|f| f.error),
+        Err(e) => Err(e.text()),
+    }
+}
+
+// The JSON Schema (2020-12) of what `encoder` writes and `decoder` takes. It
+// stands alone: the structs and enums that `t` holds are under its `$defs`.
+pub fn json_schema(t: shape.Type) -> json.Value {
+    check(shape.name(t), t)
+    let mut w = Schemas { names: Names { made: [] }, out: [], at: "#/$defs/" }
+    let whole = w.schema(t, map())
+    let own = match (t, w.out) {
+        // the first one made is `t` itself, which is the schema and not one
+        // of its `$defs`, unless something in it is a `t` again
+        (shape.Struct(_, _) | shape.Enum(_, _), [first, ..rest]) => {
+            if !w.out.any(|f| refers(f.value, first.key)) {
+                w.out = rest
+            }
+            first.value
+        },
+        _ => whole,
+    }
+    let json.Obj(fs) = own else { return own }
+    json.Obj(if w.out.is_empty() { fs } else { fs + [json.field("$defs", json.Obj(w.out))] })
+}
+
+// Whether schema `v` has a `$ref` to `name`.
+fn refers(v: json.Value, name: Str) -> Bool {
+    match v {
+        json.Obj(fs) => fs.any(|f| (f.key == "$ref" && f.value == json.Str("#/$defs/{name}")) || refers(f.value, name)),
+        json.Arr(xs) => xs.any(|x| refers(x, name)),
+        _ => false,
+    }
+}
 
 // Panics when `t` has no JSON form.
 fn check(route: Str, t: shape.Type) {
@@ -995,7 +1047,7 @@ fn search_ts() -> Str {
 // that it has in the client.
 pub fn openapi(rs: List[Route], title: Str, version: Str, servers: List[Str] = []) -> Str {
     check_names(rs)
-    let mut w = Schemas { names: Names { made: [] }, out: [] }
+    let mut w = Schemas { names: Names { made: [] }, out: [], at: "#/components/schemas/" }
     let mut places: List[Place] = []
     for r in rs {
         let segs = r.path.split("/").filter(|s| !s.is_empty())
@@ -1047,6 +1099,8 @@ fn path_of(segs: List[Str]) -> Str {
 struct Schemas {
     names: Names,
     out: List[json.Field],
+    // where a `$ref` finds them
+    at: Str,
 }
 
 fn operation(mut self: Schemas, r: Route, segs: List[Str]) -> json.Value {
@@ -1068,12 +1122,13 @@ fn operation(mut self: Schemas, r: Route, segs: List[Str]) -> json.Value {
                     shape.List(_) => (f.ty, false),
                     a => (a, true),
                 }
+                let said = shape.tag(f, "about").map(|text| [json.field("description", json.Str(text))]) ?? []
                 params.push(json.Obj([
                     json.field("name", json.Str(f.key)),
                     json.field("in", json.Str("query")),
                     json.field("required", json.Bool(needed)),
                     json.field("schema", if as_string(f) { digits(ty) } else { self.schema(ty, map()) }),
-                ]))
+                ] + said))
             }
         },
         Body(t) => {
@@ -1086,7 +1141,7 @@ fn operation(mut self: Schemas, r: Route, segs: List[Str]) -> json.Value {
         Some(t) => [said, content(self.schema(t, map()))],
         None => [said],
     }
-    let refused = [json.field("description", json.Str("Refused, or failed: `error` says why.")), content(ref("Error"))]
+    let refused = [json.field("description", json.Str("Refused, or failed: `error` says why.")), content(self.ref("Error"))]
     let mut all = [json.field("operationId", json.Str(r.name))]
     if !params.is_empty() {
         all.push(json.field("parameters", json.Arr(params)))
@@ -1112,7 +1167,10 @@ fn schema(mut self: Schemas, t: shape.Type, around: Around) -> json.Value {
         shape.Option([a]) => or_null(self.schema(a, around)),
         shape.Map([_, a]) => json.Obj([json.field("type", json.Str("object")), json.field("additionalProperties", self.schema(a, around))]),
         shape.Tuple(ts) => self.items(ts, around),
-        shape.Struct(n, _) | shape.Enum(n, _) => ref(self.component(n, t, around)),
+        shape.Struct(n, _) | shape.Enum(n, _) => {
+            let name = self.component(n, t, around)
+            self.ref(name)
+        },
         _ => json.Obj([]),
     }
 }
@@ -1146,7 +1204,8 @@ fn component(mut self: Schemas, n: Str, t: shape.Type, around: Around) -> Str {
                         a
                     },
                 }
-                props.push(json.field(f.key, if as_string(f) { digits(ty) } else { self.schema(ty, around) }))
+                let one = if as_string(f) { digits(ty) } else { self.schema(ty, around) }
+                props.push(json.field(f.key, described(one, f)))
             }
             object(props, required)
         },
@@ -1172,8 +1231,16 @@ fn component(mut self: Schemas, n: Str, t: shape.Type, around: Around) -> Str {
     name
 }
 
-fn ref(name: Str) -> json.Value {
-    json.Obj([json.field("$ref", json.Str("#/components/schemas/{name}"))])
+fn ref(self: Schemas, name: Str) -> json.Value {
+    json.Obj([json.field("$ref", json.Str(self.at + name))])
+}
+
+// A field's schema, with what its `about=` tag says.
+fn described(s: json.Value, f: shape.Field) -> json.Value {
+    match (s, shape.tag(f, "about")) {
+        (json.Obj(fs), Some(text)) => json.Obj(fs + [json.field("description", json.Str(text))]),
+        _ => s,
+    }
 }
 
 fn typed_as(ty: Str) -> json.Value {

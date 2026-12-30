@@ -2,6 +2,7 @@
 // TypeScript and OpenAPI.
 use api
 use http
+use json
 use shape
 
 @derive(shape)
@@ -142,9 +143,9 @@ fn main(root: Root) {
         ask("GET", path, "", "")
     }
     ask("DELETE", "/v1/todos/3", "", "")
-    let json = "application/json"
+    let kind = "application/json"
     for body in [`{"title":"milk","last":{"Opened":3},"id":"9007199254740993","secret":"s"}`, `{"title":"milk","last":"Closed","id":4}`, `{"title":""}`, `{"title":3}`, `{}`, `[]`, `{"title":"x","last":{"Moved":[1,2]}}`, `{"title":"x","last":{"Moved":[1]}}`, `{"title":"x","last":"Nah"}`, `{"title":"x","last":"Opened"}`, `{"title":"x","last":{"Closed":[]}}`, `{"title":"x","id":"4x"}`, `{`] {
-        ask("POST", "/v1/todos", body, json)
+        ask("POST", "/v1/todos", body, kind)
     }
     ask("POST", "/v1/todos", `{"title":"a"}`, "text/plain")
     ask("POST", "/v1/todos", `{"title":"a"}`, "Application/Problem+JSON; charset=utf-8")
@@ -153,4 +154,32 @@ fn main(root: Root) {
     say("{catch(|| one("a-b", "/")).is_err()} {catch(|| one("a", "x")).is_err()} {catch(|| api.typescript([one("a", "/"), one("a", "/b")])).is_err()}")
     say("{catch(|| api.get("a", "/", shape.of(), |_| Ok("x".to_bytes()))).is_err()} {catch(|| api.query("a", "/", shape.of(), shape.of(), |_, t: Todo| Ok(t.id))).is_err()}")
     say("{catch(|| api.openapi([one("a", "/x/:id"), one("b", "/x/*rest")], "", "")).is_err()}")
+    // the same JSON for values that go another way
+    let node: shape.Of[Node] = shape.of()
+    let nodes: shape.Of[List[Node]] = shape.of()
+    let raw: shape.Of[Bytes] = shape.of()
+    say(json.stringify(api.json_schema(node.ty)))
+    say(json.stringify(api.json_schema(nodes.ty)))
+    let read = api.decoder(node)
+    for text in [`{"name":"a","next":[{"name":"b","mark":"9007199254740993","next":[]}]}`, `{"name":"a","next":[{"name":1}]}`, `{"name":"a"}`, `7`] {
+        say(match read(json.parse(text) ?? json.Null) {
+            Ok(n) => api.encoder(node)(n),
+            Err(why) => why,
+        })
+    }
+    say("{catch(|| api.encoder(raw)).is_err()} {catch(|| api.decoder(raw)).is_err()} {catch(|| api.json_schema(raw.ty)).is_err()}")
+    say(api.openapi([api.query("nodes", "/nodes", shape.of(), shape.of(), |_, _: Paged| Ok([Node { name: "a", mark: None, next: [] }]))], "About", "1"))
+}
+
+// Holds itself, so its schema does too.
+@derive(shape)
+struct Node {
+    name: Str @tag("about=What it is called"),
+    mark: Option[Int] @tag("api.string", "about=Past 2^53"),
+    next: List[Node],
+}
+
+@derive(shape)
+struct Paged {
+    limit: Option[Int] @tag("about=At most so many"),
 }

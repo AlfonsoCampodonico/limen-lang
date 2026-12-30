@@ -1,0 +1,1570 @@
+// A Model Context Protocol server: what a program can do, as tools that an
+// AI agent finds and calls, and what it knows, as resources and prompts.
+//
+//     @derive(shape)
+//     pub struct Find { pub customer: Str @tag("about=The customer's email"), pub limit: Option[Int] }
+//
+//     let s = mcp.server("orders", "1.0.0", |why| l.error(why), tools: [
+//         mcp.tool("find_orders", "Finds a customer's orders, newest first.", shape.of(), shape.of(), |_, q: Find| find(db, q)).reads(),
+//     ])
+//     s.serve_stdio(root.stdin, root.stdout)
+//
+// or, over HTTP, one route: `http.on("/mcp", |r, _| s.handle(r))`.
+//
+// It speaks version 2026-07-28, which has no sessions: each request says all
+// that it needs, so any copy of a program can answer it. Clients of the four
+// versions before it are answered too.
+use api
+use base64
+use hash
+use http
+use json
+use shape
+use url
+
+// ---------- what tools give and fail with ----------
+
+// Something to read, see or hear, for the model: what `content_tool` and
+// prompts give.
+pub enum Content {
+    Text(Str),
+    // the bytes, and what they are: `image/png`, `audio/wav`
+    Image(Bytes, Str),
+    Audio(Bytes, Str),
+    // a resource's URI, a name, and what it is: the client may read it
+    Link(Str, Str, Str),
+    // a resource itself: its URI, what it is, and the text or the bytes
+    Page(Str, Str, Str),
+    File(Str, Str, Bytes),
+}
+
+// What a handler fails with. The model is told a `Str` or an `api.Fault`, so
+// say what it could do instead: `Err("no order 7: find_orders lists them")`.
+// An `IoError` is the program's own business: it goes to `report`, and the
+// model learns of an internal error. `Waiting` is what `ask` gives.
+pub type Fail = Str | IoError | api.Fault | Waiting
+
+// What the client is to find out before the call can go on. `?` passes it
+// on, and the call runs again, from the top, once there are answers.
+pub struct Waiting {
+    needs: List[Need],
+}
+
+pub fn message(self: Waiting) -> Str {
+    "waiting for {self.needs.map(|n| n.key).join(", ")}"
+}
+
+// One thing for the client to find out: a method of the protocol that it
+// answers, and its parameters. `form` makes the usual one.
+pub struct Need {
+    pub key: Str,
+    pub method: Str,
+    pub params: json.Value,
+}
+
+// ---------- the call ----------
+
+// Who calls, once `Guard` has let them in.
+pub struct Person {
+    pub id: Str,
+    pub scopes: List[Str],
+}
+
+// A call of a tool, a resource or a prompt.
+pub struct Call {
+    // the HTTP request that it came in; None over standard input
+    pub request: Option[http.Request],
+    pub who: Option[Person],
+    // the program at the other end, "an-editor 2.1", or "" when it does
+    // not say. Its word only: decide nothing by it
+    pub client: Str,
+    modern: Bool,
+    can: json.Value,
+    token: Option[json.Value],
+    given: Map[Str, json.Value],
+    used: fn(Str),
+    say: fn(Str),
+}
+
+// Tells the client how far a long call is. It is sent when the client asked
+// for it, and over HTTP when the answer is a stream (`streams`). `total` is
+// left at 0 when nobody knows it.
+pub fn progress(self: Call, done: Int, total: Int = 0, message: Str = "") {
+    if let Some(token) = self.token {
+        let mut ps = [("progressToken", json.stringify(token)), ("progress", done.to_str())]
+        if total > 0 {
+            ps.push(("total", total.to_str()))
+        }
+        if message != "" {
+            ps.push(("message", json.quote(message)))
+        }
+        (self.say)(obj([("jsonrpc", "\"2.0\""), ("method", "\"notifications/progress\""), ("params", obj(ps))]))
+    }
+}
+
+// Whether the client can do `what` for a call: "elicitation", which is
+// asking the person, "sampling" or "roots".
+pub fn can(self: Call, what: Str) -> Bool {
+    match self.can.get(what) {
+        // a client that can only open a page for the person has no forms
+        Some(v) => what != "elicitation" || v.get("url").is_none() || v.get("form").is_some(),
+        None => false,
+    }
+}
+
+// Asks the person who sits at the client, with a form of `A`'s fields:
+//
+//     let to = c.ask("address", "Where should it go?", shape.of())?
+//
+// The first time this is an `Err` that `?` passes on: the client asks, and
+// calls again with the answer, and then `ask` gives it. So the handler runs
+// from the top each time: ask first, and change things after. Another
+// question has another `key`. A person who says no ends the call. Clients of
+// the older versions can be asked over standard input and output only.
+//
+// A form's fields are texts, numbers, `Bool`s and enums that hold nothing, an
+// `Option` of one, or a `List` of such an enum. Never ask for a password or a
+// key this way: the client and its model may see it.
+pub fn ask[A](self: Call, key: Str, message: Str, fields: shape.Of[A]) -> Result[A, Fail] {
+    let need = form(key, message, fields)
+    let said = self.request([need])?[0]
+    match said.get("action") {
+        Some(json.Str("accept")) => match api.decoder(fields)(said.get("content") ?? json.Obj([])) {
+            Ok(a) => Ok(a),
+            // it is not what was asked for, so it is asked again
+            Err(_) => Err(Waiting { needs: [need] }),
+        },
+        _ => Err("the person was asked \"{message}\" and said no"),
+    }
+}
+
+// Asks the person for a yes: true when they say so. It is asked as `ask`
+// asks.
+pub fn confirm(self: Call, key: Str, message: Str) -> Result[Bool, Fail] {
+    let fields: List[json.Field] = []
+    let need = Need { key, method: "elicitation/create", params: elicit(message, fields, []) }
+    Ok(self.request([need])?[0].get("action") == Some(json.Str("accept")))
+}
+
+// The answers to several needs at once, in their order, each as the protocol
+// gives it. `ask` is made of this. It is also the way to the older questions
+// to a client, `sampling/createMessage` and `roots/list`.
+pub fn request(self: Call, needs: List[Need]) -> Result[List[json.Value], Fail] {
+    let mut out: List[json.Value] = []
+    let mut missing: List[Need] = []
+    for n in needs {
+        match self.given.get(n.key) {
+            Some(v) if answers(n, v) => {
+                (self.used)(n.key)
+                out.push(v)
+            },
+            _ => missing.push(n),
+        }
+    }
+    if missing.is_empty() { Ok(out) } else { Err(Waiting { needs: missing }) }
+}
+
+fn answers(n: Need, v: json.Value) -> Bool {
+    match (n.method, v) {
+        ("elicitation/create", json.Obj(_)) => ["accept", "decline", "cancel"].contains(v.get("action").flat_map(|a| a.as_str()) ?? ""),
+        (_, json.Obj(_)) => true,
+        _ => false,
+    }
+}
+
+// The need for `ask`'s form, for `request`.
+pub fn form[A](key: Str, message: Str, fields: shape.Of[A]) -> Need {
+    let shape.Struct(name, fs) = fields.ty else { panic("mcp: a form is a struct, not {shape.name(fields.ty)}") }
+    let mut props: List[json.Field] = []
+    let mut required: List[Str] = []
+    for f in fs {
+        let ty = match f.ty {
+            shape.Option([a]) => a,
+            a => {
+                required.push(f.key)
+                a
+            },
+        }
+        let mut s = simple(ty) ?? panic("mcp: `{name}.{f.name}` cannot be in a form, it is {shape.name(f.ty)}")
+        if let Some(about) = shape.tag(f, "about") {
+            s.push(json.field("description", json.Str(about)))
+        }
+        props.push(json.field(f.key, json.Obj(s)))
+    }
+    Need { key, method: "elicitation/create", params: elicit(message, props, required) }
+}
+
+fn elicit(message: Str, props: List[json.Field], required: List[Str]) -> json.Value {
+    let mut all = [json.field("type", json.Str("object")), json.field("properties", json.Obj(props))]
+    if !required.is_empty() {
+        all.push(json.field("required", json.Arr(required.map(|k| json.Str(k)))))
+    }
+    json.Obj([json.field("mode", json.Str("form")), json.field("message", json.Str(message)), json.field("requestedSchema", json.Obj(all))])
+}
+
+// The schema of what a form can hold, which is less than JSON Schema.
+fn simple(t: shape.Type) -> Option[List[json.Field]] {
+    let ty = |s: Str| [json.field("type", json.Str(s))]
+    match t {
+        shape.StrType => Some(ty("string")),
+        shape.IntType | shape.Fixed(_) => Some(ty("integer")),
+        shape.FloatType | shape.Float32Type => Some(ty("number")),
+        shape.BoolType => Some(ty("boolean")),
+        shape.Enum(_, cs) if cs.all(|c| c.payload.is_empty()) => Some(ty("string") + [json.field("enum", json.Arr(cs.map(|c| json.Str(c.name))))]),
+        shape.List([shape.Enum(n, cs)]) => simple(shape.Enum(n, cs)).map(|s| ty("array") + [json.field("items", json.Obj(s))]),
+        _ => None,
+    }
+}
+
+// ---------- tools ----------
+
+// What a tool gives: things for the model to read, and the same as JSON.
+struct Done {
+    content: List[Content],
+    json: Option[Str],
+    failed: Bool,
+}
+
+// A tool, made with `tool`, `content_tool`, `schema_tool` or `from_api`.
+pub struct Tool {
+    pub name: Str,
+    pub about: Str,
+    // a name for people, which a client may show in place of `name`
+    pub title: Str,
+    // what the caller's `Person` must have among its scopes
+    pub scopes: List[Str],
+    hints: List[json.Field],
+    takes: json.Value,
+    gives: Option[json.Value],
+    run: fn(Call, json.Value) -> Result[Done, Fail],
+}
+
+// What a tool with no arguments takes: `|c, _: mcp.Nothing| ...`.
+@derive(shape)
+pub struct Nothing {}
+
+// A tool that `f` answers. The model decides by `about` when to use it, and
+// by the fields' `@tag("about=...")` how, so say what the names do not.
+// `takes` and `gives` are written `shape.of()`: `takes` is a struct, whose
+// fields are checked before `f` is called, and `gives` is any type with a
+// shape. A `Str` is given as plain text, all else as JSON.
+pub fn tool[A, T](name: Str, about: Str, takes: shape.Of[A], gives: shape.Of[T], f: fn(Call, A) -> Result[T, Fail]) -> Tool {
+    let read = api.decoder(takes)
+    let write = api.encoder(gives)
+    let plain = gives.ty == shape.StrType
+    let schema = if plain { None } else { Some(api.json_schema(gives.ty)) }
+    made(name, about, arguments(name, takes.ty), schema, |c, args| {
+        let given = read(args)?
+        let out = write(f(c, given)?)
+        Ok(if plain {
+            Done { content: [Text((json.parse(out)?).as_str() ?? "")], json: None, failed: false }
+        } else {
+            Done { content: [Text(out)], json: Some(out), failed: false }
+        })
+    })
+}
+
+// A tool that gives pictures, sounds, resources or several texts.
+pub fn content_tool[A](name: Str, about: Str, takes: shape.Of[A], f: fn(Call, A) -> Result[List[Content], Fail]) -> Tool {
+    let read = api.decoder(takes)
+    made(name, about, arguments(name, takes.ty), None, |c, args| {
+        let given = read(args)?
+        Ok(Done { content: f(c, given)?, json: None, failed: false })
+    })
+}
+
+// A tool whose arguments are described by a JSON Schema of an object that
+// the program has from elsewhere, another server's say. `f` gets them as
+// they came: nothing has checked them.
+pub fn schema_tool(name: Str, about: Str, takes: json.Value, f: fn(Call, json.Value) -> Result[List[Content], Fail]) -> Tool {
+    if takes.get("type") != Some(json.Str("object")) {
+        panic("mcp: `{name}`: the arguments' schema must have `\"type\": \"object\"`")
+    }
+    made(name, about, takes, None, |c, args| Ok(Done { content: f(c, args)?, json: None, failed: false }))
+}
+
+fn made(name: Str, about: Str, takes: json.Value, gives: Option[json.Value], run: fn(Call, json.Value) -> Result[Done, Fail]) -> Tool {
+    if !is_name(name) {
+        panic("mcp: `{name}` cannot be a tool's name: it is 1 to 128 letters, digits, `_`, `-` and `.`")
+    }
+    Tool { name, about, title: "", scopes: [], hints: [], takes, gives, run }
+}
+
+fn is_name(s: Str) -> Bool {
+    let b = s.bytes()
+    b.len() >= 1 && b.len() <= 128 && b.all(|c| c == 95 || c == 45 || c == 46 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57))
+}
+
+fn arguments(name: Str, t: shape.Type) -> json.Value {
+    match t {
+        shape.Struct(_, []) => json.Obj([json.field("type", json.Str("object")), json.field("additionalProperties", json.Bool(false))]),
+        shape.Struct(_, _) => api.json_schema(t),
+        _ => panic("mcp: `{name}` takes a struct, whose fields are its arguments, not {shape.name(t)}"),
+    }
+}
+
+// Hints, by which a client decides whether to ask the person first. Without
+// one it must take a tool for one that destroys.
+
+// It changes nothing.
+pub fn reads(self: Tool) -> Tool {
+    self.hint("readOnlyHint", true)
+}
+
+// It changes things, but only by adding to them.
+pub fn adds(self: Tool) -> Tool {
+    self.hint("destructiveHint", false)
+}
+
+// It removes or overwrites things.
+pub fn destroys(self: Tool) -> Tool {
+    self.hint("destructiveHint", true)
+}
+
+// Calling it again with the same arguments changes nothing more.
+pub fn repeats(self: Tool) -> Tool {
+    self.hint("idempotentHint", true)
+}
+
+fn hint(self: Tool, name: Str, value: Bool) -> Tool {
+    { self with hints: self.hints.filter(|h| h.key != name) + [json.field(name, json.Bool(value))] }
+}
+
+// It is only for callers whose `Person` has these scopes.
+pub fn needs(self: Tool, scopes: List[Str]) -> Tool {
+    { self with scopes }
+}
+
+// ---------- tools from an API ----------
+
+// Routes of `api` as tools. `offered` names those that agents get, by the
+// route's name, each with what to tell the model of it:
+//
+//     mcp.from_api(todos(db), app, [
+//         ("todo", "One todo, by its number."),
+//         ("add", "Adds a todo and gives it back, with its number."),
+//     ])
+//
+// The arguments are what is in the path and the fields of the query or the
+// body. A call becomes a request that `app` answers, the program's own
+// handler, with all that stands before its routes: sign-in, limits, logs.
+// The caller's headers go along, `Authorization` among them. A `get` or a
+// `query` is said to read, and a `delete` to destroy.
+pub fn from_api(routes: List[api.Route], app: fn(http.Request) -> http.Response, offered: List[(Str, Str)]) -> List[Tool] {
+    offered.map(|o| {
+        let r = routes.find(|r| r.name == o.0) ?? panic("mcp: the API has no route named `{o.0}`")
+        from_route(r, app, o.1)
+    })
+}
+
+fn from_route(r: api.Route, app: fn(http.Request) -> http.Response, about: Str) -> Tool {
+    let segs = r.path.split("/").filter(|s| !s.is_empty())
+    let params = segs.filter(|s| s.starts_with(":") || s.starts_with("*")).map(|s| s.slice(1, s.len()))
+    // a body that is no struct, or has a field named as one in the path, is
+    // an argument of its own
+    let (sent, apart) = match r.input {
+        api.Nothing => (None, false),
+        api.Query(t) => (Some(t), false),
+        api.Body(t) => (Some(t), match t {
+            shape.Struct(_, fs) => fs.any(|f| params.contains(f.key)),
+            _ => true,
+        }),
+    }
+    let mut props = params.map(|p| json.field(p, json.Obj([json.field("type", json.Str("string"))])))
+    let mut required = params
+    let mut defs: List[json.Field] = []
+    if let Some(t) = sent {
+        let json.Obj(fs) = api.json_schema(t) else { panic("mcp: `{r.name}`: no schema") }
+        if let Some(d) = fs.find(|f| f.key == "$defs") {
+            defs = [d]
+        }
+        if apart {
+            props.push(json.field("body", json.Obj(fs.filter(|f| f.key != "$defs"))))
+            required.push("body")
+        } else {
+            for f in fs {
+                match (f.key, f.value) {
+                    ("properties", json.Obj(ps)) => {
+                        props = props + ps
+                    },
+                    ("required", json.Arr(ks)) => {
+                        required = required + ks.map(|k| k.as_str() ?? "")
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    // a list that a query lacks is empty
+    let lists = match r.input {
+        api.Query(shape.Struct(_, fs)) => fs.filter(|f| match f.ty {
+            shape.List(_) => true,
+            _ => false,
+        }).map(|f| f.key),
+        _ => [],
+    }
+    required = required.filter(|k| !lists.contains(k))
+    let mut takes = [json.field("type", json.Str("object")), json.field("properties", json.Obj(props))]
+    if !required.is_empty() {
+        takes.push(json.field("required", json.Arr(required.map(|k| json.Str(k)))))
+    }
+    let is_body = match r.input {
+        api.Body(_) => true,
+        _ => false,
+    }
+    let gives = r.output.flat_map(|t| if t == shape.StrType { None } else { Some(api.json_schema(t)) })
+    let t = made(r.name, about, json.Obj(takes + defs), gives, |c, args| {
+        let mut path = ""
+        for s in segs {
+            path = path + "/" + if s.starts_with(":") {
+                part(args, s.slice(1, s.len()))?
+            } else if s.starts_with("*") {
+                url.encode_path(text_of(args.get(s.slice(1, s.len()))) ?? { return Err("`{s.slice(1, s.len())}` is missing") })
+            } else {
+                url.encode(s)
+            }
+        }
+        let json.Obj(fields) = args else { return Err("the arguments are not an object") }
+        let rest = fields.filter(|f| !params.contains(f.key))
+        let (query, body) = if is_body {
+            ("", json.stringify(if apart {
+                args.get("body") ?? { return Err("`body` is missing") }
+            } else { json.Obj(rest) }))
+        } else {
+            let mut pairs: List[(Str, Str)] = []
+            for f in rest {
+                match f.value {
+                    json.Null => {},
+                    json.Arr(xs) => {
+                        for x in xs {
+                            pairs.push((f.key, text_of(Some(x)) ?? { return Err("`{f.key}` holds something that is no text, number or boolean") }))
+                        }
+                    },
+                    v => pairs.push((f.key, text_of(Some(v)) ?? { return Err("`{f.key}` is no text, number or boolean") })),
+                }
+            }
+            (if pairs.is_empty() { "" } else { "?" + url.build_query(pairs) }, "")
+        }
+        let own = match c.request {
+            Some(from) => from.headers.filter(|h| goes_along(h.name.to_lower())),
+            None => [],
+        }
+        let kind = if is_body { [http.Header { name: "Content-Type", value: "application/json" }] } else { [] }
+        let a = app(http.new_request(r.method, (if path == "" { "/" } else { path }) + query, own + kind, body))
+        if a.status >= 200 && a.status < 300 {
+            return Ok(match gives {
+                Some(_) => Done { content: [Text(a.body)], json: Some(a.body), failed: false },
+                None if a.body == "" => Done { content: [Text("done")], json: None, failed: false },
+                None => Done { content: [Text((json.parse(a.body) ?? json.Null).as_str() ?? a.body)], json: None, failed: false },
+            })
+        }
+        let why = (json.parse(a.body) ?? json.Null).get("error").flat_map(|e| e.as_str()) ?? http.reason(a.status)
+        Ok(Done { content: [Text("{a.status}: {why}")], json: None, failed: true })
+    })
+    match r.method {
+        "GET" => t.reads(),
+        "DELETE" => t.destroys().repeats(),
+        "PUT" => t.repeats(),
+        "POST" => t,
+        _ => t,
+    }
+}
+
+// An argument that is one part of a path.
+fn part(args: json.Value, name: Str) -> Result[Str, Str] {
+    let s = text_of(args.get(name)) ?? { return Err("`{name}` is missing") }
+    // the route would drop an empty part, and a client on the way take a
+    // dot for a step
+    if s == "" || s == "." || s == ".." {
+        return Err("`{name}` cannot be {json.quote(s)}")
+    }
+    Ok(url.encode(s))
+}
+
+fn text_of(v: Option[json.Value]) -> Option[Str] {
+    match v {
+        Some(json.Str(s)) => Some(s),
+        Some(json.Int(_)) | Some(json.Num(_)) | Some(json.Bool(_)) => v.map(|v| json.stringify(v)),
+        _ => None,
+    }
+}
+
+// The headers that say something of the caller, and not of the message.
+fn goes_along(name: Str) -> Bool {
+    let own = ["accept", "accept-encoding", "connection", "content-encoding", "content-length", "content-type", "expect", "keep-alive", "last-event-id", "origin", "te", "trailer", "transfer-encoding", "upgrade"]
+    !own.contains(name) && !name.starts_with("mcp-") && !name.starts_with("sec-")
+}
+
+// ---------- resources ----------
+
+// Something to read at a URI, or at all those of a template.
+pub struct Resource {
+    pub uri: Str,
+    pub name: Str,
+    pub about: Str,
+    // what it is: `text/markdown`
+    pub kind: Str,
+    parts: List[Part],
+    read: fn(Call, Map[Str, Str]) -> Result[Option[Content], Fail],
+}
+
+// A text at `uri`: `mcp.resource("shop://terms", "Terms", "What we promise.",
+// "text/markdown", |_| Ok(terms()))`.
+pub fn resource(uri: Str, name: Str, about: Str, kind: Str, f: fn(Call) -> Result[Str, Fail]) -> Resource {
+    at(uri, name, about, kind, [Plain(uri)], |c, _| Ok(Some(Page(uri, kind, f(c)?))))
+}
+
+// Bytes at `uri`, a picture say.
+pub fn file(uri: Str, name: Str, about: Str, kind: Str, f: fn(Call) -> Result[Bytes, Fail]) -> Resource {
+    at(uri, name, about, kind, [Plain(uri)], |c, _| Ok(Some(File(uri, kind, f(c)?))))
+}
+
+// Texts at the URIs of a template, `order://\{id}`. `f` gets what stands for
+// each name, `at["id"]`, and gives None where there is nothing. A name takes
+// all up to the next `/`, and `\{+path}` takes those too.
+pub fn resources(template: Str, name: Str, about: Str, kind: Str, f: fn(Call, Map[Str, Str]) -> Result[Option[Str], Fail]) -> Resource {
+    at(template, name, about, kind, parts_of(template), |c, vars| Ok((f(c, vars)?).map(|s| Page("", kind, s))))
+}
+
+// Bytes at the URIs of a template.
+pub fn files(template: Str, name: Str, about: Str, kind: Str, f: fn(Call, Map[Str, Str]) -> Result[Option[Bytes], Fail]) -> Resource {
+    at(template, name, about, kind, parts_of(template), |c, vars| Ok((f(c, vars)?).map(|b| File("", kind, b))))
+}
+
+fn at(uri: Str, name: Str, about: Str, kind: Str, parts: List[Part], read: fn(Call, Map[Str, Str]) -> Result[Option[Content], Fail]) -> Resource {
+    Resource { uri, name, about, kind, parts, read }
+}
+
+// A template: what stands as it is, and names, with whether one takes a `/`.
+enum Part {
+    Plain(Str),
+    Name(Str, Bool),
+}
+
+fn parts_of(template: Str) -> List[Part] {
+    let mut out: List[Part] = []
+    let mut rest = template
+    while let Some(open) = rest.index_of("\{") {
+        let close = rest.index_of("}") ?? panic("mcp: the template `{template}` has a `\{` without its `}`")
+        if close < open {
+            panic("mcp: the template `{template}` has a `}` without its `\{`")
+        }
+        if open > 0 {
+            out.push(Plain(rest.slice(0, open)))
+        } else if !out.is_empty() {
+            panic("mcp: the template `{template}` has two names with nothing between them")
+        }
+        let inside = rest.slice(open + 1, close)
+        let deep = inside.starts_with("+")
+        let name = if deep { inside.slice(1, inside.len()) } else { inside }
+        if name == "" || !name.bytes().all(|b| b == 95 || (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)) {
+            panic("mcp: the template `{template}` has `\{{inside}}`: a name is letters, digits and `_`, with `+` before it for one that takes a `/`")
+        }
+        out.push(Name(name, deep))
+        rest = rest.slice(close + 1, rest.len())
+    }
+    if out.is_empty() {
+        panic("mcp: the template `{template}` has no `\{name}`: `resource` and `file` are for one URI")
+    }
+    if rest == "" { out } else { out + [Plain(rest)] }
+}
+
+// What stands for each name of a template in `uri`, None when it is not one
+// of the template's.
+fn matched(parts: List[Part], uri: Str) -> Option[Map[Str, Str]] {
+    let mut vars: Map[Str, Str] = map()
+    let mut rest = uri
+    for (i, p) in parts.with_index() {
+        match p {
+            Plain(s) => {
+                if !rest.starts_with(s) {
+                    return None
+                }
+                rest = rest.slice(s.len(), rest.len())
+            },
+            Name(name, deep) => {
+                let end = match parts.get(i + 1) {
+                    // the last piece of text is at the end, wherever else it is
+                    Some(Plain(s)) if i + 2 == parts.len() => if rest.ends_with(s) { rest.len() - s.len() } else { return None },
+                    Some(Plain(s)) => rest.index_of(s)?,
+                    _ => rest.len(),
+                }
+                let value = rest.slice(0, end)
+                if value == "" || (!deep && value.contains("/")) {
+                    return None
+                }
+                match url.decode(value) {
+                    // `%2F` is no way around it
+                    Ok(v) if deep || !v.contains("/") => { vars[name] = v },
+                    _ => { return None },
+                }
+                rest = rest.slice(end, rest.len())
+            },
+        }
+    }
+    if rest == "" { Some(vars) } else { None }
+}
+
+// ---------- prompts ----------
+
+// A prompt that a person picks, by a command say, to start a piece of work.
+pub struct Prompt {
+    pub name: Str,
+    pub about: Str,
+    args: List[shape.Field],
+    completes: List[(Str, fn(Str) -> List[Str])],
+    run: fn(Call, json.Value) -> Result[List[Message], Fail],
+}
+
+// One message of a prompt.
+pub struct Message {
+    role: Str,
+    content: Content,
+}
+
+// What the person says: `mcp.user(mcp.Text("Review this."))`.
+pub fn user(content: Content) -> Message {
+    Message { role: "user", content }
+}
+
+// What the model has said.
+pub fn assistant(content: Content) -> Message {
+    Message { role: "assistant", content }
+}
+
+// A prompt that `f` writes. `takes` is a struct of what the person fills in,
+// which are texts: each field is a `Str`, an enum that holds nothing, or an
+// `Option` of one. `mcp.Nothing` is for one with nothing to fill in.
+pub fn prompt[A](name: Str, about: Str, takes: shape.Of[A], f: fn(Call, A) -> Result[List[Message], Fail]) -> Prompt {
+    let shape.Struct(_, args) = takes.ty else { panic("mcp: `{name}` takes a struct, not {shape.name(takes.ty)}") }
+    let mut completes: List[(Str, fn(Str) -> List[Str])] = []
+    for a in args {
+        match a.ty {
+            shape.StrType | shape.Option([shape.StrType]) => {},
+            shape.Enum(_, cs) | shape.Option([shape.Enum(_, cs)]) if cs.all(|c| c.payload.is_empty()) => {
+                let all = cs.map(|c| c.name)
+                completes.push((a.key, |typed: Str| all.filter(|n| n.to_lower().starts_with(typed.to_lower()))))
+            },
+            _ => panic("mcp: `{name}`: `{a.name}` is a text for a person to fill in, not {shape.name(a.ty)}"),
+        }
+    }
+    let read = api.decoder(takes)
+    Prompt { name, about, args, completes, run: |c, args| {
+        let given = read(args)?
+        f(c, given)
+    } }
+}
+
+// How to finish argument `arg` while the person types it: `f` gets what is
+// there so far. An enum needs none.
+pub fn completing(self: Prompt, arg: Str, f: fn(Str) -> List[Str]) -> Prompt {
+    if !self.args.any(|a| a.key == arg) {
+        panic("mcp: the prompt `{self.name}` has no argument `{arg}`")
+    }
+    { self with completes: self.completes.filter(|c| c.0 != arg) + [(arg, f)] }
+}
+
+// ---------- the server ----------
+
+// A server. Change a field with `with`: `{ s with origins: [...] }`.
+pub struct Server {
+    pub name: Str,
+    pub version: Str,
+    tools: List[Tool],
+    resources: List[Resource],
+    prompts: List[Prompt],
+    instructions: Str,
+    report: fn(Str),
+    // The sites whose pages may call it from a browser,
+    // `https://app.example.com`. A page on this machine may call a server on
+    // this machine, and what is no browser needs no leave.
+    pub origins: List[Str],
+    // Who may call it over HTTP. Anyone, without one.
+    pub guard: Option[Guard],
+    // Signs what `ask` has the client keep between two rounds: 32 random
+    // bytes, the same in every copy of the program. Without it, a client can
+    // change the answers it gave before, which it could have given that way
+    // in the first place.
+    pub key: Option[Bytes],
+    // How long a client may keep the lists of what there is.
+    pub fresh: Int[ms],
+}
+
+// A server named `name`, of the program's `version`. `report` gets a line
+// for each `IoError` and panic of a handler. `instructions` tell the model
+// what goes for all of it: how the tools belong together, what to do first.
+pub fn server(name: Str, version: Str, report: fn(Str), tools: List[Tool] = [], resources: List[Resource] = [], prompts: List[Prompt] = [], instructions: Str = "") -> Server {
+    once("tools", tools.map(|t| t.name))
+    once("resources", resources.map(|r| r.uri))
+    once("prompts", prompts.map(|p| p.name))
+    Server { name, version, tools, resources, prompts, instructions, report, origins: [], guard: None, key: None, fresh: 1min }
+}
+
+fn once(what: Str, names: List[Str]) {
+    let mut seen: Map[Str, Bool] = map()
+    for n in names {
+        if seen.contains(n) {
+            panic("mcp: two {what} are `{n}`")
+        }
+        seen[n] = true
+    }
+}
+
+// ---------- messages ----------
+
+// The version without a handshake, and those that open with `initialize`,
+// the newest first.
+fn current() -> Str {
+    "2026-07-28"
+}
+
+fn older() -> List[Str] {
+    ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
+}
+
+// A JSON object of keys and of values that are JSON already.
+type Pairs = List[(Str, Str)]
+
+fn obj(ps: Pairs) -> Str {
+    "\{" + ps.map(|p| json.quote(p.0) + ":" + p.1).join(",") + "}"
+}
+
+fn arr(xs: List[Str]) -> Str {
+    "[" + xs.join(",") + "]"
+}
+
+// A request, or a notification when it has no id.
+struct Asked {
+    id: Option[json.Value],
+    method: Str,
+    params: json.Value,
+    modern: Bool,
+}
+
+// Why a request has no result.
+struct Bad {
+    code: Int,
+    why: Str,
+    data: Pairs,
+    // over HTTP
+    status: Int,
+    scopes: List[Str],
+}
+
+fn bad(code: Int, why: Str, data: Pairs = [], status: Int = 200) -> Bad {
+    Bad { code, why, data, status, scopes: [] }
+}
+
+fn meta(m: json.Value, key: Str) -> Option[json.Value] {
+    m.get("_meta")?.get(key)
+}
+
+fn own(key: Str) -> Str {
+    "io.modelcontextprotocol/" + key
+}
+
+fn read(text: Str) -> Result[Asked, (json.Value, Bad)] {
+    let v = match json.parse(text) {
+        Ok(v) => v,
+        Err(why) => { return Err((json.Null, bad(-32700, "not JSON: {why}", [], 400))) },
+    }
+    let id = v.get("id")
+    let sayable = match id {
+        Some(json.Str(_)) | Some(json.Int(_)) => id ?? json.Null,
+        _ => json.Null,
+    }
+    let wrong = |why: Str| Err((sayable, bad(-32600, why, [], 400)))
+    let json.Obj(_) = v else { return wrong("a message is one JSON object") }
+    if v.get("jsonrpc") != Some(json.Str("2.0")) {
+        return wrong("`jsonrpc` is not \"2.0\"")
+    }
+    if id.is_some() && sayable == json.Null {
+        return wrong("`id` is not a string or a whole number")
+    }
+    let method = match v.get("method") {
+        Some(json.Str(m)) => m,
+        // an answer to a question of `serve_stdio`'s
+        None if v.get("result").is_some() || v.get("error").is_some() => { return Ok(Asked { id: None, method: "", params: v, modern: false }) },
+        _ => { return wrong("`method` is missing") },
+    }
+    let params = v.get("params") ?? json.Obj([])
+    let json.Obj(_) = params else { return Err((sayable, bad(-32602, "`params` is not an object", [], 400))) }
+    Ok(Asked { id, method, params, modern: method == "server/discover" || meta(params, own("protocolVersion")).is_some() })
+}
+
+// What a request without a handshake must say.
+fn check(m: Asked) -> Result[(), Bad] {
+    if !m.modern || m.id.is_none() {
+        return Ok(())
+    }
+    let Some(json.Str(version)) = meta(m.params, own("protocolVersion")) else {
+        return Err(bad(-32602, "`_meta` has no `{own("protocolVersion")}`", [], 400))
+    }
+    if version != current() {
+        return Err(bad(-32022, "this server does not speak version {version}", [("supported", arr([json.quote(current())])), ("requested", json.quote(version))], 400))
+    }
+    match meta(m.params, own("clientCapabilities")) {
+        Some(json.Obj(_)) => Ok(()),
+        _ => Err(bad(-32602, "`_meta` has no `{own("clientCapabilities")}`", [], 400)),
+    }
+}
+
+fn good(id: json.Value, result: Pairs) -> Str {
+    obj([("jsonrpc", "\"2.0\""), ("id", json.stringify(id)), ("result", obj(result))])
+}
+
+fn failure(id: json.Value, b: Bad) -> Str {
+    let data = if b.data.is_empty() { [] } else { [("data", obj(b.data))] }
+    obj([("jsonrpc", "\"2.0\""), ("id", json.stringify(id)), ("error", obj([("code", b.code.to_str()), ("message", json.quote(b.why))] + data))])
+}
+
+// ---------- answering ----------
+
+// Where a call comes from and where it can speak. `can` is what a client
+// said that it does when it opened with `initialize`, and `put` puts a
+// question to it, which only a connection that stays open allows.
+struct From {
+    request: Option[http.Request],
+    who: Option[Person],
+    say: fn(Str),
+    can: json.Value,
+    put: Option[fn(Need) -> Result[json.Value, Str]],
+}
+
+fn from_http(r: http.Request, who: Option[Person], say: fn(Str)) -> From {
+    From { request: Some(r), who, say, can: json.Null, put: None }
+}
+
+// The result of `m`, with all that its version puts around one.
+fn answer(self: Server, m: Asked, from: From) -> Result[Pairs, Bad] {
+    check(m)?
+    let out = self.result(m, from)?
+    if !m.modern {
+        return Ok(out)
+    }
+    let ty = if out.any(|p| p.0 == "resultType") { [] } else { [("resultType", "\"complete\"")] }
+    Ok(ty + out + [("_meta", obj([(own("serverInfo"), self.info())]))])
+}
+
+fn info(self: Server) -> Str {
+    obj([("name", json.quote(self.name)), ("version", json.quote(self.version))])
+}
+
+fn result(self: Server, m: Asked, from: From) -> Result[Pairs, Bad] {
+    match m.method {
+        "server/discover" => Ok([("supportedVersions", arr([json.quote(current())])), ("capabilities", self.capabilities())] + self.told() + self.kept(m)),
+        "initialize" if !m.modern => {
+            let asked = m.params.get("protocolVersion").flat_map(|v| v.as_str()) ?? ""
+            let version = if older().contains(asked) { asked } else { older()[0] }
+            Ok([("protocolVersion", json.quote(version)), ("capabilities", self.capabilities()), ("serverInfo", self.info())] + self.told())
+        },
+        "ping" if !m.modern => Ok([]),
+        "tools/list" if !self.tools.is_empty() => self.list(m, "tools", self.tools.map(|t| t.listed(m.modern))),
+        "tools/call" if !self.tools.is_empty() => self.call_tool(m, from),
+        "resources/list" if !self.resources.is_empty() => self.list(m, "resources", self.resources.filter(|r| !r.is_template()).map(|r| r.listed("uri"))),
+        "resources/templates/list" if !self.resources.is_empty() => self.list(m, "resourceTemplates", self.resources.filter(|r| r.is_template()).map(|r| r.listed("uriTemplate"))),
+        "resources/read" if !self.resources.is_empty() => self.read_resource(m, from),
+        "prompts/list" if !self.prompts.is_empty() => self.list(m, "prompts", self.prompts.map(|p| p.listed())),
+        "prompts/get" if !self.prompts.is_empty() => self.get_prompt(m, from),
+        "completion/complete" if !self.prompts.is_empty() => self.complete(m),
+        _ => Err(bad(-32601, "no method `{m.method}`", [], if m.modern { 404 } else { 200 })),
+    }
+}
+
+fn capabilities(self: Server) -> Str {
+    let mut out: Pairs = []
+    if !self.tools.is_empty() {
+        out.push(("tools", "\{}"))
+    }
+    if !self.resources.is_empty() {
+        out.push(("resources", "\{}"))
+    }
+    if !self.prompts.is_empty() {
+        out.push(("prompts", "\{}"))
+        out.push(("completions", "\{}"))
+    }
+    obj(out)
+}
+
+fn told(self: Server) -> Pairs {
+    if self.instructions == "" { [] } else { [("instructions", json.quote(self.instructions))] }
+}
+
+// How long a client may keep an answer, and whether a proxy may give it to
+// others.
+fn kept(self: Server, m: Asked) -> Pairs {
+    if !m.modern {
+        return []
+    }
+    [("ttlMs", self.fresh.value().to_str()), ("cacheScope", if self.guard.is_some() { "\"private\"" } else { "\"public\"" })]
+}
+
+fn list(self: Server, m: Asked, name: Str, items: List[Str]) -> Result[Pairs, Bad] {
+    // everything is on the first page, so there is no way to a second
+    match m.params.get("cursor") {
+        None | Some(json.Null) => Ok([(name, arr(items))] + self.kept(m)),
+        Some(_) => Err(bad(-32602, "no such `cursor`")),
+    }
+}
+
+fn listed(self: Tool, modern: Bool) -> Str {
+    let mut out = [("name", json.quote(self.name))]
+    if self.title != "" {
+        out.push(("title", json.quote(self.title)))
+    }
+    out.push(("description", json.quote(self.about)))
+    out.push(("inputSchema", json.stringify(self.takes)))
+    // before 2026 a result was always an object
+    if let Some(g) = self.gives && (modern || g.get("type") == Some(json.Str("object"))) {
+        out.push(("outputSchema", json.stringify(g)))
+    }
+    if !self.hints.is_empty() {
+        out.push(("annotations", json.stringify(json.Obj(self.hints))))
+    }
+    obj(out)
+}
+
+fn name_of(m: Asked, key: Str = "name") -> Result[Str, Bad] {
+    match m.params.get(key) {
+        Some(json.Str(s)) => Ok(s),
+        _ => Err(bad(-32602, "`{key}` is missing")),
+    }
+}
+
+fn arguments_of(m: Asked) -> Result[json.Value, Bad] {
+    match m.params.get("arguments") {
+        None => Ok(json.Obj([])),
+        Some(json.Obj(fs)) => Ok(json.Obj(fs)),
+        Some(_) => Err(bad(-32602, "`arguments` is not an object")),
+    }
+}
+
+fn call_tool(self: Server, m: Asked, from: From) -> Result[Pairs, Bad] {
+    let name = name_of(m)?
+    let t = match self.tools.find(|t| t.name == name) {
+        Some(t) => t,
+        None => { return Err(bad(-32602, "no tool `{name}`")) },
+    }
+    // over standard input there is nobody but the one who started it
+    if from.request.is_some() && !t.scopes.is_empty() {
+        let has = from.who.map(|p| p.scopes) ?? []
+        if !t.scopes.all(|s| has.contains(s)) {
+            return Err({ bad(-32600, "`{name}` needs the scope {t.scopes.join(" ")}", [], 403) with scopes: t.scopes })
+        }
+    }
+    let args = arguments_of(m)?
+    let said = |why: Str| Ok([("content", arr([block(Text(why))])), ("isError", "true")])
+    match self.run(m, from, "the tool `{name}`", |c| (t.run)(c, args))? {
+        Went(d) => {
+            let mut out = [("content", arr(d.content.map(block)))]
+            if let Some(j) = d.json && (m.modern || j.starts_with("\{")) {
+                out.push(("structuredContent", j))
+            }
+            if d.failed {
+                out.push(("isError", "true"))
+            }
+            Ok(out)
+        },
+        Asks(ps) => Ok(ps),
+        Failed(why) => said(why),
+        Broke => said("internal error"),
+    }
+}
+
+// How a handler ended.
+enum Ended[T] {
+    Went(T),
+    // the result that says what the client is to find out
+    Asks(Pairs),
+    // for the model to read
+    Failed(Str),
+    Broke,
+}
+
+fn run[T](self: Server, m: Asked, from: From, what: Str, f: fn(Call) -> Result[T, Fail]) -> Result[Ended[T], Bad] {
+    let about = hash.sha256_hex((m.method + "\n" + json.stringify(json.Obj([
+        json.field("name", m.params.get("name") ?? (m.params.get("uri") ?? json.Null)),
+        json.field("arguments", m.params.get("arguments") ?? json.Null),
+        json.field("who", json.Str(from.who.map(|p| p.id) ?? "")),
+    ]))).to_bytes())
+    let mut given = self.given(m, about)?
+    let used: Shared[List[Str]] = shared([])
+    let info = if m.modern { meta(m.params, own("clientInfo")) } else { None }
+    let part = |k: Str| info.flat_map(|i| i.get(k)).flat_map(|v| v.as_str()) ?? ""
+    let mut rounds = 0
+    while true {
+        let c = Call {
+            request: from.request,
+            who: from.who,
+            client: "{part("name")} {part("version")}".trim(),
+            modern: m.modern,
+            can: if m.modern { meta(m.params, own("clientCapabilities")) ?? json.Null } else { from.can },
+            token: meta(m.params, "progressToken"),
+            given,
+            used: |k| {
+                let _ = used.update(|ks| if ks.contains(k) { ks } else { ks + [k] })
+            },
+            say: from.say,
+        }
+        return match catch(|| f(c)) {
+            Ok(Ok(x)) => Ok(Went(x)),
+            Ok(Err(Waiting(w))) => match from.put {
+                // the client is there to be asked now
+                Some(put) if !m.modern => {
+                    rounds = rounds + 1
+                    if let Some(k) = lacking(c, w) {
+                        return Ok(Failed("this needs a client that can do `{k}`"))
+                    }
+                    if rounds > 50 {
+                        return Ok(Failed("the client's answers do not fit what it was asked"))
+                    }
+                    for n in w.needs {
+                        match put(n) {
+                            Ok(v) => { given[n.key] = v },
+                            Err(why) => { return Ok(Failed("the client could not find out what this needs: {why}")) },
+                        }
+                    }
+                    continue
+                },
+                _ => self.waits(c, w, about, used.get()),
+            },
+            Ok(Err(IoError(e))) => {
+                (self.report)("mcp: {what}: {e.message()}")
+                Ok(Broke)
+            },
+            Ok(Err(api.Fault(e))) => Ok(Failed(e.error)),
+            Ok(Err(Str(why))) => Ok(Failed(why)),
+            Err(why) => {
+                (self.report)("mcp: {what} panicked: {why}")
+                Ok(Broke)
+            },
+        }
+    }
+    Ok(Broke)
+}
+
+// The first thing that `w` needs and the client does not do.
+fn lacking(c: Call, w: Waiting) -> Option[Str] {
+    w.needs.map(|n| n.method.split("/")[0]).find(|k| !["elicitation", "sampling", "roots"].contains(k) || !c.can(k))
+}
+
+fn waits[T](self: Server, c: Call, w: Waiting, about: Str, used: List[Str]) -> Result[Ended[T], Bad] {
+    if !c.modern {
+        return Ok(Failed("this needs an answer from the person, and over HTTP only clients of version {current()} of the protocol or later can be asked for one"))
+    }
+    if let Some(first) = lacking(c, w) {
+        return Err(bad(-32021, "this needs a client that can do `{first}`", [("requiredCapabilities", obj([(first, if first == "elicitation" { "\{\"form\":\{}}" } else { "\{}" })]))], 400))
+    }
+    let earlier = json.Obj(used.map(|k| json.field(k, c.given.get(k) ?? json.Null)))
+    Ok(Asks([
+        ("resultType", "\"input_required\""),
+        ("inputRequests", obj(w.needs.map(|n| (n.key, obj([("method", json.quote(n.method)), ("params", json.stringify(n.params))]))))),
+        ("requestState", json.quote(self.sealed(about, earlier))),
+    ]))
+}
+
+// What the client keeps and sends back: which request it is for and the
+// answers so far, in base64, and a signature.
+fn sealed(self: Server, about: Str, earlier: json.Value) -> Str {
+    let text = base64.encode_url(json.stringify(json.Obj([json.field("for", json.Str(about)), json.field("given", earlier)])).to_bytes())
+    "{text}.{self.signed(text)}"
+}
+
+fn signed(self: Server, text: Str) -> Str {
+    match self.key {
+        Some(k) => hash.hmac_sha256_hex(k, text.to_bytes()),
+        None => "",
+    }
+}
+
+// The answers that came with `m`, and those of the rounds before.
+fn given(self: Server, m: Asked, about: Str) -> Result[Map[Str, json.Value], Bad] {
+    let mut out: Map[Str, json.Value] = map()
+    if let Some(s) = m.params.get("requestState") {
+        let wrong = bad(-32602, "`requestState` is not what this server gave for this request")
+        let json.Str(s) = s else { return Err(wrong) }
+        let [text, mark] = s.split(".") else { return Err(wrong) }
+        if !hash.equal(mark.to_bytes(), self.signed(text).to_bytes()) {
+            return Err(wrong)
+        }
+        let state = match base64.decode_url(text) {
+            Ok(b) => json.parse(b.to_str()) ?? json.Null,
+            Err(_) => json.Null,
+        }
+        match (state.get("for"), state.get("given")) {
+            (Some(json.Str(a)), Some(json.Obj(fs))) if a == about => {
+                for f in fs {
+                    out[f.key] = f.value
+                }
+            },
+            _ => { return Err(wrong) },
+        }
+    }
+    match m.params.get("inputResponses") {
+        None => {},
+        Some(json.Obj(fs)) => {
+            for f in fs {
+                out[f.key] = f.value
+            }
+        },
+        Some(_) => { return Err(bad(-32602, "`inputResponses` is not an object")) },
+    }
+    Ok(out)
+}
+
+fn block(c: Content) -> Str {
+    let bytes_of = |ty: Str, b: Bytes, kind: Str| obj([("type", json.quote(ty)), ("data", json.quote(base64.encode(b))), ("mimeType", json.quote(kind))])
+    match c {
+        Text(s) => obj([("type", "\"text\""), ("text", json.quote(s))]),
+        Image(b, kind) => bytes_of("image", b, kind),
+        Audio(b, kind) => bytes_of("audio", b, kind),
+        Link(uri, name, kind) => obj([("type", "\"resource_link\""), ("uri", json.quote(uri)), ("name", json.quote(name)), ("mimeType", json.quote(kind))]),
+        Page(uri, _, _) | File(uri, _, _) => obj([("type", "\"resource\""), ("resource", held(uri, c))]),
+    }
+}
+
+// What a resource holds.
+fn held(uri: Str, c: Content) -> Str {
+    let (kind, what) = match c {
+        Page(_, kind, s) => (kind, ("text", json.quote(s))),
+        File(_, kind, b) => (kind, ("blob", json.quote(base64.encode(b)))),
+        _ => ("text/plain", ("text", "\"\"")),
+    }
+    obj([("uri", json.quote(uri)), ("mimeType", json.quote(kind)), what])
+}
+
+fn is_template(self: Resource) -> Bool {
+    match self.parts {
+        [Plain(_)] => false,
+        _ => true,
+    }
+}
+
+fn listed(self: Resource, key: Str) -> Str {
+    obj([(key, json.quote(self.uri)), ("name", json.quote(self.name)), ("description", json.quote(self.about)), ("mimeType", json.quote(self.kind))])
+}
+
+fn read_resource(self: Server, m: Asked, from: From) -> Result[Pairs, Bad] {
+    let uri = name_of(m, "uri")?
+    let none = bad(-32602, "no resource at {uri}", [("uri", json.quote(uri))])
+    // one with a URI of its own comes before the templates
+    let mut place = self.resources.find(|r| !r.is_template() && r.uri == uri).map(|r| (r, map()))
+    if place.is_none() {
+        for r in self.resources.filter(|r| r.is_template()) {
+            if let Some(vars) = matched(r.parts, uri) {
+                place = Some((r, vars))
+                break
+            }
+        }
+    }
+    let (r, vars) = match place {
+        Some(p) => p,
+        None => { return Err(none) },
+    }
+    match self.run(m, from, "the resource {uri}", |c| (r.read)(c, vars))? {
+        Went(Some(c)) => {
+            // it may be another one the next time, and for another caller
+            let kept = if m.modern { [("ttlMs", "0"), ("cacheScope", "\"private\"")] } else { [] }
+            Ok([("contents", arr([held(uri, c)]))] + kept)
+        },
+        Went(None) => Err(none),
+        Asks(ps) => Ok(ps),
+        Failed(why) => Err(bad(-32603, why)),
+        Broke => Err(bad(-32603, "internal error")),
+    }
+}
+
+fn listed(self: Prompt) -> Str {
+    let args = self.args.map(|a| {
+        let needed = match a.ty {
+            shape.Option(_) => "false",
+            _ => "true",
+        }
+        obj([("name", json.quote(a.key))] + (shape.tag(a, "about").map(|s| [("description", json.quote(s))]) ?? []) + [("required", needed)])
+    })
+    obj([("name", json.quote(self.name)), ("description", json.quote(self.about)), ("arguments", arr(args))])
+}
+
+fn get_prompt(self: Server, m: Asked, from: From) -> Result[Pairs, Bad] {
+    let name = name_of(m)?
+    let p = match self.prompts.find(|p| p.name == name) {
+        Some(p) => p,
+        None => { return Err(bad(-32602, "no prompt `{name}`")) },
+    }
+    let args = arguments_of(m)?
+    match self.run(m, from, "the prompt `{name}`", |c| (p.run)(c, args))? {
+        Went(ms) => Ok([("description", json.quote(p.about)), ("messages", arr(ms.map(|x| obj([("role", json.quote(x.role)), ("content", block(x.content))]))))]),
+        Asks(ps) => Ok(ps),
+        Failed(why) => Err(bad(-32602, why)),
+        Broke => Err(bad(-32603, "internal error")),
+    }
+}
+
+fn complete(self: Server, m: Asked) -> Result[Pairs, Bad] {
+    let at = |a: Str, b: Str| m.params.get(a).flat_map(|v| v.get(b)).flat_map(|v| v.as_str())
+    let mut found: List[Str] = []
+    if at("ref", "type") == Some("ref/prompt") {
+        let name = at("ref", "name") ?? ""
+        let p = match self.prompts.find(|p| p.name == name) {
+            Some(p) => p,
+            None => { return Err(bad(-32602, "no prompt `{name}`")) },
+        }
+        let arg = match at("argument", "name") {
+            Some(a) => a,
+            None => { return Err(bad(-32602, "`argument` has no `name`")) },
+        }
+        if let Some((_, f)) = p.completes.find(|c| c.0 == arg) {
+            found = match catch(|| f(at("argument", "value") ?? "")) {
+                Ok(all) => all,
+                Err(why) => {
+                    (self.report)("mcp: completing `{arg}` of `{name}` panicked: {why}")
+                    return Err(bad(-32603, "internal error"))
+                },
+            }
+        }
+    }
+    let more = found.len() > 100
+    Ok([("completion", obj([("values", arr(found.take(100).map(json.quote))), ("total", found.len().to_str()), ("hasMore", if more { "true" } else { "false" })]))])
+}
+
+// ---------- standard input and output ----------
+
+// Answers the client that started this program, over its standard input and
+// output, until the input ends. Calls run side by side, and one that the
+// client cancels stops at its next wait. Nothing else may write to standard
+// output meanwhile: log to standard error.
+pub fn serve_stdio(self: Server, input: Stdin, output: Stdout) {
+    let running: Shared[Map[Str, Chan[()]]] = shared(map())
+    // the questions to a client that opened with `initialize`, and what it can do
+    let asking: Shared[Map[Str, Chan[json.Value]]] = shared(map())
+    let can: Shared[json.Value] = shared(json.Null)
+    let asked = atomic(0)
+    let put = |n: Need| {
+        let id = json.Str("limen-{asked.add(1)}")
+        let key = json.stringify(id)
+        let said: Chan[json.Value] = channel(1)
+        let _ = asking.update(|all| with_key(all, key, said))
+        output.print(obj([("jsonrpc", "\"2.0\""), ("id", key), ("method", json.quote(n.method)), ("params", json.stringify(n.params))]))
+        let v = said.recv() ?? json.Null
+        let _ = asking.update(|all| without_key(all, key))
+        match v.get("result") {
+            Some(r) => Ok(r),
+            None => Err(v.get("error").flat_map(|e| e.get("message")).flat_map(|t| t.as_str()) ?? "it is gone"),
+        }
+    }
+    let _ = group g interleaved {
+        while let Some(line) = input.read_line() {
+            if line.trim() == "" {
+                continue
+            }
+            let m = match read(line) {
+                Ok(m) => m,
+                Err((id, b)) => {
+                    output.print(failure(id, b))
+                    continue
+                },
+            }
+            let id = match m.id {
+                Some(id) => id,
+                None => {
+                    if m.method == "" && let Some(said) = asking.get().get(json.stringify(m.params.get("id") ?? json.Null)) {
+                        // a second answer to one question is dropped
+                        select {
+                            said.send(m.params) => (),
+                            _ => (),
+                        }
+                    }
+                    if m.method == "notifications/cancelled" && let Some(id) = m.params.get("requestId") {
+                        if let Some(stop) = running.get().get(json.stringify(id)) {
+                            ring(stop)
+                        }
+                    }
+                    continue
+                },
+            }
+            let key = json.stringify(id)
+            let stop: Chan[()] = channel(1)
+            let _ = running.update(|all| with_key(all, key, stop))
+            if m.method == "initialize" {
+                can.set(m.params.get("capabilities") ?? json.Null)
+            }
+            g.go(|| {
+                let _ = group one interleaved until stop.recv() {
+                    output.print(match self.answer(m, From { request: None, who: None, say: |s| output.print(s), can: can.get(), put: Some(put) }) {
+                        Ok(r) => good(id, r),
+                        Err(b) => failure(id, b),
+                    })
+                }
+                let _ = running.update(|all| without_key(all, key))
+            })
+        }
+        // nobody is there to answer
+        for said in asking.get().values() {
+            select {
+                said.send(json.Null) => (),
+                _ => (),
+            }
+        }
+    }
+}
+
+fn with_key[T](all: Map[Str, T], key: Str, value: T) -> Map[Str, T] {
+    let mut all = all
+    all[key] = value
+    all
+}
+
+fn without_key[T](all: Map[Str, T], key: Str) -> Map[Str, T] {
+    let mut all = all
+    let _ = all.remove(key)
+    all
+}
+
+// Tells the group that waits for it to stop, once or more.
+fn ring(stop: Chan[()]) {
+    select {
+        stop.send(()) => (),
+        _ => (),
+    }
+}
+
+// ---------- HTTP ----------
+
+// Answers a request at the server's address: `http.on("/mcp", |r, _|
+// s.handle(r))`, with no method before the path. The answer is one JSON
+// text; `streams` is for calls that tell how far they are.
+pub fn handle(self: Server, r: http.Request) -> http.Response {
+    match self.received(r) {
+        Err(a) => a,
+        Ok((m, who)) => self.reply(m, |_| self.answer(m, from_http(r, who, |_| ()))),
+    }
+}
+
+fn reply(self: Server, m: Asked, f: fn(json.Value) -> Result[Pairs, Bad]) -> http.Response {
+    let id = match m.id {
+        Some(id) => id,
+        None => { return http.respond(202, [], "") },
+    }
+    match f(id) {
+        Ok(ps) => http.json(200, good(id, ps)),
+        Err(b) => {
+            let a = http.json(b.status, failure(id, b))
+            if b.scopes.is_empty() { a } else { { a with headers: a.headers + [self.challenge("insufficient_scope", b.scopes)] } }
+        },
+    }
+}
+
+// The answer as a stream of events, for a call at `path` whose client wants
+// to know how far it is. It stops when the client goes. For `http.Server`:
+//
+//     { http.server(clock) with streams: |r| s.streams("/mcp", r) }
+//
+// Everything else is left to the handler, where `handle` answers.
+pub fn streams(self: Server, path: Str, r: http.Request) -> Option[fn(Conn) -> Result[(), IoError]] {
+    if r.method != "POST" || r.path.split("?")[0] != path || !r.body.contains("\"progressToken\"") {
+        return None
+    }
+    Some(|c| self.stream(r, c))
+}
+
+fn stream(self: Server, r: http.Request, c: Conn) -> Result[(), IoError] {
+    let (m, who) = match self.received(r) {
+        Err(a) => { return http.write_response(c, a) },
+        Ok(x) => x,
+    }
+    let (Some(id), Some(_)) = (m.id, meta(m.params, "progressToken")) else {
+        return http.write_response(c, self.reply(m, |_| self.answer(m, from_http(r, who, |_| ()))))
+    }
+    // what is to be sent, from any task of the handler; None after the answer
+    let out: Chan[Option[Str]] = channel(16)
+    let gone: Chan[()] = channel(1)
+    let mut failed: Option[IoError] = None
+    let mut ended = false
+    let _ = group g interleaved until gone.recv() {
+        g.go(|| {
+            // a client says nothing more until it has its answer
+            let _ = c.read()
+            ring(gone)
+        })
+        g.go(|| {
+            out.send(Some(match self.answer(m, from_http(r, who, |s| out.send(Some(s)))) {
+                Ok(ps) => good(id, ps),
+                Err(b) => failure(id, b),
+            }))
+            out.send(None)
+        })
+        match http.events(c) {
+            Ok(e) => {
+                while !ended && failed.is_none() {
+                    match out.recv() {
+                        Some(Some(s)) => {
+                            if let Err(why) = e.send(s) {
+                                failed = Some(why)
+                            }
+                        },
+                        _ => {
+                            ended = true
+                            if let Err(why) = e.finish() {
+                                failed = Some(why)
+                            }
+                        },
+                    }
+                }
+            },
+            Err(why) => { failed = Some(why) },
+        }
+        // ends the tasks that still wait
+        ring(gone)
+    }
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+// The message in a request, and who sent it, or what to answer in its place.
+fn received(self: Server, r: http.Request) -> Result[(Asked, Option[Person]), http.Response] {
+    if r.method != "POST" {
+        let a = http.text(405, "method not allowed\n")
+        return Err({ a with headers: a.headers + [http.Header { name: "Allow", value: "POST" }] })
+    }
+    if !self.welcome(r) {
+        return Err(http.json(403, failure(json.Null, bad(-32600, "pages of this origin may not call this server"))))
+    }
+    let who = self.known(r)?
+    let m = match read(r.body) {
+        Ok(m) => m,
+        Err((id, b)) => { return Err(http.json(b.status, failure(id, b))) },
+    }
+    let version = r.header("mcp-protocol-version")
+    let m = if version == Some(current()) { { m with modern: true } } else { m }
+    match check_headers(r, m) {
+        Ok(_) => Ok((m, who)),
+        Err(b) => Err(http.json(b.status, failure(m.id ?? json.Null, b))),
+    }
+}
+
+// The headers of a request without a handshake repeat what is in it, for
+// what stands between. One that said otherwise would get past a proxy that
+// goes by them.
+fn check_headers(r: http.Request, m: Asked) -> Result[(), Bad] {
+    if !m.modern || m.id.is_none() {
+        return Ok(())
+    }
+    let same = |name: Str, want: Option[Str]| {
+        let want = want ?? { return Ok(()) }
+        match r.header(name) {
+            None => Err(bad(-32020, "the header {name} is missing", [], 400)),
+            Some(h) => if unwrapped(h) == Some(want) { Ok(()) } else { Err(bad(-32020, "the header {name} does not say what the request does", [], 400)) },
+        }
+    }
+    let at = |k: Str| m.params.get(k).flat_map(|v| v.as_str())
+    let version = meta(m.params, own("protocolVersion")).flat_map(|v| v.as_str())
+    same("MCP-Protocol-Version", version)?
+    same("Mcp-Method", Some(m.method))?
+    match m.method {
+        "tools/call" | "prompts/get" => same("Mcp-Name", at("name")),
+        "resources/read" => same("Mcp-Name", at("uri")),
+        _ => Ok(()),
+    }
+}
+
+// A header's value: one that a header cannot hold comes as `=?base64?...?=`.
+fn unwrapped(h: Str) -> Option[Str] {
+    if h.starts_with("=?base64?") && h.ends_with("?=") && h.len() >= 11 {
+        return base64.decode_str(h.slice(9, h.len() - 2)).ok()
+    }
+    Some(h)
+}
+
+// Whether a request may be from where it is. A browser names the page's
+// origin. Another site's page can also reach a server on this machine by a
+// name of its own that leads here, but then that name is the Host too.
+fn welcome(self: Server, r: http.Request) -> Bool {
+    let origin = r.header("origin") ?? { return true }
+    self.origins.contains(origin) || (is_local(after_scheme(origin)) && is_local(r.header("host") ?? ""))
+}
+
+fn after_scheme(origin: Str) -> Str {
+    match origin.index_of("://") {
+        Some(i) => origin.slice(i + 3, origin.len()),
+        None => "",
+    }
+}
+
+fn is_local(host: Str) -> Bool {
+    let name = if host.starts_with("[") { host.split("]")[0] + "]" } else { host.split(":")[0] }
+    ["localhost", "127.0.0.1", "[::1]"].contains(name.to_lower())
+}
+
+// ---------- who may call ----------
+
+// Lets in only those with a token of the program's own authorization server
+// (OAuth 2.1): a client without one is told where to get it, and takes the
+// person there to sign in.
+pub struct Guard {
+    // this server's address, as clients write it: `https://api.example.com/mcp`
+    pub resource: Str,
+    // the authorization servers' addresses, `https://login.example.com`
+    pub issuers: List[Str],
+    // the scopes there are, for clients to ask for
+    pub scopes: List[Str],
+    // Who a token is for, or why it is no good. It must be one that was made
+    // for `resource` (its audience), by one of `issuers`, and not past its
+    // time: a token for another service is not for this one.
+    pub check: fn(Str) -> Result[Person, Str],
+}
+
+// Where clients read who to sign in with, as RFC 9728 has it: put it beside
+// the server's own route. There is none without a `guard`.
+pub fn sign_in_routes(self: Server) -> List[http.Route] {
+    let g = self.guard ?? { return [] }
+    let about = obj([
+        ("resource", json.quote(g.resource)),
+        ("authorization_servers", arr(g.issuers.map(json.quote))),
+        ("scopes_supported", arr(g.scopes.map(json.quote))),
+        ("bearer_methods_supported", "[\"header\"]"),
+    ])
+    let (_, path) = halves(g.resource)
+    [http.on("GET /.well-known/oauth-protected-resource{path}", |_, _| http.json(200, about))]
+}
+
+// `https://a.b/c` as `https://a.b` and `/c`.
+fn halves(address: Str) -> (Str, Str) {
+    let start = address.index_of("://").map(|i| i + 3) ?? 0
+    match address.slice(start, address.len()).index_of("/") {
+        Some(i) => (address.slice(0, start + i), if address.len() == start + i + 1 { "" } else { address.slice(start + i, address.len()) }),
+        None => (address, ""),
+    }
+}
+
+fn challenge(self: Server, error: Str, scopes: List[Str]) -> http.Header {
+    let mut parts: List[Str] = []
+    if error != "" {
+        parts.push("error=\"{error}\"")
+    }
+    if !scopes.is_empty() {
+        parts.push("scope=\"{scopes.join(" ")}\"")
+    }
+    if let Some(g) = self.guard {
+        let (site, path) = halves(g.resource)
+        parts.push("resource_metadata=\"{site}/.well-known/oauth-protected-resource{path}\"")
+    }
+    http.Header { name: "WWW-Authenticate", value: "Bearer " + parts.join(", ") }
+}
+
+fn known(self: Server, r: http.Request) -> Result[Option[Person], http.Response] {
+    let g = self.guard ?? { return Ok(None) }
+    let refused = |error: Str, why: Str| {
+        let a = http.json(401, failure(json.Null, bad(-32600, why)))
+        Err({ a with headers: a.headers + [self.challenge(error, [])] })
+    }
+    let given = r.header("authorization") ?? ""
+    if given.len() < 8 || given.slice(0, 7).to_lower() != "bearer " {
+        return refused("", "sign in first")
+    }
+    match (g.check)(given.slice(7, given.len()).trim()) {
+        Ok(p) => Ok(Some(p)),
+        Err(why) => refused("invalid_token", why),
+    }
+}

@@ -1,0 +1,215 @@
+// The server that the protocol's own conformance suite asks for: tools,
+// resources and prompts with the names and answers that it checks. run.sh
+// runs the suite and the official clients against it, over HTTP at the port
+// in the first argument, or over standard input without one.
+use base64
+use http
+use json
+use mcp
+use shape
+
+@derive(shape)
+struct Named {
+    name: Str,
+}
+
+@derive(shape)
+struct Colour {
+    color: Str,
+}
+
+@derive(shape)
+struct Sure {
+    ok: Bool,
+}
+
+@derive(shape)
+struct Context {
+    context: Str,
+}
+
+@derive(shape)
+struct Two {
+    arg1: Str @tag("about=The first"),
+    arg2: Str @tag("about=The second"),
+}
+
+@derive(shape)
+struct Source {
+    resourceUri: Str,
+}
+
+@derive(shape)
+struct Sum {
+    a: Int @tag("about=The first number"),
+    b: Int,
+}
+
+@derive(shape)
+struct Total {
+    total: Int,
+}
+
+@derive(shape)
+enum Tone {
+    Kind,
+    Stern,
+}
+
+@derive(shape)
+struct Letter {
+    tone: Tone,
+    to: Option[Str],
+}
+
+@derive(shape)
+struct Wait {
+    ms: Int,
+}
+
+// a red dot, and a very short silence
+fn png() -> Bytes {
+    base64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==") ?? panic("no picture")
+}
+
+fn wav() -> Bytes {
+    base64.decode("UklGRiYAAABXQVZFZm10IBAAAAABAAEAQB8AAAB9AAACABAAZGF0YQIAAAAAAA==") ?? panic("no sound")
+}
+
+fn sampling(key: Str, text: Str, max: Int) -> mcp.Need {
+    let content = json.Obj([json.field("type", json.Str("text")), json.field("text", json.Str(text))])
+    mcp.Need { key, method: "sampling/createMessage", params: json.Obj([
+        json.field("messages", json.Arr([json.Obj([json.field("role", json.Str("user")), json.field("content", content)])])),
+        json.field("maxTokens", json.Int(max)),
+    ]) }
+}
+
+fn roots() -> mcp.Need {
+    mcp.Need { key: "client_roots", method: "roots/list", params: json.Obj([]) }
+}
+
+fn said(v: json.Value) -> Str {
+    v.get("content").flat_map(|c| c.get("text")).flat_map(|t| t.as_str()) ?? "?"
+}
+
+fn tools(clock: Clock, say: fn(Str)) -> List[mcp.Tool] {
+    let none: shape.Of[mcp.Nothing] = shape.of()
+    let ask_name = |c: mcp.Call| {
+        let who: Named = c.ask("user_name", "What is your name?", shape.of())?
+        Ok("Hello, {who.name}!")
+    }
+    [
+        mcp.tool("test_simple_text", "Gives a text.", none, shape.of(), |_, _| Ok("This is a simple text response for testing.")).reads(),
+        mcp.content_tool("test_image_content", "Gives a picture.", none, |_, _| Ok([mcp.Image(png(), "image/png")])),
+        mcp.content_tool("test_audio_content", "Gives a sound.", none, |_, _| Ok([mcp.Audio(wav(), "audio/wav")])),
+        mcp.content_tool("test_embedded_resource", "Gives a resource.", none, |_, _| Ok([mcp.Page("test://embedded-resource", "text/plain", "This is an embedded resource content.")])),
+        mcp.content_tool("test_multiple_content_types", "Gives several.", none, |_, _| Ok([
+            mcp.Text("Multiple content types test:"),
+            mcp.Image(png(), "image/png"),
+            mcp.Page("test://mixed-content-resource", "application/json", `{"test":"data","value":123}`),
+        ])),
+        mcp.tool("test_error_handling", "Fails.", none, shape.of(), |_, _| if false { Ok("") } else { Err("This tool intentionally returns an error for testing") }),
+        mcp.tool("test_tool_with_progress", "Says how far it is.", none, shape.of(), |c, _| {
+            for i in [0, 50, 100] {
+                c.progress(i, total: 100, message: "Completed step {i} of 100")
+                clock.sleep(50ms)
+            }
+            Ok("done")
+        }),
+        // the protocol is leaving its logs behind, and this server sends none
+        mcp.tool("test_logging_tool", "Logs nothing.", none, shape.of(), |_, _| Ok("quiet")),
+        mcp.tool("test_missing_capability", "Needs sampling.", none, shape.of(), |c, _| Ok(said(c.request([sampling("any", "Hello", 10)])?[0]))),
+        mcp.tool("test_streaming_elicitation", "Asks.", none, shape.of(), |c, _| ask_name(c)),
+        mcp.tool("test_input_required_result_elicitation", "Asks for a name.", none, shape.of(), |c, _| ask_name(c)),
+        mcp.tool("test_input_required_result_sampling", "Asks the model.", none, shape.of(), |c, _| Ok(said(c.request([sampling("capital_question", "What is the capital of France?", 100)])?[0]))),
+        mcp.tool("test_input_required_result_list_roots", "Asks for the roots.", none, shape.of(), |c, _| Ok(json.stringify(c.request([roots()])?[0]))),
+        mcp.tool("test_input_required_result_request_state", "Asks to confirm.", none, shape.of(), |c, _| {
+            let sure: Sure = c.ask("confirm", "Please confirm", shape.of())?
+            Ok("state-ok: {sure.ok}")
+        }),
+        mcp.tool("test_input_required_result_multiple_inputs", "Asks three things.", none, shape.of(), |c, _| {
+            let name: shape.Of[Named] = shape.of()
+            let all = c.request([mcp.form("user_name", "What is your name?", name), sampling("greeting", "Generate a greeting", 50), roots()])?
+            Ok("{said(all[1])} {json.stringify(all[0])}")
+        }),
+        mcp.tool("test_input_required_result_multi_round", "Asks twice.", none, shape.of(), |c, _| {
+            let who: Named = c.ask("step1", "Step 1: What is your name?", shape.of())?
+            let what: Colour = c.ask("step2", "Step 2: What is your favorite color?", shape.of())?
+            Ok("{who.name} likes {what.color}")
+        }),
+        mcp.tool("test_input_required_result_tampered_state", "Asks to confirm.", none, shape.of(), |c, _| {
+            let sure: Sure = c.ask("confirm", "Please confirm", shape.of())?
+            Ok("{sure.ok}")
+        }),
+        mcp.tool("test_input_required_result_capabilities", "Asks what the client can do.", none, shape.of(), |c, _| {
+            let mut needs: List[mcp.Need] = []
+            if c.can("sampling") {
+                needs.push(sampling("capital_question", "What is the capital of France?", 100))
+            }
+            if c.can("elicitation") {
+                let name: shape.Of[Named] = shape.of()
+                needs.push(mcp.form("user_name", "What is your name?", name))
+            }
+            Ok("{(c.request(needs)?).len()} answers")
+        }),
+        mcp.schema_tool("json_schema_2020_12_tool", "Tool with JSON Schema 2020-12 features", json.parse(schema()) ?? json.Null, |_, args| Ok([mcp.Text(json.stringify(args))])),
+        // for the clients of clients.mjs and clients.py
+        mcp.tool("add", "Adds two numbers.", shape.of(), shape.of(), |_, s: Sum| Ok(Total { total: s.a + s.b })).reads(),
+        mcp.tool("split", "Splits a name into its parts.", shape.of(), shape.of(), |_, n: Named| Ok(n.name.split(" "))),
+        mcp.tool("slow", "Waits.", shape.of(), shape.of(), |_, w: Wait| {
+            clock.sleep(w.ms * 1ms)
+            say("waited {w.ms}")
+            Ok("waited {w.ms}")
+        }),
+        mcp.tool("broken", "Panics.", none, shape.of(), |_, _| if true { panic("oh no") } else { Ok("") }),
+    ]
+}
+
+fn schema() -> Str {
+    `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","$defs":{"address":{"$anchor":"addressDef","type":"object","properties":{"street":{"type":"string"},"city":{"type":"string"}}}},"properties":{"name":{"type":"string"},"address":{"$ref":"#/$defs/address"},"contactMethod":{"type":"string","enum":["phone","email"]},"phone":{"type":"string"},"email":{"type":"string"}},"allOf":[{"anyOf":[{"required":["phone"]},{"required":["email"]}]}],"if":{"properties":{"contactMethod":{"const":"phone"}},"required":["contactMethod"]},"then":{"required":["phone"]},"else":{"required":["email"]},"additionalProperties":false}`
+}
+
+fn resources() -> List[mcp.Resource] {
+    [
+        mcp.resource("test://static-text", "Static text", "A text.", "text/plain", |_| Ok("This is the content of the static text resource.")),
+        mcp.file("test://static-binary", "Static binary", "A picture.", "image/png", |_| Ok(png())),
+        mcp.resources("test://template/\{id}/data", "Template", "Data by its number.", "application/json", |_, at| {
+            let id = json.quote(at["id"])
+            Ok(Some("\{\"id\":{id},\"templateTest\":true,\"data\":{json.quote("Data for ID: {at["id"]}")}}"))
+        }),
+    ]
+}
+
+fn prompts() -> List[mcp.Prompt] {
+    let none: shape.Of[mcp.Nothing] = shape.of()
+    [
+        mcp.prompt("test_simple_prompt", "A plain one.", none, |_, _| Ok([mcp.user(mcp.Text("This is a simple prompt for testing."))])),
+        mcp.prompt("test_prompt_with_arguments", "One with arguments.", shape.of(), |_, a: Two| Ok([mcp.user(mcp.Text("Prompt with arguments: arg1='{a.arg1}', arg2='{a.arg2}'"))])).completing("arg1", |typed| ["paris", "park", "party"].filter(|s| s.starts_with(typed))),
+        mcp.prompt("test_prompt_with_embedded_resource", "One with a resource.", shape.of(), |_, s: Source| Ok([
+            mcp.user(mcp.Page(s.resourceUri, "text/plain", "Embedded resource content for testing.")),
+            mcp.user(mcp.Text("Please process the embedded resource above.")),
+        ])),
+        mcp.prompt("test_prompt_with_image", "One with a picture.", none, |_, _| Ok([mcp.user(mcp.Image(png(), "image/png")), mcp.user(mcp.Text("Please analyze the image above."))])),
+        mcp.prompt("test_input_required_result_prompt", "One that asks.", none, |c, _| {
+            let more: Context = c.ask("user_context", "What context should the prompt use?", shape.of())?
+            Ok([mcp.user(mcp.Text("With {more.context}."))])
+        }),
+        mcp.prompt("letter", "Writes a letter.", shape.of(), |_, l: Letter| Ok([mcp.user(mcp.Text("A {l.tone} letter to {l.to ?? "anyone"}."))])),
+    ]
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let s = mcp.server("conformance", "1.0.0", |why| root.stderr.print(why), tools: tools(root.clock, |s| root.stderr.print(s)), resources: resources(), prompts: prompts(), instructions: "For tests.")
+    let s = { s with key: Some("a key for tests, and for nothing else".to_bytes()) }
+    match root.args() {
+        [port, ..] => {
+            let l = root.listen.on("127.0.0.1:{port}")?
+            let web = { http.server(root.clock) with streams: |r| s.streams("/mcp", r) }
+            web.serve_until(l, root.signals.stop_requested(), |r| http.route(r, [http.on("/mcp", |r, _| s.handle(r))]))
+        },
+        _ => {
+            s.serve_stdio(root.stdin, root.stdout)
+            Ok(())
+        },
+    }
+}

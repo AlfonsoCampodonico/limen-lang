@@ -604,6 +604,11 @@ of it breaks code, so it can land in a 1.x.
   deploy, with sleeps of days, events, cancelling and steps side by side,
   kept in the program's own Postgres or SQLite. Left for later: a page to
   look at runs, and MySQL.
+- MCP servers, done: the package `mcp` (`packages/mcp`) makes tools for AI
+  agents of functions and of `api`'s routes, over HTTP or standard input and
+  output, with resources, prompts and questions to the person. It passes the
+  protocol's conformance suite for 2026-07-28. Left for later: news of
+  changed lists and resources, the extension for tasks, and a client.
 - `bits` types, done: an integer whose bits have names, for registers,
   packet headers and flags (SPEC.md section 4). Fields say where they are,
   so there is no layout to guess, and bits without a name survive a change.

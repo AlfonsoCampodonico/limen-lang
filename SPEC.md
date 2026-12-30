@@ -3972,16 +3972,17 @@ http.server(root.clock).serve_forever(listener, |r| http.route(r, routes))
 | `query(name, path, takes, gives, f)` | a `get` with fields in the address (`?done=true&limit=20`), read into the struct that `f: fn(Call, Q) -> Result[T, Fail]` takes: texts, numbers, `Bool`s and enums that hold nothing, an `Option` of one, or a `List` for a field that repeats |
 | `post`, `put`, `patch` `(name, path, takes, gives, f)` | a route that is sent JSON, which `f: fn(Call, A) -> Result[T, Fail]` gets as an `A`. `post` answers 201, the others 200 |
 | `delete(name, path, f)` | a route that removes: `f: fn(Call) -> Result[(), Fail]`, and the answer is 204 |
-| `struct Route { name, method, path, status, .. }` | a route; `{ api.post(...) with status: 200 }` answers otherwise |
+| `struct Route { name, method, path, status, input, output, .. }` | a route; `{ api.post(...) with status: 200 }` answers otherwise. `input` is `Nothing`, `Query(ty)` or `Body(ty)`, and `output` the type of the answer, if it has a body |
 | `struct Call { request, params }`, `c.str(name) -> Str`, `c.int(name) -> Result[Int, Fault]` | the request, and the path's `:name`: `str` is `""` when there is none, and `int` refuses what is no whole number with a 404 |
 | `type Fail = Fault \| IoError`, `struct Fault { status, error }`, `fault(status, error) -> Fault` | what a handler fails with: `Err(api.fault(404, "no such todo"))` |
 | `routes(rs, report: fn(Str)) -> List[http.Route]` | the routes for `http.route`, beside others if there are any. `report` gets a line for each `IoError` |
 | `typescript(rs) -> Str` | the client (below) |
 | `types(ts: List[shape.Type]) -> Str` | the TypeScript types alone, for values that go another way in the same JSON |
 | `openapi(rs, title, version, servers: List[Str] = []) -> Str` | the OpenAPI description (below) |
+| `encoder(shape) -> fn(T) -> Str`, `decoder(shape) -> fn(json.Value) -> Result[T, Str]`, `json_schema(ty: shape.Type) -> json.Value` | the same JSON for values that go another way, a queue or a tool's arguments: what writes it, what reads it and says what does not fit, and the JSON Schema (2020-12) of it, which stands alone, with the types it holds under `$defs` |
 
 - **Values** are the JSON `json.encode` writes (section 19, json): a field that is `None` is left out, and an enum's variant that holds something is `{"Moved": [1, 2]}`. A type with no JSON form (`Bytes`, a map whose keys are not `Str`) panics where the route is made.
-- **A field's tags.** `@tag("hidden")` keeps a field here, a password's hash say: it is not sent, never read from a request (it must then be an `Option`), and in neither the client nor the OpenAPI description. `@tag("api.string")` on an integer sends it as a string, for ids past 2^53, which a JavaScript number does not hold exactly.
+- **A field's tags.** `@tag("hidden")` keeps a field here, a password's hash say: it is not sent, never read from a request (it must then be an `Option`), and in neither the client nor the OpenAPI description. `@tag("api.string")` on an integer sends it as a string, for ids past 2^53, which a JavaScript number does not hold exactly. `@tag("about=What it is for")` is the field's description in `openapi` and `json_schema`.
 - **What is refused** is answered `{"error": "why"}`: a body or query that does not fit with 400 and the place (`` `items[2].title`: expected a string, found a number ``), a body whose Content-Type is not JSON with 415, a `Fault` with its status. A value outside a refined type is a 400 that says the range and not the field. The check of the Content-Type also keeps other sites' forms out, as a browser sends JSON to another origin only when it may (`http.cors`). An `IoError` is a 500 that says "internal error", and `report` is told why.
 
 **The client.** `api.typescript(todos(db))` is a file for the frontend: an `interface` or `type` for each struct and enum, `ApiError`, and `client`.

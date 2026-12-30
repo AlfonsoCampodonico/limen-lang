@@ -1,0 +1,451 @@
+// The package's tests. test/integration/mcp/run.sh has the protocol's own
+// conformance suite and the official clients.
+use api
+use http
+use json
+use mcp
+use shape
+
+@derive(shape)
+struct Find {
+    customer: Str @tag("about=The customer's email"),
+    limit: Option[Int],
+}
+
+@derive(shape)
+struct Order {
+    id: Int,
+    state: State,
+}
+
+@derive(shape)
+enum State {
+    Open,
+    Sent,
+}
+
+@derive(shape)
+struct Pick {
+    state: Option[State],
+    tag: List[Str],
+}
+
+@derive(shape)
+struct Change {
+    id: Int,
+    state: State,
+}
+
+@derive(shape)
+struct Address {
+    street: Str @tag("about=With the number"),
+    state: State,
+    gift: Option[Bool],
+}
+
+@derive(shape)
+struct Weather {
+    city: Str,
+    how: Option[State],
+}
+
+fn find(q: Find) -> Result[List[Order], mcp.Fail] {
+    match q.customer {
+        "gone" => Err("no customer {q.customer}"),
+        "io" => Err(Failed("/secret/path")),
+        "fault" => Err(api.fault(409, "try later")),
+        "panic" => panic("oh no"),
+        _ => Ok([Order { id: 7, state: Sent }, Order { id: 8, state: Open }].take(q.limit ?? 10)),
+    }
+}
+
+fn tools() -> List[mcp.Tool] {
+    [
+        mcp.tool("find_orders", "Finds orders.", shape.of(), shape.of(), |_, q: Find| find(q)).reads(),
+        mcp.tool("hello", "Greets.", shape.of(), shape.of(), |c, _: mcp.Nothing| Ok("hello {c.client} {c.who.map(|w| w.id) ?? "-"}")),
+        mcp.tool("send", "Sends an order.", shape.of(), shape.of(), |c, o: Order| {
+            let to: Address = c.ask("to", "Where to?", shape.of())?
+            let sure = c.confirm("sure", "Send {o.id} to {to.street}?")?
+            Ok("{to.street}, {to.state}: {sure}")
+        }).destroys().needs(["orders:write"]),
+    ]
+}
+
+fn server(said: fn(Str)) -> mcp.Server {
+    mcp.server("orders", "1.2.0", said, tools: tools(), resources: [
+        mcp.resource("shop://terms", "Terms", "What we promise.", "text/markdown", |_| Ok("# Terms")),
+        mcp.resources("shop://orders/\{id}/note", "Note", "An order's note.", "text/plain", |_, at| Ok(if at["id"] == "7" { Some("note 7") } else { None })),
+        mcp.resources("shop://files/\{+path}", "File", "A file.", "text/plain", |_, at| Ok(Some(at["path"]))),
+    ], prompts: [
+        mcp.prompt("weather", "Asks for the weather.", shape.of(), |_, w: Weather| Ok([mcp.user(mcp.Text("{w.city} {w.how}"))])).completing("city", |s| ["Rome", "Riga"].filter(|c| c.starts_with(s))),
+    ], instructions: "Be kind.")
+}
+
+fn quiet(_: Str) {
+}
+
+fn header(name: Str, value: Str) -> http.Header {
+    http.Header { name, value }
+}
+
+// A request of the current version, with the headers that go with it.
+fn request(method: Str, params: Str, more: List[http.Header] = []) -> http.Request {
+    let meta = `"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"check","version":"1"},"io.modelcontextprotocol/clientCapabilities":{"elicitation":{}}}`
+    let p = json.parse(params) ?? panic("params: {params}")
+    let name = p.get("name") ?? (p.get("uri") ?? json.Null)
+    let named = match name {
+        json.Str(s) => [header("Mcp-Name", s)],
+        _ => [],
+    }
+    let all = "\{{meta}{if params == "\{}" { "" } else { ("," + params.slice(1, params.len() - 1)) }}}"
+    http.new_request("POST", "/mcp", [header("MCP-Protocol-Version", "2026-07-28"), header("Mcp-Method", method)] + named + more, "\{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"{method}\",\"params\":{all}}")
+}
+
+fn old(method: Str, params: Str) -> http.Request {
+    http.new_request("POST", "/mcp", [], "\{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"{method}\",\"params\":{params}}")
+}
+
+// What is at `path` in the answer's JSON, as text.
+fn at(r: http.Response, path: Str) -> Str {
+    let mut v = json.parse(r.body) ?? panic("no JSON: {r.body}")
+    for key in path.split(".") {
+        let next = match key.parse_int() {
+            Some(i) => v.at(i),
+            None => v.get(key),
+        }
+        v = next ?? { return "nothing at {key}: {r.body}" }
+    }
+    match v {
+        json.Str(s) => s,
+        _ => json.stringify(v),
+    }
+}
+
+test "says what it is" {
+    let r = server(quiet).handle(request("server/discover", "\{}"))
+    assert_eq(r.status, 200)
+    assert_eq(at(r, "result.supportedVersions"), `["2026-07-28"]`)
+    assert_eq(at(r, "result.capabilities"), `{"tools":{},"resources":{},"prompts":{},"completions":{}}`)
+    assert_eq(at(r, "result.instructions"), "Be kind.")
+    assert_eq(at(r, "result._meta"), `{"io.modelcontextprotocol/serverInfo":{"name":"orders","version":"1.2.0"}}`)
+    let bare = mcp.server("bare", "1", quiet)
+    assert_eq(at(bare.handle(request("server/discover", "\{}")), "result.capabilities"), "\{}")
+    assert_eq(bare.handle(request("tools/list", "\{}")).status, 404)
+}
+
+test "describes tools by their types" {
+    let r = server(quiet).handle(request("tools/list", "\{}"))
+    assert_eq(at(r, "result.tools.0"), `{"name":"find_orders","description":"Finds orders.","inputSchema":{"type":"object","properties":{"customer":{"type":"string","description":"The customer's email"},"limit":{"type":"integer","format":"int64"}},"required":["customer"]},"outputSchema":{"type":"array","items":{"$ref":"#/$defs/Order"},"$defs":{"Order":{"type":"object","properties":{"id":{"type":"integer","format":"int64"},"state":{"$ref":"#/$defs/State"}},"required":["id","state"]},"State":{"type":"string","enum":["Open","Sent"]}}},"annotations":{"readOnlyHint":true}}`)
+    assert_eq(at(r, "result.tools.1"), `{"name":"hello","description":"Greets.","inputSchema":{"type":"object","additionalProperties":false}}`)
+    assert_eq(at(r, "result.ttlMs"), "60000")
+    assert_eq(at(r, "result.cacheScope"), "public")
+    // a list is no result for the versions before
+    let r = server(quiet).handle(old("tools/list", "\{}"))
+    assert(!at(r, "result.tools.0").contains("outputSchema"))
+    assert(!r.body.contains("ttlMs") && !r.body.contains("resultType"))
+}
+
+test "calls a tool" {
+    let s = server(quiet)
+    let r = s.handle(request("tools/call", `{"name":"find_orders","arguments":{"customer":"a@b","limit":1}}`))
+    assert_eq(at(r, "result.structuredContent"), `[{"id":7,"state":"Sent"}]`)
+    assert_eq(at(r, "result.content"), `[{"type":"text","text":"[{\"id\":7,\"state\":\"Sent\"}]"}]`)
+    assert_eq(at(r, "result.resultType"), "complete")
+    let r = s.handle(request("tools/call", `{"name":"hello"}`))
+    assert_eq(at(r, "result.content.0.text"), "hello check 1 -")
+    assert(!r.body.contains("structuredContent"))
+}
+
+test "tells the model what went wrong, and not what is none of its business" {
+    let said: Shared[List[Str]] = shared([])
+    let s = server(|why| {
+        let _ = said.update(|ss| ss + [why])
+    })
+    let why = |args: Str| {
+        let r = s.handle(request("tools/call", `{"name":"find_orders","arguments":` + args + "}"))
+        assert_eq(at(r, "result.isError"), "true")
+        at(r, "result.content.0.text")
+    }
+    assert_eq(why(`{}`), "`customer` is missing")
+    assert_eq(why(`{"customer":"x","limit":"1"}`), "`limit`: expected a whole number, found a string")
+    assert_eq(why(`{"customer":"gone"}`), "no customer gone")
+    assert_eq(why(`{"customer":"fault"}`), "try later")
+    assert_eq(said.get(), [])
+    assert_eq(why(`{"customer":"io"}`), "internal error")
+    assert_eq(why(`{"customer":"panic"}`), "internal error")
+    assert_eq(said.get().len(), 2)
+    assert(said.get()[0].starts_with("mcp: the tool `find_orders`: ") && said.get()[0].contains("/secret/path"))
+    assert_eq(said.get()[1], "mcp: the tool `find_orders` panicked: oh no")
+    let r = s.handle(request("tools/call", `{"name":"nope"}`))
+    assert_eq(at(r, "error.code"), "-32602")
+    assert_eq(at(r, "id"), "1")
+}
+
+test "asks the person, one round for each question" {
+    let s = { server(quiet) with key: Some("k".to_bytes()) }
+    let call = `"name":"send","arguments":{"id":7,"state":"Open"}`
+    let guarded = |who: Str| { s with guard: Some(guard(who)) }
+    let send = |s: mcp.Server, more: Str| s.handle(request("tools/call", "\{" + call + more + "}", [header("Authorization", "Bearer good")]))
+    let a = guarded("ada")
+    let r = send(a, "")
+    assert_eq(at(r, "result.resultType"), "input_required")
+    assert_eq(at(r, "result.inputRequests"), `{"to":{"method":"elicitation/create","params":{"mode":"form","message":"Where to?","requestedSchema":{"type":"object","properties":{"street":{"type":"string","description":"With the number"},"state":{"type":"string","enum":["Open","Sent"]},"gift":{"type":"boolean"}},"required":["street","state"]}}}}`)
+    let state = at(r, "result.requestState")
+    let to = `"inputResponses":{"to":{"action":"accept","content":{"street":"Main 1","state":"Sent"}}},"requestState":`
+    let r = send(a, ",{to}\"{state}\"")
+    assert_eq(at(r, "result.inputRequests.sure.params.message"), "Send 7 to Main 1?")
+    let second = at(r, "result.requestState")
+    let sure = |action: Str, state: Str| ",\"inputResponses\":\{\"sure\":\{\"action\":\"{action}\"}},\"requestState\":\"{state}\""
+    assert_eq(at(send(a, sure("accept", second)), "result.content.0.text"), "Main 1, Sent: true")
+    assert_eq(at(send(a, sure("decline", second)), "result.content.0.text"), "Main 1, Sent: false")
+    // an answer that does not fit is asked for again, a no is one
+    assert_eq(at(send(a, `,"inputResponses":{"to":{"action":"accept","content":{"street":1}}}`), "result.resultType"), "input_required")
+    assert_eq(at(send(a, `,"inputResponses":{"to":{"action":"cancel"}}`), "result.isError"), "true")
+    // the state is for this request, this person and this server
+    let wrong = "`requestState` is not what this server gave for this request"
+    assert_eq(at(send(a, sure("accept", second + "0")), "error.message"), wrong)
+    assert_eq(at(send(a, sure("accept", "x" + second)), "error.message"), wrong)
+    assert_eq(at(send(guarded("bob"), sure("accept", second)), "error.message"), wrong)
+    assert_eq(at(send({ a with key: Some("other".to_bytes()) }, sure("accept", second)), "error.message"), wrong)
+    let other = request("tools/call", `{"name":"send","arguments":{"id":8,"state":"Open"}` + sure("accept", second) + "}", [header("Authorization", "Bearer good")])
+    assert_eq(at(a.handle(other), "error.message"), wrong)
+    assert_eq(at(send(a, `,"inputResponses":null`), "error.code"), "-32602")
+}
+
+test "asks nothing of a client that cannot ask" {
+    let s = server(quiet)
+    let r = request("tools/call", `{"name":"send","arguments":{"id":7,"state":"Open"}}`)
+    let r = s.handle({ r with body: r.body.replace(`{"elicitation":{}}`, `{"elicitation":{"url":{}}}`) })
+    // it needs a scope, and there is nobody
+    assert_eq(r.status, 403)
+    let s = mcp.server("s", "1", quiet, tools: [mcp.tool("sure", "Asks.", shape.of(), shape.of(), |c, _: mcp.Nothing| Ok(c.confirm("k", "Sure?")?))])
+    let r = request("tools/call", `{"name":"sure"}`)
+    let no = s.handle({ r with body: r.body.replace(`{"elicitation":{}}`, `{"elicitation":{"url":{}}}`) })
+    assert_eq(no.status, 400)
+    assert_eq(at(no, "error.code"), "-32021")
+    assert_eq(at(no, "error.data"), `{"requiredCapabilities":{"elicitation":{"form":{}}}}`)
+    assert_eq(at(s.handle(old("tools/call", `{"name":"sure"}`)), "result.isError"), "true")
+}
+
+fn guard(who: Str) -> mcp.Guard {
+    mcp.Guard { resource: "https://shop.example/mcp", issuers: ["https://login.example"], scopes: ["orders:read", "orders:write"], check: |token| match token {
+        "good" => Ok(mcp.Person { id: who, scopes: ["orders:read", "orders:write"] }),
+        "reader" => Ok(mcp.Person { id: who, scopes: ["orders:read"] }),
+        _ => Err("the token is past its time"),
+    } }
+}
+
+test "lets in who has a token" {
+    let s = { server(quiet) with guard: Some(guard("ada")) }
+    let call = |auth: List[http.Header], name: Str| s.handle(request("tools/call", "\{\"name\":\"{name}\",\"arguments\":\{\"id\":1,\"state\":\"Open\"}}", auth))
+    let token = |t: Str| [header("Authorization", t)]
+    let r = call([], "hello")
+    assert_eq(r.status, 401)
+    assert_eq(r.header("www-authenticate"), Some(`Bearer resource_metadata="https://shop.example/.well-known/oauth-protected-resource/mcp"`))
+    let r = call(token("Bearer old"), "hello")
+    assert_eq(r.status, 401)
+    assert_eq(r.header("www-authenticate"), Some(`Bearer error="invalid_token", resource_metadata="https://shop.example/.well-known/oauth-protected-resource/mcp"`))
+    assert_eq(call(token("Basic good"), "hello").status, 401)
+    assert_eq(at(call(token("bearer good"), "hello"), "result.content.0.text"), "hello check 1 ada")
+    let r = call(token("Bearer reader"), "send")
+    assert_eq(r.status, 403)
+    assert_eq(r.header("www-authenticate"), Some(`Bearer error="insufficient_scope", scope="orders:write", resource_metadata="https://shop.example/.well-known/oauth-protected-resource/mcp"`))
+    assert_eq(at(s.handle(request("tools/list", "\{}", token("Bearer good"))), "result.cacheScope"), "private")
+    let r = http.route(http.new_request("GET", "/.well-known/oauth-protected-resource/mcp"), s.sign_in_routes())
+    assert_eq(at(r, "resource"), "https://shop.example/mcp")
+    assert_eq(at(r, "authorization_servers"), `["https://login.example"]`)
+    assert_eq(server(quiet).sign_in_routes().len(), 0)
+}
+
+test "reads resources" {
+    let s = server(quiet)
+    let read = |uri: Str| s.handle(request("resources/read", "\{\"uri\":\"{uri}\"}"))
+    assert_eq(at(read("shop://terms"), "result.contents"), `[{"uri":"shop://terms","mimeType":"text/markdown","text":"# Terms"}]`)
+    assert_eq(at(read("shop://terms"), "result.cacheScope"), "private")
+    assert_eq(at(read("shop://orders/7/note"), "result.contents.0.text"), "note 7")
+    assert_eq(at(read("shop://files/a/b%20c"), "result.contents.0.text"), "a/b c")
+    for uri in ["shop://orders/8/note", "shop://orders/7", "shop://orders//note", "shop://orders/7/8/note", "shop://orders/7%2F8/note", "shop://files/", "shop://files/%zz", "x"] {
+        let r = read(uri)
+        assert_eq(at(r, "error.code"), "-32602")
+        assert_eq(at(r, "error.data.uri"), uri)
+    }
+    assert_eq(at(s.handle(request("resources/list", "\{}")), "result.resources"), `[{"uri":"shop://terms","name":"Terms","description":"What we promise.","mimeType":"text/markdown"}]`)
+    assert_eq(at(s.handle(request("resources/templates/list", "\{}")), "result.resourceTemplates.0.uriTemplate"), "shop://orders/\{id}/note")
+}
+
+test "writes prompts and finishes what is typed" {
+    let s = server(quiet)
+    assert_eq(at(s.handle(request("prompts/list", "\{}")), "result.prompts.0.arguments"), `[{"name":"city","required":true},{"name":"how","required":false}]`)
+    let get = |args: Str| s.handle(request("prompts/get", "\{\"name\":\"weather\",\"arguments\":{args}}"))
+    assert_eq(at(get(`{"city":"Rome","how":"Open"}`), "result.messages"), `[{"role":"user","content":{"type":"text","text":"Rome Some(Open)"}}]`)
+    assert_eq(at(get("\{}"), "error.message"), "`city` is missing")
+    let complete = |arg: Str, typed: Str| at(s.handle(request("completion/complete", "\{\"ref\":\{\"type\":\"ref/prompt\",\"name\":\"weather\"},\"argument\":\{\"name\":\"{arg}\",\"value\":\"{typed}\"}}")), "result.completion")
+    assert_eq(complete("city", "R"), `{"values":["Rome","Riga"],"total":2,"hasMore":false}`)
+    assert_eq(complete("how", "s"), `{"values":["Sent"],"total":1,"hasMore":false}`)
+    assert_eq(complete("none", ""), `{"values":[],"total":0,"hasMore":false}`)
+}
+
+test "refuses what is not the protocol" {
+    let s = server(quiet)
+    let raw = |body: Str| s.handle(http.new_request("POST", "/mcp", [], body))
+    for (body, code) in [("\{", "-32700"), ("[]", "-32600"), (`{"id":1,"method":"ping"}`, "-32600"), (`{"jsonrpc":"2.0","id":null,"method":"ping"}`, "-32600"), (`{"jsonrpc":"2.0","id":1.5,"method":"ping"}`, "-32600"), (`{"jsonrpc":"2.0","id":1}`, "-32600"), (`{"jsonrpc":"2.0","id":1,"method":"ping","params":[]}`, "-32602")] {
+        assert_eq(raw(body).status, 400)
+        assert_eq(at(raw(body), "error.code"), code)
+    }
+    let r = s.handle(http.new_request("GET", "/mcp"))
+    assert_eq(r.status, 405)
+    assert_eq(r.header("allow"), Some("POST"))
+    let r = raw(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+    assert_eq("{r.status}{r.body}", "202")
+
+    // the headers must say what the body does
+    let r = request("tools/call", `{"name":"hello"}`)
+    let with_headers = |f: fn(http.Header) -> List[http.Header]| s.handle({ r with headers: r.headers.flat_map(f) })
+    for name in ["MCP-Protocol-Version", "Mcp-Method", "Mcp-Name"] {
+        for wrong in [with_headers(|h| if h.name == name { [] } else { [h] }), with_headers(|h| if h.name == name { [header(name, "x")] } else { [h] })] {
+            assert_eq(wrong.status, 400)
+            assert_eq(at(wrong, "error.code"), "-32020")
+        }
+    }
+    let coded = with_headers(|h| if h.name == "Mcp-Name" { [header(h.name, "=?base64?aGVsbG8=?=")] } else { [h] })
+    assert_eq(coded.status, 200)
+
+    let r = request("tools/list", "\{}")
+    let r = s.handle({ r with headers: [header("MCP-Protocol-Version", "2099-01-01"), header("Mcp-Method", "tools/list")], body: r.body.replace("2026-07-28", "2099-01-01") })
+    assert_eq(r.status, 400)
+    assert_eq(at(r, "error.data"), `{"supported":["2026-07-28"],"requested":"2099-01-01"}`)
+    assert_eq(s.handle(request("initialize", "\{}")).status, 404)
+    assert_eq(at(s.handle(request("tools/list", `{"cursor":"x"}`)), "error.code"), "-32602")
+}
+
+test "keeps out pages of other sites" {
+    let s = server(quiet)
+    let from = |s: mcp.Server, origin: Str, host: Str| s.handle(request("tools/list", "\{}", [header("Origin", origin), header("Host", host)])).status
+    assert_eq(from(s, "http://localhost:3000", "localhost:8080"), 200)
+    assert_eq(from(s, "http://[::1]:3000", "127.0.0.1:8080"), 200)
+    assert_eq(from(s, "https://evil.example", "localhost:8080"), 403)
+    assert_eq(from(s, "http://localhost:3000", "shop.example"), 403)
+    assert_eq(from(s, "http://localhost.evil.example", "localhost"), 403)
+    assert_eq(from(s, "null", "localhost"), 403)
+    let s = { s with origins: ["https://app.example"] }
+    assert_eq(from(s, "https://app.example", "shop.example"), 200)
+}
+
+test "answers the versions before" {
+    let s = server(quiet)
+    let open = |v: Str| at(s.handle(old("initialize", "\{\"protocolVersion\":\"{v}\",\"capabilities\":\{}}")), "result.protocolVersion")
+    assert_eq(open("2025-06-18"), "2025-06-18")
+    assert_eq(open("2020-01-01"), "2025-11-25")
+    assert_eq(s.handle(old("ping", "\{}")).body, `{"jsonrpc":"2.0","id":"a","result":{}}`)
+    let r = s.handle(old("tools/call", `{"name":"find_orders","arguments":{"customer":"a"}}`))
+    assert_eq(at(r, "result.content.0.text"), `[{"id":7,"state":"Sent"},{"id":8,"state":"Open"}]`)
+    assert(!r.body.contains("structuredContent"))
+    let r = s.handle(old("nope", "\{}"))
+    assert_eq("{r.status} {at(r, "error.code")}", "200 -32601")
+}
+
+fn orders() -> List[api.Route] {
+    [
+        api.get("order", "/v1/orders/:id", shape.of(), |c| {
+            let id = c.int("id")?
+            if id > 9 { Err(api.fault(404, "no order {id}")) } else { Ok(Order { id, state: Open }) }
+        }),
+        api.query("orders", "/v1/orders", shape.of(), shape.of(), |c, p: Pick| Ok("{p.state} {p.tag} {c.request.header("authorization") ?? "-"}")),
+        api.put("change", "/v1/orders/:id", shape.of(), shape.of(), |c, o: Change| Ok(Order { id: c.int("id")? * 100 + o.id, state: o.state })),
+        api.patch("note", "/v1/notes/*path", shape.of(), shape.of(), |c, w: Weather| Ok([c.str("path"), w.city])),
+        api.delete("remove", "/v1/orders/:id", |_| Ok(())),
+        api.get("secret", "/v1/secret", shape.of(), |_| Ok("s")),
+    ]
+}
+
+test "makes tools of an API" {
+    let app = |r: http.Request| if r.header("x-block").is_some() { http.text(429, "slow down") } else { http.route(r, api.routes(orders(), quiet)) }
+    let s = mcp.server("api", "1", quiet, tools: mcp.from_api(orders(), app, [("order", "One order."), ("orders", "Some orders."), ("change", "Changes one."), ("note", "Notes."), ("remove", "Removes one.")]))
+    let listed = s.handle(request("tools/list", "\{}"))
+    let tool = |i: Int| at(listed, "result.tools.{i}")
+    assert_eq(tool(0), `{"name":"order","description":"One order.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"outputSchema":{"type":"object","properties":{"id":{"type":"integer","format":"int64"},"state":{"$ref":"#/$defs/State"}},"required":["id","state"],"$defs":{"State":{"type":"string","enum":["Open","Sent"]}}},"annotations":{"readOnlyHint":true}}`)
+    assert_eq(tool(1), `{"name":"orders","description":"Some orders.","inputSchema":{"type":"object","properties":{"state":{"$ref":"#/$defs/State"},"tag":{"type":"array","items":{"type":"string"}}},"$defs":{"State":{"type":"string","enum":["Open","Sent"]}}},"annotations":{"readOnlyHint":true}}`)
+    // `id` is in the path and in the body
+    assert(tool(2).starts_with(`{"name":"change","description":"Changes one.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"body":{"type":"object","properties":{"id":{"type":"integer","format":"int64"},"state":{"$ref":"#/$defs/State"}},"required":["id","state"]}},"required":["id","body"],"$defs":`))
+    assert(tool(2).ends_with(`"annotations":{"idempotentHint":true}}`))
+    assert(tool(4).ends_with(`"annotations":{"destructiveHint":true,"idempotentHint":true}}`))
+    assert(!listed.body.contains("secret"))
+
+    let call = |name: Str, args: Str, more: List[http.Header]| s.handle(request("tools/call", "\{\"name\":\"{name}\",\"arguments\":{args}}", more))
+    let text = |name: Str, args: Str| at(call(name, args, []), "result.content.0.text")
+    assert_eq(at(call("order", `{"id":"7"}`, []), "result.structuredContent"), `{"id":7,"state":"Open"}`)
+    assert_eq(text("order", `{"id":7}`), `{"id":7,"state":"Open"}`)
+    assert_eq(text("order", `{"id":70}`), "404: no order 70")
+    assert_eq(at(call("order", `{"id":70}`, []), "result.isError"), "true")
+    assert_eq(text("order", `{}`), "`id` is missing")
+    assert_eq(text("order", `{"id":".."}`), "`id` cannot be \"..\"")
+    assert_eq(text("order", `{"id":"7/../8"}`), "404: `id` is not a whole number")
+    assert_eq(at(call("orders", `{"state":"Sent","tag":["a b","c&d"]}`, [header("Authorization", "Bearer t")]), "result.content.0.text"), `Some(Sent) ["a b", "c&d"] Bearer t`)
+    assert_eq(text("orders", `{"state":null}`), "None [] -")
+    assert_eq(text("orders", `{"state":"No"}`), "400: `state`: expected one of \"Open\", \"Sent\", found \"No\"")
+    assert_eq(text("change", `{"id":2,"body":{"id":3,"state":"Sent"}}`), `{"id":203,"state":"Sent"}`)
+    assert_eq(text("note", `{"path":"a/b c","city":"Rome"}`), `["a/b c","Rome"]`)
+    assert_eq(text("remove", `{"id":1}`), "done")
+    assert_eq(at(call("remove", `{"id":1}`, [header("X-Block", "1")]), "result.content.0.text"), "429: Too Many Requests")
+    assert(catch(|| mcp.from_api(orders(), app, [("none", "")])).is_err())
+}
+
+test "says how far a call is, over a stream" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let ended = atomic(0)
+    let s = mcp.server("s", "1", quiet, tools: [mcp.tool("slow", "Takes its time.", shape.of(), shape.of(), |c, _: mcp.Nothing| {
+        for i in [1, 2, 3] {
+            c.progress(i, total: 3, message: "step {i}")
+            clock.sleep(1s)
+        }
+        let _ = ended.add(1)
+        Ok("done")
+    })])
+    let l = listen.on("127.0.0.1:80") ?? panic("cannot listen")
+    let r = request("tools/call", `{"name":"slow"}`)
+    let told = { r with body: r.body.replace(`"_meta":{`, `"_meta":{"progressToken":"t",`) }
+    assert(s.streams("/mcp", r).is_none())
+    assert(s.streams("/other", told).is_none())
+    let stop: Chan[()] = channel(1)
+    let _ = group g until stop.recv() {
+        g.go(|| http.serve_stream(l.accept() ?? panic("nobody"), |r, c| match s.streams("/mcp", r) {
+            Some(f) => f(c),
+            None => http.write_response(c, s.handle(r)),
+        }))
+        let got = http.request(net, "POST", "http://127.0.0.1/mcp", told.headers, told.body) ?? panic("no answer")
+        assert_eq(got.header("content-type"), Some("text/event-stream"))
+        let events = got.body.split("\n\n").filter(|e| e != "")
+        assert_eq(events.len(), 4)
+        assert_eq(events[0], `data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"t","progress":1,"total":3,"message":"step 1"}}`)
+        assert(events[3].contains(`"text":"done"`))
+        assert_eq(ended.get(), 1)
+
+        // the client goes after the first step, and the call with it
+        g.go(|| http.serve_stream(l.accept() ?? panic("nobody"), |r, c| match s.streams("/mcp", r) {
+            Some(f) => f(c),
+            None => Ok(()),
+        }))
+        let c = net.connect("127.0.0.1:80") ?? panic("nobody there")
+        c.write("POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: {told.body.len()}\r\n" + told.headers.map(|h| "{h.name}: {h.value}\r\n").join("") + "\r\n" + told.body) ?? panic("cannot write")
+        assert(c.read().is_ok())
+        clock.sleep(100ms)
+        c.close()
+        clock.sleep(10s)
+        assert_eq(ended.get(), 1)
+        stop.send(())
+    }
+    l.close()
+}
+
+test "refuses what cannot be a server" {
+    let none: shape.Of[mcp.Nothing] = shape.of()
+    let made = |name: Str| mcp.tool(name, "", none, shape.of(), |_, _| Ok("x"))
+    let number: shape.Of[Int] = shape.of()
+    assert(catch(|| made("a b")).is_err())
+    assert(catch(|| made("")).is_err())
+    assert(catch(|| mcp.server("s", "1", quiet, tools: [made("a"), made("a")])).is_err())
+    assert(catch(|| mcp.tool("a", "", number, shape.of(), |_, _| Ok("x"))).is_err())
+    assert(catch(|| mcp.form("k", "m", number)).is_err())
+    for template in ["x://a", "x://\{", "x://\{a}\{b}", "x://\{a-b}", "x://\{}"] {
+        assert(catch(|| mcp.resources(template, "", "", "", |_, _| Ok(None))).is_err())
+    }
+}

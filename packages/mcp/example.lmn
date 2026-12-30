@@ -1,0 +1,99 @@
+// A small API of todos that people reach over HTTP and AI agents over MCP,
+// in one program:
+//
+//     limen run example.lmn --grant listen=127.0.0.1:8080
+//
+// Give your agent the address http://localhost:8080/mcp, and
+// `curl localhost:8080/v1/todos` shows what the agent has done.
+use api
+use http
+use log
+use mcp
+use shape
+
+@derive(shape)
+pub struct Todo {
+    pub id: Int,
+    pub title: Str,
+    pub done: Bool,
+}
+
+@derive(shape)
+pub struct NewTodo {
+    pub title: Str @tag("about=What there is to do, in a few words"),
+}
+
+@derive(shape)
+pub struct Filter {
+    pub done: Option[Bool] @tag("about=Only those that are done, or only those that are not"),
+}
+
+@derive(shape)
+struct Clear {
+    done_only: Bool @tag("about=false removes the open ones too, after asking the person"),
+}
+
+// The todos, kept in memory: a real program has a database here.
+struct Store {
+    all: fn() -> List[Todo],
+    change: fn(fn(List[Todo]) -> List[Todo]),
+}
+
+fn store() -> Store {
+    let todos: Shared[List[Todo]] = shared([])
+    Store {
+        all: || todos.get(),
+        change: |f| {
+            let _ = todos.update(f)
+        },
+    }
+}
+
+fn routes(s: Store) -> List[api.Route] {
+    [
+        api.query("todos", "/v1/todos", shape.of(), shape.of(), |_, f: Filter| Ok((s.all)().filter(|t| f.done.is_none() || f.done == Some(t.done)))),
+        api.post("add", "/v1/todos", shape.of(), shape.of(), |_, new: NewTodo| {
+            if new.title.trim() == "" {
+                return Err(api.fault(400, "a todo needs a title"))
+            }
+            (s.change)(|ts| ts + [Todo { id: (ts.map(|t| t.id).max() ?? 0) + 1, title: new.title, done: false }])
+            Ok((s.all)().last() ?? { return Err(api.fault(500, "it is gone already")) })
+        }),
+        api.put("finish", "/v1/todos/:id/done", shape.of(), shape.of(), |c, _: mcp.Nothing| {
+            let id = c.int("id")?
+            (s.change)(|ts| ts.map(|t| if t.id == id { { t with done: true } } else { t }))
+            Ok((s.all)().find(|t| t.id == id) ?? { return Err(api.fault(404, "no todo {id}")) })
+        }),
+    ]
+}
+
+fn agents(s: Store, app: fn(http.Request) -> http.Response, report: fn(Str)) -> mcp.Server {
+    let offered = mcp.from_api(routes(s), app, [
+        ("todos", "Lists the todos."),
+        ("add", "Adds a todo and gives it back, with its number."),
+        ("finish", "Marks the todo with this number as done."),
+    ])
+    let clear = mcp.tool("clear", "Removes todos for good.", shape.of(), shape.of(), |c, q: Clear| {
+        let open = (s.all)().filter(|t| !t.done).len()
+        if !q.done_only && open > 0 && !c.confirm("sure", "Remove {open} todos that are not done?")? {
+            return Err("the person wants to keep them")
+        }
+        (s.change)(|ts| ts.filter(|t| q.done_only && !t.done))
+        Ok("done")
+    }).destroys()
+    let list = mcp.resource("todos://all", "Todos", "All todos, as a list.", "text/markdown", |_| {
+        Ok((s.all)().map(|t| "- [{if t.done { "x" } else { " " }}] {t.id}: {t.title}\n").join(""))
+    })
+    mcp.server("todos", "1.0.0", report, tools: offered + [clear], resources: [list], instructions: "The person's todos. Look at them with `todos` before adding one, so that none is there twice.")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = log.to_stderr(root.stderr)
+    let report = |why: Str| l.error(why)
+    let s = store()
+    let web = api.routes(routes(s), report)
+    let server = agents(s, |r| http.route(r, web), report)
+    let listener = root.listen.on("127.0.0.1:8080")?
+    let all = web + [http.on("/mcp", |r, _| server.handle(r))]
+    http.server(root.clock).serve_until(listener, root.signals.stop_requested(), |r| http.route(r, all))
+}

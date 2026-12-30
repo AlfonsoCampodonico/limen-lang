@@ -1,0 +1,35 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "mcp-package-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/mcp/check.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "15 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "mcp-package-example-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../packages/mcp/example.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "mcp-package-conformance-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/integration/mcp/main.lmn"
+      ],
+      "exit": 0
+    }
+  ]
+}
