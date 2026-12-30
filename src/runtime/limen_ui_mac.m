@@ -227,6 +227,7 @@ static NSColor *ui_own_ink(NSString *icon);
   self.aside.stringValue = one ? brief[1] : @"";
   self.note.textColor = (one && brief[2].length ? ui_own_ink([@"\x1d" stringByAppendingString:brief[2]]) : nil) ?: ui_soft();
   self.ink = ui_own_ink(icon);
+  BOOL faint = self.ink && [icon componentsSeparatedByString:@"\x1d"][1].intValue == UI_FAINT;   // its title is too
   icon = [icon componentsSeparatedByString:@"\x1d"].firstObject;
   if (is & UI_FOLDS) self.arrow.image = [NSImage imageWithSystemSymbolName:is & UI_OPEN ? @"chevron.down" : @"chevron.right" accessibilityDescription:is & UI_OPEN ? @"open" : @"closed"];
   self.imageView.contentTintColor = self.ink ?: NSColor.secondaryLabelColor;
@@ -234,7 +235,7 @@ static NSColor *ui_own_ink(NSString *icon);
   self.imageView.hidden = !icon.length;
   self.note.stringValue = n;
   [self weigh];
-  self.title.textColor = over ? ui_soft() : NSColor.labelColor;
+  self.title.textColor = over ? ui_soft() : faint ? self.ink : NSColor.labelColor;
   self.title.stringValue = s;
   self.start.constant = self.side + 14 * (CGFloat)steps;
   self.startUnder.constant = self.side + 2 + 14 * (CGFloat)steps;
