@@ -54,6 +54,7 @@ use identity
 use inline
 use ir
 use irmap
+use links
 use lint
 use loader
 use lexer
@@ -2093,17 +2094,22 @@ fn built_units(cx: Ctx, exec: Exec, env: Env, rand: Rand, m: Mode, slot: stamp.S
     } else {
         no_machine()
     }
-    let part = if backend == "native" { "native\0" + machine + "\0" + us.part } else { us.part }
-    let objs = builder.unit_objects(units, part, |u, roots| if skipped.contains(u) { None } else {
+    let grouped = groups_of(us.modules, if us.how.apart { how.name } else { "" })
+    let lines = links.graph(us.modules, true)
+    let context = |g: Str, requests: List[Str]| if us.how.apart {
+        let mut now = lines
+        now.context_of(requested(requests))
+    } else { us.context + "\0" + lines.all() }
+    let objs = builder.unit_objects(units, part_program(machine, us.how.around), |u, roots| if skipped.contains(u) { None } else {
         Some(unit_c(ds, f.files, starts, m.tests && u == "", u, roots, how))
-    }, |requests| part_c(ds, f.files, starts, requests, how), |fns| thunks_c(ds, f.files, starts, fns), tmp)
+    }, native.Shared { which: |r| group_in(grouped, r), context, make: |g, requests| part_c(ds, f.files, starts, requests, how, g, grouped) }, |fns| thunks_c(ds, f.files, starts, fns), tmp)
     gitdeps.remove_all(fs, cx.place.locate(tmp))
     let t0 = phases.mark(cx.tm, "units", t0)
     if objs.is_none() && !skipped.is_empty() {
         return Some(Err(unchecked()))
     }
     if let Some(p) = plan && objs.is_some() {
-        keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, whole(cx, m, c, f, us, slot, objs.map(|o| o.roots) ?? [], []))
+        keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, whole(cx, m, c, f, us, slot, objs.map(|o| o.roots) ?? [], [], made_groups(objs.map(|o| o.parts) ?? [], context)))
     }
     if let Some(made) = objs {
         let (objs, tls_libs) = (made.objs, made.tls_libs)
@@ -2177,7 +2183,7 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
         None => if skipped.is_empty() { AsOne } else { Unchecked },
         Some(made) => {
             if let Some(p) = plan {
-                keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, whole(cx, m, c, f, us, slot, made.roots, made.copied))
+                keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, whole(cx, m, c, f, us, slot, made.roots, made.copied, []))
             }
             let libs = ffi.libs(c.items)
             let r = link_made(builder, made, libs, m, exe, nonce)
@@ -2943,20 +2949,17 @@ struct Places {
     foreign: Map[Int, List[(Int, Int)]],
     // the generic functions, whose instances the shared part has
     generic: Map[Int, List[(Int, Int)]],
-    // the functions another module reaches only by naming them (`by_name`):
-    // each one's name, where that is, and where its body ends
-    named: Map[Int, List[(Int, Int, Str)]],
+    // what each file declares
+    items: Map[Int, List[links.Named]],
+}
+
+// What `links.scan` is told of the file `k`.
+fn spots(self: Places, k: Int) -> links.Spots {
+    links.Spots { items: self.items.get(k) ?? [], bodies: self.bodies.get(k) ?? [], foreign: self.foreign.get(k) ?? [], generic: self.generic.get(k) ?? [] }
 }
 
 fn fn_places(items: List[ast.Item]) -> Places {
-    let mut at = Places { own: map(), bodies: map(), foreign: map(), generic: map(), named: map() }
-    // the functions with a contract, which a call elsewhere checks too
-    let mut agreed: Map[Str, Bool] = map()
-    for i in items {
-        if let IFn(d) = i && let Some(k) = d.name.index_of("$") {
-            agreed[d.name.slice(0, k)] = true
-        }
-    }
+    let mut at = Places { own: map(), bodies: map(), foreign: map(), generic: map(), items: map() }
     for i in items {
         if let IFn(d) = i {
             let u = naming.module_of(d.name)
@@ -2977,55 +2980,47 @@ fn fn_places(items: List[ast.Item]) -> Places {
             if d.foreign.is_some() {
                 at.foreign[d.span.file] = (at.foreign.get(d.span.file) ?? []) + [whole]
             }
-            if by_name(i, d) && !agreed.contains(d.name) {
-                if !at.named.contains(sp.file) {
-                    at.named[sp.file] = []
-                }
-                at.named[sp.file].push((d.span.lo, sp.hi, naming.last(d.name)))
+        }
+        // (a name with a `$` was made up in loading, and a test's is no name)
+        let name = match i {
+            IFn(d) if d.test.is_some() => "$",
+            IUnit(_) => "",
+            _ => naming.last(rename.item_name(i)),
+        }
+        if !name.contains("$") {
+            let sp = rename.item_span(i)
+            let variants = match i {
+                IEnum(e) => e.variants.map(|v| v.name),
+                _ => [],
             }
+            if !at.items.contains(sp.file) {
+                at.items[sp.file] = []
+            }
+            at.items[sp.file].push(links.Named { lo: sp.lo, name, variants })
         }
     }
     at
 }
 
-// Whether another module reaches the function `d` (the item `i`) only by
-// naming it, `module.name`: not a method, which an operator, an interface or
-// a conversion may call, nor one an attribute makes more of.
-fn by_name(i: ast.Item, d: ast.FnDecl) -> Bool {
-    let marked = d.deprecated.is_some() || d.plat.is_some() || d.convert.is_some() || d.export.is_some() || d.konst.is_some()
-    !rename.is_method(i) && d.generics.is_empty() && d.bounds.is_empty() && d.foreign.is_none() && d.test.is_none() && !marked && d.contracts.is_empty() && !d.name.contains("$") && !d.name.contains("::") && d.span.file == d.body.span.file
-}
-
 // The units of a development build (of the program's `items`), each with
-// what its C is made from besides the compiler and its flags: the unit's own files, and the
-// program's interface (`interface_digest`), and the other files the
-// program read (embedded ones). Of the interface it is only what
-// the unit can reach (`reached_digests`), so that a type changes the
-// keys of the units that can name it and no other's; and of the functions
-// called by name alone, with `dev`, only those it names (`names_said`). The second result is what the shared part
-// is made from besides its requests: the interface with where the generic
-// functions are, since the part has their instances. The third is each
-// unit's files.
+// what its C is made from besides the compiler and its flags: the unit's own
+// files, and of the rest of the program what they lead to by what they name
+// (`unit_contexts`); and the other files the program read (embedded ones).
 //
 // `values`: a digest of the values of each unit's `@const` functions, by
 // unit, since what they are is in its C.
-fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Program, tests: Bool, values: Map[Str, Str], mut memo: Map[Str, Declared], mut known: Map[Str, (Str, Str)], dev: Bool) -> Units {
+fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Program, tests: Bool, values: Map[Str, Str], mut memo: Map[Str, links.Declared], mut known: Map[Str, (Str, Str)], dev: Bool) -> Units {
     let mut names: Map[Str, Bool] = map()
     if tests {
         names[""] = true
     }
-    // (a unit of a release build has copies of other modules' short
-    // functions, and says nothing of what those call)
     let at = fn_places(items)
-    let at = if dev && !loaded.placed.is_empty() { at } else { { at with named: map() } }
     let own = at.own
     for i in items {
         if let IFn(d) = i && d.generics.is_empty() && d.test.is_none() {
             names[naming.module_of(d.name)] = true
         }
     }
-    // what the embed calls found: the text of a module the program
-    // embeds is no longer in the interface
     // what the embed calls found, for the unit whose file made them (each
     // file's own, or every unit's when the file is not one of the program's)
     let read = (loaded.inputs ?? []).flat_map(|i| match i {
@@ -3044,39 +3039,87 @@ fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Prog
     for f in files {
         ids.push(file_id(f, mut known))
     }
-    let (ui, pi) = interface_digest(files, ids, at, loaded.placed, mut memo)
-    let context = hash.md5_hex(("limen unit 6\0" + around + "\0" + ui.join("\0")).to_bytes())
-    let part = hash.md5_hex(("limen part 2\0" + around + "\0" + pi).to_bytes())
     // a library's unit: the standard library's, or a dependency's
     let lib = |u: Str| loaded.packages.any(|p| p.0 == u) || (own.get(u) ?? map()).keys().any(|k| k < files.len() && files[k].path.starts_with("<std>"))
-    // (shape descriptions are written for the whole program, grpc's
-    // conversions into every unit)
-    let deep = if loaded.only == "" && !loaded.std_modules.any(|x| x.1 == "shape" || x.1 == "grpc") { reached_digests(ui, loaded.placed, own_files(own, loaded.std_modules)) } else { map() }
-    let mut placed_at: Map[Int, Bool] = map()
-    for x in loaded.placed {
-        placed_at[x.file] = true
-    }
-    let others = files.with_index().filter(|x| !placed_at.contains(x.0)).map(|x| ui[x.0])
-    let narrow = [around, shared_variants(items)] + others
-    let mut contexts: Map[Str, Str] = map()
-    for u in names.keys() {
-        let from = (own.get(u) ?? map()).keys().sort()
-        // the main unit calls every test, and the conversions written into
-        // json and the like are of any type
-        let all = from.is_empty() || u == "" && tests || loaded.std_modules.any(|x| x.0 == u && converting().contains(x.1)) || from.any(|k| !deep.contains(k))
-        contexts[u] = if all { context } else { hash.md5_hex(("limen unit 6 apart\0" + (narrow + from.map(|k| deep[k])).join("\0")).to_bytes()) }
-    }
     let mut uses: Map[Int, List[(Str, Int)]] = map()
     for x in loaded.placed {
         uses[x.file] = x.uses
     }
-    let said = names_said(ids, uses, memo)
+    for (k, f) in files.with_index() {
+        if !memo.contains(ids[k]) {
+            memo[ids[k]] = links.scan(f.text, at.spots(k), (uses.get(k) ?? []).map(|u| u.0), f.path.starts_with("<std>"), lazy_refused)
+        }
+    }
+    let modules = loaded.placed.map(|x| links.File { file: x.file, name: x.name, std: files[x.file].path.starts_with("<std>"), uses: x.uses, declared: memo[ids[x.file]] })
+    // the files that are no module's
+    let others = files.with_index().filter(|x| !uses.contains(x.0)).map(|x| x.1.path + "\0" + ids[x.0])
+    let around = hash.md5_hex(([around] + others + if dev { [] } else { [shared_variants(items)] }).join("\0").to_bytes())
+    // (shape descriptions are written for the whole program, grpc's
+    // conversions into every unit)
+    let apart = loaded.only == "" && !loaded.std_modules.any(|x| x.1 == "shape" || x.1 == "grpc")
+    let mut convert: Map[Str, Bool] = map()
+    for (name, m) in loaded.std_modules {
+        if converting().contains(m) {
+            convert[name] = true
+        }
+    }
+    let mut own_of: Map[Str, List[Int]] = map()
+    for u in names.keys() {
+        own_of[u] = (own.get(u) ?? map()).keys().sort()
+    }
+    let how = Within { around, apart, convert, tests, dev }
+    let (context, contexts, _) = unit_contexts(modules, own_of, how)
     let units = names.keys().sort().map(|u| {
-        let srcs = (own.get(u) ?? map()).keys().sort().map(|k| if k < files.len() { files[k].path + "\0" + ids[k] + "\0" + (embedded.get(files[k].path) ?? []).join("\0") } else { "" })
-        let named = names_of(said, (own.get(u) ?? map()).keys(), ids, memo, u == "" && tests)
-        native.Unit { name: u, key: unit_key(contexts[u] + named, srcs, values.get(u)), lib: lib(u) }
+        let srcs = own_of[u].map(|k| if k < files.len() { files[k].path + "\0" + ids[k] + "\0" + (embedded.get(files[k].path) ?? []).join("\0") } else { "" })
+        native.Unit { name: u, key: unit_key(contexts[u], srcs, values.get(u)), lib: lib(u) }
     })
-    Units { units, part, own, ids, context, contexts }
+    Units { units, own, ids, modules, context, contexts, how }
+}
+
+// What the units' keys have in common, and how they are worked out.
+struct Within {
+    // a digest of what is of every unit: the compiler, the files that are no
+    // module's, and with `tests` that this is a test binary
+    around: Str,
+    // whether a unit's key may leave out what the unit does not reach
+    apart: Bool,
+    // the modules whose units get conversions of the program's types
+    convert: Map[Str, Bool],
+    tests: Bool,
+    dev: Bool,
+}
+
+// What the units, whose files are `own`, are made from besides those files: a
+// digest of all the program declares, one for each unit, and one for each
+// file. A unit of a development build is made from the declarations its files
+// lead to (selfhost/links.lmn). A release build's has copies of other modules'
+// short functions, and says nothing of what those call, so it is made from all
+// that the modules it reaches declare.
+fn unit_contexts(modules: List[links.File], own: Map[Str, List[Int]], how: Within) -> (Str, Map[Str, Str], Map[Int, Str]) {
+    let said = |f: links.File| f.name + "\0" + f.declared.uses + "\0" + f.declared.whole
+    let context = hash.md5_hex(("limen unit 7\0" + how.around + "\0" + modules.map(said).join("\0")).to_bytes())
+    let mut of: Map[Int, Str] = map()
+    let mut converted = context
+    if how.apart && how.dev {
+        let mut g = links.graph(modules, false)
+        for f in modules {
+            of[f.file] = g.context(f.file)
+        }
+        // a conversion is of a type that a file which names one of those modules
+        // leads to (`lazy_refused`)
+        converted = links.text_id("converted\0" + how.around + "\0" + modules.filter(|f| f.declared.refused).map(|f| of[f.file]).join("\0"))
+    } else if how.apart {
+        of = reached_digests(modules, own, how.convert)
+    }
+    let mut contexts: Map[Str, Str] = map()
+    for (u, from) in own.entries() {
+        // the main unit calls every test
+        let all = from.is_empty() || u == "" && how.tests || from.any(|k| !of.contains(k))
+        contexts[u] = if all { context } else if how.convert.contains(u) {
+            if how.dev { converted } else { context }
+        } else { links.text_id("apart\0" + how.around + "\0" + from.map(|k| of[k]).join("\0")) }
+    }
+    (context, contexts, of)
 }
 
 // The modules whose uses get conversions written once types are known.
@@ -3084,33 +3127,22 @@ fn converting() -> List[Str] {
     ["json", "yaml", "toml", "protobuf", "grpc", "shape", "sql", "postgres", "mysql"]
 }
 
-// The files of each unit (`own`), but of those modules' units only the
-// module's own: a conversion is placed where a use of it is, and no module
-// reaches more by it than its use does.
-fn own_files(own: Map[Str, Map[Int, Bool]], std_modules: List[(Str, Str)]) -> Map[Str, Map[Int, Bool]] {
-    let mut own = own
-    for (name, m) in std_modules {
-        if converting().contains(m) {
-            let _ = own.remove(name)
-        }
+// For each module's file, a digest of what is declared by the modules it can
+// reach: itself, those it uses, those with methods of its types (`own`: the
+// files of each unit), and all they reach. Their names count: the standard
+// library's `secret` is `std/secret` in a program with a module of its own
+// called that, and so are its functions. A conversion is placed where a use of
+// it is, and no module reaches more by it than its use does, so of the units
+// that have them only the module's own file counts.
+fn reached_digests(modules: List[links.File], own: Map[Str, List[Int]], convert: Map[Str, Bool]) -> Map[Int, Str] {
+    let mut r = Reached { ui: map(), uses: map(), order: map(), low: map(), stack: [], out: map() }
+    for f in modules {
+        r.ui[f.file] = f.name + "\0" + f.declared.uses + "\0" + f.declared.whole
+        r.uses[f.file] = f.uses.map(|u| u.1) + if convert.contains(f.name) { [] } else { (own.get(f.name) ?? []).filter(|k| k != f.file) }
     }
-    own
-}
-
-// For each module's file, a digest of the interface (`ui`, by file) of the
-// modules it can reach: itself, those it uses, those with methods of its
-// types (`own`: the files of each unit), and all they reach. Their names count:
-// the standard library's `secret` is `std/secret` in a program with a module of
-// its own called that, and so are its functions.
-fn reached_digests(ui: List[Str], placed: List[loader.Placed], own: Map[Str, Map[Int, Bool]]) -> Map[Int, Str] {
-    let mut r = Reached { ui, uses: map(), order: map(), low: map(), stack: [], out: map() }
-    for p in placed {
-        r.ui[p.file] = p.name + "\0" + ui[p.file]
-        r.uses[p.file] = p.uses.map(|u| u.1) + (own.get(p.name) ?? map()).keys().filter(|k| k != p.file)
-    }
-    for p in placed {
-        if !r.order.contains(p.file) {
-            r.visit(p.file)
+    for f in modules {
+        if !r.order.contains(f.file) {
+            r.visit(f.file)
         }
     }
     r.out
@@ -3119,7 +3151,7 @@ fn reached_digests(ui: List[Str], placed: List[loader.Placed], own: Map[Str, Map
 // Modules that reach each other are found together (Tarjan's strongly
 // connected components) and share a digest.
 struct Reached {
-    ui: List[Str],
+    ui: Map[Int, Str],
     uses: Map[Int, List[Int]],
     order: Map[Int, Int],
     low: Map[Int, Int],
@@ -3181,21 +3213,6 @@ fn shared_variants(items: List[ast.Item]) -> Str {
     enums.entries().filter(|e| e.1.len() > 1).map(|e| e.0 + " " + e.1.sort().join(" ")).sort().join("\0")
 }
 
-// What the key of the unit with the files `own` has of the functions its
-// files name (`Said`); `tests`: the unit has the tests.
-fn names_of(said: Said, own: List[Int], ids: List[Str], memo: Map[Str, Declared], tests: Bool) -> Str {
-    if tests {
-        return said.every()
-    }
-    own.sort().map(|k| match ids.get(k) {
-        Some(id) => match memo.get(id) {
-            Some(d) => said.of(k, d.says),
-            None => "",
-        },
-        None => "",
-    }).join("")
-}
-
 // A unit's key: a digest of what it is made from.
 fn unit_key(context: Str, srcs: List[Str], values: Option[Str]) -> Str {
     let given = match values {
@@ -3215,17 +3232,17 @@ fn unit_values(consts: Map[Str, Str]) -> Map[Str, Str] {
     out
 }
 
-// A development build's units (`units_of`): each with its key, what the
-// shared part is made from, each unit's files, and each file's id
-// (`file_id`).
+// A development build's units (`units_of`): each with its key, each unit's
+// files, each file's id (`file_id`), and what the modules' files say.
 struct Units {
     units: List[native.Unit],
-    part: Str,
     own: Map[Str, Map[Int, Bool]],
     ids: List[Str],
-    // the program's interface, and what each unit's key has of it
+    modules: List[links.File],
+    // a digest of all the program declares, and what each unit's key has of it
     context: Str,
     contexts: Map[Str, Str],
+    how: Within,
 }
 
 // What stands for a file's path and text in keys: a digest of both, as
@@ -3238,35 +3255,11 @@ fn file_id(f: diag.Source, mut known: Map[Str, (Str, Str)]) -> Str {
     match known.get(f.path) {
         Some((t, id)) if t == f.text => id,
         _ => {
-            let id = text_id(f.path + "\0" + f.text)
+            let id = links.text_id(f.path + "\0" + f.text)
             known[f.path] = (f.text, id)
             id
         },
     }
-}
-
-// A digest of `text`, 128 bits in hex: two multiplicative hashes of its
-// 8-byte words, much quicker than md5 in Limen, for telling one file's
-// text from another's (not against anyone making two the same).
-fn text_id(text: Str) -> Str {
-    let b = text.to_bytes()
-    let n = b.len()
-    let mut h1 = 0x2545f4914f6cdd1d ^ n
-    let mut h2 = 0x6c62272e07bb0142 ^ (n * 31)
-    let whole = n - n % 8
-    let mut i = 0
-    while i < whole {
-        let w = b.u64_le(i).to_int()
-        h1 = wrapping.mul(h1 ^ w, 0x100000001b3)
-        h2 = wrapping.mul(h2 ^ w, 0x5851f42d4c957f2d) ^ (h2 >> 29)
-        i = i + 8
-    }
-    while i < n {
-        h1 = wrapping.mul(h1 ^ b[i], 0x100000001b3)
-        h2 = wrapping.mul(h2 ^ b[i], 0x5851f42d4c957f2d) ^ (h2 >> 29)
-        i = i + 1
-    }
-    identity.hex64(h1) + identity.hex64(h2)
 }
 
 // ---------- development builds keep what they checked ----------
@@ -3297,7 +3290,7 @@ struct Plan {
     // the built-in methods their bodies called
     used: List[Str],
     // what is known of each file (`units_of`)
-    memo: Map[Str, Declared],
+    memo: Map[Str, links.Declared],
     known: Map[Str, (Str, Str)],
     // what is known of the `@const` functions that did not run again
     ran: Ran,
@@ -3314,7 +3307,7 @@ struct Ran {
 }
 
 fn checked_magic() -> Str {
-    "limen checked 8"
+    "limen checked 9"
 }
 
 // Where the record of a build of `file` is, if there is a cache.
@@ -3336,13 +3329,13 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
     let t0 = phases.now(tm)
     let record = record_path(cx, key, n, file, tests)
     // the record: `u UNIT\tDIGEST`, `f PATH\tID`, `d ID\t...`
-    // (`declared_words`), `b METHOD`, and of the `@const` functions
+    // (`links.words`), `b METHOD`, and of the `@const` functions
     // `c CONTEXT`, `v UNIT\tDIGEST`, `r PATH\tID` (`Ran`)
     let mut kept: Map[Str, Str] = map()
     let mut ids: Map[Str, Str] = map()
     let mut used: List[Str] = []
     let mut ran = Ran { context: "", values: map(), files: map() }
-    let mut memo: Map[Str, Declared] = map()
+    let mut memo: Map[Str, links.Declared] = map()
     let text = match record {
         Some(r) => fs.read(n.in_fs(r)) ?? "",
         None => "",
@@ -3359,7 +3352,7 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
                     ids[path] = id
                 },
                 ("d ", [id, ..x]) => {
-                    if let Some(d) = declared_of(x) {
+                    if let Some(d) = links.of_words(x) {
                         memo[id] = d
                     }
                 },
@@ -3458,7 +3451,7 @@ fn lazy_refused(w: Str, sym: Str) -> Bool {
 
 // The units of `p` whose bodies an earlier build checked as they are
 // (`kept`: each unit's key digest), and their files.
-fn plan_skips(p: loader.Program, dev: Bool, tests: Bool, kept: Map[Str, Str], ran: Ran, mut memo: Map[Str, Declared], mut known: Map[Str, (Str, Str)]) -> (Map[Str, Bool], Map[Int, Bool]) {
+fn plan_skips(p: loader.Program, dev: Bool, tests: Bool, kept: Map[Str, Str], ran: Ran, mut memo: Map[Str, links.Declared], mut known: Map[Str, (Str, Str)]) -> (Map[Str, Bool], Map[Int, Bool]) {
     let mut skipped: Map[Str, Bool] = map()
     let mut skip: Map[Int, Bool] = map()
     let mods = converting()
@@ -3494,7 +3487,7 @@ fn plan_skips(p: loader.Program, dev: Bool, tests: Bool, kept: Map[Str, Str], ra
 
 // Whether the program's own `@const` functions have to run (`Ran`), a
 // library's aside: those always do, and what they call is a library's.
-fn run_again(p: loader.Program, us: Units, ran: Ran, skipped: Map[Str, Bool], memo: Map[Str, Declared]) -> Bool {
+fn run_again(p: loader.Program, us: Units, ran: Ran, skipped: Map[Str, Bool], memo: Map[Str, links.Declared]) -> Bool {
     let mut lib: Map[Str, Bool] = map()
     for u in us.units {
         lib[u.name] = u.lib
@@ -3516,7 +3509,7 @@ fn run_again(p: loader.Program, us: Units, ran: Ran, skipped: Map[Str, Bool], me
 
 // Write down what a build of `us` checked (`dev_load`): every unit, since
 // the build has no errors, and the built-in methods called.
-fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: List[Str], memo: Map[Str, Declared], whole: List[Str]) {
+fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: List[Str], memo: Map[Str, links.Declared], whole: List[Str]) {
     let r = match p.record {
         Some(r) => r,
         None => {
@@ -3548,7 +3541,7 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
         }
     }
     let digests = us.ids.flat_map(|id| match memo.get(id) {
-        Some(d) => ["d {id}\t{declared_words(d)}"],
+        Some(d) => ["d {id}\t{links.words(d)}"],
         None => [],
     })
     let mut from = p.ran.files
@@ -3564,9 +3557,9 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
     n.prune(fs, paths.dirname(r))
 }
 
-// ---------- a build after an edit to a few bodies ----------
+// ---------- a build after an edit to a few modules ----------
 //
-// Most builds follow an edit to the bodies of a module or two, and all such
+// Most builds follow an edit to a module or two, and all such
 // a build has to look at is those modules and the ones they reach by their
 // `use`s: every other unit is in the cache, and nothing in it can be other
 // than it was. So a build made of units also writes down what the program is
@@ -3574,16 +3567,18 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 // asked of the disk, the units' files, and what is known only of a whole
 // program (the C libraries it calls, its tests, which enums have a variant of
 // one name). `rebuilt` reads that, and when only the program's own modules
-// changed, none of them outside its functions, loads and checks those modules
+// changed, loads and checks those modules
 // and what they reach (loader.load_part, typecheck.How.owners), lowers the
-// changed units, and links them with the rest. A function that is new, gone
-// or declared another way is of no matter to a module that does not name it
-// (`names_said`): those that do are made again with the ones that changed.
+// changed units, and links them with the rest. A declaration that is new, gone
+// or another is of no matter to a module that nothing leads from to it
+// (selfhost/links.lmn): the units that it matters to are made again with the
+// ones that changed, and so are the groups of generic instances (`Group`).
 //
-// Anything else is for the build of the whole program: an edit to a type, a
-// method or a generic function's text, a mistake, a use of a function or an instance no
-// earlier build has in the cache, a file made or gone that a `use` could
-// mean. `rebuilt` says nothing then, and has done nothing that shows.
+// Anything else is for the build of the whole program: another `use`, a
+// mistake, a declaration that changed in a module that converts json and the
+// like, a use of a function no earlier build has in the cache, a file made or
+// gone that a `use` could mean, and for a release build any edit outside a
+// function's body. `rebuilt` says nothing then, and has done nothing that shows.
 // LIMEN_KEEP_CHECKED=units builds the whole program each time.
 //
 // A release build has more to look at. A unit has copies of the generic
@@ -3594,7 +3589,7 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 // `rebuilt` begins again with them among the units to make.
 //
 // The rest of the record, each with its numbers those of the `F` lines:
-//   w PART             what the part's key begins with (Units)
+//   w AROUND           what every unit's key has (Within)
 //   F PATH ID          each file, in order (file_id)
 //   P FILE NAME ROOT DIR PACKAGE MAIN LIMITED
 //                      each module (loader.Placed), the package `=NAME` or `-`
@@ -3603,6 +3598,8 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 //   U NAME LIB CONTEXT each unit, what its key begins with, and
 //   O UNIT FILE        its files
 //   R UNIT FN...       a library's unit's roots (native.Objects)
+//   Q GROUP CONTEXT REQUEST...
+//                      a group of the shared part (`Group`)
 //   G FN DIGEST        a function a unit of a release build has a copy of
 //                      (copy_digest)
 //   V VARIANT ENUM...  the enums that have a variant
@@ -3616,7 +3613,7 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 
 // What the record says of the whole program `f`, checked as `c`; nothing
 // for a program `rebuilt` leaves alone.
-fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stamp.Slot, roots: List[(Str, List[Str])], copied: List[Str]) -> List[Str] {
+fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stamp.Slot, roots: List[(Str, List[Str])], copied: List[Str], groups: List[Group]) -> List[Str] {
     let p = f.loaded
     let libs = ffi.libs(c.items)
     // (shape descriptions are written for the whole program, and grpc has
@@ -3628,7 +3625,7 @@ fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stam
             return []
         },
     }
-    let mut lines = [("w ", [us.part])]
+    let mut lines = [("w ", [us.how.around])]
     for (k, s) in p.files.with_index() {
         lines.push(("F ", [s.path, us.ids[k]]))
     }
@@ -3657,6 +3654,9 @@ fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stam
     for (u, rs) in roots {
         lines.push(("R ", [u] + rs))
     }
+    for g in groups {
+        lines.push(("Q ", group_words(g)))
+    }
     for g in copied {
         lines.push(("G ", g.split(" ").skip(1)))
     }
@@ -3682,19 +3682,82 @@ fn test_words(t: Listed) -> List[Str] {
     ["{t.bench}", "{t.index}", "{t.takes_fs}", "{t.fuzz}", t.needs, t.name]
 }
 
+// What a build had of a group of the shared part (lower.Groups): what it was
+// asked for (lower.encode_request), and a digest of what those instances are
+// made from (links.context_of).
+struct Group {
+    name: Str,
+    context: Str,
+    requests: List[Str],
+}
+
+// (a request has tabs, which part a record's words)
+fn group_words(g: Group) -> List[Str] {
+    [g.name, g.context] + g.requests.map(|r| r.replace("\t", "\u{1f}"))
+}
+
+// The names of the instances `requests` (lower.encode_request) are of.
+fn requested(requests: List[Str]) -> List[Str] {
+    let mut out: Map[Str, Bool] = map()
+    for r in requests {
+        if let Some((_, name, targs)) = lower.decode_request(r) {
+            for n in lower.names_of(name, targs) {
+                out[lower.declared_name(n)] = true
+            }
+        }
+    }
+    out.keys().sort()
+}
+
+// How the shared part's instances are grouped in a program of these modules:
+// all as one where the C compiler makes them (`machine` ""), since each
+// group's C would have the functions of the types it names, global, and where
+// everything is made from all the program (`Within.apart`).
+fn groups_of(modules: List[links.File], machine: Str) -> lower.Groups {
+    let mut g = lower.Groups { modules: map(), mains: map() }
+    if machine == "" {
+        return g
+    }
+    for f in modules {
+        if f.name == "" {
+            for r in f.declared.regions {
+                for n in r.names {
+                    g.mains[n] = true
+                }
+            }
+        } else if !f.std {
+            g.modules[f.name] = true
+        }
+    }
+    g
+}
+
+fn group_in(of: lower.Groups, request: Str) -> Str {
+    match lower.decode_request(request) {
+        Some((_, name, targs)) => of.group_of(name, targs),
+        None => "",
+    }
+}
+
+// What each group was made of, for the record.
+fn made_groups(parts: List[(Str, List[Str])], context: fn(Str, List[Str]) -> Str) -> List[Group] {
+    parts.map(|p| Group { name: p.0, context: context(p.0, p.1), requests: p.1 })
+}
+
 // A record as `rebuilt` reads it.
 struct Whole {
     lines: List[Str],
     contexts: Map[Str, Str],
-    part: Str,
+    around: Str,
+    groups: List[Group],
     files: List[(Str, Str)],
     placed: List[loader.Placed],
     more: Map[Int, List[Int]],
     units: List[(Str, Bool)],
     own: Map[Str, List[Int]],
     digests: Map[Str, Str],
-    // `d`: a file's part of the program's interface (interface_digest)
-    declared: Map[Str, Declared],
+    // `d`: what a file declares and names (links.scan)
+    declared: Map[Str, links.Declared],
     values: Map[Str, Str],
     ran: Map[Str, Bool],
     owners: List[(Str, List[Str])],
@@ -3712,7 +3775,7 @@ fn whole_of(text: Str) -> Option[Whole] {
     if lines[0] != checked_magic() || !text.ends_with("\nend\n") || !lines.any(|l| l.starts_with("w ")) {
         return None
     }
-    let mut w = Whole { lines, contexts: map(), part: "", files: [], placed: [], more: map(), units: [], own: map(), digests: map(), declared: map(), values: map(), ran: map(), owners: [], roots: [], copied: map(), asked: [], libs: [], tests: [], linked: [] }
+    let mut w = Whole { lines, contexts: map(), around: "", groups: [], files: [], placed: [], more: map(), units: [], own: map(), digests: map(), declared: map(), values: map(), ran: map(), owners: [], roots: [], copied: map(), asked: [], libs: [], tests: [], linked: [] }
     let mut uses: Map[Int, List[(Str, Int)]] = map()
     for l in lines.skip(1) {
         if l.len() < 2 {
@@ -3720,7 +3783,7 @@ fn whole_of(text: Str) -> Option[Whole] {
         }
         match (l.slice(0, 2), l.slice(2, l.len()).split("\t")) {
             ("w ", [p]) => {
-                w.part = p
+                w.around = p
             },
             ("F ", [path, id]) => w.files.push((path, id)),
             ("P ", [file, name, root, dir, package, main, limited]) => {
@@ -3746,7 +3809,7 @@ fn whole_of(text: Str) -> Option[Whole] {
                 w.digests[name] = d
             },
             ("d ", [id, ..x]) => {
-                w.declared[id] = declared_of(x)?
+                w.declared[id] = links.of_words(x)?
             },
             ("v ", [name, d]) => {
                 w.values[name] = d
@@ -3756,6 +3819,7 @@ fn whole_of(text: Str) -> Option[Whole] {
             },
             ("V ", [v, ..enums]) => w.owners.push((v, enums)),
             ("R ", [u, ..rs]) => w.roots.push((u, rs)),
+            ("Q ", [name, context, ..requests]) => w.groups.push(Group { name, context, requests: requests.map(|r| r.replace("\u{1f}", "\t")) }),
             ("G ", [f, d]) => {
                 w.copied[f] = d
             },
@@ -3772,13 +3836,27 @@ fn whole_of(text: Str) -> Option[Whole] {
     Some(w)
 }
 
-// The files each module uses, by the names it uses them by.
-fn uses(self: Whole) -> Map[Int, List[(Str, Int)]] {
-    let mut out: Map[Int, List[(Str, Int)]] = map()
+// The program's modules, whose files have the ids `ids` and say what
+// `declared` has.
+fn modules(self: Whole, ids: List[Str], declared: Map[Str, links.Declared]) -> Option[List[links.File]] {
+    let mut out: List[links.File] = []
     for p in self.placed {
-        out[p.file] = p.uses
+        out.push(links.File { file: p.file, name: p.name, std: self.files[p.file].0.starts_with("<std>"), uses: p.uses, declared: declared.get(ids[p.file])? })
     }
-    out
+    Some(out)
+}
+
+// `unit_contexts` of the program as `modules` say it is now.
+fn contexts_now(self: Whole, modules: List[links.File], dev: Bool, tests: Bool) -> (Str, Map[Str, Str], Map[Int, Str]) {
+    let mut convert: Map[Str, Bool] = map()
+    for m in converting() {
+        convert[m] = true
+    }
+    let mut own: Map[Str, List[Int]] = map()
+    for (u, _) in self.units {
+        own[u] = (self.own.get(u) ?? []).sort()
+    }
+    unit_contexts(modules, own, Within { around: self.around, apart: true, convert, tests, dev })
 }
 
 fn used_by(self: Whole, k: Int) -> List[Str] {
@@ -3808,103 +3886,39 @@ fn reached(self: Whole, from: Map[Int, Bool]) -> Option[Map[Int, Bool]] {
     Some(want)
 }
 
-// The units that name a function of the files `changed` whose declaration is
-// not what it was: with `ids` and `declared`, what the files are now. None
-// when the whole program is to be built: a declaration names one, or a
-// library, or a unit with `@const` functions.
-fn callers(self: Whole, changed: List[Int], ids: List[Str], declared: Map[Str, Declared], tests: Bool) -> Option[List[Str]] {
-    let mut moved: Map[Int, Map[Str, Bool]] = map()
-    for k in changed {
-        let was = (self.declared.get(self.files[k].1)?).named
-        let now = (declared.get(ids[k])?).named
-        let mut names: Map[Str, Bool] = map()
-        for f in was.filter(|f| !now.contains(f)) + now.filter(|f| !was.contains(f)) {
-            names[f.0] = true
-        }
-        if !names.is_empty() {
-            moved[k] = names
-        }
-    }
-    if moved.is_empty() {
-        return Some([])
-    }
-    let mut naming_it: Map[Int, Bool] = map()
-    for p in self.placed {
-        let of = p.uses.filter(|u| moved.contains(u.1))
-        if of.is_empty() {
-            continue
-        }
-        let d = declared.get(ids[p.file])?
-        let names = |says: List[Str]| of.any(|u| says.any(|s| s.starts_with(u.0 + ".") && moved[u.1].contains(s.slice(u.0.len() + 1, s.len()))))
-        if names(d.declares) {
-            return None
-        }
-        if names(d.says) {
-            naming_it[p.file] = true
-        }
-    }
-    let mut out: List[Str] = []
-    for (u, lib) in self.units {
-        if tests && u == "" || (self.own.get(u) ?? []).any(|k| naming_it.contains(k)) {
-            if lib || self.values.contains(u) {
-                return None
-            }
-            out.push(u)
-        }
-    }
-    Some(out)
-}
-
 // The files, as `known` has them, whose units are likely to be made again:
-// those that reach a changed file whose declarations are not what they were,
-// or name a function of it that is not. The changed files are only parsed, not
-// renamed, so this is a guess (`plan_skips` decides); it finds nothing when it
-// cannot tell.
+// those that lead to a declaration that is not what it was. The changed files
+// are only parsed, not renamed, so this is a guess (`plan_skips` decides); it
+// finds nothing when it cannot tell.
 fn told(self: Whole, known: Map[Str, (Str, Str)], dev: Bool, tests: Bool) -> List[Str] {
     let mut ids: List[Str] = []
-    let mut changed: List[Int] = []
     let mut declared = self.declared
-    let mut next: List[Int] = []
+    let mut moved = false
     for (k, (path, id)) in self.files.with_index() {
         let (text, now) = known.get(path) ?? ("", id)
         ids.push(now)
         if now == id {
             continue
         }
-        changed.push(k)
         if let Some(was) = self.declared.get(id) && let Ok((parsed, _)) = parser.parse_file(text, k, 1) {
-            let at = fn_places(parsed.items)
-            let d = file_digest(text, if dev { at } else { { at with named: map() } }, k, self.used_by(k))
+            let d = links.scan(text, fn_places(parsed.items).spots(k), self.used_by(k), false, lazy_refused)
             declared[now] = d
-            if d.unit != was.unit {
-                next.push(k)
-            }
+            moved = moved || d.whole != was.whole
         } else {
             return []
         }
     }
-    // the files that use each, and those with methods of its types
-    let mut users: Map[Int, List[Int]] = map()
-    for p in self.placed {
-        for k in p.uses.map(|u| u.1) + (self.more.get(p.file) ?? []) {
-            if !users.contains(k) {
-                users[k] = []
-            }
-            users[k].push(p.file)
-        }
+    if !moved {
+        return []
     }
+    let modules = self.modules(ids, declared) ?? []
+    let (_, contexts, _) = self.contexts_now(modules, dev, tests)
     let mut out: Map[Int, Bool] = map()
-    while let Some(k) = next.pop() {
-        if !out.contains(k) {
-            out[k] = true
-            for o in users.get(k) ?? [] {
-                next.push(o)
+    for (u, _) in self.units {
+        if contexts.get(u) != self.contexts.get(u) {
+            for k in self.own.get(u) ?? [] {
+                out[k] = true
             }
-        }
-    }
-    for u in self.callers(changed, ids, declared, tests) ?? [] {
-        for k in self.own.get(u) ?? [] {
-            out[k] = true
         }
     }
     out.keys().map(|k| self.files[k].0)
@@ -3956,6 +3970,8 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         let _ = phases.noted(tm, "plan", t0, "nothing changed")
         return Some(Built { path: exe, listed: [], items: [], files: [] })
     }
+    // (with the instances of the shared part to make again, if it comes to that)
+    let mut copies = !m.dev || more.contains(with_instances())
     // the units to make again, and the files with their functions
     let is_changed = |k: Int| changed.contains(k)
     let mut again: Map[Str, Bool] = map()
@@ -3982,41 +3998,89 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     // and all they reach
     let mut want = w.reached(full)?
     let _ = phases.noted(tm, "plan", t0, "{changed.len()} changed, {want.len()} of {files.len()} files")
-    let mut loaded = if want.is_empty() { None } else { Some(loader.load_part(std, files, w.placed, want, full, !m.dev, tm)?) }
+    let mut loaded = if want.is_empty() { None } else { Some(loader.load_part(std, files, w.placed, want, full, copies, tm)?) }
     let t0 = phases.now(tm)
-    // each file's declarations are what they were, but for functions that are
-    // called by name alone; and each is one whose bodies are checked apart from
-    // the rest
+    // what the changed files declare now, and what that makes of the units: a
+    // development build makes those again that lead to something else than they
+    // did, and a release build is for the build of the whole program
     let mut declared = w.declared
+    let mut contexts = w.contexts
+    let mut owners = w.owners
+    let mut moved = false
     if let Some(p) = loaded {
         let at = fn_places(p.items)
-        let at = if m.dev { at } else { { at with named: map() } }
+        // (a module whose functions all were generic had no unit)
+        if p.items.any(|i| match i {
+            IFn(d) => d.generics.is_empty() && d.test.is_none() && is_changed(d.span.file) && !w.units.any(|u| u.0 == naming.module_of(d.name)),
+            _ => false,
+        }) {
+            return None
+        }
+        let mut changes: List[(Str, links.Declared, links.Declared)] = []
         for k in changed {
             let was = w.declared.get(w.files[k].1)?
-            let now = file_digest(files[k].text, at, k, w.used_by(k))
-            // (a release build has no shared part, but `copied`, and
-            // `part_checked` wrote the conversions its bodies use)
-            if now.refused || now.unit != was.unit || m.dev && now.part != was.part {
+            let now = links.scan(files[k].text, at.spots(k), w.used_by(k), false, lazy_refused)
+            // (a function in a unit that had none in this file)
+            if now.refused || now.uses != was.uses || !m.dev && now.whole != was.whole || at.own.entries().any(|e| e.1.contains(k) && !(w.own.get(e.0) ?? []).contains(k)) {
                 return None
             }
             declared[ids[k]] = now
+            moved = moved || m.dev && !links.same(was, now)
+            let module = w.placed.find(|p| p.file == k)?
+            changes.push((module.name, was, now))
         }
-        // the units that name a function whose declaration is new or gone
-        let callers = w.callers(changed, ids, declared, m.tests)?
-        let before = full.len()
-        for u in callers {
-            if !again.contains(u) {
-                again[u] = true
-                for k in w.own.get(u) ?? [] {
-                    full[k] = true
+        let before = again.len()
+        if moved {
+            owners = links.owners_now(w.owners, changes)
+            let modules = w.modules(ids, declared)?
+            let was = w.modules(w.files.map(|f| f.1), w.declared)?
+            let (_, now_of_units, now) = w.contexts_now(modules, true, m.tests)
+            let (_, _, then) = w.contexts_now(was, true, m.tests)
+            contexts = now_of_units
+            let held = (full.len(), want.len(), copies)
+            for (u, lib) in w.units {
+                if contexts.get(u) != w.contexts.get(u) && !again.contains(u) {
+                    if lib || w.values.contains(u) {
+                        return None
+                    }
+                    again[u] = true
+                    for k in w.own.get(u) ?? [] {
+                        full[k] = true
+                    }
                 }
             }
+            // a file with no functions may be wrong now too
+            for f in modules {
+                if now.get(f.file) != then.get(f.file) {
+                    if f.std {
+                        return None
+                    }
+                    full[f.file] = true
+                }
+            }
+            // (what a limited module's functions take now, caps.check says)
+            if w.placed.any(|m| m.limited && full.contains(m.file)) {
+                return None
+            }
+            // a group of the shared part that leads to it is made again too,
+            // with all its names are of
+            let mut g = links.graph(modules, true)
+            let mut from = full
+            for x in w.groups {
+                let names = requested(x.requests)
+                if g.context_of(names) != x.context {
+                    copies = true
+                    for f in modules.filter(|f| names.any(|n| naming.module_of(n) == f.name)) {
+                        from[f.file] = true
+                    }
+                }
+            }
+            want = w.reached(from)?
+            if held != (full.len(), want.len(), copies) {
+                loaded = Some(loader.load_part(std, files, w.placed, want, full, copies, tm)?)
+            }
         }
-        if full.len() > before {
-            want = w.reached(full)?
-            loaded = Some(loader.load_part(std, files, w.placed, want, full, !m.dev, tm)?)
-        }
-        let _ = phases.noted(tm, "declarations", t0, "{callers.len()} units name what changed")
+        let _ = phases.noted(tm, "declarations", t0, "{again.len() - before} units name what changed")
         for k in full.keys() {
             if m.dev && !is_changed(k) && (w.declared.get(ids[k])?).refused {
                 return None
@@ -4024,7 +4088,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         }
     }
     let part = match loaded {
-        Some(p) => Some(part_checked(tm, w, p, files, want, full, !m.dev)?),
+        Some(p) => Some(part_checked(tm, { w with owners }, p, files, want, full, copies, m.dev)?),
         None => None,
     }
     let t0 = phases.now(tm)
@@ -4045,9 +4109,8 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         return None
     }
     let mut digests = w.digests
-    let said = names_said(ids, w.uses(), declared)
     for u in again.keys() {
-        digests[u] = unit_key(w.contexts.get(u)? + names_of(said, w.own.get(u) ?? [], ids, declared, u == "" && m.tests), (w.own.get(u) ?? []).sort().map(|k| files[k].path + "\0" + ids[k] + "\0"), None)
+        digests[u] = unit_key(contexts.get(u)?, (w.own.get(u) ?? []).sort().map(|k| files[k].path + "\0" + ids[k] + "\0"), None)
     }
     let mut units: List[native.Unit] = []
     for (name, lib) in w.units {
@@ -4074,7 +4137,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         },
         None => None,
     }
-    let last = native.Last { keys: was, roots: w.roots }
+    let last = native.Last { keys: was, roots: w.roots, parts: w.groups.map(|g| (g.name, g.requests)) }
     let thunks = |fns: List[ir.Fn]| match decls {
         Some((ds, files, starts, _)) => thunks_c(ds, files, starts, fns),
         None => "",
@@ -4105,7 +4168,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         let made = made?
         let (path, kept) = link_made(builder, made, w.libs, m, exe, nonce).ok()?
         let t0 = phases.mark(tm, "link", t0)
-        record_again(fs, n, record, w, again, digests, known, changed.map(|k| (w.files[k].1, ids[k])), declared, part, Some(made), [], all)
+        record_again(fs, n, record, w, again, digests, known, changed.map(|k| (w.files[k].1, ids[k])), declared, part, Some(made), [], all, None)
         if kept.is_some() {
             slot.write_asked(files, w.asked, stamp.Entry { out: "", err: "", ended: None, kept, extra: [] })
         }
@@ -4115,20 +4178,41 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         }
         return Some(Built { path, listed, items: [], files: [] })
     }
-    let objs = builder.unit_objects(units, if machine != "" { "native\0" + machine + "\0" + w.part } else { w.part }, |u, roots| match decls {
+    let modules = w.modules(ids, declared)?
+    let grouped = groups_of(modules, machine)
+    let context = |g: Str, requests: List[Str]| match w.groups.find(|x| x.name == g) {
+        Some(x) if !moved && x.requests == requests => x.context,
+        _ => {
+            let mut now = links.graph(modules, true)
+            now.context_of(requested(requests))
+        },
+    }
+    let short = atomic(0)
+    let objs = builder.unit_objects(units, part_program(machine, w.around), |u, roots| match decls {
         Some((ds, files, starts, how)) if again.contains(u) => Some(unit_c(ds, files, starts, m.tests && u == "", u, roots, how)),
         _ => None,
-    }, |_| None, thunks, tmp, Some(last))
+    }, native.Shared { which: |r| group_in(grouped, r), context, make: |g, requests| match decls {
+        // (with the bodies of the functions they are of, and all they name)
+        Some((ds, files, starts, how)) if copies && requested(requests).all(|n| naming.module_of(n) == "" || modules.any(|f| f.name == naming.module_of(n) && want.contains(f.file))) => part_c(ds, files, starts, requests, how, g, grouped),
+        _ => {
+            let _ = short.add(1)
+            None
+        },
+    } }, thunks, tmp, Some(last))
     gitdeps.remove_all(fs, place.locate(tmp))
     let t0 = phases.noted(tm, "units", t0, "{again.len()} made")
-    let native.Objects { objs, tls_libs, .. } = objs?
+    if objs.is_none() && !copies && short.get() > 0 {
+        // an instance no build has made: again, with what it takes
+        without = [with_instances()]
+    }
+    let native.Objects { objs, tls_libs, roots, parts } = objs?
     let from = hash.md5_hex((objs + tls_libs).join("\0").to_bytes())
     let same = is_there && w.linked.get(4) == Some(from)
     let (path, kept) = if m.for_run { builder.run_units(objs, tls_libs, w.libs, exe, nonce).ok()? } else if same { (exe, None) } else { (exe, builder.link_units(objs, tls_libs, w.libs, exe, !m.tests).ok().map(|_| None)?) }
     let t0 = phases.noted(tm, "link", t0, if same { "as it was" } else { "" })
     if !changed.is_empty() || !m.for_run && !same {
         let there = if m.for_run { [] } else { ["E " + linked(cx, how_linked, exe, from).join("\t")] }
-        record_again(fs, n, record, w, again, digests, known, changed.map(|k| (w.files[k].1, ids[k])), declared, part, None, there, all)
+        record_again(fs, n, record, w, again, digests, known, changed.map(|k| (w.files[k].1, ids[k])), declared, part, None, there, all, Some(Again { contexts, owners, roots, groups: made_groups(parts, context) }))
     }
     if kept.is_some() {
         slot.write_asked(files, w.asked, stamp.Entry { out: "", err: "", ended: None, kept, extra: listed.flat_map(listed_words) })
@@ -4140,12 +4224,32 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     Some(Built { path, listed, items: [], files: [] })
 }
 
+// What `built` asks `rebuilt` to begin again with, besides units: the
+// instances of the shared part.
+fn with_instances() -> Str {
+    "#instances"
+}
+
+// What the keys of the shared part's groups begin with.
+fn part_program(machine: Str, around: Str) -> Str {
+    if machine != "" { "native\0" + machine + "\0" + around } else { around }
+}
+
+// What a development build after an edit makes new of a record's units,
+// variants, roots and groups.
+struct Again {
+    contexts: Map[Str, Str],
+    owners: List[(Str, List[Str])],
+    roots: List[(Str, List[Str])],
+    groups: List[Group],
+}
+
 // Write the record of a build `rebuilt` did: `w`, with the keys of the units
 // made `again`, what is `known` and `declared` of the files `changed` (the ids
 // they had and have), the methods the bodies of `part` call, what a release
 // build has copies of (`made`), where the program is (`there`, a development
 // build's) and its tests.
-fn record_again(fs: Fs, n: native.Setting, record: Str, w: Whole, again: Map[Str, Bool], digests: Map[Str, Str], known: Map[Str, (Str, Str)], changed: List[(Str, Str)], declared: Map[Str, Declared], part: Option[Part], made: Option[native.Released], there: List[Str], tests: List[Listed]) {
+fn record_again(fs: Fs, n: native.Setting, record: Str, w: Whole, again: Map[Str, Bool], digests: Map[Str, Str], known: Map[Str, (Str, Str)], changed: List[(Str, Str)], declared: Map[Str, links.Declared], part: Option[Part], made: Option[native.Released], there: List[Str], tests: List[Listed], dev: Option[Again]) {
     let mut have: Map[Str, Bool] = map()
     for l in w.lines {
         if l.starts_with("b ") {
@@ -4156,7 +4260,7 @@ fn record_again(fs: Fs, n: native.Setting, record: Str, w: Whole, again: Map[Str
         Some(p) => p.checked.state.used.keys().sort().map(|u| "b " + u).filter(|l| !have.contains(l)),
         None => [],
     }
-    let gone = changed.map(|c| "d " + c.0 + "\t") + ["T "] + (if there.is_empty() { [] } else { ["E "] }) + if made.is_some() { ["G "] } else { [] }
+    let gone = changed.map(|c| "d " + c.0 + "\t") + ["T "] + (if there.is_empty() { [] } else { ["E "] }) + (if made.is_some() { ["G "] } else { [] }) + if dev.is_some() { ["U ", "V ", "R ", "Q "] } else { [] }
     let kept = w.lines.filter(|l| l != "" && l != "end" && !gone.any(|g| l.starts_with(g))).map(|l| {
         let kind = l.slice(0, 2)
         if kind != "u " && kind != "f " && kind != "F " {
@@ -4172,13 +4276,17 @@ fn record_again(fs: Fs, n: native.Setting, record: Str, w: Whole, again: Map[Str
         }
     })
     let new = changed.map(|c| {
-        "d {c.1}\t{declared_words(declared[c.1])}"
+        "d {c.1}\t{links.words(declared[c.1])}"
     })
     let copied = match made {
         Some(r) => r.copied.map(|g| "G " + g.split(" ").skip(1).join("\t")),
         None => [],
     }
-    write_record(fs, n, record, kept + new + used + copied + there + tests.map(|t| "T " + test_words(t).join("\t")))
+    let own = match dev {
+        Some(a) => w.units.map(|u| "U " + [u.0, "{u.1}", a.contexts.get(u.0) ?? ""].join("\t")) + a.owners.map(|v| "V " + ([v.0] + v.1).join("\t")) + a.roots.map(|r| "R " + ([r.0] + r.1).join("\t")) + a.groups.map(|g| "Q " + group_words(g).join("\t")),
+        None => [],
+    }
+    write_record(fs, n, record, kept + new + used + copied + own + there + tests.map(|t| "T " + test_words(t).join("\t")))
 }
 
 // The program at `exe` as the record has it (`E`), linked from the objects
@@ -4194,7 +4302,7 @@ fn linked(cx: Ctx, how: Str, exe: Str, from: Str) -> List[Str] {
 // checked; None when there is a mistake in them. Only those in
 // `full` have their bodies, and with `copies` (a release build's) those have
 // the bodies units get copies of.
-fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: List[diag.Source], want: Map[Int, Bool], full: Map[Int, Bool], copies: Bool) -> Option[Part] {
+fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: List[diag.Source], want: Map[Int, Bool], full: Map[Int, Bool], copies: Bool, dev: Bool) -> Option[Part] {
     let std = sources.std()
     if platforms.mentioned(p.items) {
         return None
@@ -4206,7 +4314,10 @@ fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: Li
         }
     }
     let methods = std.get("methods.lmn") ?? ""
-    let how = { typecheck.everything() with tm, tasks: true, skip, owners: Some(w.owners), copies }
+    // the built-in methods the rest of the program calls, whose instances the
+    // shared part may have to make
+    let used = if dev && copies { w.lines.filter(|l| l.starts_with("b ")).map(|l| l.slice(2, l.len())) } else { [] }
+    let how = { typecheck.everything() with tm, tasks: true, skip, owners: Some(w.owners), copies, used }
     let c = typecheck.check(p, methods, how)
     let conv = derive.conversions(p.items, c)
     if (c.diags + conv.diags).any(|d| !d.warning) {
@@ -4232,7 +4343,7 @@ fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: Li
         return Some(part_of(p, c, methods))
     }
     // the whole program's build says what it warns of
-    if !(p.warnings + c.diags + conv.diags).is_empty() {
+    if !dev && !(p.warnings + c.diags + conv.diags).is_empty() {
         return None
     }
     // a body units have copies of may use a conversion (derive.expand)
@@ -4244,7 +4355,7 @@ fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: Li
         Some(x) => {
             let p = { p with items: x.items, next_id: x.next_id }
             let c = typecheck.check(p, methods, { how with written: true })
-            if c.diags.is_empty() { Some(part_of(p, c, methods)) } else { None }
+            if c.diags.is_empty() || dev && !c.diags.any(|d| !d.warning) { Some(part_of(p, c, methods)) } else { None }
         },
     }
 }
@@ -4277,7 +4388,7 @@ fn keep_linked(cx: Ctx, n: native.Setting, p: Plan, linked: List[Str]) {
 // reading it.
 fn write_record(fs: Fs, n: native.Setting, path: Str, lines: List[Str]) {
     let text = lines.join("\n") + "\nend\n"
-    let tmp = n.in_fs(path + ".tmp" + text_id(text).slice(0, 8))
+    let tmp = n.in_fs(path + ".tmp" + links.text_id(text).slice(0, 8))
     if fs.write(tmp, text).is_err() || fs.rename(tmp, n.in_fs(path)).is_err() {
         let _ = fs.remove(tmp)
     }
@@ -4309,306 +4420,6 @@ fn native_for(n: native.Setting, on: Option[target.Target], exec: Exec, env: Env
         ("linux", "x86_64") => "Linux x86_64",
         _ => "",
     }
-}
-
-// What a file says to the rest of the program (`file_digest`), and what it
-// says of the rest.
-struct Declared {
-    // its declarations, as other units see them
-    unit: Str,
-    // and as the shared part does
-    part: Str,
-    // whether it can't be parsed without its bodies (`lazy_refused`)
-    refused: Bool,
-    // the functions `unit` and `part` leave out (Places.named), each with a
-    // digest of its declaration
-    named: List[(Str, Str)],
-    // what it names of the modules it uses, `module.name`: anywhere in it,
-    // and in what `unit` is a digest of
-    says: List[Str],
-    declares: List[Str],
-}
-
-// A file's `Declared` as words of a record (`dev_load`), and back.
-fn declared_words(d: Declared) -> Str {
-    let named = d.named.map(|f| f.0 + " " + f.1).join(" ")
-    [d.unit, d.part, if d.refused { "1" } else { "0" }, named, d.says.join(" "), d.declares.join(" ")].join("\t")
-}
-
-fn declared_of(words: List[Str]) -> Option[Declared] {
-    let [unit, part, refused, named, says, declares] = words else {
-        return None
-    }
-    let list = |s: Str| if s == "" { [] } else { s.split(" ") }
-    let named = list(named).chunks(2).flat_map(|c| match c {
-        [name, d] => [(name, d)],
-        _ => [],
-    })
-    Some(Declared { unit, part, refused: refused == "1", named, says: list(says), declares: list(declares) })
-}
-
-// The program's interface as the units see it, one digest per file: its
-// tokens, with the bodies of the functions without type parameters left
-// out. A comment or a blank line changes nothing, so another unit's C is
-// the same; where a token is (its line) counts only inside the declarations
-// whose places a unit's C can name. The second digest is the shared part's,
-// where the lines of the generic functions count too. A file that does not
-// lex counts as its text.
-//
-// Another module's function that is only ever called by its name is not in
-// it (Places.named), but in the keys of the units that say the name
-// (`names_said`): one more function, or one with other parameters, is
-// nothing to the rest.
-//
-// What a file gives depends on its path and text alone, so `memo` (by its id,
-// `file_id`) holds what earlier builds found, and gets what this one finds.
-fn interface_digest(files: List[diag.Source], ids: List[Str], at: Places, placed: List[loader.Placed], mut memo: Map[Str, Declared]) -> (List[Str], Str) {
-    let mut uses: Map[Int, List[(Str, Int)]] = map()
-    for p in placed {
-        uses[p.file] = p.uses
-    }
-    for (k, f) in files.with_index() {
-        if !memo.contains(ids[k]) {
-            memo[ids[k]] = file_digest(f.text, at, k, (uses.get(k) ?? []).map(|u| u.0))
-        }
-    }
-    let said = names_said(ids, uses, memo)
-    let mut units: List[Str] = []
-    let mut parts: List[Str] = []
-    for (k, f) in files.with_index() {
-        let d = memo[ids[k]]
-        let others = said.of(k, d.declares)
-        units.push(f.path + "\0" + d.unit + others)
-        parts.push(f.path + "\0" + d.part + others)
-    }
-    (units, parts.join("\0"))
-}
-
-// The functions of the program's files that are called only by name, and by
-// which names each file uses the others.
-struct Said {
-    uses: Map[Int, List[(Str, Int)]],
-    named: Map[Int, Map[Str, Str]],
-}
-
-fn names_said(ids: List[Str], uses: Map[Int, List[(Str, Int)]], memo: Map[Str, Declared]) -> Said {
-    let mut named: Map[Int, Map[Str, Str]] = map()
-    for (k, id) in ids.with_index() {
-        if let Some(d) = memo.get(id) && !d.named.is_empty() {
-            let mut fns: Map[Str, Str] = map()
-            for (name, digest) in d.named {
-                fns[name] = digest
-            }
-            named[k] = fns
-        }
-    }
-    Said { uses, named }
-}
-
-// The declarations of the functions the file `k` names in `says`, as part of
-// a key.
-fn of(self: Said, k: Int, says: List[Str]) -> Str {
-    let mut fns: Map[Str, Map[Str, Str]] = map()
-    for (name, file) in self.uses.get(k) ?? [] {
-        if let Some(m) = self.named.get(file) {
-            fns[name] = m
-        }
-    }
-    if fns.is_empty() {
-        return ""
-    }
-    let mut out: List[Str] = []
-    for s in says {
-        let dot = s.index_of(".") ?? 0
-        if let Some(m) = fns.get(s.slice(0, dot)) && let Some(d) = m.get(s.slice(dot + 1, s.len())) {
-            out.push("\0{s} {d}")
-        }
-    }
-    out.join("")
-}
-
-// All of them, for the unit that has the tests: an example in a comment
-// may call any.
-fn every(self: Said) -> Str {
-    self.named.entries().sort_by(|e| e.0).flat_map(|e| e.1.entries().map(|f| "\0{e.0}.{f.0} {f.1}")).join("")
-}
-
-// What a list of tokens names of the modules used as `uses`, `module.name`,
-// into `out`: a tagged string calls its module's `tag`. False when the source
-// inside a string does not lex.
-fn names_in(toks: List[lexer.Token], uses: Map[Str, Bool], mut out: Map[Str, Bool]) -> Bool {
-    let mut ok = true
-    for i in 0..<toks.len() {
-        match toks[i].kind {
-            Ident(m) if uses.contains(m) && i + 1 < toks.len() => match toks[i + 1].kind {
-                Symbol(".") if i + 2 < toks.len() => {
-                    if let Ident(x) = toks[i + 2].kind {
-                        out[m + "." + x] = true
-                    }
-                },
-                StrLit(_) => {
-                    out[m + ".tag"] = true
-                },
-                _ => {},
-            },
-            StrLit(parts) => {
-                for p in parts {
-                    if let Interp(code, _) = p {
-                        match lexer.lex(code) {
-                            Ok(ts) => {
-                                ok = names_in(ts, uses, mut out) && ok
-                            },
-                            Err(_) => {
-                                ok = false
-                            },
-                        }
-                    }
-                }
-            },
-            _ => {},
-        }
-    }
-    ok
-}
-
-// One file's part of `interface_digest`: the file numbered `k` in `at`, which
-// uses the modules `uses`.
-fn file_digest(text: Str, at: Places, k: Int, uses: List[Str]) -> Declared {
-    let n = text.len()
-    let Ok((toks, _)) = lexer.lex_comments(text) else {
-        let d = hash.md5_hex(text.to_bytes())
-        return Declared { unit: d, part: d, refused: true, named: [], says: [], declares: [] }
-    }
-    let spans = (at.bodies.get(k) ?? []).filter(|s| 0 <= s.0 && s.0 < s.1 && s.1 <= n).sort_by(|s| s.0)
-    let placed = (at.foreign.get(k) ?? []).sort_by(|s| s.0)
-    let generic = (at.generic.get(k) ?? []).sort_by(|s| s.0)
-    let bs = if placed.is_empty() && generic.is_empty() { [] } else { text.bytes() }
-    let mut used: Map[Str, Bool] = map()
-    for u in uses {
-        used[u] = true
-    }
-    let mut says: Map[Str, Bool] = map()
-    let lexed = names_in(toks, used, mut says)
-    // the functions called only by name: which one each token is in, with
-    // the `pub fn` before the name
-    let mut starts: Map[Int, Int] = map()
-    let named = (at.named.get(k) ?? []).sort_by(|f| f.0)
-    for (j, f) in named.with_index() {
-        starts[f.0] = j
-    }
-    let mut declared: List[List[Str]] = named.map(|_| [])
-    let mut inside = -1
-    // the file's other tokens
-    let mut rest: List[lexer.Token] = []
-    let mut idents: Map[Str, Bool] = map()
-    let mut u = hash.md5_new()
-    let mut q = hash.md5_new()
-    let mut first = true
-    let mut si = 0
-    let mut pi = 0
-    let mut gi = 0
-    let mut line = 1
-    let mut counted = 0
-    let mut refused = !lexed
-    let mut prev = ""
-    for (j, t) in toks.with_index() {
-        if t.lo >= n {
-            continue
-        }
-        // a name that refuses (`lazy_refused`), then `(` or `.`
-        let sym = match t.kind {
-            Symbol(x) => x,
-            _ => "",
-        }
-        if (sym == "(" || sym == ".") && prev != "" && lazy_refused(prev, sym) {
-            refused = true
-        }
-        prev = match t.kind {
-            Ident(x) => x,
-            _ => "",
-        }
-        if inside >= 0 && t.lo >= named[inside].1 {
-            inside = -1
-        }
-        if inside < 0 {
-            inside = match t.kind {
-                Keyword("pub") if j + 2 < toks.len() && toks[j + 1].kind == Keyword("fn") => starts.get(toks[j + 2].lo) ?? -1,
-                Keyword("fn") if j + 1 < toks.len() => starts.get(toks[j + 1].lo) ?? -1,
-                _ => -1,
-            }
-        }
-        while si < spans.len() && spans[si].1 <= t.lo {
-            si = si + 1
-        }
-        if si < spans.len() && spans[si].0 <= t.lo {
-            // inside a body: its opening brace stands for it
-            if t.lo == spans[si].0 && inside < 0 {
-                u = u.update(" \{}".to_bytes())
-                q = q.update(" \{}".to_bytes())
-            }
-            continue
-        }
-        if inside >= 0 {
-            declared[inside].push(text.slice(t.lo, t.hi))
-            continue
-        }
-        rest.push(t)
-        if prev != "" {
-            idents[prev] = true
-        }
-        // (a comment before the file's first token is a newline)
-        let tok = (if t.nl || first { "\n" } else { " " }) + text.slice(t.lo, t.hi)
-        first = false
-        u = u.update(tok.to_bytes())
-        q = q.update(tok.to_bytes())
-        while pi < placed.len() && placed[pi].1 <= t.lo {
-            pi = pi + 1
-        }
-        while gi < generic.len() && generic[gi].1 <= t.lo {
-            gi = gi + 1
-        }
-        let in_placed = pi < placed.len() && placed[pi].0 <= t.lo
-        let in_generic = gi < generic.len() && generic[gi].0 <= t.lo
-        if in_placed || in_generic {
-            while counted < t.lo {
-                if bs[counted] == 10 {
-                    line = line + 1
-                }
-                counted = counted + 1
-            }
-            let at = "@{line}".to_bytes()
-            if in_placed {
-                u = u.update(at)
-            }
-            q = q.update(at)
-        }
-    }
-    let mut declares: Map[Str, Bool] = map()
-    let _ = names_in(rest, used, mut declares)
-    // a function the rest of the file names (a generic one calls it, or a
-    // type's attribute has it) is part of what the file says after all
-    let mut apart: List[(Str, Str)] = []
-    for (j, f) in named.with_index() {
-        let d = text_id(declared[j].join(" "))
-        if idents.contains(f.2) || in_strings(rest, f.2) {
-            u = u.update("\0{f.2} {d}".to_bytes())
-            q = q.update("\0{f.2} {d}".to_bytes())
-        } else {
-            apart.push((f.2, d))
-        }
-    }
-    Declared { unit: u.finish_hex(), part: q.finish_hex(), refused, named: apart, says: says.keys().sort(), declares: declares.keys().sort() }
-}
-
-// Whether a string of `toks` has `name` in the source inside it.
-fn in_strings(toks: List[lexer.Token], name: Str) -> Bool {
-    toks.any(|t| match t.kind {
-        StrLit(parts) => parts.any(|p| match p {
-            Interp(code, _) => code.contains(name),
-            _ => false,
-        }),
-        _ => false,
-    })
 }
 
 // What the debug backend makes code for; `name` is "" when a build does not
@@ -4661,7 +4472,7 @@ fn unit_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], te
     if machine.name != "" {
         return native_c(ro, files, starts, prog, uses, exported, machine, 1, roots.is_some(), None, None)
     }
-    native.UnitC { c: [cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported)], calls: calls.keys().sort(), requests: requests.keys().sort(), objs: [], thunks: [] }
+    native.UnitC { c: [cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported)], keep: [], calls: calls.keys().sort(), requests: requests.keys().sort(), objs: [], thunks: [] }
 }
 
 // A unit of a release build, lowered: what it says for the others, and its
@@ -4699,7 +4510,7 @@ fn release_unit(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int
             for f in uses.externs {
                 seen[f.fname] = true
             }
-            native.UnitC { c: [cgen.unit_program(ro, files, starts, p, sources.runtime(), uses.externs, seen, Some(known))], calls: [], requests: [], objs: [], thunks: [] }
+            native.UnitC { c: [cgen.unit_program(ro, files, starts, p, sources.runtime(), uses.externs, seen, Some(known))], keep: [], calls: [], requests: [], objs: [], thunks: [] }
         },
     }
 }
@@ -4731,7 +4542,7 @@ fn copy_digest(ds: lower.Decls, loaded: loader.Program, files: List[diag.Source]
             _ => [],
         })
     }
-    text_id("{path}\0{diag.line_col_in(files, starts, d.span.file, lo).0}\0{text}\0{embedded.join("\0")}")
+    links.text_id("{path}\0{diag.line_col_in(files, starts, d.span.file, lo).0}\0{text}\0{embedded.join("\0")}")
 }
 
 // A unit's functions by the debug backend, which writes what it can; the
@@ -4807,14 +4618,14 @@ fn native_c(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], pro
     if entry {
         side.push(c_of([], true))
     }
-    let asked = match keep {
-        // the shared part's: what stays a function others can call when its
-        // C is split
+    // the shared part's: what stays a function others can call when its C is
+    // split
+    let kept = match keep {
         Some(ks) => ks + left.map(|f| f.fname),
-        None => sorted_set(uses.requests.map(lower.encode_request)),
+        None => [],
     }
     let main = if starts_here { [object_text(start.object(prog, machine.name))] } else { [] }
-    native.UnitC { c: side, calls: sorted_set(uses.calls), requests: asked, objs: parts.map(|p| p.0) + main, thunks }
+    native.UnitC { c: side, keep: kept, calls: sorted_set(uses.calls), requests: sorted_set(uses.requests.map(lower.encode_request)), objs: parts.map(|p| p.0) + main, thunks }
 }
 
 // The library a thunk's C needs besides C's: "tls" for OpenSSL, "sql" for
@@ -4929,14 +4740,15 @@ fn weak_thunks(c: Str) -> Str {
 }
 
 // The shared part's C: the instances the units request (lower.encode_request)
-// and what they reach, every other function another unit's; with the names of
-// the functions the units call (UnitC.requests), which stay external.
-fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], requests: List[Str], machine: Machine) -> Option[native.UnitC] {
+// and what they reach of the group `which`, every other function another
+// unit's; with the names of the functions the units call (UnitC.keep), which
+// stay external.
+fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], requests: List[Str], machine: Machine, which: Str, groups: lower.Groups) -> Option[native.UnitC] {
     let mut part: List[(Str, Str, List[(Str, types.Ty)])] = []
     for r in requests {
         part.push(lower.decode_request(r)?)
     }
-    let (prog, ro, uses) = lower.lower_unit(ds, false, Some(""), None, Some(part))
+    let (prog, ro, uses) = lower.lower_unit(ds, false, Some(""), None, Some(part), [], false, Some((which, groups)))
     let mut exported: Map[Str, Bool] = map()
     for f in uses.externs {
         exported[f.fname] = true
@@ -4949,9 +4761,9 @@ fn part_c(ds: lower.Decls, files: List[diag.Source], starts: List[List[Int]], re
     }
     let keep = part.map(|r| if r.2.is_empty() { lower.c_name(r.1) } else { lower.unit_instance_name(lower.c_name(r.1), r.0) })
     if machine.name != "" {
-        return Some(native_c(ro, files, starts, prog, uses, exported, machine, 4, false, Some(keep), None))
+        return Some(native_c(ro, files, starts, prog, uses, exported, machine, if which == "" { 4 } else { 1 }, false, Some(keep), None))
     }
-    Some(native.UnitC { c: [cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported)], calls: calls.keys().sort(), requests: keep, objs: [], thunks: [] })
+    Some(native.UnitC { c: [cgen.unit_program(ro, files, starts, prog, sources.runtime(), uses.externs, exported)], keep, calls: calls.keys().sort(), requests: sorted_set(uses.requests.map(lower.encode_request)), objs: [], thunks: [] })
 }
 
 // ---------- run, test, new ----------

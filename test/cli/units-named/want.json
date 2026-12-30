@@ -260,6 +260,10 @@
    },
    "exit": 0,
    "stderr_has": [
+    "(1 units name what changed)",
+    "(2 made)"
+   ],
+   "stderr_lacks": [
     "units kept)"
    ]
   },
@@ -290,6 +294,10 @@
    },
    "exit": 0,
    "stderr_has": [
+    "(1 units name what changed)",
+    "(2 made)"
+   ],
+   "stderr_lacks": [
     "units kept)"
    ]
   },

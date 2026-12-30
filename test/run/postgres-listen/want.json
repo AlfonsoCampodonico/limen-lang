@@ -1,0 +1,14 @@
+{
+  "kind": "out",
+  "file": "postgres-listen.lmn",
+  "server": "python3 server.py",
+  "grants": [
+    "net=127.0.0.1"
+  ],
+  "args": [
+    "@PORT@"
+  ],
+  "stdout": "1 a: early\n2 a: LISTEN \"a\"; LISTEN \"B \"\"c\"\"\"\ntimed out after 100 ms\n3 a: in two halves\npostgres: stopping (57P01)\npostgres: stopping (57P01)\n",
+  "stderr": "",
+  "exit": 0
+}

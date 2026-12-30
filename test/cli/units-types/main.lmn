@@ -1,0 +1,7 @@
+use cart
+use far
+use list
+
+fn main(root: Root) {
+    root.stdout.print("{cart.total(cart.make(2))} {far.names()} {list.twice(far.Tag { of: "t" }).len()}")
+}

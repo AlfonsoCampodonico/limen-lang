@@ -1,0 +1,246 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "name": "the whole program",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(0 units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "4 item.Item { price: 2 } far 2\n"
+  },
+  {
+   "write": {
+    "item.lmn": "pub struct Item {\n    pub name: Str,\n    pub price: Int,\n}\n\npub fn make(price: Int) -> Item {\n    Item { name: \"n\", price }\n}\n"
+   }
+  },
+  {
+   "name": "a field more: its module and the one that holds it",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(2 units name what changed)",
+    "(3 made)"
+   ],
+   "stderr_lacks": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "4 item.Item { name: \"n\", price: 2 } far 2\n"
+  },
+  {
+   "write": {
+    "item.lmn": "pub struct Item {\n    pub name: Str,\n    pub price: Int,\n}\n\npub fn make(price: Int) -> Item {\n    Item { name: \"n\", price }\n}\n\npub fn show(self: Item) -> Str {\n    \"item\"\n}\n"
+   }
+  },
+  {
+   "name": "a method on the type",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "units name what changed)"
+   ],
+   "stderr_lacks": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "4 item.Item { name: \"n\", price: 2 } far 2\n"
+  },
+  {
+   "write": {
+    "list.lmn": "pub fn twice[T](x: T) -> List[T] {\n    [x, x, x]\n}\n\npub fn last[T](xs: List[T]) -> T {\n    xs[xs.len() - 1]\n}\n"
+   }
+  },
+  {
+   "name": "a generic function's body: every group of its instances",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "units name what changed)"
+   ],
+   "stderr_lacks": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "6 item.Item { name: \"n\", price: 2 } far 3\n"
+  },
+  {
+   "write": {
+    "item.lmn": "pub struct Item {\n    pub name: Str,\n    pub cost: Int,\n}\n\npub fn make(price: Int) -> Item {\n    Item { name: \"n\", cost: price }\n}\n\npub fn show(self: Item) -> Str {\n    \"item\"\n}\n"
+   }
+  },
+  {
+   "name": "a field another module names is gone",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 1,
+   "stderr_has": [
+    "error[",
+    "cart.lmn:14"
+   ]
+  },
+  {
+   "write": {
+    "item.lmn": "pub struct Item {\n    pub name: Str,\n    pub price: Int,\n}\n\npub fn make(price: Int) -> Item {\n    Item { name: \"n\", price }\n}\n\npub fn show(self: Item) -> Str {\n    \"item\"\n}\n"
+   }
+  },
+  {
+   "name": "and back",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": []
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "6 item.Item { name: \"n\", price: 2 } far 3\n"
+  },
+  {
+   "write": {
+    "far.lmn": "use item\nuse arena\nuse list\n\npub struct Tag {\n    pub of: Str,\n}\n\n// (what is made to live forever is made by the C compiler, in the group of\n// the type it is of)\npub fn names() -> Str {\n    arena.forever(list.twice(Tag { of: \"far\" }))[0].of + \"{item.make(1).price}\"\n}\n"
+   }
+  },
+  {
+   "name": "another `use`",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "6 item.Item { name: \"n\", price: 2 } far1 3\n"
+  },
+  {
+   "write": {
+    "item.lmn": "pub struct Item {\n    pub name: Str,\n    pub price: Int,\n}\n\npub fn make(price: Int) -> Item {\n    Item { name: \"n\", price }\n}\n"
+   }
+  },
+  {
+   "name": "the method gone",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "units name what changed)"
+   ],
+   "stderr_lacks": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "6 item.Item { name: \"n\", price: 2 } far1 3\n"
+  }
+ ]
+}
