@@ -14,6 +14,18 @@
       ]
     },
     {
+      "name": "workflow-package-page-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/workflow/check_page.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed"
+      ]
+    },
+    {
       "name": "workflow-package-codec-tests",
       "run": [
         "limen",

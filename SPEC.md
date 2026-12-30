@@ -3531,6 +3531,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `password` | `rand` (salts) |
 | `session` | `rand` (ids) and `clock` (when they end) |
+| `schedule` | `clock` (when jobs are due) |
 | `jwt` | `clock` (when tokens end) and `net` (`fetched` and `provider`, for a provider's keys); trusted with the same helper as `crypto` |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
 | `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic`, and with the runtime's own numbers (tasks, memory, CPU time, descriptors) for `runtime` |
@@ -4887,6 +4888,52 @@ fn routes(sessions: session.Sessions, or_500: fn(Result[http.Response, IoError])
 - The browser gets 32 random bytes in a cookie that goes over HTTPS only and that page scripts cannot read. The store keeps their SHA-256, so who reads it cannot sign in with what is there.
 - **Other sites' forms.** For a POST, PUT, PATCH or DELETE that another site's page made the browser send (`http.from_other_site`), `user` is `None`, and `start` and `end` answer 403. So forms need no hidden token. A GET is not checked, and must change nothing.
 - Each `start` also removes some of the sessions that have expired, so the table does not grow for good.
+
+### schedule
+
+Jobs that run at their times, in one copy of the program at a time. Every copy calls `run`, as the replicas of a Deployment do; they share a table with a row for each job, and no other server is needed.
+
+| Item | Meaning |
+| --- | --- |
+| `every(each: Int[ms]) -> Plan` | each so often, a second or more, counted from midnight UTC of 1 January 1970: `every(15min.to(ms))` is at :00, :15, :30 and :45. Less than a second panics |
+| `cron(line, zone: Option[time.Zone] = None) -> Result[Plan, Str]` | the times of a crontab line, on the clocks of `zone` or in UTC: minute, hour, day of the month, month, weekday. A field is `*`, a number, a range `1-5`, a list `1,15`, and with a step `*/10` or `8-18/2`; months and weekdays also go by their English names' first three letters, and Sunday is 0 or 7. When both the day of the month and the weekday are given (neither starts with `*`), either will do. A line that is none, or that never comes (`0 0 30 2 *`), is an `Err` that says why |
+| `plan.next(after) -> Int[ms]` | the plan's first time after `after`: pure |
+| `job(name, plan, body: fn(Turn) -> Result[(), dyn Error]) -> Job` | the job `name`, which the table knows it by |
+| `struct Turn { due, number }`, `t.stopping() -> Bool` | one run: the time it is for (the first when several went by; the same when the job is tried again after a copy died), which try it is, and whether the program is to stop |
+| `run(store, clock, jobs, stop: Chan[()], report: fn(Event), lease = 15s, poll = 1s, grace = 20s)` | runs the jobs until `stop` closes; those under way then have `grace` to end before they are cancelled and put back for another copy. A copy has a job for `lease` at a time and renews it, and reads the table every `poll`. Two jobs of one name panic |
+| `struct Event { job, what }`, `e.line()`, `e.is_failure()` | what became of a job, for a log: `Started`, `Finished(took)`, `Failed(why)`, `PutBack`, `Lost`, `NoStore(why)`, and maybe more later |
+| `sql.schedule(db)`, `postgres.schedule(pool)`, `mysql.schedule(pool)`, `in_memory()` | stores. The databases keep a table `limen_schedule`, which `(store.setup)()?` makes if it is not there. SQLite's is for a program on one machine, and `in_memory`'s for one copy that may forget |
+| `struct Store { setup, read, write }`, `struct Row` | functions, for a store of your own, and a job as the table has it: `(store.read)()?` says when each began and ended last and why it failed |
+
+```
+use log
+use postgres
+use schedule
+use time
+
+fn work(root: Root, pool: Chan[postgres.Db], log: log.Logger) -> Result[(), dyn Error] {
+    let store = postgres.schedule(pool)
+    (store.setup)()?
+    let madrid = time.zone(root.clock, "Europe/Madrid")?
+    let jobs = [
+        schedule.job("forget old carts", schedule.every(15min.to(ms)), |_| {
+            postgres.using(pool, |db| db.exec(postgres"DELETE FROM carts WHERE seen < now() - interval '1 day'"))?
+            Ok(())
+        }),
+        schedule.job("nightly report", schedule.cron("0 3 * * MON-FRI", Some(madrid))?, |t| report(pool, t.due)),
+    ]
+    schedule.run(store, root.clock, jobs, root.signals.stop_requested(), |e| log.info(e.line()))
+    Ok(())
+}
+```
+
+- **At least once.** A copy that has a job says so every third of `lease`. When it dies, its time runs out and another copy runs the job again, with the same `t.due` and a higher `t.number`: what must not be done twice goes by `t.due`, as a key in a table or the name of a run of the `workflow` package. After 5 copies in a row died with a job, it waits for its next time.
+- **Never beside itself.** The copy that has a job is the only one that runs it. One that can't renew it in time, because it was frozen or lost the database, cancels it at its next wait. (A copy that was frozen does so when it wakes up, so for that moment two may be at it.) A job that keeps a core busy without ever waiting reaches such a point at its loops' checkpoints (section 10).
+- **Times that go by** while a job runs, or while no copy is up, count as one: it runs once, late. A job that the table does not know yet waits for its next time.
+- **A job that fails** (`Err` or a panic) has had its turn and waits for its next time. For one that should be tried again, start a workflow from it.
+- **A new version of the program** that changes a job's plan gives it its next time by the new one. Copies of the older version still running leave that job alone.
+- **When clocks change.** A job whose time clocks go forward over runs the moment they do, and one whose time comes twice runs the first time. A line whose hour starts with `*` goes by the hours that pass, so it skips the hour that is not there and runs in both that are.
+- The copies go by the database's clock; SQLite's and `in_memory`'s go by the program's.
 
 ### jwt
 

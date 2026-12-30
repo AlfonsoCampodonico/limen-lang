@@ -1,6 +1,6 @@
 #!/bin/sh
 # The postgres, mysql and redis modules, and the stores of the session
-# module, against real servers: Postgres 17
+# and schedule modules, against real servers: Postgres 17
 # (with SCRAM-SHA-256, MD5 and cleartext logins), MySQL 8.4, MariaDB 11.4
 # and Redis 7, in Docker, plain and over TLS (a throwaway CA, trusted
 # through SSL_CERT_FILE).
@@ -93,6 +93,7 @@ run mysql localhost
 run redis 127.0.0.1
 run tls localhost
 run sessions 127.0.0.1
+run schedule 127.0.0.1
 # `postgres.scratch`, and `migrate` in databases of its own, from `limen test`
 for name in scratch migrate; do
   mkdir -p "$out/$name" && cp "test/integration/$name.lmn" "$out/$name/main.lmn"
@@ -112,6 +113,14 @@ if TEST_POSTGRES="postgres://app:secret@127.0.0.1:$pg/app?sslmode=disable" "$lim
 else
   cat "$out/workflow.got"
   echo "FAIL  workflow"
+  failed=1
+fi
+# copies of a program that share jobs, killed while they run them
+if LIMEN=$limen TEST_POSTGRES="postgres://app:secret@127.0.0.1:$pg/app?sslmode=disable" test/integration/schedule/kill.sh > "$out/schedule-kill.got" 2>&1; then
+  echo "ok    schedule-kill"
+else
+  cat "$out/schedule-kill.got"
+  echo "FAIL  schedule-kill"
   failed=1
 fi
 # 0.7's test: a gzipped log, read line by line, written to Postgres (over

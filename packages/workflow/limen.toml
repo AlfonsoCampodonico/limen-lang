@@ -2,7 +2,7 @@
 name = "workflow"
 description = "Durable workflows: steps that go on where they stopped after a crash or a deploy, kept in Postgres or SQLite"
 limen = "0.9.26"
-modules = ["pg", "lite"]
+modules = ["pg", "lite", "page"]
 
 [test]
 net = "127.0.0.1"
