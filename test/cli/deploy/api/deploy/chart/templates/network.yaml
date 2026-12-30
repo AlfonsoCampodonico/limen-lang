@@ -1,0 +1,45 @@
+# Written by `limen deploy` from the program and limen.toml. Do not edit it: what an
+# installation changes is in ../values.yaml.
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "shop-orders.name" . }}
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: shop-orders, app.kubernetes.io/instance: {{ .Release.Name | quote }} } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # what it listens on
+    - ports: [{ protocol: TCP, port: 8080 }, { protocol: UDP, port: 9000 }]
+  egress:
+    # DNS, since a grant names a host; the address is NodeLocal DNSCache's
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+        - ipBlock: { cidr: 169.254.20.10/32 }
+      ports: [{ protocol: UDP, port: 53 }, { protocol: TCP, port: 53 }]
+    # net = "postgres:5432"
+    - to:
+        - podSelector: { matchLabels: { app: postgres, role: primary } }
+      ports: [{ protocol: TCP, port: 5433 }]
+    # net = "cache.infra.svc:6379"
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: infra } }
+          podSelector: { matchLabels: { app: redis } }
+      ports: [{ protocol: TCP, port: 6380 }]
+    # net = "queue.infra.svc.cluster.local:4222": a name does not say which pods are behind it nor their port, so this is every pod of namespace infra; [deploy.services] can say
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: infra } }
+    # net = "api.example.com:443": a policy cannot name a host, so this is any address on that port
+    - to:
+        - ipBlock: { cidr: 0.0.0.0/0, except: [169.254.169.254/32] }
+      ports: [{ protocol: TCP, port: 443 }]
+    # net = "10.1.0.0/16:9100"
+    - to:
+        - ipBlock: { cidr: "10.1.0.0/16" }
+      ports: [{ protocol: TCP, port: 9100 }]
+    # net = "[fd00::1]:53/udp"
+    - to:
+        - ipBlock: { cidr: fd00::1/128 }
+      ports: [{ protocol: UDP, port: 53 }]
+{{- end }}

@@ -184,7 +184,8 @@ library from its header.
 
 **From grants to a cluster.** `limen deploy` makes a program's image and the
 Kubernetes YAML that runs it, with a network policy that opens what its grants
-name and, for an operator, the role that its calls need.
+name and, for an operator, the role that its calls need. `--helm` makes a Helm
+chart of it, too.
 
 **Images without a build stage.** `limen build --target linux-arm64 app.lmn`
 makes a static Linux binary from a Mac or any Linux machine, ready to copy into

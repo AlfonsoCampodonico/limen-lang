@@ -42,6 +42,7 @@ use secret
 use path
 use time
 use url
+use websocket
 use yaml
 
 // The runtime's line to stderr, for a sync that panicked (as in http), and
@@ -1638,6 +1639,8 @@ interface Api {
     fn base(self) -> Client
     // whether what it reads next is only metadata
     fn only_metadata(mut self, yes: Bool)
+    // a WebSocket to `path`, which speaks one of the protocols
+    fn open(mut self, path: Str, rand: Rand, protocols: List[Str]) -> Result[websocket.Socket, Error]
 }
 
 fn only_metadata(mut self: Client, yes: Bool) {
@@ -2101,6 +2104,439 @@ pub fn send_keys[T](mut self: ExecClient, c: Collection[T], keys: Chan[Str], clo
         }
         true
     })
+}
+
+// ---------- in a pod ----------
+//
+// `k.exec` runs a command in a pod and gives what it wrote and its exit code,
+// as `kubectl exec` does, and `k.start` gives the command while it runs.
+// `k.connect` is a connection to a port of a pod, and `k.forward` passes
+// those of a listener on to one, as `kubectl port-forward` does:
+//
+//   let out = k.exec("shop", "db-0", ["pg_dump", "orders"], rand)?
+//   if out.code != 0 { ... out.stderr ... }
+//
+// A namespace that is "" is the client's own (`k.namespace()`). All of it
+// goes through the API server over WebSockets, and needs `get` and `create`
+// of `pods/exec` or `pods/portforward`.
+
+// A command that runs in a pod, from `k.start`. One task may read while
+// another writes, each with its own copy; `wait` is for the one that reads.
+pub struct Running {
+    ws: websocket.Socket,
+    messages: websocket.Messages,
+    // whether it reads what `write` sends, and does so from a terminal
+    input: Bool,
+    terminal: Bool,
+    // the last of what it wrote to stderr
+    stderr: Bytes,
+    // how it ended, a Status object
+    status: Str,
+}
+
+// The channels of a command's WebSocket, the first byte of each message.
+fn stdin_channel() -> Int {
+    0
+}
+
+fn stdout_channel() -> Int {
+    1
+}
+
+fn stderr_channel() -> Int {
+    2
+}
+
+fn status_channel() -> Int {
+    3
+}
+
+fn resize_channel() -> Int {
+    4
+}
+
+// Says that the channel in the next byte has ended (v5).
+fn end_channel() -> Int {
+    255
+}
+
+fn on_channel(channel: Int, data: Str) -> Bytes {
+    let mut out = bytes([])
+    out.reserve(data.len() + 1)
+    out.push(channel)
+    out.push_all(data.to_bytes())
+    out
+}
+
+// Send `data` on a channel, in pieces a server takes.
+fn send_on(ws: websocket.Socket, channel: Int, data: Str) -> Result[(), IoError] {
+    let mut at = 0
+    while at < data.len() {
+        let end = (at + 32768).min(data.len())
+        ws.send_bytes(on_channel(channel, data.slice(at, end)))?
+        at = end
+    }
+    Ok(())
+}
+
+// The next message: its channel and what came on it. None at the end.
+fn next_on(mut m: websocket.Messages) -> Result[Option[(Int, Bytes)], IoError] {
+    while let Some(message) = m.next()? {
+        match message {
+            Binary(b) => if !b.is_empty() {
+                return Ok(Some((b[0], b.slice(1, b.len()))))
+            },
+            Text(_) => {},
+            Close(_, _) => { return Ok(None) },
+        }
+    }
+    Ok(None)
+}
+
+// The path of the part `sub` of a pod.
+fn pod_path(own: Str, namespace: Str, pod: Str, sub: Str) -> Result[Str, Error] {
+    let space = if namespace == "" { own } else { namespace }
+    if pod == "" || space == "" {
+        return Err(Mismatch("kube: a pod is given by its namespace and its name"))
+    }
+    Ok("/api/v1/namespaces/{url.encode(space)}/pods/{url.encode(pod)}/{sub}")
+}
+
+fn start_in[A: Api](mut api: A, namespace: Str, pod: Str, command: List[Str], rand: Rand, container: Str, input: Bool, terminal: Bool) -> Result[Running, Error] {
+    if command.is_empty() {
+        return Err(Mismatch("kube: a command has at least the program's name"))
+    }
+    let words = command.map(|w| "&command={url.encode(w)}").join("")
+    let which = if container == "" { "" } else { "&container={url.encode(container)}" }
+    let path = pod_path(api.base().ns, namespace, pod, "exec")?
+    // only v5 can say that the input has ended
+    let protocols = if input { ["v5.channel.k8s.io"] } else { ["v5.channel.k8s.io", "v4.channel.k8s.io"] }
+    // (a terminal's stderr comes with its stdout)
+    let ws = api.open("{path}?stdout=true&stderr={!terminal}&stdin={input}&tty={terminal}{which}{words}", rand, protocols)?
+    Ok(Running { ws, messages: websocket.messages(ws), input, terminal, stderr: bytes([]), status: "" })
+}
+
+fn exec_in[A: Api](mut api: A, namespace: Str, pod: Str, command: List[Str], rand: Rand, container: Str, input: Str) -> Result[ProcessOutput, Error] {
+    let p = start_in(mut api, namespace, pod, command, rand, container, input != "", false)?
+    let done: Shared[Option[Result[ProcessOutput, Error]]] = shared(None)
+    group g {
+        if input != "" {
+            // while it reads, since both ends could wait for the other. One
+            // that ends without reading all of it is no error
+            g.go(|| {
+                let _ = p.write(input)
+                p.close_input()
+            })
+        }
+        g.go(|| {
+            let mut p = p
+            done.set(Some(p.ended()))
+        })
+    }
+    done.get() ?? panic("kube: exec gave nothing")
+}
+
+// The next piece of what the command writes to stdout as soon as there is
+// one, `""` at its end.
+pub fn read(mut self: Running) -> Result[Str, IoError] {
+    if self.status != "" {
+        return Ok("")
+    }
+    while let Some((channel, data)) = next_on(mut self.messages)? {
+        if channel == stdout_channel() && !data.is_empty() {
+            return Ok(data.to_str())
+        }
+        if channel == stderr_channel() {
+            self.stderr.push_all(data)
+            if self.stderr.len() > 2 * kept_stderr() {
+                self.stderr = self.stderr.slice(self.stderr.len() - kept_stderr(), self.stderr.len())
+            }
+        }
+        if channel == status_channel() {
+            self.status = self.status + data.to_str()
+            if json.parse(self.status).is_ok() {
+                // the last there is: a server may not get to closing the
+                // connection while it has input that the command did not read
+                self.ws.cut()
+                return Ok("")
+            }
+        }
+    }
+    Ok("")
+}
+
+fn kept_stderr() -> Int {
+    1_048_576
+}
+
+// Send `text` to the command's stdin.
+pub fn write(self: Running, text: Str) -> Result[(), IoError] {
+    send_on(self.ws, stdin_channel(), text)
+}
+
+// End the command's stdin. In a terminal that is a Ctrl-D, as a person ends
+// it: closing the terminal would lose what the command has yet to read.
+pub fn close_input(self: Running) {
+    if self.terminal {
+        let _ = self.ws.send_bytes(bytes([stdin_channel(), 4]))
+    } else if self.input {
+        let _ = self.ws.send_bytes(bytes([end_channel(), stdin_channel()]))
+    }
+}
+
+// Tell the command's terminal its size.
+pub fn resize(self: Running, columns: Int, rows: Int) -> Result[(), IoError] {
+    send_on(self.ws, resize_channel(), json.stringify(json.Obj([json.field("Width", json.Int(columns)), json.field("Height", json.Int(rows))])))
+}
+
+// Leave the command. The cluster does not stop it: one that goes on without
+// reading or writing runs to its end.
+pub fn stop(self: Running) {
+    self.ws.cut()
+}
+
+// End the command's input, read what is left of its output and wait for it to
+// end: its exit code, the output that no `read` has taken, and the last 1 MB
+// it wrote to stderr. An Err is a command that could not start, or one whose
+// end the connection did not live to see.
+pub fn wait(mut self: Running) -> Result[ProcessOutput, Error] {
+    self.close_input()
+    self.ended()
+}
+
+fn ended(mut self: Running) -> Result[ProcessOutput, Error] {
+    let mut out = bytes([])
+    while true {
+        let more = self.read().map_error(|e| NoAnswer(e))?
+        if more == "" {
+            break
+        }
+        out.push_all(more.to_bytes())
+    }
+    let code = exit_code(self.status)?
+    let n = self.stderr.len()
+    Ok(ProcessOutput { code, stdout: out.to_str(), stderr: self.stderr.slice((n - kept_stderr()).max(0), n).to_str() })
+}
+
+// The exit code in the Status a command ends with.
+fn exit_code(status: Str) -> Result[Int, Error] {
+    let Ok(v) = json.parse(status) else {
+        return Err(NoAnswer(Closed("kube: the connection ended before the command did")))
+    }
+    let word = |key: Str| v.get(key).flat_map(|x| x.as_str()) ?? ""
+    if word("status") == "Success" {
+        return Ok(0)
+    }
+    if word("reason") == "NonZeroExitCode" {
+        let causes = v.get("details").flat_map(|d| d.get("causes")).flat_map(|c| c.as_list()) ?? []
+        for c in causes {
+            if str_in(c, "reason") == "ExitCode" && let Some(n) = str_in(c, "message").parse_int() {
+                return Ok(n)
+            }
+        }
+    }
+    Err(Refused(v.get("code").flat_map(|c| c.as_int()) ?? 500, word("reason"), word("message")))
+}
+
+// A connection to a port of a pod, from `k.connect`. One task may read while
+// another writes, each with its own copy.
+pub struct Connection {
+    ws: websocket.Socket,
+    messages: websocket.Messages,
+}
+
+fn connect_in[A: Api](mut api: A, namespace: Str, pod: Str, port: Int, rand: Rand) -> Result[Connection, Error] {
+    let path = pod_path(api.base().ns, namespace, pod, "portforward")?
+    let ws = api.open("{path}?ports={port}", rand, ["v4.channel.k8s.io"])?
+    let mut c = Connection { ws, messages: websocket.messages(ws) }
+    // the first message on each of its two channels is the port
+    for _ in 0..<2 {
+        match next_on(mut c.messages) {
+            Ok(Some(_)) => {},
+            Ok(None) => { return Err(NoAnswer(Closed("kube: the connection to port {port} of the pod {pod} ended before it began"))) },
+            Err(e) => { return Err(NoAnswer(e)) },
+        }
+    }
+    Ok(c)
+}
+
+// The next bytes from the pod as soon as there are some, `""` at the end. An
+// Err says why there is no connection: nothing listens on the port.
+pub fn read(mut self: Connection) -> Result[Str, IoError] {
+    while let Some((channel, data)) = next_on(mut self.messages)? {
+        if data.is_empty() {
+            continue
+        }
+        if channel == 0 {
+            return Ok(data.to_str())
+        }
+        self.ws.cut()
+        return Err(Failed("kube: {data.to_str().trim()}"))
+    }
+    Ok("")
+}
+
+// Send bytes to the pod.
+pub fn write(self: Connection, data: Str) -> Result[(), IoError] {
+    send_on(self.ws, 0, data)
+}
+
+pub fn close(self: Connection) {
+    self.ws.cut()
+}
+
+fn forward_in[A: Api](api: A, l: Listener, namespace: Str, pod: Str, port: Int, clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str)) -> Result[(), IoError] {
+    http.accept_until(l, stop, clock, 1ms, |c, _| {
+        let mut mine = api
+        match connect_in(mut mine, namespace, pod, port, rand) {
+            Ok(to) => pass_on(c, to, clock, |e| report("{pod}:{port}: {e.message()}")),
+            Err(e) => report("{pod}:{port}: {e.message()}"),
+        }
+        c.close()
+        0
+    })
+}
+
+// Pass bytes both ways until the pod ends the connection, or the client does.
+// This way to a pod has no word for a client that has sent all it will and
+// still listens, so after its end the pod has the time to answer: until it
+// has said nothing for 5 s.
+fn pass_on(c: Conn, to: Connection, clock: Clock, failed: fn(IoError)) {
+    let over: Chan[()] = channel(2)
+    let pieces = atomic(0)
+    let _ = group g interleaved until over.recv() {
+        g.go(|| {
+            while let Ok(data) = c.read() && data != "" {
+                if to.write(data).is_err() {
+                    // the other task says why
+                    return
+                }
+            }
+            let mut before = -1
+            while pieces.get() != before {
+                before = pieces.get()
+                clock.sleep(5s)
+            }
+            over.send(())
+        })
+        g.go(|| {
+            let mut from = to
+            while true {
+                match from.read() {
+                    Ok("") => { break },
+                    Ok(data) => {
+                        pieces.add(1)
+                        if c.write(data).is_err() {
+                            break
+                        }
+                    },
+                    Err(e) => {
+                        failed(e)
+                        break
+                    },
+                }
+            }
+            over.send(())
+        })
+    }
+    to.close()
+}
+
+// A WebSocket through the API server, with the credentials of any request.
+fn open(mut self: Client, path: Str, rand: Rand, protocols: List[Str]) -> Result[websocket.Socket, Error] {
+    let first = self.current_token().map_error(|e| NoAnswer(e))?
+    match self.ask_socket(path, rand, protocols, first)? {
+        Opened(ws) => Ok(ws),
+        Refused(r) => {
+            let again = r.status == 401 && self.after_401().map_error(|e| NoAnswer(e))?
+            if again && let Opened(ws) = self.ask_socket(path, rand, protocols, self.token.reveal())? {
+                return Ok(ws)
+            }
+            Err(not_opened(r))
+        },
+    }
+}
+
+fn ask_socket(self: Client, path: Str, rand: Rand, protocols: List[Str], token: Str) -> Result[websocket.Answer, Error] {
+    // http:// and https:// are ws:// and wss:// there
+    let address = "ws" + self.base.slice(4, self.base.len()) + path
+    // (no Accept: a kubelet has no JSON to give here, and would refuse)
+    let login = headers(token, "").filter(|h| h.name == "Authorization")
+    let a = websocket.open(self.net, rand, address, headers: login, protocols: protocols).map_error(|e| NoAnswer(e))?
+    if let Opened(ws) = a && ws.protocol() == "" {
+        ws.cut()
+        return Err(Mismatch("kube: the API server speaks none of {protocols.join(", ")}, which Kubernetes 1.30 and later do"))
+    }
+    Ok(a)
+}
+
+fn not_opened(r: http.Response) -> Error {
+    let v = json.parse(r.body) ?? json.Null
+    let message = status_message(v)
+    Refused(r.status, str_in(v, "reason"), if message == "" { first_line(r.body) } else { message })
+}
+
+fn open(mut self: ExecClient, path: Str, rand: Rand, protocols: List[Str]) -> Result[websocket.Socket, Error] {
+    self.fresh().map_error(|e| NoAnswer(e))?
+    match self.client.open(path, rand, protocols) {
+        Err(Refused(401, reason, why)) => if self.again().map_error(|e| NoAnswer(e))? { self.client.open(path, rand, protocols) } else { Err(Refused(401, reason, why)) },
+        r => r,
+    }
+}
+
+// Run `command`, a program and its arguments, in a pod and wait for its end:
+// its exit code and all it wrote. It is not run by a shell: write
+// `["sh", "-c", "..."]` for one. `container` is for a pod with several, and
+// `input` is what the command reads. It takes as long as the command does;
+// `time.within` gives up earlier.
+pub fn exec(mut self: Client, namespace: Str, pod: Str, command: List[Str], rand: Rand, container: Str = "", input: Str = "") -> Result[ProcessOutput, Error] {
+    exec_in(mut self, namespace, pod, command, rand, container, input)
+}
+
+// Start `command` in a pod, to write to it and read from it while it runs:
+//
+//   let mut p = k.start("shop", "db-0", ["psql", "orders"], rand)?
+//   p.write("select 1;\n")?
+//   root.stdout.write(p.read()?)
+//   let end = p.wait()?
+//
+// With `terminal` it runs in one (`p.resize`), as a shell for a person does.
+pub fn start(mut self: Client, namespace: Str, pod: Str, command: List[Str], rand: Rand, container: Str = "", terminal: Bool = false) -> Result[Running, Error] {
+    start_in(mut self, namespace, pod, command, rand, container, true, terminal)
+}
+
+// Connect to `port` of a pod, which need not listen on more than 127.0.0.1.
+pub fn connect(mut self: Client, namespace: Str, pod: Str, port: Int, rand: Rand) -> Result[Connection, Error] {
+    connect_in(mut self, namespace, pod, port, rand)
+}
+
+// Pass each connection of `l` on to `port` of a pod until `stop` closes, as
+// `kubectl port-forward` does:
+//
+//   let l = root.listen.on("127.0.0.1:5432")?
+//   k.forward(l, "shop", "db-0", 5432, root.clock, root.rand, stop, |line| root.stderr.print(line))?
+//
+// `report` is told of each connection that fails; the next one is tried
+// again.
+pub fn forward(self: Client, l: Listener, namespace: Str, pod: Str, port: Int, clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str)) -> Result[(), IoError] {
+    forward_in(self, l, namespace, pod, port, clock, rand, stop, report)
+}
+
+// As for `Client`.
+pub fn exec(mut self: ExecClient, namespace: Str, pod: Str, command: List[Str], rand: Rand, container: Str = "", input: Str = "") -> Result[ProcessOutput, Error] {
+    exec_in(mut self, namespace, pod, command, rand, container, input)
+}
+
+pub fn start(mut self: ExecClient, namespace: Str, pod: Str, command: List[Str], rand: Rand, container: Str = "", terminal: Bool = false) -> Result[Running, Error] {
+    start_in(mut self, namespace, pod, command, rand, container, true, terminal)
+}
+
+pub fn connect(mut self: ExecClient, namespace: Str, pod: Str, port: Int, rand: Rand) -> Result[Connection, Error] {
+    connect_in(mut self, namespace, pod, port, rand)
+}
+
+pub fn forward(self: ExecClient, l: Listener, namespace: Str, pod: Str, port: Int, clock: Clock, rand: Rand, stop: Chan[()], report: fn(Str)) -> Result[(), IoError] {
+    forward_in(self, l, namespace, pod, port, clock, rand, stop, report)
 }
 
 // ---------- leader election ----------
@@ -4318,10 +4754,11 @@ fn time_in(tag: Int, b: Bytes) -> Option[Int[ms]] {
 // patching, the status, and deleting with finalizers and owners. It does not
 // check objects against a schema, asks for no Namespace to exist, and runs no
 // controllers: a Deployment gets no pods, so a test writes the status it
-// wants to see. An applied list replaces the one there, but for the owners
+// wants to see. `exec` says what a command that the program runs in a pod
+// (`k.exec`) gives. An applied list replaces the one there, but for the owners
 // and finalizers of an object, where a cluster merges some others too. Its
 // address is `kubernetes:80`, for a test's `Faults`.
-pub fn fake(net: Net, listen: Listen, body: fn(Client, Client) -> Result[(), dyn Error], role: Str = "", webhooks: List[Hook] = []) {
+pub fn fake(net: Net, listen: Listen, body: fn(Client, Client) -> Result[(), dyn Error], role: Str = "", webhooks: List[Hook] = [], exec: Option[fn(Command) -> ProcessOutput] = None) {
     let l = match listen.on("kubernetes:80") {
         Ok(l) => l,
         Err(e) => panic("kube.fake: {e.message()}: it needs a test's `listen: virtual Listen`"),
@@ -4340,7 +4777,7 @@ pub fn fake(net: Net, listen: Listen, body: fn(Client, Client) -> Result[(), dyn
     let panicked = shared("")
     let _ = group g interleaved until done.recv() {
         g.go(|| {
-            let _ = http.accept_forever(l, |c| http.serve_stream(c, |r, c| answer_fake(state, rules, hooks, converters, r, c)))
+            let _ = http.accept_forever(l, |c| http.serve_stream(c, |r, c| answer_fake(state, rules, hooks, converters, exec, r, c)))
         })
         g.go(|| {
             // the group is ended by a panic too, such as a failed assertion
@@ -4609,7 +5046,7 @@ fn missing(p: Place) -> (Int, json.Value) {
     refuse(404, "NotFound", "{kind} {json.quote(p.name)} not found")
 }
 
-fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], hooks: List[(Hook, List[Str])], converters: List[Hook], r: http.Request, c: Conn) -> Result[(), IoError] {
+fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], hooks: List[(Hook, List[Str])], converters: List[Hook], exec: Option[fn(Command) -> ProcessOutput], r: http.Request, c: Conn) -> Result[(), IoError] {
     let (path, _) = cut_at(r.path, "?") ?? (r.path, "")
     let query = r.query()
     let asked = |key: Str| query.get(key) ?? ""
@@ -4633,6 +5070,20 @@ fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], hook
     let limits = if r.header("Authorization").is_some() { rules } else { None }
     if let Some(rs) = limits && !allows(rs, verb, p) {
         return reply(forbidden(verb, p))
+    }
+    if p.plural == "pods" && ["exec", "portforward"].contains(p.sub) {
+        if let Some(rs) = limits && !allows(rs, "create", p) {
+            // what Kubernetes 1.35 and later ask of a WebSocket
+            return reply(forbidden("create", p))
+        }
+        let (now, changed) = state.recv() ?? { return Ok(()) }
+        let there = now.find({ p with sub: "" }).is_some()
+        state.send((now, changed))
+        return match exec {
+            _ if !there => reply(missing(p)),
+            Some(f) if p.sub == "exec" => run_fake(f, p, query, r, c),
+            _ => reply(refuse(501, "NotImplemented", if p.sub == "exec" { "kube.fake runs no pods: its argument `exec` says what a command gives" } else { "kube.fake runs no pods, so nothing listens on their ports" })),
+        }
     }
     let matches = match selector(asked("labelSelector"), asked("fieldSelector")) {
         Ok(f) => f,
@@ -4691,6 +5142,52 @@ fn answer_fake(state: Chan[(Cluster, Chan[()])], rules: Option[List[Rule]], hook
         }
         return reply(a)
     }
+    Ok(())
+}
+
+// A command that a program runs in a pod of `kube.fake`.
+pub struct Command {
+    pub namespace: Str,
+    pub pod: Str,
+    // "" when the program names none
+    pub container: Str,
+    pub words: List[Str],
+    // all that the program wrote to it
+    pub input: Str,
+    ..
+}
+
+fn run_fake(f: fn(Command) -> ProcessOutput, p: Place, query: http.Params, r: http.Request, c: Conn) -> Result[(), IoError] {
+    let ws = websocket.accept(r, c, protocols: ["v5.channel.k8s.io", "v4.channel.k8s.io"])?
+    let mut m = websocket.messages(ws)
+    let mut input = ""
+    if query.get("stdin") == Some("true") {
+        while let Some((channel, data)) = next_on(mut m)? {
+            if channel == end_channel() {
+                break
+            }
+            if channel == stdin_channel() {
+                input = input + data.to_str()
+            }
+        }
+    }
+    let out = f(Command { namespace: p.namespace, pod: p.name, container: query.get("container") ?? "", words: query.all("command"), input })
+    send_on(ws, stdout_channel(), out.stdout)?
+    send_on(ws, stderr_channel(), out.stderr)?
+    let field = json.field
+    let status = if out.code == 0 { [field("status", json.Str("Success"))] } else {
+        let cause = json.Obj([field("reason", json.Str("ExitCode")), field("message", json.Str("{out.code}"))])
+        [
+            field("status", json.Str("Failure")),
+            field("message", json.Str("command terminated with non-zero exit code: exit status {out.code}")),
+            field("reason", json.Str("NonZeroExitCode")),
+            field("details", json.Obj([field("causes", json.Arr([cause]))])),
+        ]
+    }
+    send_on(ws, status_channel(), json.stringify(json.Obj(status)))?
+    ws.close()?
+    // until the program has closed its end
+    while let Some(_) = m.next()? {}
     Ok(())
 }
 
