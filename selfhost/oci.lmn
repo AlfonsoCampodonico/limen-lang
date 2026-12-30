@@ -164,7 +164,9 @@ fn part(self: Work, name: Str, p: Program, certificates: Option[Bytes]) -> Resul
     let packed = self.read(raw + ".gz")?
     let layer = Blob { digest: "sha256:" + hash.sha256_hex(packed), size: packed.len() }
     self.fs.rename((self.at)(raw + ".gz"), (self.at)(self.blob_path(layer.digest))).map_error(|e| "cannot write the image: {e.message()}")?
-    let config = self.keep("\{\"architecture\":{diag.jstr(p.arch)},\"os\":\"linux\",\"config\":\{\"User\":\"65532:65532\",\"Entrypoint\":[{diag.jstr("/" + name)}]\},\"rootfs\":\{\"type\":\"layers\",\"diff_ids\":[{diag.jstr(files)}]\}\}")?
+    // Where Linux gives out memory 2 MB at a time (transparent huge pages set
+    // to `always`, as on Debian), a small program would take several MB more.
+    let config = self.keep("\{\"architecture\":{diag.jstr(p.arch)},\"os\":\"linux\",\"config\":\{\"User\":\"65532:65532\",\"Env\":[\"MIMALLOC_ALLOW_THP=0\"],\"Entrypoint\":[{diag.jstr("/" + name)}]\},\"rootfs\":\{\"type\":\"layers\",\"diff_ids\":[{diag.jstr(files)}]\}\}")?
     let about = self.keep("\{\"schemaVersion\":2,\"mediaType\":{diag.jstr(manifest_type())},\"config\":\{{described("application/vnd.oci.image.config.v1+json", config)}\},\"layers\":[\{{described("application/vnd.oci.image.layer.v1.tar+gzip", layer)}\}]\}")?
     Ok(Part { arch: p.arch, digest: about.digest, size: about.size, config, layer })
 }

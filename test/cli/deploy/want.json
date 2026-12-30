@@ -566,7 +566,7 @@
       "run": [
         "sh",
         "-c",
-        "sed -i.was s/NETWORK/cilium/ files/limen.toml && limen deploy files/main.lmn && cp files/deploy/files.oci.tar one.tar && limen deploy files/main.lmn | tail -4 && cmp one.tar files/deploy/files.oci.tar && limen deploy files/main.lmn --check && cat files/deploy/base/*.yaml && tar -tf one.tar"
+        "sed -i.was s/NETWORK/cilium/ files/limen.toml && limen deploy files/main.lmn && cp files/deploy/files.oci.tar one.tar && limen deploy files/main.lmn | tail -4 && cmp one.tar files/deploy/files.oci.tar && limen deploy files/main.lmn --check && cat files/deploy/base/*.yaml && tar -tf one.tar && grep -ao MIMALLOC_ALLOW_THP=0 one.tar | head -1"
       ],
       "exit": 0,
       "stdout_has": [
@@ -585,7 +585,8 @@
         "newTag: dev",
         "up to date",
         "manifest.json",
-        "oci-layout"
+        "oci-layout",
+        "MIMALLOC_ALLOW_THP=0"
       ],
       "when": "command -v zig && command -v python3"
     },

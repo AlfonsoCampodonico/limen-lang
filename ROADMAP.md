@@ -376,7 +376,7 @@ kubeconfig.
   sends them as OTLP, without any access to the API server. It takes about
   10 MB. On nodes that hand out memory 2 MB at a time (transparent huge pages
   set to `always`, as on Debian) it took 40 MB until it was told not to use
-  them (`MIMALLOC_ALLOW_THP=0`), and so may every small service in Limen.
+  them (`MIMALLOC_ALLOW_THP=0`). The images `limen deploy` makes say so too.
 - A `net` grant for a Service in any namespace. Done: `net=*.svc:15999` is
   every name that ends in `.svc`, and `net=*:15001` one port of any host, for
   pods, which are reached by address. The Vitess operator has these in place of
