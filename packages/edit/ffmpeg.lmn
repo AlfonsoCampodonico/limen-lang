@@ -1,0 +1,626 @@
+// Renders an edit with `ffmpeg`, and asks `ffprobe` what files are like.
+// Needs both granted: `--grant exec=ffmpeg --grant exec=ffprobe`, and the
+// folders of the files, since the programs run in the same sandbox.
+use base64
+use edit
+use json
+
+pub enum Failure {
+    // the edit can't be rendered, for each of these reasons
+    Wrong(List[Str]),
+    // `progress` said so
+    Stopped,
+    // what ffmpeg or ffprobe said, or that it is not there
+    Program(Str),
+}
+
+pub fn message(self: Failure) -> Str {
+    match self {
+        Wrong(why) => why.join("\n"),
+        Stopped => "stopped",
+        Program(why) => why,
+    }
+}
+
+fn program(e: IoError) -> Failure {
+    Program(e.message())
+}
+
+// The path of a file that an edit in `folder` names.
+fn whole_path(folder: Str, file: Str) -> Str {
+    if file.starts_with("/") || folder == "" || folder == "." { file } else { "{folder}/{file}" }
+}
+
+// ---------- what a file is like ----------
+
+// What rendering needs to know besides an edit.Media.
+struct Source {
+    path: Str,
+    media: edit.Media,
+    // the streams that are used, by their number in the file
+    picture: Int,
+    sound: Int,
+    // one can see through parts of it
+    clear: Bool,
+    color: Color,
+    // the file's own time when it begins: a broadcast seldom starts at 0
+    origin: Float,
+    // a stream without an index, where a seek lands later than it should
+    loose: Bool,
+    // pictures a second, 0.0 when it doesn't say
+    fps: Float,
+}
+
+enum Color {
+    // says what it is, or is small enough for ffmpeg's guess
+    Known,
+    // says nothing, and has the size of video that is BT.709
+    Untold,
+    // brighter than a usual screen shows: HLG or PQ
+    Bright,
+}
+
+pub fn probe(exec: Exec, path: Str) -> Result[edit.Media, Failure] {
+    Ok((look(exec, path)?).media)
+}
+
+// An edit with nothing in it yet, of the size and speed of this video.
+pub fn like(exec: Exec, path: Str) -> Result[edit.Edit, Failure] {
+    let s = look(exec, path)?
+    let e = edit.empty()
+    if s.media.width == 0 { return Ok(e) }
+    // a phone's video is a little off the speed it aims at
+    let usual = [24.0, 25.0, 30.0, 50.0, 60.0, 23.976, 29.97, 59.94]
+    let off = |x: Float| (x - s.fps).abs()
+    let near = usual.fold(30.0, |best, x| if off(x) < off(best) { x } else { best })
+    let fps = if off(near) < near * 0.03 || !(s.fps >= 1.0 && s.fps <= 240.0) { near } else { s.fps }
+    Ok({ e with width: s.media.width.max(2) / 2 * 2, height: s.media.height.max(2) / 2 * 2, fps: fps })
+}
+
+fn number(v: json.Value, key: Str) -> Option[Float] {
+    let x = v.get(key)?
+    match x {
+        Str(s) => s.parse_float(),
+        _ => x.as_num(),
+    }
+}
+
+fn word(v: json.Value, key: Str) -> Str {
+    match v.get(key) {
+        Some(Str(s)) => s,
+        _ => "",
+    }
+}
+
+fn items(v: json.Value, key: Str) -> List[json.Value] {
+    match v.get(key) {
+        Some(Arr(xs)) => xs,
+        _ => [],
+    }
+}
+
+fn disposed(v: json.Value, key: Str) -> Bool {
+    match v.get("disposition") {
+        Some(d) => number(d, key) == Some(1.0),
+        None => false,
+    }
+}
+
+fn look(exec: Exec, path: Str) -> Result[Source, Failure] {
+    let args = ["-v", "error", "-of", "json", "-show_format", "-show_streams", "file:{path}"]
+    let o = exec.run("ffprobe", args).map_error(program)?
+    if o.code != 0 { return Err(Program(o.stderr.trim())) }
+    read_probe(path, o.stdout).map_error(|why| Program("{path}: {why}"))
+}
+
+fn read_probe(path: Str, text: Str) -> Result[Source, Str] {
+    let v = json.parse(text)?
+    let format = v.get("format") ?? json.Null
+    let streams = items(v, "streams")
+    // a song's cover is a picture too, but not a video
+    let picture = streams.find(|s| word(s, "codec_type") == "video" && !disposed(s, "attached_pic"))
+    let sounds = streams.filter(|s| word(s, "codec_type") == "audio")
+    let sound = match sounds.find(|s| disposed(s, "default")) {
+        Some(s) => Some(s),
+        None => sounds.first(),
+    }
+    if picture.is_none() && sound.is_none() { return Err("there is no picture and no sound in it") }
+    let kind = word(format, "format_name")
+    let still = picture.is_some() && (kind == "image2" || kind.ends_with("_pipe"))
+    // the encoder's lead-in to a sound is before 0, and no player plays it
+    let begins = match picture {
+        Some(_) => picture,
+        None => sound,
+    }.flat_map(|s| number(s, "start_time")) ?? 0.0
+    let origin = if begins > 0.0 { begins } else { 0.0 }
+    let seconds = if still { 0.0 } else { (number(format, "duration") ?? 0.0) + (number(format, "start_time") ?? 0.0) - origin }
+    if !still && seconds <= 0.0 { return Err("it doesn't say how long it is") }
+    let (width, height) = match picture {
+        Some(p) => shown_size(p),
+        None => (0, 0),
+    }
+    let mut color = Known
+    if let Some(p) = picture {
+        if width < 1 || height < 1 { return Err("its picture has no size") }
+        let transfer = word(p, "color_transfer")
+        let space = word(p, "color_space")
+        if transfer == "smpte2084" || transfer == "arib-std-b67" {
+            color = Bright
+        } else if height >= 720 && !still && (space == "" || space == "unknown") {
+            color = Untold
+        }
+    }
+    let fps = match picture {
+        Some(p) => match word(p, "avg_frame_rate").split("/") {
+            [n, d] => (n.parse_float() ?? 0.0) / (d.parse_float() ?? 1.0),
+            _ => 0.0,
+        },
+        None => 0.0,
+    }
+    let pixels = match picture {
+        Some(p) => word(p, "pix_fmt"),
+        None => "",
+    }
+    let clear = ["yuva", "rgba", "argb", "bgra", "abgr", "gbrap", "ya8", "ya16", "pal8"].any(|a| pixels.starts_with(a))
+    let index = |s: Option[json.Value]| match s {
+        Some(s) => (number(s, "index") ?? 0.0).to_int(),
+        None => -1,
+    }
+    let channels = match sound {
+        Some(s) => (number(s, "channels") ?? 2.0).to_int().max(1),
+        None => 0,
+    }
+    Ok(Source { path, media: edit.Media { seconds, width, height, still, channels }, picture: index(picture), sound: index(sound), clear, color, origin, loose: kind == "mpegts" || kind == "mpeg", fps })
+}
+
+// Upright, and with square pixels.
+fn shown_size(p: json.Value) -> (Int, Int) {
+    let mut width = number(p, "width") ?? 0.0
+    let height = number(p, "height") ?? 0.0
+    if let [a, b] = word(p, "sample_aspect_ratio").split(":") {
+        let (across, down) = (a.parse_float() ?? 1.0, b.parse_float() ?? 1.0)
+        if across > 0.0 && down > 0.0 { width = width * across / down }
+    }
+    let turned = items(p, "side_data_list").any(|d| {
+        let r = (number(d, "rotation") ?? 0.0).abs()
+        r > 45.0 && r < 135.0 || r > 225.0 && r < 315.0
+    })
+    let (w, h) = ((width + 0.5).to_int(), (height + 0.5).to_int())
+    if turned { (h, w) } else { (w, h) }
+}
+
+// Looks at each file that the clips name, once, and gives them by those names.
+fn look_all(exec: Exec, e: edit.Edit, folder: Str) -> Result[Map[Str, Source], Failure] {
+    let mut found: Map[Str, Source] = map()
+    let mut wrong: List[Str] = []
+    for t in e.pictures + e.sounds {
+        for c in t.clips {
+            if c.file == "" || found.contains(c.file) { continue }
+            match look(exec, whole_path(folder, c.file)) {
+                Ok(s) => { found[c.file] = s },
+                Err(why) => { wrong.push(why.message()) },
+            }
+        }
+    }
+    if wrong.is_empty() { Ok(found) } else { Err(Wrong(wrong.distinct())) }
+}
+
+// The edit with every `at` and `to` filled in from its files (edit.settle).
+pub fn settle(exec: Exec, e: edit.Edit, folder: Str) -> Result[edit.Edit, Failure] {
+    let sources = look_all(exec, e, folder)?
+    edit.settle(e, media(sources)).map_error(|why| Wrong(why))
+}
+
+fn media(sources: Map[Str, Source]) -> Map[Str, edit.Media] {
+    map(sources.entries().map(|p| (p.0, p.1.media)))
+}
+
+// ---------- the graph ----------
+
+// What ffmpeg is told: its inputs, and the filters between them and the
+// streams [v] and [a].
+struct Plan {
+    inputs: List[Str],
+    graph: List[Str],
+    count: Int,
+    picture: Bool,
+    sound: Bool,
+}
+
+fn rate_text(fps: Float) -> Str {
+    let (n, d) = edit.rate(fps)
+    // 12.5 is 12500/1000, which edit.rate leaves as it is
+    "{n}/{d}"
+}
+
+// A number as a filter reads it: no exponent.
+fn plain(x: Float) -> Str {
+    x.to_fixed(6)
+}
+
+fn bt709() -> Str {
+    "out_color_matrix=bt709:out_range=tv"
+}
+
+// Reads a file from the last whole picture before `from`: what is earlier
+// has negative times, which the filters cut off exactly. Were ffmpeg to cut,
+// the picture that shows at `from`, but began before it, would be lost.
+fn input(s: Source, from: Float) -> List[Str] {
+    let seek = if s.media.still { [] } else { ["-noaccurate_seek", "-seek_timestamp", "1", "-ss", plain(from - early(s, from) + s.origin)] }
+    // a file whose size changes in the middle goes on through the same filters
+    seek + ["-reinit_filter", "0", "-i", "file:{s.path}"]
+}
+
+// How much earlier than `from` it is read, for the filters to take off.
+fn early(s: Source, from: Float) -> Float {
+    if !s.loose { 0.0 } else if from < 5.0 { from } else { 5.0 }
+}
+
+// The filters of one clip's picture, up to its place in time.
+fn picture_filters(e: edit.Edit, c: edit.Clip, s: Source, tone_map: Bool) -> Str {
+    let p = c.picture
+    let (first, after) = c.frames(e.fps)
+    let n = after - first
+    let at = edit.spot(e, p, s.media.width, s.media.height)
+    let box = edit.box_spot(e, p)
+    let fade_in = edit.frame(e.fps, p.fade_in).min(n)
+    let fade_out = edit.frame(e.fps, p.fade_out).min(n)
+    let before = early(s, c.from)
+    let mut fs = if before > 0.0 { ["setpts=PTS-{plain(before)}/TB"] } else { [] }
+    fs.push("fps={rate_text(e.fps)}:start_time=0:round=near")
+    if s.color == Bright && tone_map {
+        fs.push("zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+    }
+    let from = if s.color == Untold { "in_color_matrix=bt709:" } else { "" }
+    fs.push("scale={at.width}:{at.height}:flags=bicubic:{from}out_color_matrix=bt709:out_range=tv")
+    if at.width > box.width || at.height > box.height {
+        fs.push("crop={at.width.min(box.width)}:{at.height.min(box.height)}:{(box.x - at.x).max(0)}:{(box.y - at.y).max(0)}")
+    }
+    let pixels = if s.clear || p.opacity < 1.0 || fade_in > 0 || fade_out > 0 { "yuva420p" } else { "yuv420p" }
+    fs.push("setsar=1,format={pixels},{tags()}")
+    fs.push("tpad=stop=-1:stop_mode=clone,trim=end_frame={n}")
+    if p.opacity < 1.0 { fs.push("lutyuv=a=val*{plain(p.opacity)}") }
+    if fade_in > 0 { fs.push("fade=t=in:s=0:n={fade_in}:alpha=1") }
+    if fade_out > 0 { fs.push("fade=t=out:s={n - fade_out}:n={fade_out}:alpha=1") }
+    fs.push("setpts=PTS+{first}")
+    fs.join(",")
+}
+
+fn tags() -> Str {
+    "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+}
+
+// The filters of one clip's sound, up to its place in time.
+fn sound_filters(e: edit.Edit, t: edit.Track, c: edit.Clip, s: Source) -> Str {
+    let (first, after) = c.frames(e.fps)
+    let start = edit.sample(e.fps, first)
+    let n = edit.sample(e.fps, after) - start
+    let before = early(s, c.from)
+    let mut fs = if before > 0.0 { ["asetpts=PTS-{plain(before)}/TB"] } else { [] }
+    fs.push("atrim=start=0,aresample=48000:async=1:first_pts=0")
+    // ffmpeg would make one channel 3 dB quieter
+    fs.push(if s.media.channels == 1 { "aformat=sample_fmts=fltp,pan=stereo|c0=c0|c1=c0" } else { "aformat=sample_fmts=fltp:channel_layouts=stereo" })
+    fs.push("apad,atrim=end_sample={n}")
+    fs.push("volume={plain(c.sound.volume * t.volume)}:precision=float")
+    let (fade_in, fade_out) = (exact(c.sound.fade_in).min(n), exact(c.sound.fade_out).min(n))
+    if fade_in > 0 { fs.push("afade=t=in:ss=0:ns={fade_in}:curve=tri") }
+    if fade_out > 0 { fs.push("afade=t=out:ss={n - fade_out}:ns={fade_out}:curve=tri") }
+    if start > 0 { fs.push("adelay={start}S:all=1") }
+    fs.join(",")
+}
+
+// A fade of sound needs no frames.
+fn exact(seconds: Float) -> Int {
+    (seconds * 48000.0 + 0.5).to_int()
+}
+
+// Mixes the streams of these names into one called `to`.
+fn mix(from: List[Str], to: Str) -> Str {
+    let all = from.map(|n| "[{n}]").join("")
+    if from.len() == 1 { "{all}anull[{to}]" } else { "{all}amix=inputs={from.len()}:duration=longest:normalize=0[{to}]" }
+}
+
+fn is_heard(t: edit.Track, c: edit.Clip, s: Source) -> Bool {
+    s.media.channels > 0 && !t.mute && !c.sound.mute && t.volume * c.sound.volume > 0.0
+}
+
+// `e` is settled. `picture` is whether the output has one, and `words`
+// the text to draw, as an ASS file.
+fn plan(e: edit.Edit, sources: Map[Str, Source], picture: Bool, words: Option[Str], tone_map: Bool) -> Plan {
+    let total = edit.length(e)
+    let mut inputs: List[Str] = []
+    let mut graph: List[Str] = []
+    let mut count = 0
+    let mut voices: List[Str] = []
+    let mut music: List[Str] = []
+    let mut behind = "p"
+    if picture {
+        graph.push("color=c=0x{e.background.slice(1, 7)}:s={e.width}x{e.height}:r={rate_text(e.fps)},format=rgb24,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1,{tags()},trim=end_frame={total}[p]")
+    }
+    for (is_front, t) in e.pictures.map(|t| (true, t)) + e.sounds.map(|t| (false, t)) {
+        for c in t.clips {
+            let s = sources[c.file]
+            let shown = picture && is_front && c.picture.opacity > 0.0
+            let heard = is_heard(t, c, s)
+            if !shown && !heard { continue }
+            inputs = inputs + input(s, c.from)
+            if shown {
+                let (first, after) = c.frames(e.fps)
+                let at = edit.spot(e, c.picture, s.media.width, s.media.height)
+                let box = edit.box_spot(e, c.picture)
+                // by time, since `n` counts the frames of either input
+                let half = edit.seconds(e.fps, 1) / 2.0
+                graph.push("[{count}:{s.picture}]{picture_filters(e, c, s, tone_map)}[c{count}]")
+                graph.push("[{behind}][c{count}]overlay=x={at.x.max(box.x)}:y={at.y.max(box.y)}:format=auto:enable='between(t,{plain(edit.seconds(e.fps, first) - half)},{plain(edit.seconds(e.fps, after) - half)})',format=yuv420p[p{count}]")
+                behind = "p{count}"
+            }
+            if heard {
+                graph.push("[{count}:{s.sound}]{sound_filters(e, t, c, s)}[s{count}]")
+                if t.duck { music.push("s{count}") } else { voices.push("s{count}") }
+            }
+            count = count + 1
+        }
+    }
+    if picture {
+        // The file is in the graph itself: ffmpeg opens it more than once, so
+        // it can't come through a pipe. `\\:` is a colon that ends nothing.
+        let write = match words {
+            Some(ass) => "subtitles=filename='data\\:text/plain;base64,{base64.encode_str(ass)}':original_size={e.width}x{e.height},",
+            None => "",
+        }
+        graph.push("[{behind}]{write}format=yuv420p,{tags()}[v]")
+    }
+    let samples = edit.sample(e.fps, total)
+    // as long as the edit: silence after the end, and nothing past it
+    let whole = "apad,atrim=end_sample={samples}"
+    if !voices.is_empty() && !music.is_empty() {
+        graph.push(mix(voices, "vs"))
+        graph.push("[vs]{whole},asplit[v1][v2]")
+        graph.push(mix(music, "ms"))
+        graph.push("[ms]{whole}[m1]")
+        graph.push("[m1][v2]sidechaincompress=threshold=0.02:ratio=6:attack=30:release=500:knee=4[m2]")
+        graph.push(mix(["v1", "m2"], "all"))
+    } else if !(voices + music).is_empty() {
+        graph.push(mix(voices + music, "all"))
+    }
+    let sound = !(voices + music).is_empty()
+    if sound { graph.push("[all]{whole},alimiter=limit=1:level=0:latency=1,{whole}[a]") }
+    Plan { inputs, graph, count, picture, sound }
+}
+
+// ---------- text ----------
+
+// The seconds as an ASS file has them, in hundredths, and never after the
+// moment itself, so that a title is there on its first frame.
+fn ass_time(seconds: Float) -> Str {
+    let t = (seconds * 100.0 + 0.0001).to_int()
+    "{t / 360000}:{two(t / 6000 % 60)}:{two(t / 100 % 60)}.{two(t % 100)}"
+}
+
+fn two(n: Int) -> Str {
+    if n < 10 { "0{n}" } else { "{n}" }
+}
+
+// "#rrggbb" or "#rrggbbaa" as ASS writes it: backwards, and 00 is opaque.
+fn ass_color(c: Str) -> Str {
+    let part = |i: Int| c.slice(i, i + 2)
+    let clear = if c.len() == 9 {
+        let digit = |s: Str| "0123456789abcdef".index_of(s.to_lower()) ?? 0
+        255 - digit(c.slice(7, 8)) * 16 - digit(c.slice(8, 9))
+    } else { 0 }
+    let hex = "0123456789ABCDEF"
+    "&H{hex.slice(clear / 16, clear / 16 + 1)}{hex.slice(clear % 16, clear % 16 + 1)}{part(5)}{part(3)}{part(1)}"
+}
+
+// A backslash and a brace mean something in ASS.
+fn ass_text(s: Str) -> Str {
+    s.replace("\\", "\\\u{2060}").replace("\{", "\\\{").replace("\r", "").replace("\n", "\\N")
+}
+
+fn style(name: Str, font: Str, size: Float, bold: Bool, color: Str, back: Option[Str], place: Int, edge: Int) -> Str {
+    let family = if font == "" { "sans-serif" } else { font }
+    let weight = if bold { -1 } else { 0 }
+    let line = size * 0.07
+    // 4 is one box behind all lines, as wide as `Shadow` says
+    let (kind, behind, outline, shadow) = match back {
+        Some(b) => (4, ass_color(b), 0.0, size * 0.2),
+        None => (1, ass_color("#00000080"), line, 0.0),
+    }
+    "Style: {name},{family},{size:.2},{ass_color(color)},&H00FFFFFF,{ass_color("#000000e0")},{behind},{weight},0,0,0,100,100,0,0,{kind},{outline:.2},{shadow:.2},{place},{edge},{edge},{edge},1"
+}
+
+// The titles, and the captions as `Dialogue` lines that ffmpeg made.
+fn words(e: edit.Edit, captions: List[Str]) -> Str {
+    let mut styles: List[Str] = []
+    let mut lines: List[Str] = []
+    let edge = e.width / 20
+    let height = e.height.to_float()
+    for (i, t) in e.titles.with_index() {
+        styles.push(style("t{i}", t.font, t.size * height, t.bold, t.color, t.back, 5, edge))
+        let from = edit.seconds(e.fps, edit.frame(e.fps, t.at))
+        let to = edit.seconds(e.fps, edit.frame(e.fps, t.at + t.length))
+        let fade = "\\fad({(t.fade_in * 1000.0).to_int()},{(t.fade_out * 1000.0).to_int()})"
+        let place = "\\pos({t.x * e.width.to_float():.1},{t.y * height:.1})"
+        lines.push("Dialogue: 0,{ass_time(from)},{ass_time(to)},t{i},,0,0,0,,\{{place}{fade}\}{ass_text(t.text)}")
+    }
+    if let Some(c) = e.captions {
+        styles.push(style("captions", "", c.size * height, false, "#ffffff", None, 2, edge))
+        lines = lines + captions
+    }
+    let format = "Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding"
+    let head = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "PlayResX: {e.width}",
+        "PlayResY: {e.height}",
+        "ScaledBorderAndShadow: yes",
+        "YCbCr Matrix: TV.709",
+        "WrapStyle: 0",
+        "",
+        "[V4+ Styles]",
+        "Format: {format}",
+    ]
+    let events = ["", "[Events]", "Format: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text"]
+    (head + styles + events + lines).join("\n") + "\n"
+}
+
+// The captions of a file as ASS `Dialogue` lines in our style: ffmpeg knows
+// the formats.
+fn caption_lines(exec: Exec, path: Str) -> Result[List[Str], Failure] {
+    let o = exec.run("ffmpeg", ["-v", "error", "-nostdin", "-i", "file:{path}", "-map", "0:s:0", "-f", "ass", "pipe:1"]).map_error(program)?
+    if o.code != 0 { return Err(Program("{path}: no captions could be read: {o.stderr.trim()}")) }
+    let mut lines: List[Str] = []
+    for l in o.stdout.lines() {
+        if !l.starts_with("Dialogue:") { continue }
+        // layer, start, end, style, name, three margins, effect, text
+        let parts = l.split(",")
+        if parts.len() < 10 { continue }
+        lines.push("Dialogue: 1,{parts[1]},{parts[2]},captions,,0,0,0,,{parts.skip(9).join(",")}")
+    }
+    Ok(lines)
+}
+
+// ---------- rendering ----------
+
+pub struct Progress {
+    pub frame: Int,
+    pub total: Int,
+}
+
+pub struct Done {
+    pub frames: Int,
+    // what is not as one may expect
+    pub notes: List[Str],
+}
+
+enum Codecs {
+    Movie(List[Str], List[Str], Str),
+    Only(List[Str]),
+}
+
+// What a file of this name holds.
+fn codecs(output: Str, crf: Int, preset: Str) -> Result[Codecs, Failure] {
+    let name = (output.split("/").last() ?? "").to_lower()
+    let kind = if name.contains(".") { name.split(".").last() ?? "" } else { "" }
+    let h264 = ["-c:v", "libx264", "-preset", preset, "-crf", "{crf}", "-pix_fmt", "yuv420p"]
+    let aac = ["-c:a", "aac", "-b:a", "192k"]
+    let opus = ["-c:a", "libopus", "-b:a", "160k"]
+    match kind {
+        "mp4" | "mov" | "m4v" => Ok(Movie(h264 + ["-movflags", "+faststart"], aac, "mov_text")),
+        "mkv" => Ok(Movie(h264, aac, "srt")),
+        "webm" => Ok(Movie(["-c:v", "libvpx-vp9", "-crf", "{crf + 11}", "-b:v", "0", "-row-mt", "1", "-pix_fmt", "yuv420p"], opus, "webvtt")),
+        "m4a" => Ok(Only(aac + ["-movflags", "+faststart"])),
+        "mp3" => Ok(Only(["-c:a", "libmp3lame", "-q:a", "2"])),
+        "wav" => Ok(Only(["-c:a", "pcm_s16le"])),
+        "flac" => Ok(Only(["-c:a", "flac"])),
+        "opus" | "ogg" => Ok(Only(opus)),
+        _ => Err(Wrong(["`{output}` must end in .mp4, .mov, .m4v, .mkv or .webm, or for sound alone in .m4a, .mp3, .wav, .flac, .opus or .ogg"])),
+    }
+}
+
+// ffmpeg before 7. A build from its repository has no number, and is new.
+fn is_old(exec: Exec) -> Result[Bool, Failure] {
+    let o = exec.run("ffmpeg", ["-version"]).map_error(program)?
+    match o.stdout.split(" ") {
+        ["ffmpeg", "version", v, ..] => {
+            let number = if v.starts_with("n") { v.slice(1, v.len()) } else { v }
+            match (number.split(".").first() ?? "").split("-").first() ?? "" {
+                "4" | "5" | "6" => Ok(true),
+                _ => Ok(false),
+            }
+        },
+        _ => Ok(false),
+    }
+}
+
+// The first lines of what went wrong, without the text that is in the graph.
+fn short(stderr: Str) -> Str {
+    stderr.trim().lines().take(8).map(|l| if l.len() > 300 { "{l.slice(0, 300)}..." } else { l }).join("\n")
+}
+
+// Renders the edit of a file in `folder` to `output`, whose ending says what
+// it becomes. `progress` is called a few times a second, and ends the render
+// when it gives false; so does cancelling the task. What is left of `output`
+// then, or after a failure, is of no use: render to a name of its own and
+// rename the file once it is done. A lower `crf` is better and larger; the
+// presets are those of x264.
+pub fn render(
+    exec: Exec,
+    e: edit.Edit,
+    folder: Str,
+    output: Str,
+    progress: fn(Progress) -> Bool,
+    crf: Int = 20,
+    preset: Str = "medium",
+) -> Result[Done, Failure] {
+    let kind = codecs(output, crf, preset)?
+    let first = edit.check(e)
+    if !first.is_empty() { return Err(Wrong(first)) }
+    let sources = look_all(exec, e, folder)?
+    let whole = edit.settle(e, media(sources)).map_error(|why| Wrong(why))?
+    let total = edit.length(whole)
+    let (picture, sub) = match kind {
+        Movie(_, _, sub) => (true, sub),
+        Only(_) => (false, ""),
+    }
+    let mut lines: List[Str] = []
+    let mut beside: List[Str] = []
+    if picture {
+        if let Some(c) = e.captions {
+            let path = whole_path(folder, c.file)
+            if c.burn { lines = caption_lines(exec, path)? } else { beside = ["-i", "file:{path}"] }
+        }
+    }
+    let text = picture && (!e.titles.is_empty() || !lines.is_empty())
+    let bright = picture && e.pictures.any(|t| t.clips.any(|c| sources[c.file].color == Bright))
+    let mut tone_map = false
+    let mut notes: List[Str] = []
+    if text || bright {
+        let has = (exec.run("ffmpeg", ["-v", "error", "-filters"]).map_error(program)?).stdout
+        if text && !has.contains(" subtitles ") {
+            return Err(Program("this ffmpeg can't draw text: it was built without libass. Homebrew's `ffmpeg-full` can"))
+        }
+        tone_map = has.contains(" zscale ") && has.contains(" tonemap ")
+        if bright && !tone_map { notes.push("the colours of HDR video look paler than they should: this ffmpeg has no `zscale` filter") }
+    }
+    let ass = if text { Some(words(e, lines)) } else { None }
+    let p = plan(whole, sources, picture, ass, tone_map)
+    if !picture && !p.sound { return Err(Wrong(["there is no sound in it"])) }
+    // The graph goes through its input, since an argument can't be that long.
+    // ffmpeg 7 has a new name for the option.
+    let script = if is_old(exec)? { "-filter_complex_script" } else { "-/filter_complex" }
+    let mut args = ["-v", "error", "-nostdin", "-y", "-progress", "pipe:1", "-stats_period", "0.25"] + p.inputs + beside + [script, "pipe:0"]
+    match kind {
+        Movie(video, sound, sub) => {
+            args = args + ["-map", "[v]"] + video + ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+            if p.sound { args = args + ["-map", "[a]"] + sound }
+            if !beside.is_empty() { args = args + ["-map", "{p.count}:s:0", "-c:s", sub] }
+        },
+        Only(sound) => { args = args + ["-map", "[a]"] + sound },
+    }
+    // nothing of the files' own names, places and chapters
+    args = args + ["-map_metadata", "-1", "-map_chapters", "-1", "-t", plain(edit.seconds(e.fps, total)), "file:{output}"]
+    let run = exec.start("ffmpeg", args).map_error(program)?
+    // when it can't be written ffmpeg has ended, and `wait` says why
+    let _ = run.write(p.graph.join(";\n"))
+    run.close_input()
+    let mut rest = ""
+    while true {
+        let piece = run.read().map_error(program)?
+        if piece == "" { break }
+        let ls = (rest + piece).split("\n")
+        rest = ls.last() ?? ""
+        for l in ls.take(ls.len() - 1) {
+            if !l.starts_with("out_time_us=") { continue }
+            let at = l.slice(12, l.len()).parse_int() ?? 0
+            let frame = edit.frame(e.fps, at.max(0).to_float() / 1000000.0).min(total)
+            if !progress(Progress { frame, total }) {
+                run.stop()
+                return Err(Stopped)
+            }
+        }
+    }
+    let o = run.wait().map_error(program)?
+    if o.code != 0 { return Err(Program("ffmpeg failed: {short(o.stderr)}")) }
+    Ok(Done { frames: total, notes })
+}
