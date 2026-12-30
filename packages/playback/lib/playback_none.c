@@ -13,3 +13,6 @@ int64_t playback_still(const char *p, double at, double tall, uint8_t *out, int6
 int32_t playback_frame(const char *p, double at, int64_t w, int64_t h, uint8_t *out, int64_t cap) { (void)p; (void)at; (void)w; (void)h; (void)out; (void)cap; return 0; }
 int64_t playback_wave(const char *p, int64_t n, uint8_t *out) { (void)p; (void)n; (void)out; return -1; }
 int64_t playback_mixed(const char *p, int64_t n, uint8_t *out) { (void)p; (void)n; (void)out; return -1; }
+const char *playback_export(const char *p, const char *path) { (void)p; (void)path; return NO; }
+double playback_exported(void) { return 0; }
+void playback_stop_export(void) {}

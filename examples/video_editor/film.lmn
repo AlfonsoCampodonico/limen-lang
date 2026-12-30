@@ -1,5 +1,7 @@
 // A film as it is edited: tracks of clips, and what can be done with them. All
 // places and lengths are in frames of the film, so nothing is ever between two.
+// It is kept as an edit of packages/edit, which its tool renders too.
+use edit
 
 pub struct Clip {
     pub id: Int,
@@ -13,18 +15,20 @@ pub struct Clip {
     pub fade_in: Int,
     pub fade_out: Int,
     pub mute: Bool,
+    // where in the picture it is, and how it comes and goes
+    pub picture: edit.Picture,
 }
 
 pub fn end(self: Clip) -> Int { self.at + self.len }
 
 pub fn clip(file: Str, at: Int, from: Int, len: Int) -> Clip {
-    Clip { id: 0, file: file, at: at, from: from, len: len, volume: 1.0, fade_in: 0, fade_out: 0, mute: false }
+    Clip { id: 0, file: file, at: at, from: from, len: len, volume: 1.0, fade_in: 0, fade_out: 0, mute: false, picture: edit.picture() }
 }
 
 pub struct Film {
-    pub width: Int,
-    pub height: Int,
-    pub fps: Float,
+    // its size and its frames a second, and all else that an edit has but its
+    // clips: what this editor doesn't know stays as it was
+    pub base: edit.Edit,
     // from the bottom up. A track's clips are in order, and none is over another
     pub pictures: List[List[Clip]],
     pub sounds: List[List[Clip]],
@@ -32,7 +36,7 @@ pub struct Film {
     pub last: Int,
 }
 
-pub fn empty() -> Film { Film { width: 1920, height: 1080, fps: 30.0, pictures: [], sounds: [], last: 0 } }
+pub fn empty() -> Film { Film { base: edit.empty(), pictures: [], sounds: [], last: 0 } }
 
 // A track: of the pictures or of the sounds, and which.
 pub struct Track {
@@ -46,10 +50,63 @@ pub fn is_empty(self: Film) -> Bool { self.pictures.all(|t| t.is_empty()) && sel
 
 pub fn len(self: Film) -> Int { (self.pictures + self.sounds).flat_map(|t| t).fold(0, |n, c| n.max(c.end())) }
 
-pub fn seconds(self: Film, frames: Int) -> Float { frames.to_float() / self.fps }
+pub fn seconds(self: Film, frames: Int) -> Float { edit.seconds(self.base.fps, frames) }
 
 // The frame that is seen at a second.
-pub fn frame_at(self: Film, second: Float) -> Int { (second * self.fps + 0.01).to_int().max(0) }
+pub fn frame_at(self: Film, second: Float) -> Int {
+    let (n, d) = edit.rate(self.base.fps)
+    (second * n.to_float() / d.to_float() + 0.01).to_int().max(0)
+}
+
+// ---------- as an edit ----------
+
+fn as_track(t: edit.Track, clips: List[Clip], f: Film) -> edit.Track {
+    { t with clips: clips.map(|c| edit.Clip {
+        file: c.file,
+        at: Some(f.seconds(c.at)),
+        from: f.seconds(c.from),
+        to: Some(f.seconds(c.from + c.len)),
+        picture: c.picture,
+        sound: edit.Sound { volume: c.volume, mute: c.mute, fade_in: f.seconds(c.fade_in), fade_out: f.seconds(c.fade_out) },
+    }) }
+}
+
+pub fn to_edit(f: Film) -> edit.Edit {
+    let all = |was: List[edit.Track], now: List[List[Clip]]| now.with_index().map(|x| as_track(was.get(x.0) ?? edit.track([]), x.1, f))
+    { f.base with pictures: all(f.base.pictures, f.pictures), sounds: all(f.base.sounds, f.sounds) }
+}
+
+// From one whose clips have their `at` and `to`.
+pub fn from_edit(e: edit.Edit) -> Film {
+    let mut last = 0
+    let mut all: List[List[List[Clip]]] = []
+    for kind in [e.pictures, e.sounds] {
+        let mut tracks: List[List[Clip]] = []
+        for t in kind {
+            let mut clips: List[Clip] = []
+            for c in t.clips {
+                last = last + 1
+                let (at, end) = c.frames(e.fps)
+                clips.push(Clip {
+                    id: last,
+                    file: c.file,
+                    at: at,
+                    from: edit.frame(e.fps, c.from),
+                    len: end - at,
+                    volume: c.sound.volume,
+                    fade_in: edit.frame(e.fps, c.sound.fade_in),
+                    fade_out: edit.frame(e.fps, c.sound.fade_out),
+                    mute: c.sound.mute,
+                    picture: c.picture,
+                })
+            }
+            tracks.push(clips.sort_by(|c| c.at))
+        }
+        all.push(tracks)
+    }
+    let bare = |ts: List[edit.Track]| ts.map(|t| { t with clips: [] })
+    Film { base: { e with pictures: bare(e.pictures), sounds: bare(e.sounds) }, pictures: all[0], sounds: all[1], last: last }
+}
 
 pub fn clips(self: Film, t: Track) -> List[Clip] {
     if t.sound { self.sounds } else { self.pictures }.get(t.nth) ?? []
@@ -171,15 +228,20 @@ pub fn close_up(mut self: Film, id: Int) {
     }
 }
 
+// The first track of a kind that has nothing from one frame to another.
+pub fn free(self: Film, sound: Bool, from: Int, to: Int) -> Track {
+    let mut nth = 0
+    while self.clips(track(sound, nth)).any(|o| o.at < to && from < o.end()) { nth = nth + 1 }
+    track(sound, nth)
+}
+
 // Puts the sound of a video on a track of its own, the first with room, so that
 // it can be cut and moved by itself. The video is silent then.
 pub fn detach(mut self: Film, id: Int) -> Option[Int] {
     let (t, c) = self.find(id)?
     if t.sound || c.mute { return None }
-    let mut nth = 0
-    while self.clips(track(true, nth)).any(|o| o.at < c.end() && c.at < o.end()) { nth = nth + 1 }
     self.change(id, |c| { c with mute: true, fade_in: 0, fade_out: 0 })
-    Some(self.put(track(true, nth), { c with id: 0 }))
+    Some(self.put(self.free(true, c.at, c.end()), { c with id: 0 }))
 }
 
 // The nearest of the places worth stopping at, when one is within `reach` frames
@@ -259,4 +321,18 @@ test "what is moved stops at ends that are near" {
     assert_eq(f.snapped(2, 97, 50, 300, 5), 100)
     assert_eq(f.snapped(2, 252, 50, 300, 5), 250)
     assert_eq(f.snapped(2, 200, 50, 300, 5), 200)
+}
+
+test "a film is the same after it was kept" {
+    let mut f = sample()
+    f.base.fps = 29.97
+    f.base.titles = [edit.title("Hello", 1.0, 2.0)]
+    f.put(track(true, 1), { clip("m", 7, 3, 33) with volume: 0.5, fade_in: 4, fade_out: 5 })
+    let read = edit.parse(edit.write(to_edit(f))).map(from_edit)
+    let Ok(g) = read else { panic("it can't be read") }
+    assert_eq(at_len(g, track(false, 0)), at_len(f, track(false, 0)))
+    assert_eq(at_len(g, track(true, 1)), [(7, 3, 33)])
+    let c = g.clips(track(true, 1))[0]
+    assert_eq((c.volume, c.fade_in, c.fade_out), (0.5, 4, 5))
+    assert_eq(g.base.titles, f.base.titles)
 }

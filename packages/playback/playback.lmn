@@ -22,6 +22,9 @@ foreign "playback" {
     blocking fn playback_frame(plan: Str, at: Float, w: Int, h: Int, mut out: Bytes, cap: Int) -> Int32
     blocking fn playback_wave(path: Str, n: Int, mut out: Bytes) -> Int
     blocking fn playback_mixed(plan: Str, n: Int, mut out: Bytes) -> Int
+    blocking fn playback_export(plan: Str, path: Str) -> Str
+    fn playback_exported() -> Float
+    fn playback_stop_export()
 }
 
 // What a file has in it.
@@ -51,7 +54,8 @@ pub struct Plan {
 }
 
 // The pictures of a file from one second of it to another, at a second of the
-// film, as large as they can be in a box, and in its middle.
+// film, in a box that they fill: its left, top, width and height in the film's
+// pixels.
 pub struct Shown {
     pub file: Str,
     pub at: Float,
@@ -61,6 +65,13 @@ pub struct Shown {
     pub y: Float,
     pub w: Float,
     pub h: Float,
+    // only what is in this box is seen: the same four, or [] for all of it
+    pub within: List[Float],
+    // 1.0 hides what is behind, and the fades are how long it takes to get
+    // there, and to go
+    pub opacity: Float,
+    pub fade_in: Float,
+    pub fade_out: Float,
 }
 
 // The same of its sound: `volume` 1.0 is as it was recorded, and the fades are
@@ -168,3 +179,15 @@ pub fn mixed(f: Foreign, p: Plan, n: Int) -> Option[Bytes] {
     let mut out = bytes_of(0, n)
     if playback_mixed(f, json.encode(p), n, mut out) == n { Some(out) } else { None }
 }
+
+// Writes a film to an MP4 file that is not there yet, and gives why not, if
+// not. It takes a while: `exported` says how far it is, from 0.0 to 1.0, and
+// `stop_export` ends it, which leaves no file.
+pub fn export(f: Foreign, p: Plan, path: Str) -> Result[(), Str] {
+    let why = playback_export(f, json.encode(p), path)
+    if why == "" { Ok(()) } else { Err(why) }
+}
+
+pub fn exported(f: Foreign) -> Float { playback_exported(f) }
+
+pub fn stop_export(f: Foreign) { playback_stop_export(f) }

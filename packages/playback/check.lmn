@@ -25,7 +25,7 @@ fn check(root: Root, mut t: Tally, what: Str, ok: Bool) {
 }
 
 fn shown(file: Str, at: Float, from: Float, to: Float) -> playback.Shown {
-    playback.Shown { file: file, at: at, from: from, to: to, x: 0.0, y: 0.0, w: 640.0, h: 360.0 }
+    playback.Shown { file: file, at: at, from: from, to: to, x: 0.0, y: 0.0, w: 640.0, h: 360.0, within: [], opacity: 1.0, fade_in: 0.0, fade_out: 0.0 }
 }
 
 fn heard(file: Str, at: Float, from: Float, to: Float) -> playback.Heard {
@@ -39,7 +39,7 @@ fn film(seconds: Float, pictures: List[List[playback.Shown]], sounds: List[List[
 fn cuts(root: Root, mut t: Tally, a: Str, b: Str) {
     let f = root.foreign
     // b's second 1 to 2, a gap of half a second, then a's 0 to 2, with b small in a corner
-    let small = { shown(b, 2.0, 0.0, 1.0) with x: 320.0, w: 320.0, y: 0.0, h: 360.0 }
+    let small = { shown(b, 2.0, 0.0, 1.0) with x: 320.0, w: 320.0, y: 90.0, h: 180.0 }
     let p = film(4.0, [[shown(b, 0.0, 1.0, 2.0), shown(a, 1.5, 0.0, 2.0)], [small]], [])
     let see = |at: Float| playback.frame(f, p, at, 64, 36)
     let mut wrong: List[Str] = []
@@ -63,6 +63,18 @@ fn cuts(root: Root, mut t: Tally, a: Str, b: Str) {
         None => -1,
     }
     check(root, mut t, "the upper track is in its box: {laid} is 10", laid == 10)
+    // the first bar is white in every odd frame: half as strong over black, then going
+    let faint = { shown(b, 0.0, 0.0, 2.0) with opacity: 0.5, fade_out: 1.0 }
+    let grey = |frame: Int| match playback.frame(f, film(2.0, [[faint]], []), (frame.to_float() + 0.5) / 30.0, 64, 36) {
+        Some(px) => px[(18 * 64 + 4) * 4],
+        None => -1,
+    }
+    check(root, mut t, "half its strength: {grey(15)} is about 128", (grey(15) - 128).abs() < 6)
+    check(root, mut t, "and half of that as it goes: {grey(45)} is about 64", (grey(45) - 64).abs() < 6)
+    let cut = { shown(b, 0.0, 0.0, 2.0) with within: [160.0, 0.0, 480.0, 360.0] }
+    let edge = playback.frame(f, film(2.0, [[cut]], []), 3.5 / 30.0, 64, 36)
+    // frame 3 is white from 0 to 160, and that is cut off
+    check(root, mut t, "what is out of its box is not seen", edge.map(|px| px[(18 * 64 + 4) * 4] < 12) ?? false)
     let tail = match see(3.75) {
         Some(px) => px[18 * 64 * 4 + 8] < 12,
         None => false,

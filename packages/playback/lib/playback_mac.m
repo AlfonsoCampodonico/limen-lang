@@ -167,14 +167,33 @@ static Plan *plan_of(NSString *text, NSString **why) {
       if (at > a || till < b) continue;
       AVAssetTrack *v = one[2];
       AVMutableVideoCompositionLayerInstruction *l = [AVMutableVideoCompositionLayerInstruction videoCompositionLayerInstructionWithAssetTrack:one[0]];
-      // upright, then as large as its box lets it be, in the box's middle
+      // upright, then as large as its box
       CGRect r = upright(v);
       double x = num(c, @"x", 0), y = num(c, @"y", 0), w = num(c, @"w", p.size.width), h = num(c, @"h", p.size.height);
-      double by = fmin(w / CGRectGetWidth(r), h / CGRectGetHeight(r));
       CGAffineTransform m = CGAffineTransformConcat(v.preferredTransform, CGAffineTransformMakeTranslation(-CGRectGetMinX(r), -CGRectGetMinY(r)));
-      m = CGAffineTransformConcat(m, CGAffineTransformMakeScale(by, by));
-      m = CGAffineTransformConcat(m, CGAffineTransformMakeTranslation(x + (w - CGRectGetWidth(r) * by) / 2, y + (h - CGRectGetHeight(r) * by) / 2));
-      [l setTransform:m atTime:step.timeRange.start];
+      m = CGAffineTransformConcat(m, CGAffineTransformMakeScale(w / CGRectGetWidth(r), h / CGRectGetHeight(r)));
+      m = CGAffineTransformConcat(m, CGAffineTransformMakeTranslation(x, y));
+      CMTime since = step.timeRange.start;
+      [l setTransform:m atTime:since];
+      // what is out of its place is cut off, in the file's own pixels
+      NSArray<NSNumber *> *in = c[@"within"];
+      if (in.count == 4) {
+        CGRect most = CGRectMake(in[0].doubleValue, in[1].doubleValue, in[2].doubleValue, in[3].doubleValue);
+        if (!CGRectContainsRect(most, CGRectMake(x, y, w, h))) [l setCropRectangle:CGRectApplyAffineTransform(most, CGAffineTransformInvert(m)) atTime:since];
+      }
+      // each fade is one straight line, of which a step may have a part
+      double full = num(c, @"opacity", 1), rise = num(c, @"fade_in", 0) * PARTS, fall = num(c, @"fade_out", 0) * PARTS;
+      double (^seen_at)(double) = ^double(double t) {
+        return full * (rise > 0 ? fmin(1, fmax(0, (t - at) / rise)) : 1) * (fall > 0 ? fmin(1, fmax(0, (till - t) / fall)) : 1);
+      };
+      double stops[] = { a, at + rise, till - fall, MIN(b, end.value) };
+      [l setOpacity:(float)seen_at(a) atTime:since];
+      for (int k = 0; k < 3; k++) {
+        double s0 = fmax(a, stops[k]), s1 = fmin(MIN(b, end.value), stops[k + 1]);
+        if (s1 <= s0 || seen_at(s0) == seen_at(s1)) continue;
+        [l setOpacityRampFromStartOpacity:(float)seen_at(s0) toEndOpacity:(float)seen_at(s1)
+                                timeRange:CMTimeRangeFromTimeToTime(CMTimeMake(llround(s0), PARTS), CMTimeMake(llround(s1), PARTS))];
+      }
       [layers addObject:l];
     }
     step.layerInstructions = layers;
@@ -306,9 +325,11 @@ const char *playback_set(const char *text, double at) {
     dispatch_async(dispatch_get_main_queue(), ^{
       if (!player) return;
       settle(100);
+      // (with nothing in it, there is no item)
       if (player.currentItem) [player.currentItem removeObserver:watch forKeyPath:@"status"];
       plan = p;
       seeking = NO; wants = -1;
+      if (!p.all.tracks.count) { speed = 0; [player replaceCurrentItemWithPlayerItem:nil]; return; }
       // (the composition is copied: the player reads it on threads of its own)
       AVPlayerItem *i = [AVPlayerItem playerItemWithAsset:[p.all copy]];
       if (p.look) i.videoComposition = p.look;
@@ -432,4 +453,50 @@ int64_t playback_mixed(const char *text, int64_t n, uint8_t *out) {
     o.audioMix = p.mix;
     return peaks(o, p.all, p.seconds, n, out);
   }
+}
+
+// ---- to a file ----
+
+static pthread_mutex_t out_mu = PTHREAD_MUTEX_INITIALIZER;
+static AVAssetExportSession *out_now;
+
+// Writes the plan as MP4, H.264 and AAC, to a file that is not there. Empty
+// when it is done, or else why it is not.
+const char *playback_export(const char *text, const char *path) {
+  @autoreleasepool {
+    NSString *why = nil;
+    Plan *p = plan_of(@(text), &why);
+    if (!p) return kept(why);
+    AVAssetExportSession *s = [AVAssetExportSession exportSessionWithAsset:p.all presetName:p.look ? AVAssetExportPresetHighestQuality : AVAssetExportPresetAppleM4A];
+    if (!s) return kept(@"macOS can't export this film");
+    NSURL *to = [NSURL fileURLWithPath:@(path)];
+    s.outputURL = to;
+    s.outputFileType = p.look ? AVFileTypeMPEG4 : AVFileTypeAppleM4A;
+    s.shouldOptimizeForNetworkUse = YES;   // it can be played while it is loaded
+    if (p.look) s.videoComposition = p.look;
+    s.audioMix = p.mix;
+    pthread_mutex_lock(&out_mu);
+    out_now = s;
+    pthread_mutex_unlock(&out_mu);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [s exportAsynchronouslyWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    pthread_mutex_lock(&out_mu);
+    out_now = nil;
+    pthread_mutex_unlock(&out_mu);
+    if (s.status == AVAssetExportSessionStatusCompleted) return kept(@"");
+    [NSFileManager.defaultManager removeItemAtURL:to error:nil];
+    return kept(s.status == AVAssetExportSessionStatusCancelled ? @"The export was stopped" : said(s.error, @"the export failed"));
+  }
+}
+double playback_exported(void) {
+  pthread_mutex_lock(&out_mu);
+  double x = out_now ? out_now.progress : 0;
+  pthread_mutex_unlock(&out_mu);
+  return x;
+}
+void playback_stop_export(void) {
+  pthread_mutex_lock(&out_mu);
+  [out_now cancelExport];
+  pthread_mutex_unlock(&out_mu);
 }

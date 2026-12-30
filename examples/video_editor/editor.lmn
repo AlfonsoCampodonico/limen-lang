@@ -1,5 +1,6 @@
 // The editor's state, what its window shows, and what each message does. It
 // asks the player and the disk for nothing itself: `orders` says what to ask.
+use edit
 use film
 use playback
 use ui
@@ -25,6 +26,8 @@ pub struct App {
     pub left: Float,
     pub top: Float,
     pub size: (Float, Float),
+    // the size of the place for the picture
+    pub screen: (Float, Float),
     pub drag: Drag,
     // how loud each file is, fifty times a second, and small pictures of it, by
     // the second
@@ -106,6 +109,7 @@ pub fn first(sources: List[Str]) -> App {
         left: 0.0,
         top: 0.0,
         size: (900.0, 300.0),
+        screen: (900.0, 300.0),
         drag: Nothing,
         waves: map(),
         stills: map(),
@@ -118,43 +122,68 @@ pub fn first(sources: List[Str]) -> App {
 pub fn media(a: App, file: Str) -> Option[playback.Media] { a.sources.find(|s| s.file == file).flat_map(|s| s.is) }
 
 // How many frames of the film a file fills.
-fn whole(a: App, file: Str) -> Int { a.media(file).map(|m| (m.seconds * a.film.fps + 0.01).to_int()) ?? 1000000 }
+fn whole(a: App, file: Str) -> Int { media(a, file).map(|m| (m.seconds * a.film.base.fps + 0.01).to_int()) ?? 1000000 }
 
-// The film as the player takes it, with `dir` before the files' names.
+// The film as the player takes it, with `dir` before the files' names. Places
+// and volumes are those that packages/edit gives the renderer.
 pub fn plan(a: App, f: film.Film, dir: Str) -> playback.Plan {
-    let pictures = f.pictures.map(|t| t.map(|c| playback.Shown {
-        file: dir + "/" + c.file,
-        at: f.seconds(c.at),
-        from: f.seconds(c.from),
-        to: f.seconds(c.from + c.len),
-        x: 0.0,
-        y: 0.0,
-        w: f.width.to_float(),
-        h: f.height.to_float(),
-    }))
-    let heard = |c: film.Clip| !c.mute && (a.media(c.file).map(|m| m.sound) ?? true)
-    let sounds = (f.pictures + f.sounds).map(|t| t.filter(heard).map(|c| playback.Heard {
-        file: dir + "/" + c.file,
-        at: f.seconds(c.at),
-        from: f.seconds(c.from),
-        to: f.seconds(c.from + c.len),
-        volume: c.volume,
-        fade_in: f.seconds(c.fade_in),
-        fade_out: f.seconds(c.fade_out),
-    }))
-    playback.Plan { width: f.width, height: f.height, fps: f.fps, seconds: f.seconds(f.len()), pictures: pictures, sounds: sounds }
+    let path = |file: Str| if file.starts_with("/") { file } else { dir + "/" + file }
+    let shown = |c: film.Clip| {
+        let (w, h) = media(a, c.file).map(|m| (m.width.max(1), m.height.max(1))) ?? (f.base.width, f.base.height)
+        let (spot, box) = (edit.spot(f.base, c.picture, w, h), edit.box_spot(f.base, c.picture))
+        playback.Shown {
+            file: path(c.file),
+            at: f.seconds(c.at),
+            from: f.seconds(c.from),
+            to: f.seconds(c.from + c.len),
+            x: spot.x.to_float(),
+            y: spot.y.to_float(),
+            w: spot.width.to_float(),
+            h: spot.height.to_float(),
+            within: [box.x, box.y, box.width, box.height].map(|n| n.to_float()),
+            opacity: c.picture.opacity,
+            fade_in: c.picture.fade_in,
+            fade_out: c.picture.fade_out,
+        }
+    }
+    let heard = |of: Option[edit.Track], clips: List[film.Clip]| {
+        let (loud, off) = of.map(|t| (t.volume, t.mute)) ?? (1.0, false)
+        clips.filter(|c| !off && !c.mute && (media(a, c.file).map(|m| m.sound) ?? true)).map(|c| playback.Heard {
+            file: path(c.file),
+            at: f.seconds(c.at),
+            from: f.seconds(c.from),
+            to: f.seconds(c.from + c.len),
+            volume: c.volume * loud,
+            fade_in: f.seconds(c.fade_in),
+            fade_out: f.seconds(c.fade_out),
+        })
+    }
+    let sounds = f.pictures.with_index().map(|t| heard(f.base.pictures.get(t.0), t.1)) + f.sounds.with_index().map(|t| heard(f.base.sounds.get(t.0), t.1))
+    playback.Plan { width: f.base.width, height: f.base.height, fps: f.base.fps, seconds: f.seconds(f.len()), pictures: f.pictures.map(|t| t.map(shown)), sounds: sounds }
 }
 
 // ---------- the timeline's places ----------
+
+fn low(x: Float, y: Float) -> Float {
+    if x < y { x } else { y }
+}
+
+fn high(x: Float, y: Float) -> Float {
+    if x > y { x } else { y }
+}
 
 fn ruler() -> Float { 24.0 }
 
 fn edge() -> Float { 40.0 }
 
-fn tall(sound: Bool) -> Float { if sound { 44.0 } else { 58.0 } }
+fn tall(sound: Bool) -> Float {
+    if sound { 44.0 } else { 58.0 }
+}
 
 // One track more than there are, to put something on.
-fn rows(a: App, sound: Bool) -> Int { (if sound { a.film.sounds } else { a.film.pictures }).len() + 1 }
+fn rows(a: App, sound: Bool) -> Int {
+    if sound { a.film.sounds } else { a.film.pictures }.len() + 1
+}
 
 fn y_of(a: App, t: film.Track) -> Float {
     let pictures = rows(a, false)
@@ -202,11 +231,11 @@ fn hit(a: App, x: Float, y: Float) -> Option[(film.Track, film.Clip, Part)] {
             let (from, to) = (x_of(a, c.at), x_of(a, c.end()))
             if x < from || x >= to { continue }
             // a short clip keeps a middle to take it by
-            let grip = ((to - from) / 4.0).min(7.0)
+            let grip = low((to - from) / 4.0, 7.0)
             let (dim, dim_out) = (from + c.fade_in.to_float() * a.zoom, to - c.fade_out.to_float() * a.zoom)
-            let part = if a.chosen == Some(c.id) && audible(a, c) && y < top + 12.0 && (x - dim.max(from + 6.0)).abs() < 7.0 {
+            let part = if a.chosen == Some(c.id) && audible(a, c) && y < top + 12.0 && (x - high(dim, from + 6.0)).abs() < 7.0 {
                 FadeIn
-            } else if a.chosen == Some(c.id) && audible(a, c) && y < top + 12.0 && (x - dim_out.min(to - 6.0)).abs() < 7.0 {
+            } else if a.chosen == Some(c.id) && audible(a, c) && y < top + 12.0 && (x - low(dim_out, to - 6.0)).abs() < 7.0 {
                 FadeOut
             } else if x < from + grip {
                 Start
@@ -221,13 +250,13 @@ fn hit(a: App, x: Float, y: Float) -> Option[(film.Track, film.Clip, Part)] {
     None
 }
 
-fn audible(a: App, c: film.Clip) -> Bool { !c.mute && (a.media(c.file).map(|m| m.sound) ?? false) }
+fn audible(a: App, c: film.Clip) -> Bool { !c.mute && (media(a, c.file).map(|m| m.sound) ?? false) }
 
 // ---------- what is drawn ----------
 
 pub fn clock(f: film.Film, frame: Int) -> Str {
     let s = (f.seconds(frame) + 0.0001).to_int()
-    let rest = frame - (s.to_float() * f.fps + 0.99).to_int()
+    let rest = frame - (s.to_float() * f.base.fps + 0.99).to_int()
     "{s / 60}:{s % 60:02}.{rest.max(0):02}"
 }
 
@@ -240,7 +269,7 @@ fn name_of(file: Str) -> Str { file.slice((file.last_index_of("/") ?? -1) + 1, f
 
 // The ruler's lines are a number of seconds apart that leaves room for words.
 fn spacing(a: App) -> Int {
-    let second = a.zoom * a.film.fps
+    let second = a.zoom * a.film.base.fps
     for n in [1, 2, 5, 10, 15, 30, 60, 120, 300, 600] {
         if second * n.to_float() >= 64.0 { return n }
     }
@@ -249,8 +278,8 @@ fn spacing(a: App) -> Int {
 
 // How wide one small picture is, by its file's shape.
 fn tile(a: App, c: film.Clip) -> Float {
-    match a.media(c.file) {
-        Some(m) => if m.height > 0 { ((tall(false) - 20.0) * m.width.to_float() / m.height.to_float()).max(12.0) } else { 60.0 },
+    match media(a, c.file) {
+        Some(m) => if m.height > 0 { high((tall(false) - 20.0) * m.width.to_float() / m.height.to_float(), 12.0) } else { 60.0 },
         None => 60.0,
     }
 }
@@ -274,17 +303,17 @@ pub fn missing(a: App) -> List[(Str, Int)] {
 
 fn wave(a: App, c: film.Clip, y: Float, h: Float, ink: ui.Ink) -> List[ui.Shape] {
     let Some(w) = a.waves.get(c.file) else { return [] }
-    let (from, to) = (x_of(a, c.at).max(0.0), x_of(a, c.end()).min(a.size.0))
+    let (from, to) = (high(x_of(a, c.at), 0.0), low(x_of(a, c.end()), a.size.0))
     let mut up: List[(Float, Float)] = []
     let mut down: List[(Float, Float)] = []
     let mut x = from
     while x < to {
         // the loudest of what these two points stand for
-        let second = |x: Float| a.film.seconds(c.from) + (x - x_of(a, c.at)) / a.zoom / a.film.fps
+        let second = |x: Float| a.film.seconds(c.from) + (x - x_of(a, c.at)) / a.zoom / a.film.base.fps
         let (i, j) = ((second(x) * 50.0).to_int().max(0), (second(x + 2.0) * 50.0).to_int())
         let mut loud = 0
         for k in i..<(j + 1).max(i + 1).min(w.len()) { loud = loud.max(w[k]) }
-        let half = (loud.to_float() / 255.0 * c.volume * level(a, c, x)).min(1.0) * h / 2.0 + 0.5
+        let half = low(loud.to_float() / 255.0 * c.volume * level(a, c, x), 1.0) * h / 2.0 + 0.5
         up.push((x, y + h / 2.0 - half))
         down.push((x, y + h / 2.0 + half))
         x = x + 2.0
@@ -295,9 +324,9 @@ fn wave(a: App, c: film.Clip, y: Float, h: Float, ink: ui.Ink) -> List[ui.Shape]
 // How far a fade has come at a place, 0.0 to 1.0.
 fn level(a: App, c: film.Clip, x: Float) -> Float {
     let (into, left) = ((x - x_of(a, c.at)) / a.zoom, (x_of(a, c.end()) - x) / a.zoom)
-    let rise = if c.fade_in > 0 { (into / c.fade_in.to_float()).min(1.0) } else { 1.0 }
-    let fall = if c.fade_out > 0 { (left / c.fade_out.to_float()).min(1.0) } else { 1.0 }
-    rise.min(fall).max(0.0)
+    let rise = if c.fade_in > 0 { low(into / c.fade_in.to_float(), 1.0) } else { 1.0 }
+    let fall = if c.fade_out > 0 { low(left / c.fade_out.to_float(), 1.0) } else { 1.0 }
+    high(low(rise, fall), 0.0)
 }
 
 fn drawn(a: App, t: film.Track, c: film.Clip, ghost: Bool) -> List[ui.Shape] {
@@ -319,14 +348,14 @@ fn drawn(a: App, t: film.Track, c: film.Clip, ghost: Bool) -> List[ui.Shape] {
     }
     inner.push(ui.Box(x, y, w, 15.0, ui.Sheer(ui.Rgb(0, 0, 0), 0.25)))
     let sound = if c.mute { "  (no sound)" } else if c.volume != 1.0 { "  {(c.volume * 100.0 + 0.5).to_int()}%" } else { "" }
-    inner.push(ui.Lettered(x.max(edge()) + 6.0, y + 7.5, name_of(c.file) + sound, 10.0, true, false, ui.Beside, white(0.95)))
+    inner.push(ui.Lettered(high(x, edge()) + if a.chosen == Some(c.id) || ghost { 14.0 } else { 6.0 }, y + 7.5, name_of(c.file) + sound, 10.0, true, false, ui.Beside, white(0.95)))
     if a.chosen == Some(c.id) || ghost {
         inner.push(ui.Stroke([(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)], 4.0, ui.Rgb(255, 204, 0)))
         if audible(a, c) {
             let (rise, fall) = (x + c.fade_in.to_float() * a.zoom, x + w - c.fade_out.to_float() * a.zoom)
             if c.fade_in > 0 { inner.push(ui.Stroke([(x, y + h), (rise, y)], 1.5, ui.Rgb(255, 204, 0))) }
             if c.fade_out > 0 { inner.push(ui.Stroke([(fall, y), (x + w, y + h)], 1.5, ui.Rgb(255, 204, 0))) }
-            for at in [rise.max(x + 6.0), fall.min(x + w - 6.0)] { inner.push(ui.Disc(at, y + 6.0, 4.0, ui.Rgb(255, 204, 0))) }
+            for at in [high(rise, x + 6.0), low(fall, x + w - 6.0)] { inner.push(ui.Disc(at, y + 6.0, 4.0, ui.Rgb(255, 204, 0))) }
         }
     }
     [ui.Within(x, y, w, h, inner)]
@@ -362,8 +391,8 @@ pub fn timeline(a: App) -> ui.Board {
     let mut marks: List[ui.Shape] = [ui.Box(0.0, 0.0, w, ruler(), ui.Paper), ui.Box(0.0, ruler() - 1.0, w, 1.0, rule)]
     let gap = spacing(a)
     let mut s = (a.film.seconds(frame_of(a, edge())).to_int() / gap) * gap
-    while x_of(a, (s.to_float() * a.film.fps + 0.5).to_int()) < w {
-        let x = x_of(a, (s.to_float() * a.film.fps + 0.5).to_int())
+    while x_of(a, (s.to_float() * a.film.base.fps + 0.5).to_int()) < w {
+        let x = x_of(a, (s.to_float() * a.film.base.fps + 0.5).to_int())
         marks.push(ui.Box(x, ruler() - 8.0, 1.0, 8.0, ui.Faint))
         marks.push(ui.Words(x + 4.0, 10.0, "{s / 60}:{s % 60:02}", 10.0, ui.Beside, ui.Faint))
         s = s + gap
@@ -391,13 +420,15 @@ fn place(s: Source) -> ui.Place {
     }
 }
 
-fn unless(off: Bool, e: ui.Entry[Msg]) -> ui.Entry[Msg] { if off { ui.Off(e) } else { e } }
+fn unless(off: Bool, e: ui.Entry[Msg]) -> ui.Entry[Msg] {
+    if off { ui.Off(e) } else { e }
+}
 
 // What can be done with the clip that is chosen.
 fn deeds(a: App) -> List[ui.Entry[Msg]] {
     let c = a.chosen.flat_map(|id| a.film.find(id))
     let none = c.is_none()
-    let has = c.map(|x| a.media(x.1.file).map(|m| m.sound) ?? false) ?? false
+    let has = c.map(|x| media(a, x.1.file).map(|m| m.sound) ?? false) ?? false
     let loud = c.map(|x| x.1.volume) ?? 1.0
     [
         unless(a.film.is_empty(), ui.Item("Split at Playhead", "B", Split)),
@@ -441,10 +472,12 @@ pub fn view(a: App) -> ui.Node[Msg] {
         if a.export.is_some() { ui.Action(ui.Stop, "Stop the export", CancelExport) } else { act(bare, ui.Export, "Export", AskExport) },
     ]
     let hint = if a.sources.is_empty() { "There is no video or sound in this folder" } else { "Add a video from the list with its +" }
-    let blank = if bare { [ui.Words(12.0, 20.0, hint, 13.0, ui.Beside, ui.Faint)] } else { [] }
+    let (w, h) = a.screen
+    let mut screen = [ui.Box(0.0, 0.0, w, h, ui.Rgb(0, 0, 0))]
+    if bare { screen.push(ui.Words(w / 2.0, h / 2.0, hint, 14.0, ui.Around, ui.Rgb(150, 150, 155))) }
     let said = match a.export {
         Some(x) => "Exporting: {(x * 100.0).to_int()}%",
-        None => if a.trouble != "" { a.trouble } else if bare { "" } else { "{a.film.width} × {a.film.height}, {a.film.fps:.2} frames a second" },
+        None => if a.trouble != "" { a.trouble } else if bare { "" } else { "{a.film.base.width} × {a.film.base.height}, {a.film.base.fps:.2} frames a second" },
     }
     let under = ui.Row([
         ui.IconButton(ui.Back, "Frame before", Step(-1)),
@@ -454,7 +487,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
         ui.Note(said),
     ])
     let body = ui.Column([
-        ui.Canvas(ui.board(blank), "Film", [], |i| Over(i)),
+        ui.Canvas(ui.board(screen), "Film", [], |i| Over(i)),
         under,
         ui.Canvas(timeline(a), "Timeline", deeds(a), |i| In(i)),
     ])
@@ -465,7 +498,7 @@ pub fn view(a: App) -> ui.Node[Msg] {
 // ---------- what messages do ----------
 
 // Changes the film, so that it can be undone.
-fn edit(mut a: App, how: fn(mut film.Film) -> ()) {
+fn alter(mut a: App, how: fn(mut film.Film) -> ()) {
     let before = a.film
     let mut f = a.film
     how(mut f)
@@ -487,7 +520,7 @@ fn changed(mut a: App) {
 // The rates that there are: a phone's files are a little off theirs.
 fn near_rate(fps: Float) -> Float {
     let all = [24000.0 / 1001.0, 24.0, 25.0, 30000.0 / 1001.0, 30.0, 50.0, 60000.0 / 1001.0, 60.0]
-    if fps <= 0.0 { 30.0 } else { all.min_by(|r| (r - fps).abs()) ?? 30.0 }
+    if fps <= 0.0 { 30.0 } else { all.sort_by(|r| (r - fps).abs()).first() ?? 30.0 }
 }
 
 fn add(mut a: App, i: Int, here: Bool) {
@@ -498,20 +531,20 @@ fn add(mut a: App, i: Int, here: Bool) {
         return
     }
     let place = a.playhead
-    let mut id = 0
     // the first video says what the film is like
     let shaped = a.film.pictures.is_empty() && a.film.sounds.is_empty() && m.pictures
-    let (w, h, fps) = if shaped { (m.width / 2 * 2, m.height / 2 * 2, near_rate(m.fps)) } else { (a.film.width, a.film.height, a.film.fps) }
+    let (w, h, fps) = if shaped { (m.width / 2 * 2, m.height / 2 * 2, near_rate(m.fps)) } else { (a.film.base.width, a.film.base.height, a.film.base.fps) }
     let len = (m.seconds * fps + 0.01).to_int().max(1)
-    let t = film.track(!m.pictures, 0)
-    edit(mut a, |mut f: film.Film| {
-        f.width = w
-        f.height = h
-        f.fps = fps
+    // over what is there, where it goes in the middle
+    let t = if here { a.film.free(!m.pictures, place, place + len) } else { film.track(!m.pictures, 0) }
+    alter(mut a, |mut f: film.Film| {
+        f.base.width = w
+        f.base.height = h
+        f.base.fps = fps
         let at = if here { place } else { f.clips(t).fold(0, |n, c| n.max(c.end())) }
-        id = f.put(t, film.clip(s.file, at, 0, len))
+        let _ = f.put(t, film.clip(s.file, at, 0, len))
     })
-    a.chosen = Some(id)
+    a.chosen = a.film.clips(t).filter(|c| !here || c.at == place).last().map(|c| c.id)
     if a.undo.len() == 1 { fit(mut a) }
 }
 
@@ -533,20 +566,20 @@ fn follow(mut a: App) {
 fn scroll(mut a: App, dx: Float, dy: Float) {
     let most = a.film.len().to_float() * a.zoom - (a.size.0 - edge()) * 0.5
     let deep = y_of(a, film.track(true, rows(a, true))) + a.top - a.size.1
-    a.left = (a.left + dx).min(most).max(0.0)
-    a.top = (a.top + dy).min(deep).max(0.0)
+    a.left = high(low(a.left + dx, most), 0.0)
+    a.top = high(low(a.top + dy, deep), 0.0)
 }
 
 // Zooms, and what is at `x` stays there.
 fn zoom(mut a: App, by: Float, x: Float) {
     let frame = (x - edge() + a.left) / a.zoom
-    a.zoom = (a.zoom * by).min(40.0).max(0.02)
-    a.left = (frame * a.zoom - x + edge()).max(0.0)
+    a.zoom = high(low(a.zoom * by, 40.0), 0.02)
+    a.left = high(frame * a.zoom - x + edge(), 0.0)
     scroll(mut a, 0.0, 0.0)
 }
 
 fn fit(mut a: App) {
-    a.zoom = ((a.size.0 - edge() - 60.0) / a.film.len().max(1).to_float()).min(40.0).max(0.02)
+    a.zoom = high(low((a.size.0 - edge() - 60.0) / a.film.len().max(1).to_float(), 40.0), 0.02)
     a.left = 0.0
 }
 
@@ -558,7 +591,7 @@ fn toggle(mut a: App) {
 }
 
 fn with_chosen(mut a: App, how: fn(mut film.Film, Int) -> ()) {
-    if let Some(id) = a.chosen { edit(mut a, |mut f: film.Film| how(mut f, id)) }
+    if let Some(id) = a.chosen { alter(mut a, |mut f: film.Film| how(mut f, id)) }
 }
 
 fn down(mut a: App, x: Float, y: Float) {
@@ -607,14 +640,14 @@ fn drop(mut a: App) {
     let was = a.drag
     a.drag = Nothing
     match was {
-        Moving(id, _, t, at) => edit(mut a, |mut f: film.Film| f.move_to(id, t, at)),
-        Trimming(id, _, c) | Fading(id, _, c) => edit(mut a, |mut f: film.Film| f.change(id, |_| c)),
+        Moving(id, _, t, at) => alter(mut a, |mut f: film.Film| f.move_to(id, t, at)),
+        Trimming(id, _, c) | Fading(id, _, c) => alter(mut a, |mut f: film.Film| f.change(id, |_| c)),
         _ => {},
     }
 }
 
 fn pressed(mut a: App, key: Str, k: ui.Held) {
-    let second = (a.film.fps + 0.5).to_int()
+    let second = (a.film.base.fps + 0.5).to_int()
     match key {
         " " => toggle(mut a),
         "Left" => go(mut a, a.playhead - if k.shift { second } else { 1 }),
@@ -633,7 +666,9 @@ fn pressed(mut a: App, key: Str, k: ui.Held) {
 
 pub fn step(mut a: App, m: Msg) {
     match m {
-        Known(file, is) => { a.sources = a.sources.map(|s| if s.file == file { { s with is: Some(is) } } else { s }) },
+        Known(file, is) => {
+            a.sources = a.sources.map(|s| if s.file == file { { s with is: Some(is) } } else { s })
+        },
         Wave(file, w) => { a.waves[file] = w },
         Still(file, second, p) => { a.stills[(file, second)] = p },
         Player(e) => match e {
@@ -670,14 +705,18 @@ pub fn step(mut a: App, m: Msg) {
                 Some(id) => if under.contains(id) { [id] } else { under },
                 None => under,
             }
-            edit(mut a, |mut f: film.Film| {
-                for id in which { let _ = f.split(id, at) }
+            alter(mut a, |mut f: film.Film| {
+                for id in which {
+                    let _ = f.split(id, at)
+                }
             })
         },
         Delete => with_chosen(mut a, |mut f: film.Film, id: Int| f.remove(id)),
         CloseUp => with_chosen(mut a, |mut f: film.Film, id: Int| f.close_up(id)),
         Mute => with_chosen(mut a, |mut f: film.Film, id: Int| f.change(id, |c| { c with mute: !c.mute })),
-        Detach => with_chosen(mut a, |mut f: film.Film, id: Int| { let _ = f.detach(id) }),
+        Detach => with_chosen(mut a, |mut f: film.Film, id: Int| {
+            let _ = f.detach(id)
+        }),
         Volume(v) => with_chosen(mut a, |mut f: film.Film, id: Int| f.change(id, |c| { c with volume: v })),
         Undo => if let Some(f) = a.undo.last() {
             a.undo = a.undo.take(a.undo.len() - 1)
@@ -708,8 +747,113 @@ pub fn step(mut a: App, m: Msg) {
         // the menu is that of the clip under the pointer
         In(ui.Aside(x, y)) => if let Some((_, c, _)) = hit(a, x, y) { a.chosen = Some(c.id) },
         In(ui.Wheel(dx, dy)) => scroll(mut a, dx, dy),
+        Over(ui.Sized(w, h)) => { a.screen = (w, h) },
         Over(ui.Down(_, _, _, _)) => toggle(mut a),
         In(ui.Pressed(key, k)) | Over(ui.Pressed(key, k)) => pressed(mut a, key, k),
         In(_) | Over(_) => {},
     }
+}
+
+// ---------- tests ----------
+
+fn some(seconds: Float, pictures: Bool, sound: Bool) -> playback.Media {
+    playback.Media { why: "", seconds: seconds, width: if pictures { 1280 } else { 0 }, height: if pictures { 720 } else { 0 }, fps: if pictures { 25.0 } else { 0.0 }, pictures: pictures, sound: sound }
+}
+
+// A window with two videos and a song, the first two in the film: 100 and 50
+// frames, two points each.
+fn trial() -> ui.Trial[App, Msg] {
+    let mut t = ui.start(first(["a.mp4", "b.mp4", "song.mp3"]), view, step)
+    t.tell(Known("a.mp4", some(4.0, true, true)))
+    t.tell(Known("b.mp4", some(2.0, true, true)))
+    t.tell(Known("song.mp3", some(10.0, false, true)))
+    t.tell(Add(0))
+    t.tell(Add(1))
+    t.state.zoom = 2.0
+    t.state.left = 0.0
+    t.state.orders = []
+    t
+}
+
+fn no_keys() -> ui.Held { ui.held(false, false, false) }
+
+fn places(a: App, sound: Bool, nth: Int) -> List[(Int, Int, Int)] { a.film.clips(film.track(sound, nth)).map(|c| (c.at, c.from, c.len)) }
+
+// Takes hold at one place of the timeline and lets go at another.
+fn pull(mut t: ui.Trial[App, Msg], x: Float, y: Float, to_x: Float, to_y: Float) {
+    assert(t.hear("Timeline", ui.Down(x, y, 1, no_keys())))
+    assert(t.hear("Timeline", ui.Moved(to_x, to_y)))
+    assert(t.hear("Timeline", ui.Up(to_x, to_y)))
+}
+
+test "the first video gives the film its size, and the next goes after it" {
+    let t = trial()
+    assert_eq((t.state.film.base.width, t.state.film.base.height, t.state.film.base.fps), (1280, 720, 25.0))
+    assert_eq(places(t.state, false, 0), [(0, 0, 100), (100, 0, 50)])
+    assert(t.shows("0:00.00 / 0:06.00"))
+}
+
+test "a click on the ruler goes there, and a split cuts there" {
+    let mut t = trial()
+    pull(mut t, 100.0, 5.0, 100.0, 5.0)
+    assert_eq(t.state.playhead, 30)
+    assert_eq(t.state.orders, [Seek(t.state.film, 30)])
+    t.state.chosen = None
+    assert(t.click("Split at the playhead"))
+    assert_eq(places(t.state, false, 0), [(0, 0, 30), (30, 30, 70), (100, 0, 50)])
+    assert(t.menu("Undo"))
+    assert_eq(places(t.state, false, 0), [(0, 0, 100), (100, 0, 50)])
+    assert(t.menu("Redo"))
+    assert_eq(places(t.state, false, 0).len(), 3)
+}
+
+test "the pointer moves, trims and lifts clips" {
+    let mut t = trial()
+    let y = |sound: Bool, nth: Int| y_of(t.state, film.track(sound, nth)) + 30.0
+    // the second one 20 frames on, by its middle
+    pull(mut t, x_of(t.state, 125), y(false, 0), x_of(t.state, 145), y(false, 0))
+    assert_eq(places(t.state, false, 0), [(0, 0, 100), (120, 0, 50)])
+    // back to within reach of the first one's end, where it stops
+    pull(mut t, x_of(t.state, 145), y(false, 0), x_of(t.state, 127), y(false, 0))
+    assert_eq(places(t.state, false, 0), [(0, 0, 100), (100, 0, 50)])
+    // the end of the first one
+    pull(mut t, x_of(t.state, 100) - 2.0, y(false, 0), x_of(t.state, 60) - 2.0, y(false, 0))
+    assert_eq(places(t.state, false, 0), [(0, 0, 59), (100, 0, 50)])
+    // onto the free track over it
+    pull(mut t, x_of(t.state, 30), y(false, 0), x_of(t.state, 30), y(false, 1))
+    assert_eq((places(t.state, false, 0), places(t.state, false, 1)), ([(100, 0, 50)], [(0, 0, 59)]))
+    // each was one step to undo
+    for _ in 0..<4 { t.tell(Undo) }
+    assert_eq(places(t.state, false, 0), [(0, 0, 100), (100, 0, 50)])
+}
+
+test "music fades, and a video's sound comes off" {
+    let mut t = trial()
+    t.tell(Add(2))
+    assert_eq(places(t.state, true, 0), [(0, 0, 250)])
+    let top = y_of(t.state, film.track(true, 0)) + 5.0
+    // it is chosen: the handle at its start is there
+    pull(mut t, x_of(t.state, 0) + 8.0, top, x_of(t.state, 25), top)
+    assert_eq(t.state.film.clips(film.track(true, 0))[0].fade_in, 25)
+    let p = plan(t.state, t.state.film, "/d")
+    assert_eq(p.sounds[1].map(|s| (s.file, s.to, s.fade_in)), [("/d/song.mp3", 10.0, 1.0)])
+    assert_eq(p.sounds[0].len(), 2)
+    t.state.chosen = Some(1)
+    t.tell(Detach)
+    assert_eq(places(t.state, true, 1), [(0, 0, 100)])
+    assert_eq(plan(t.state, t.state.film, "/d").sounds.map(|s| s.len()), [1, 1, 1])
+}
+
+test "playing moves the playhead, and the end stops it" {
+    let mut t = trial()
+    assert(t.hear("Film", ui.Pressed(" ", no_keys())))
+    assert_eq(t.state.orders, [Play])
+    t.tell(Player(playback.At(1.0)))
+    assert_eq(t.state.playhead, 25)
+    t.tell(Player(playback.Ended(6.0)))
+    assert_eq((t.state.playing, t.state.playhead), (false, 150))
+    // from the end it begins again
+    t.state.orders = []
+    t.tell(Toggle)
+    assert_eq(t.state.orders, [Seek(t.state.film, 0), Play])
 }

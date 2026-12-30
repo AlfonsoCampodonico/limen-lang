@@ -1,0 +1,189 @@
+// A video editor: the videos and the sounds of a folder, cut, moved and joined
+// on a timeline, and exported as one file. It is for macOS, where AVFoundation
+// plays them (packages/playback); elsewhere it opens, and plays nothing.
+//
+//   sh ../../packages/playback/build.sh
+//   LIBRARY_PATH=../../packages/playback/build limen build video_editor.lmn -o build/video_editor
+//   build/video_editor --grant ui=window --grant foreign=playback --grant fs=DIR
+//
+// The film is kept in DIR/film.json at every change, as an edit that
+// packages/edit reads, so its tool can render the same film without a window.
+use edit
+use editor
+use film
+use playback
+use ui
+
+fn is_media(name: Str) -> Bool {
+    let kind = name.slice((name.last_index_of(".") ?? -1) + 1, name.len()).to_lower()
+    ["mov", "mp4", "m4v", "mp3", "m4a", "wav", "aif", "aiff", "aac", "flac", "caf"].contains(kind) && !name.starts_with(".")
+}
+
+// Where the film is kept, and where an export goes.
+fn kept() -> Str { "film.json" }
+
+fn exports() -> Str { "Exports" }
+
+// What the player plays: only the last of many that wait matters.
+fn play(f: Foreign, dir: Str, orders: Chan[editor.Order], plans: fn(film.Film) -> playback.Plan, tell: fn(editor.Msg) -> ()) {
+    while let Some(o) = orders.recv() {
+        match o {
+            editor.Load(film, at) => if let Err(why) = playback.set(f, plans(film), film.seconds(at)) { tell(editor.Player(playback.Failed(why))) },
+            // a quarter of a frame in: a file's own frames may begin a little late
+            editor.Seek(film, at) => playback.seek(f, film.seconds(at) + 0.25 / film.base.fps),
+            editor.Play => playback.play(f, 1.0),
+            editor.Pause => playback.play(f, 0.0),
+            _ => {},
+        }
+    }
+}
+
+// Beside it first, so the film is never half there.
+fn save(fs: Fs, f: film.Film) -> Result[(), IoError] {
+    fs.write(kept() + ".new", edit.write(film.to_edit(f)) + "\n")?
+    fs.rename(kept() + ".new", kept())
+}
+
+// The film of the folder, if it has one.
+fn load(fs: Fs, media: Map[Str, edit.Media]) -> Result[Option[film.Film], Str] {
+    if !fs.exists(kept()) { return Ok(None) }
+    let e = edit.parse(fs.read(kept()).map_error(|e| "{e}")?)?
+    Ok(Some(film.from_edit(edit.settle(e, media).map_error(|all| all.join("\n"))?)))
+}
+
+// A name that no file has yet.
+fn free_name(fs: Fs) -> Str {
+    let mut n = 1
+    while fs.exists("{exports()}/Film {n}.mp4") { n = n + 1 }
+    "{exports()}/Film {n}.mp4"
+}
+
+fn render(root: Root, dir: Str, p: playback.Plan, tell: fn(editor.Msg) -> ()) -> Result[Str, Str] {
+    let fs = root.fs
+    if !fs.exists(exports()) { fs.make_dir(exports()).map_error(|e| "{e}")? }
+    let name = free_name(fs)
+    let done: Chan[()] = channel(1)
+    let said = group g {
+        g.go(|| {
+            let why = playback.export(root.foreign, p, "{dir}/{name}")
+            done.close()
+            why
+        })
+        let mut going = true
+        while going {
+            select {
+                done.recv() => { going = false },
+                root.clock.after(200ms) => tell(editor.Exporting(playback.exported(root.foreign))),
+            }
+        }
+    }
+    said[0].map(|_| name)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let (f, fs) = (root.foreign, root.fs)
+    let dir = fs.full_path("")?
+    ui.soon(root.ui, "Film")?
+    let files = (fs.list("")?).filter(is_media).sort()
+    // a film that is there needs to know its files first
+    let mut first = editor.first(files)
+    let mut trouble = ""
+    if fs.exists(kept()) {
+        first.sources = files.map(|file| editor.Source { file: file, is: Some(playback.probe(f, "{dir}/{file}")) })
+        let mut media: Map[Str, edit.Media] = map()
+        for s in first.sources {
+            if let Some(m) = s.is { media[s.file] = edit.Media { seconds: m.seconds, width: m.width, height: m.height, still: false, sound: m.sound } }
+        }
+        match load(fs, media) {
+            Ok(Some(film)) => {
+                first.film = film
+                first.orders = [editor.Load(film, 0)]
+            },
+            Ok(None) => {},
+            // it is not touched
+            Err(why) => {
+                return Err(Failed("{dir}/{kept()}: {why}"))
+            },
+        }
+    }
+    let inbox: Chan[editor.Msg] = channel(16)
+    let tell = |m: editor.Msg| inbox.send(m)
+    let said: Chan[(Int, Float, Str)] = channel(64)
+    let orders: Chan[editor.Order] = channel(256)
+    let films: Chan[film.Film] = channel(256)
+    let exporting: Chan[playback.Plan] = channel(1)
+    let asks: Chan[(Str, Int)] = channel(4096)
+    let closed: Chan[()] = channel(0)
+    let end: Shared[Result[(), IoError]] = shared(Ok(()))
+    // what the player is told of the files, which doesn't change once known
+    let known: Shared[editor.App] = shared(first)
+    playback.open(f, "Film", said)
+    group all {
+        // the film's writes are finished after the window is gone
+        all.go(|| {
+            while let Some(film) = films.recv() {
+                if let Err(e) = save(fs, film) { root.stderr.print("video_editor: not saved: {e}") }
+            }
+        })
+        let _ = group g until closed.recv() {
+            g.go(|| play(f, dir, orders, |film| editor.plan(known.get(), film, dir), tell))
+            g.go(|| {
+                while let Some(e) = said.recv() { tell(editor.Player(playback.heard(e))) }
+            })
+            g.go(|| {
+                while let Some(p) = exporting.recv() {
+                    tell(editor.Exported(match render(root, dir, p, tell) {
+                        Ok(name) => "Exported to {name}",
+                        Err(why) => why,
+                    }))
+                }
+            })
+            g.go(|| {
+                for file in files {
+                    let m = playback.probe(f, "{dir}/{file}")
+                    tell(editor.Known(file, m))
+                    if m.sound {
+                        if let Some(w) = playback.wave(f, "{dir}/{file}", (m.seconds * 50.0).to_int().max(1)) { tell(editor.Wave(file, w)) }
+                    }
+                }
+            })
+            g.go(|| {
+                while let Some((file, second)) = asks.recv() {
+                    if let Some(png) = playback.still(f, "{dir}/{file}", second.to_float(), 84) {
+                        if let Ok(p) = ui.photo(root.ui, png) { tell(editor.Still(file, second, p)) }
+                    }
+                }
+            })
+            // what was asked for once is not asked for again
+            let asked: Shared[Map[(Str, Int), Bool]] = shared(map())
+            let step = |mut a: editor.App, m: editor.Msg| {
+                let (before, sources) = (a.film, a.sources)
+                editor.step(mut a, m)
+                if a.sources != sources { known.set(a) }
+                for o in a.orders {
+                    match o {
+                        editor.Export(film) => exporting.send(editor.plan(a, film, dir)),
+                        editor.StopExport => playback.stop_export(f),
+                        _ => orders.send(o),
+                    }
+                }
+                a.orders = []
+                if a.film != before { films.send(a.film) }
+                for k in editor.missing(a) {
+                    if asked.get().get(k).is_none() {
+                        let _ = asked.update(|m| {
+                            let mut m = m
+                            m[k] = true
+                            m
+                        })
+                        asks.send(k)
+                    }
+                }
+            }
+            end.set(ui.run(root.ui, "Film", first, inbox, editor.view, step).map(|_| ()))
+            closed.close()
+        }
+        films.close()
+    }
+    end.get()
+}

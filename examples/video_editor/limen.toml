@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Cuts, moves and joins video and sound on a timeline"
 
 [dependencies]
+edit = { path = "../../packages/edit" }
 playback = { path = "../../packages/playback", caps = ["foreign=playback"] }
 
 [trust]
