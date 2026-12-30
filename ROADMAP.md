@@ -26,8 +26,9 @@ Before 1.0:
 
 - No memory leak in programs built with `--dev --target linux-x86_64` that
   decode JSON or YAML, and CI builds with the two flags together.
-- What the promise of 1.0 leaves out. `quic` is out already; proposed: `ui`
-  and `--quick` too, unless they leave their experimental state first.
+- What the promise of 1.0 leaves out: `quic`, `--quick` and microcontrollers,
+  decided on 2026-12-30 (SPEC.md section 20). `ui` is out too, unless it
+  leaves its experimental state first.
 - One commit with every test passing on Linux x86-64, Linux arm64 and macOS.
 - The book: Mac apps, HTTP requests and answers in pieces, and the packages
   `image`, `pdf` and `mcp`.
