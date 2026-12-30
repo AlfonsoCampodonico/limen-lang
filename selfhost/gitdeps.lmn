@@ -5,11 +5,14 @@
 //     $LIMEN_CACHE (or $XDG_CACHE_HOME/limen, or ~/.cache/limen)
 //       git/<url-key>/<commit>/
 //
+// (of a dependency that is one directory of its repository, only that
+// directory, under a key of its own),
 // and limen.lock, next to limen.toml, records the exact commit each one
 // resolved to and a hash of its files, one line per dependency:
 //
 //     json2 https://example.com/json2.git tag:v1.2.0 <commit> blake2b:<hex>
 //
+// with the directory after the hash when it is one of its repository.
 // The first load fetches a dependency; later ones use the locked commit and
 // check the cached files against the hash every time. Only a build writes
 // limen.lock (`write_lock`); check and caps read it. Errors are E0322
@@ -44,6 +47,8 @@ pub struct Line {
     pub rev: Str,
     pub commit: Str,
     pub hash: Str,
+    // the package's directory in the repository, "" for all of it
+    pub dir: Str,
 }
 
 pub fn header() -> Str {
@@ -77,8 +82,11 @@ fn url_key(url: Str) -> Str {
     s + "-" + hash.blake2b256_hex(url.to_bytes()).slice(0, 12)
 }
 
-pub fn commit_dir(self: Git, url: Str, commit: Str) -> Str {
-    paths.concat(paths.concat(paths.concat(self.cache_dir(), "git"), url_key(url)), commit)
+// Where the files of `dir` ("" for all) of the repository at `url` are at
+// `commit`. No URL has a space, so none has the key of another's directory.
+pub fn commit_dir(self: Git, url: Str, dir: Str, commit: Str) -> Str {
+    let key = url_key(if dir == "" { url } else { url + " " + dir })
+    paths.concat(paths.concat(paths.concat(self.cache_dir(), "git"), key), commit)
 }
 
 // ---------- limen.lock ----------
@@ -96,9 +104,10 @@ pub fn read_lock(text: Str, file: Int) -> Result[List[Line], diag.Diag] {
             continue
         }
         match t.split(" ").filter(|w| w != "") {
-            [name, url, rev, commit, h] => out.push(Line { name, url, rev, commit, hash: h }),
+            [name, url, rev, commit, h] => out.push(Line { name, url, rev, commit, hash: h, dir: "" }),
+            [name, url, rev, commit, h, dir] => out.push(Line { name, url, rev, commit, hash: h, dir }),
             _ => {
-                return Err(diag.error("E0323", ast.Span { file, lo: start, hi: start + l.len() }, "malformed line in limen.lock; expected NAME URL REV COMMIT HASH (delete the line to fetch again)"))
+                return Err(diag.error("E0323", ast.Span { file, lo: start, hi: start + l.len() }, "malformed line in limen.lock; expected NAME URL REV COMMIT HASH [DIR] (delete the line to fetch again)"))
             },
         }
     }
@@ -222,19 +231,21 @@ pub fn git(self: Git, args: List[Str]) -> Result[Str, Str] {
     }
 }
 
-// Clone `url`, check out `rev` (`tag:T` or `commit:C`), and move the files
-// into the cache. Gives the full commit.
-pub fn fetch(self: Git, fs: Fs, place: disk.Place, url: Str, rev: Str) -> Result[Str, Str] {
+// Clone `url`, check out `rev` (`tag:T` or `commit:C`), and move the files,
+// those in `dir` unless it is "", into the cache. Gives the full commit.
+pub fn fetch(self: Git, fs: Fs, place: disk.Place, url: Str, dir: Str, rev: Str) -> Result[Str, Str] {
     let base = paths.concat(self.cache_dir(), "git")
     make_dirs(fs, place.locate(base))
     let tmp = paths.concat(base, "tmp-{self.rand.int(0, 1 << 30)}-{self.rand.int(0, 1 << 30)}")
-    let got = self.clone_into(fs, place, url, rev, tmp)
+    let got = self.clone_into(fs, place, url, dir, rev, tmp)
     remove_all(fs, place.locate(tmp))
     got
 }
 
-fn clone_into(self: Git, fs: Fs, place: disk.Place, url: Str, rev: Str, tmp: Str) -> Result[Str, Str] {
-    self.git(["clone", "--quiet", "--no-checkout", "--", url, tmp])?
+fn clone_into(self: Git, fs: Fs, place: disk.Place, url: Str, dir: Str, rev: Str, tmp: Str) -> Result[Str, Str] {
+    // for one directory, a host that can sends its files alone, at the checkout
+    let part = if dir == "" { [] } else { ["--filter=blob:none"] }
+    self.git(["clone", "--quiet", "--no-checkout"] + part + ["--", url, tmp])?
     let tag = rev.starts_with("tag:")
     let name = if tag { rev.slice(4, rev.len()) } else { rev.slice(7, rev.len()) }
     let want = if tag { "refs/tags/" + name } else { name }
@@ -244,12 +255,22 @@ fn clone_into(self: Git, fs: Fs, place: disk.Place, url: Str, rev: Str, tmp: Str
             return Err(if tag { "{url} has no tag `{name}`" } else { "{url} has no commit `{name}`" })
         },
     }
-    self.git(["-C", tmp, "checkout", "--quiet", "--detach", commit])?
-    remove_all(fs, place.locate(paths.concat(tmp, ".git")))
-    let final = self.commit_dir(url, commit)
+    let files = if dir == "" {
+        self.git(["-C", tmp, "checkout", "--quiet", "--detach", commit])?
+        remove_all(fs, place.locate(paths.concat(tmp, ".git")))
+        tmp
+    } else {
+        // asked of git, which follows no links out of the repository
+        if self.git(["-C", tmp, "cat-file", "-t", commit + ":" + dir]) != Ok("tree") {
+            return Err("{url} has no directory `{dir}` at {if tag { "tag" } else { "commit" }} `{name}`")
+        }
+        self.git(["-C", tmp, "checkout", "--quiet", commit, "--", dir])?
+        paths.concat(tmp, dir)
+    }
+    let final = self.commit_dir(url, dir, commit)
     make_dirs(fs, place.locate(paths.dirname(final)))
     if !fs.exists(place.locate(final)) {
-        match fs.rename(place.locate(tmp), place.locate(final)) {
+        match fs.rename(place.locate(files), place.locate(final)) {
             _ => {},
         }
     }
@@ -257,15 +278,15 @@ fn clone_into(self: Git, fs: Fs, place: disk.Place, url: Str, rev: Str, tmp: Str
 }
 
 // `fetch`, for the dependency `name`; offline, the error says so.
-pub fn fetch_for(self: Git, fs: Fs, place: disk.Place, name: Str, url: Str, rev: Str) -> Result[Str, Str] {
+pub fn fetch_for(self: Git, fs: Fs, place: disk.Place, name: Str, url: Str, dir: Str, rev: Str) -> Result[Str, Str] {
     if self.offline {
         return Err("`{name}` is not in the cache yet; run `limen check` on the program to fetch it")
     }
-    self.fetch(fs, place, url, rev)
+    self.fetch(fs, place, url, dir, rev)
 }
 
 pub fn line_text(l: Line) -> Str {
-    "{l.name} {l.url} {l.rev} {l.commit} {l.hash}\n"
+    "{l.name} {l.url} {l.rev} {l.commit} {l.hash}{if l.dir == "" { "" } else { " " + l.dir }}\n"
 }
 
 // Write limen.lock (at `path` in the Fs, where `text` is if it `exists`)

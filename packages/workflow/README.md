@@ -32,12 +32,15 @@ fn run(self: Ship, w: workflow.Run[App, postgres.Db]) -> Result[Str, dyn Error] 
 
 `example.lmn` is a whole program, on SQLite. Kill it at any moment and run it again.
 
-It needs Limen 0.9.26. Copy this folder into your project; the program that uses the package says what it may have:
+Add it to your program, with Limen 0.9.31 or later:
 
-```toml
-[dependencies]
-workflow = { path = "../workflow", caps = ["clock", "net"] }
+```sh
+limen add workflow
 ```
+
+That lets it have what it needs, `clock` and `net`. It builds with Limen 0.9.26 too: copy this folder into your
+project, and write `workflow = { path = "workflow", caps = ["clock", "net"] }` under `[dependencies]` in
+`limen.toml`.
 
 ## Starting and working
 

@@ -48,6 +48,18 @@ are published there too: `apt.sh --package limq 0.1.0`, with
 `LIMEN_APT_DIST` naming the directory of their `.deb`s. `linux.sh`, `macos.sh` and
 `wasm.sh` still build one platform each.
 
+## The packages
+
+`packages/` is in the [package index](https://github.com/AlfonsoCampodonico/limen-index)
+as `limen add` finds it: a package is a directory here at a release's tag. After a release:
+
+```sh
+dev/release/index.sh 0.9.31 ../limen-index   # an entry for each package that changed
+```
+
+It writes into that checkout and prints the commands that publish it. A
+package with no `description` in its limen.toml stays out.
+
 ## npm
 
 `limen-lang` on npm is the compiler and the Vite plugin in `npm/`, with a

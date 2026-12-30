@@ -22,12 +22,14 @@ fn invoice(lines: List[(Str, Str)]) -> Result[Bytes, Str] {
 
 `example.lmn` is a whole invoice: `limen run example.lmn --grant fs=.` writes `invoice.pdf`.
 
-It needs Limen 0.9.28. Copy this folder into your project:
+Add it to your program, with Limen 0.9.31 or later:
 
-```toml
-[dependencies]
-pdf = { path = "../pdf" }
+```sh
+limen add pdf
 ```
+
+It builds with Limen 0.9.28 too: copy this folder into your project, and write `pdf = { path = "pdf" }`
+under `[dependencies]` in `limen.toml`.
 
 An HTTP handler sends one like this:
 

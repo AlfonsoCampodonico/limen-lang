@@ -14,12 +14,14 @@ fs.write("small.jpg", small.jpeg().to_str())?
 
 `example.lmn` is a whole server that takes pictures and gives back two sizes of each.
 
-It needs Limen 0.9.28. Copy this folder into your project, and name it in `limen.toml`:
+Add it to your program, with Limen 0.9.31 or later:
 
-```toml
-[dependencies]
-image = { path = "../image" }
+```sh
+limen add image
 ```
+
+It builds with Limen 0.9.28 too: copy this folder into your project, and write `image = { path = "image" }`
+under `[dependencies]` in `limen.toml`.
 
 ## Reading
 

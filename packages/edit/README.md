@@ -23,6 +23,7 @@ Sound alone works too.
 ## Running it
 
 It needs `ffmpeg` and `ffprobe`, and Limen's `exec.start`, which came with 0.9.29.
+A program of your own gets it with `limen add edit`, with Limen 0.9.31 or later.
 
 ```sh
 limen build main.lmn -o edit --grant fs=. --grant exec=ffmpeg --grant exec=ffprobe
