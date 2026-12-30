@@ -1,0 +1,12 @@
+// Where hardware is, which nothing can check.
+device Uart {
+    data: UInt32 at 0x00,
+}
+
+chip Demo {
+    uart: Uart at 0x4020_0000,
+}
+
+pub fn twice(n: Int) -> Int {
+    n * 2
+}

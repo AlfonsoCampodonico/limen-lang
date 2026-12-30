@@ -1,0 +1,6 @@
+use protobuf
+
+fn main(root: Root) {
+    let p = protobuf.of()
+    root.stdout.print("{p.name}")
+}

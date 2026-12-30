@@ -1,0 +1,109 @@
+// The handshake of a WebSocket: headers, protocols, a refusal, a server that
+// speaks first, and tasks that share one end.
+use http
+use websocket
+
+fn between(net: Net, listen: Listen, serve: fn(http.Request, Conn) -> Result[(), IoError], client: fn() -> Result[(), IoError]) {
+    let l = listen.on("chat:80") ?? panic("cannot listen")
+    let _ = group g {
+        g.go(|| {
+            let c = l.accept() ?? panic("accept")
+            let _ = http.serve_stream(c, serve)
+        })
+        g.go(|| if let Err(e) = client() { panic(e.message()) })
+    }
+}
+
+test "headers and a protocol" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    between(net, listen, |r, c| {
+        assert_eq(r.header("Authorization"), Some("Bearer x"))
+        assert_eq(r.header("Sec-WebSocket-Protocol"), Some("v3, v2, v1"))
+        let ws = websocket.accept(r, c, protocols: ["v1", "v2"])?
+        assert_eq(ws.protocol(), "v1")
+        ws.close()
+    }, || {
+        let ws = websocket.connect(net, rand, "ws://chat/", headers: [http.Header { name: "Authorization", value: "Bearer x" }], protocols: ["v3", "v2", "v1"])?
+        assert_eq(ws.protocol(), "v1")
+        Ok(())
+    })
+}
+
+test "a server with none of the protocols" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    between(net, listen, |r, c| {
+        let ws = websocket.accept(r, c, protocols: ["v9"])?
+        ws.close()
+    }, || {
+        let ws = websocket.connect(net, rand, "ws://chat/", protocols: ["v1"])?
+        assert_eq(ws.protocol(), "")
+        Ok(())
+    })
+}
+
+test "why the server refused" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    between(net, listen, |_, c| http.write_response(c, http.text(403, "not you")), || {
+        match websocket.open(net, rand, "ws://chat/")? {
+            Opened(_) => panic("opened"),
+            Refused(r) => assert_eq((r.status, r.body), (403, "not you")),
+        }
+        Ok(())
+    })
+}
+
+test "a server that speaks first" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    between(net, listen, |r, c| {
+        // in one write with the handshake, so that they come together
+        let key = websocket.accept_key(r.header("Sec-WebSocket-Key") ?? "")
+        let hello = bytes([129, 5]).to_str() + "hello" + bytes([129, 5]).to_str() + "again" + bytes([136, 0]).to_str()
+        c.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {key}\r\n\r\n" + hello)
+    }, || {
+        let ws = websocket.connect(net, rand, "ws://chat/")?
+        let mut m = websocket.messages(ws)
+        assert_eq(m.next()?, Some(websocket.Text("hello")))
+        assert_eq(m.next()?, Some(websocket.Text("again")))
+        assert_eq(m.next()?, Some(websocket.Close(1005, "")))
+        assert_eq(m.next()?, None)
+        Ok(())
+    })
+}
+
+test "tasks that send at once" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    let long = (0..<40_000).map(|_| "x").join("")
+    between(net, listen, |r, c| {
+        let ws = websocket.accept(r, c)?
+        // pings that the other end answers while its tasks send
+        let _ = group g {
+            g.go(|| {
+                for _ in 0..<50 {
+                    let _ = ws.ping("are you there")
+                }
+            })
+            g.go(|| {
+                let seen = websocket.fold_messages(ws, 0, |n, m| match m {
+                    Text(t) => {
+                        assert_eq(t.len(), 40_000)
+                        if n + 1 == 40 {
+                            let _ = ws.close()
+                        }
+                        n + 1
+                    },
+                    _ => n,
+                })
+                assert_eq(seen, Ok(40))
+            })
+        }
+        Ok(())
+    }, || {
+        let ws = websocket.connect(net, rand, "ws://chat/")?
+        let _ = group g {
+            for _ in 0..<4 {
+                g.go(|| {
+                    for _ in 0..<10 {
+                        if let Err(e) = ws.send(long) { panic(e.message()) }
+                    }
+                })
+            }
+            g.go(|| if let Err(e) = websocket.fold_messages(ws, (), |_, _| ()) { panic(e.message()) })
+        }
+        Ok(())
+    })
+}

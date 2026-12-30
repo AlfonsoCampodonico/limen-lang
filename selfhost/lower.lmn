@@ -170,6 +170,9 @@ pub struct Lx {
     // functions: a unit calls them by name (`requests`: each one's key,
     // function and type arguments); the shared part has them as its own
     pub shared_part: Bool,
+    // the group of instances this lowering of the shared part makes (`group_of`);
+    // it requests those of the others, as a unit does
+    pub one: Option[(Str, Groups)],
     pub requests: List[(Str, Str, List[(Str, types.Ty)])],
     // a unit of a release build: it has its own copies of the instances and
     // the prelude functions it uses, and of the other units' short functions
@@ -926,7 +929,7 @@ fn instance(mut self: Lx, name: Str, targs: List[(Str, types.Ty)]) -> Str {
     let units = self.unit.is_some()
     match self.instances.get(key) {
         Some(c) => c,
-        None if units && !self.shared_part && !self.copies && (!targs.is_empty() || self.prelude_fns.contains(name)) && self.ro.fns[name].foreign.is_none() => {
+        None if units && !self.copies && self.elsewhere(name, targs) && (!targs.is_empty() || self.prelude_fns.contains(name)) && self.ro.fns[name].foreign.is_none() => {
             // the shared part's
             let c = if targs.is_empty() { c_name(name) } else { unit_instance_name(c_name(name), key) }
             self.instances[key] = c
@@ -949,6 +952,15 @@ fn instance(mut self: Lx, name: Str, targs: List[(Str, types.Ty)]) -> Str {
             self.queue.push(Job { cname: c, decl: self.ro.fns[name], targs })
             c
         },
+    }
+}
+
+// Whether the instance of `name` with `targs` is made by the shared part, or by
+// another group of it than this one.
+fn elsewhere(self: Lx, name: Str, targs: List[(Str, types.Ty)]) -> Bool {
+    match self.one {
+        Some((g, of)) => of.group_of(name, targs) != g,
+        None => !self.shared_part,
     }
 }
 
@@ -3956,17 +3968,18 @@ pub fn unit_fns(self: Decls, u: Str, roots: Option[List[Str]]) -> List[Str] {
 // A unit of the standard library or a dependency has only its `roots` (the
 // functions other units call) and what they reach. With `part`, the
 // shared part: those instances (each one's key, function and type
-// arguments) and what they reach, every other function another unit's.
+// arguments) and what they reach, every other function another unit's; with
+// `one`, those of one group of them, and the rest are requested in turn.
 //
 // With `roots` and neither, those functions and all they reach, for the
 // compiler to run (selfhost/consts.lmn).
 //
 // With `copies`, a unit of a release build, which asks nothing of a shared
 // part (Lx.copies).
-pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None, exports: List[Str] = [], copies: Bool = false) -> (ir.Program, Ro, Uses) {
+pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None, exports: List[Str] = [], copies: Bool = false, one: Option[(Str, Groups)] = None) -> (ir.Program, Ro, Uses) {
     let ro = ds.ro
     let prelude_fns = ds.prelude_fns
-    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), requests: [], copies }
+    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), one, requests: [], copies }
     let field = |d: ast.FnDecl, p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => if d.virtual.contains("Fs") { "virtual fs" } else { "fs" },
         TyName("Rand", _) => "rand",
@@ -4206,4 +4219,78 @@ pub fn decode_request(line: Str) -> Option[(Str, Str, List[(Str, types.Ty)])] {
         targs.push((n, t))
     }
     Some((parts[0], parts[1], targs))
+}
+
+// ---------- the groups of the shared part ----------
+
+// The shared part is made in groups, so that an edit to a type makes again
+// only the instances that have to do with it: the instances that name the same
+// modules of the program are a group. `modules`: those that are not the
+// standard library's; `mains`: what the main file declares, whose names have
+// no module.
+pub struct Groups {
+    pub modules: Map[Str, Bool],
+    pub mains: Map[Str, Bool],
+}
+
+// The names of an instance, of its function and of the types it is of.
+pub fn names_of(name: Str, targs: List[(Str, types.Ty)]) -> List[Str] {
+    let mut out: Map[Str, Bool] = map()
+    out[name] = true
+    for t in targs {
+        names_under(t.1, mut out)
+    }
+    out.keys()
+}
+
+fn names_under(t: types.Ty, mut out: Map[Str, Bool]) {
+    let all = match t {
+        TNamed(n, args) | TDyn(n, args) => {
+            out[n] = true
+            args
+        },
+        TRefined(n, b) => {
+            out[n] = true
+            [b]
+        },
+        TUnits(b, us) => {
+            for u in us {
+                out[u.0] = true
+            }
+            [b]
+        },
+        TFn(ps, r) => ps + [r],
+        TMap(k, v) => [k, v],
+        TArray(a, n) | TSimd(a, n) => [a, n],
+        TList(a) | TGroup(a) | TChan(a) | TShared(a) | TMut(a) => [a],
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(..) | TUnit | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
+    }
+    for a in all {
+        names_under(a, mut out)
+    }
+}
+
+// The declaration an item's name comes from: `geo.Point` for
+// `geo.Point::area`, `geo.Shape` for `geo.Shape$describe`.
+pub fn declared_name(n: Str) -> Str {
+    let end = |s: Str, at: Str| match s.index_of(at) {
+        Some(k) if k > 0 => s.slice(0, k),
+        _ => s,
+    }
+    end(end(n, "::"), "$")
+}
+
+// The group of the instance of `name` with `targs`: the program's modules its
+// names are of, "." for the main file; "" for the standard library's own.
+pub fn group_of(self: Groups, name: Str, targs: List[(Str, types.Ty)]) -> Str {
+    let mut of: Map[Str, Bool] = map()
+    for n in names_of(name, targs) {
+        let m = naming.module_of(n)
+        if m == "" && self.mains.contains(declared_name(n)) {
+            of["."] = true
+        } else if m != "" && self.modules.contains(m) {
+            of[m] = true
+        }
+    }
+    of.keys().sort().join(" ")
 }

@@ -1,0 +1,345 @@
+// A web page to look at workflows: which there are, how they are doing, and
+// what each step of one gave.
+//
+//     let show = page.handler(store, clock, "/admin/workflows")
+//     let handler = |r: http.Request| {
+//         if r.path.starts_with("/admin/") {
+//             if !is_admin(r) { return http.redirect("/login") }
+//             return show(r)
+//         }
+//         ...
+//     }
+//
+// It shows what runs were given and what their steps gave, which may be
+// names, addresses and sums of money, and it does not ask who is looking:
+// that is the program's to do before it calls the handler.
+use html
+use http
+use json
+use time
+use url
+use workflow
+
+// Answers requests for `at` and the paths under it. With `change: true`
+// people can also cancel runs and let stopped ones go on. Times are on the
+// clocks of `zone`, UTC without one.
+pub fn handler[D](store: workflow.Store[D], clock: Clock, at: Str, change: Bool = false, zone: Option[time.Zone] = None) -> fn(http.Request) -> http.Response {
+    let base = if at.ends_with("/") { at.slice(0, at.len() - 1) } else { at }
+    let look = Look { base, zone: zone ?? time.utc(), change }
+    |r| {
+        let path = r.path.split("?")[0]
+        let reads = r.method == "GET" || r.method == "HEAD"
+        let answer = if path == base || path == base + "/" {
+            if reads { look.runs(store, clock.now_ms(), r.query()) } else { Ok(refuse(405, "This page can only be read.")) }
+        } else if path == base + "/run" {
+            let id = r.query().get("id") ?? ""
+            if reads {
+                look.run(store, clock.now_ms(), id)
+            } else if r.method != "POST" || !change {
+                Ok(refuse(405, "This page can only be read."))
+            } else if http.from_other_site(r) {
+                Ok(refuse(403, "This form came from another site."))
+            } else {
+                look.do(store, id, r.form().get("do") ?? "")
+            }
+        } else {
+            Ok(refuse(404, "There is no such page."))
+        }
+        guarded(match answer {
+            Ok(a) => a,
+            Err(e) => look.plain(500, "Workflows", html"<h1>The database did not answer</h1><p>{e.message()}</p>"),
+        })
+    }
+}
+
+fn refuse(status: Int, why: Str) -> http.Response {
+    http.error_page(status, why)
+}
+
+// Nothing is loaded from elsewhere or run, no other site may frame the
+// page, and nobody on the way keeps it.
+fn guarded(r: http.Response) -> http.Response {
+    let add = [
+        ("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
+        ("Cache-Control", "no-store"),
+        ("Referrer-Policy", "same-origin"),
+        ("X-Content-Type-Options", "nosniff"),
+    ]
+    { r with headers: r.headers + add.map(|h| http.Header { name: h.0, value: h.1 }) }
+}
+
+struct Look {
+    base: Str,
+    zone: time.Zone,
+    change: Bool,
+}
+
+fn plain(self: Look, status: Int, title: Str, body: html.Html) -> http.Response {
+    let style = html.trusted(embed("page.css"))
+    http.html(status, html"""
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>{title}</title>
+        <style>{style}</style>
+        </head>
+        <body>
+        {body}
+        </body>
+        </html>
+        """.to_str())
+}
+
+// ---------- the runs ----------
+
+fn per_page() -> Int {
+    50
+}
+
+// What the list is narrowed to.
+struct Pick {
+    name: Option[Str],
+    state: Option[workflow.State],
+    skip: Int,
+}
+
+fn link(self: Look, p: Pick) -> Str {
+    let mut parts: List[Str] = []
+    if let Some(n) = p.name { parts.push("name={url.encode(n)}") }
+    if let Some(s) = p.state { parts.push("state={s.word()}") }
+    if p.skip > 0 { parts.push("skip={p.skip}") }
+    if parts.is_empty() { self.base } else { "{self.base}?{parts.join("&")}" }
+}
+
+fn run_link(self: Look, id: Str) -> Str {
+    "{self.base}/run?id={url.encode(id)}"
+}
+
+fn runs[D](self: Look, store: workflow.Store[D], now: Int[ms], q: http.Params) -> Result[http.Response, IoError] {
+    let pick = Pick {
+        name: match q.get("name") {
+            Some("") => None,
+            n => n,
+        },
+        state: q.get("state").flat_map(|w| workflow.states().find(|s| s.word() == w)),
+        skip: (q.int("skip") ?? 0).max(0).min(1000000000),
+    }
+    let (counts, late) = (store.count)()?
+    // one more than is shown says whether there is another page
+    let found = workflow.list(store, name: pick.name, state: pick.state, limit: per_page() + 1, skip: pick.skip)?
+    let shown = found.take(per_page())
+
+    let here = |on: Bool| if on { html.trusted(" aria-current=\"true\"") } else { html"" }
+    let tab = |to: Pick, on: Bool, label: Str, n: Int| html"<a href=\"{self.link(to)}\"{here(on)}>{label} <b>{n}</b></a>"
+    let of_name = counts.filter(|c| c.0 == (pick.name ?? c.0))
+    let of_state = counts.filter(|c| c.1 == (pick.state.map(|s| s.word()) ?? c.1))
+    let sum = |cs: List[(Str, Str, Int)]| cs.fold(0, |n, c| n + c.2)
+    let mut names: List[Str] = []
+    for c in counts {
+        if !names.contains(c.0) {
+            names.push(c.0)
+        }
+    }
+    let kinds = if names.len() < 2 { html"" } else {
+        let all = tab({ pick with name: None, skip: 0 }, pick.name.is_none(), "All workflows", sum(of_state))
+        html"<nav aria-label=\"Workflow\">{all}{html.join(names.map(|n| tab({ pick with name: Some(n), skip: 0 }, pick.name == Some(n), n, sum(of_state.filter(|c| c.0 == n)))))}</nav>"
+    }
+    let states = html.join(workflow.states().map(|s| {
+        let n = sum(of_name.filter(|c| c.1 == s.word()))
+        if n == 0 && pick.state != Some(s) { html"" } else { tab({ pick with state: Some(s), skip: 0 }, pick.state == Some(s), "{s}", n) }
+    }))
+    let every = tab({ pick with state: None, skip: 0 }, pick.state.is_none(), "All", sum(of_name))
+    // a worker looks every quarter of a second, and may have its hands full
+    let behind = if late < 60000 { html"" } else {
+        html"<p class=\"note\">The first run that is due has waited {span(late * 1ms)}. Is a program working on them?</p>"
+    }
+    let rows = html.join(shown.map(|s| html"""
+        <tr>
+        <td class="name"><a href="{self.run_link(s.id)}">{s.id}</a><small>{s.name}</small></td>
+        <td>{badge(s.state)}</td>
+        <td class="name">{s.step}<small>{cut(s.why, 200)}</small></td>
+        <td class="time">{self.moment(s.started, now)}</td>
+        <td class="time">{self.next_or_end(s, now)}</td>
+        </tr>
+        """))
+    let table = if shown.is_empty() { html"<p>No runs here.</p>" } else {
+        html"""
+        <div class="wide"><table>
+        <thead><tr><th>Run</th><th>State</th><th>Last step</th><th>Started</th><th>Ended or goes on</th></tr></thead>
+        <tbody>{rows}</tbody>
+        </table></div>
+        """
+    }
+    let newer = if pick.skip == 0 { html"" } else { html"<a href=\"{self.link({ pick with skip: (pick.skip - per_page()).max(0) })}\">Newer</a>" }
+    let older = if found.len() <= per_page() { html"" } else { html"<a href=\"{self.link({ pick with skip: pick.skip + per_page() })}\">Older</a>" }
+    Ok(self.plain(200, "Workflows", html"""
+        <header><h1>Workflows</h1>
+        <form action="{self.base}/run"><input name="id" aria-label="Run" placeholder="Name of a run" required><button>Open</button></form></header>
+        {behind}
+        {kinds}
+        <nav aria-label="State">{every}{states}</nav>
+        {table}
+        <div class="pages">{newer}{older}</div>
+        """))
+}
+
+// ---------- one run ----------
+
+fn run[D](self: Look, store: workflow.Store[D], now: Int[ms], id: Str) -> Result[http.Response, IoError] {
+    let back = html"<p><a href=\"{self.base}\">All workflows</a></p>"
+    let found = match workflow.status(store, id)? {
+        Some(s) => workflow.details(store, id).map(|d| d.map(|d| (s, d)))?,
+        None => None,
+    }
+    let Some((s, d)) = found else {
+        return Ok(self.plain(404, "No such run", html"{back}<h1>No run is called “{id}”</h1><p>Runs that ended are forgotten after a while.</p>"))
+    }
+    let button = |what: Str, label: Str| html"<form method=\"post\" action=\"{self.run_link(id)}\"><button name=\"do\" value=\"{what}\">{label}</button></form>"
+    let resume = if self.change && s.state == workflow.Stopped { button("resume", "Let it go on") } else { html"" }
+    let cancel = if self.change && s.ended.is_none() && !d.cancel { button("cancel", "Cancel") } else { html"" }
+    let asked = if d.cancel && s.ended.is_none() { html"<p class=\"note\">It was asked to end, and does at its next step.</p>" } else { html"" }
+    let why = if s.why == "" { html"" } else { html"<dt>Why</dt><dd>{s.why}</dd>" }
+    let next = if let Some(t) = s.ended { html"<dt>Ended</dt><dd>{self.moment(t, now)}</dd>" } else if let Some(t) = s.due && s.state != workflow.Running { html"<dt>Goes on</dt><dd>{self.moment(t, now)}</dd>" } else { html"" }
+    let result = match d.result {
+        "" => html"",
+        text => html"<h2>What it gave</h2>{data(text)}",
+    }
+    let steps = if d.steps.is_empty() { html"<p>It has not come to a step yet.</p>" } else {
+        html"""
+        <div class="wide"><table>
+        <thead><tr><th>Step</th><th>State</th><th>Tries</th><th>What it gave</th></tr></thead>
+        <tbody>{html.join(d.steps.map(|x| self.step(x, now)))}</tbody>
+        </table></div>
+        """
+    }
+    let events = if d.events.is_empty() { html"" } else {
+        html"""
+        <h2>What it was sent</h2>
+        <div class="wide"><table><tbody>{html.join(d.events.map(|e| html"<tr><td class=\"name\">{e.0}</td><td>{data(e.1)}</td></tr>"))}</tbody></table></div>
+        """
+    }
+    Ok(self.plain(200, id, html"""
+        {back}
+        <header><h1>{id}</h1><div>{resume} {cancel}</div></header>
+        {asked}
+        <dl>
+        <dt>Workflow</dt><dd>{s.name}, version {d.version}</dd>
+        <dt>State</dt><dd>{badge(s.state)}</dd>
+        {why}
+        <dt>Started</dt><dd>{self.moment(s.started, now)}</dd>
+        {next}
+        </dl>
+        <h2>Steps</h2>
+        {steps}
+        {result}
+        <h2>What it was given</h2>
+        {data(d.input)}
+        {events}
+        """))
+}
+
+fn do[D](self: Look, store: workflow.Store[D], id: Str, what: Str) -> Result[http.Response, IoError] {
+    // false is for a run that ended or went on meanwhile, which the page
+    // then shows
+    let _ = match what {
+        "cancel" => workflow.cancel(store, id)?,
+        "resume" => workflow.resume(store, id)?,
+        _ => { return Ok(refuse(400, "The form does not say what to do.")) },
+    }
+    Ok(http.redirect(self.run_link(id)))
+}
+
+// A step as it is kept: `data` is what it gave, or the time it rests until
+// and, for a retry, why.
+fn step(self: Look, x: workflow.Saved, now: Int[ms]) -> html.Html {
+    let at = x.data.index_of(" ") ?? x.data.len()
+    let until = || match x.data.slice(0, at).parse_int() {
+        Some(t) => self.moment(t * 1ms, now),
+        None => html"",
+    }
+    let (state, class, gave) = match x.outcome {
+        "ok" => ("done", "good", if x.data == "" { html"" } else { data(x.data) }),
+        "err" => ("failed", "bad", html"{x.data}"),
+        "retry" => ("tried again", "busy", html"{x.data.slice(at, x.data.len()).trim()}<small>next try {until()}</small>"),
+        "sleep" => ("sleeping", "", html"until {until()}"),
+        "wait" => ("waiting", "", html"until {until()} at most"),
+        "each" => ("under way", "busy", html"{x.data} items"),
+        "cancelled" | "told" => ("cancelled", "bad", html""),
+        other => (other, "", data(x.data)),
+    }
+    let tries = if x.tries == 0 { html"" } else { html"{x.tries}" }
+    html"<tr><td class=\"name\">{x.name}</td><td><span class=\"state {class}\">{state}</span></td><td>{tries}</td><td>{gave}</td></tr>"
+}
+
+// ---------- pieces ----------
+
+fn badge(s: workflow.State) -> html.Html {
+    let class = match s {
+        workflow.Done => "good",
+        workflow.Failed | workflow.Stopped => "bad",
+        workflow.Running | workflow.Retrying => "busy",
+        _ => "",
+    }
+    html"<span class=\"state {class}\">{s.word()}</span>"
+}
+
+fn next_or_end(self: Look, s: workflow.Status, now: Int[ms]) -> html.Html {
+    match (s.ended, s.due) {
+        (Some(t), _) => self.moment(t, now),
+        (None, Some(t)) if s.state != workflow.Running => self.moment(t, now),
+        _ => html"",
+    }
+}
+
+fn moment(self: Look, t: Int[ms], now: Int[ms]) -> html.Html {
+    let about = if t <= now { "{span(now - t)} ago" } else { "in {span(t - now)}" }
+    html"<span title=\"{time.format_in(t, self.zone, "%Y-%m-%d %H:%M:%S %Z")}\">{about}</span>"
+}
+
+fn span(t: Int[ms]) -> Str {
+    let s = t.value() / 1000
+    if s < 120 {
+        "{s} s"
+    } else if s < 7200 {
+        "{s / 60} min"
+    } else if s < 172800 {
+        "{s / 3600} h"
+    } else {
+        "{s / 86400} days"
+    }
+}
+
+// JSON text, laid out when it is not too long for that.
+fn data(text: Str) -> html.Html {
+    let whole = 20000
+    let shown = if text.len() > whole { cut(text, whole) } else {
+        match json.parse(text) {
+            Ok(v) => laid_out(v, "\n"),
+            Err(_) => text,
+        }
+    }
+    html"<pre>{shown}</pre>"
+}
+
+// `start` is the line break and indent that what holds `v` stands at.
+fn laid_out(v: json.Value, start: Str) -> Str {
+    let inner = start + "  "
+    let around = |open: Str, parts: List[Str], close: Str| open + inner + parts.join("," + inner) + start + close
+    match v {
+        json.Arr(xs) if !xs.is_empty() => around("[", xs.map(|x| laid_out(x, inner)), "]"),
+        json.Obj(fs) if !fs.is_empty() => around("\{", fs.map(|f| "{json.quote(f.key)}: {laid_out(f.value, inner)}"), "\}"),
+        _ => json.stringify(v),
+    }
+}
+
+// The first `n` bytes, not cut inside a character.
+fn cut(text: Str, n: Int) -> Str {
+    if text.len() <= n {
+        return text
+    }
+    let cs = text.slice(0, n).chars()
+    let whole = cs.take(cs.len() - 4) + cs.skip(cs.len() - 4).filter(|c| c.len() > 1 || c.to_bytes()[0] < 128)
+    whole.join("") + "…"
+}

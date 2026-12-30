@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "derive-own-ok.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"size\":{\"Of\":2},\"pair\":[3,null],\"item\":{\"id\":1,\"note\":\"n\",\"tags\":[\"a\"]}}\nOk(Box { size: Of(2), pair: (3, None), item: Item { id: 1, note: Some(\"n\"), tags: [\"a\"] } })\nErr(\"`size`: no variant `Big`; expected one of `Small`, `Of`\")\nOk(Box { size: Of(2), pair: (3, None), item: Item { id: 1, note: Some(\"n\"), tags: [\"a\"] } })\nOk(Item { id: 1, note: None, tags: [] })\nOk(Item { id: 1, note: Some(\"n\"), tags: [\"a\"] }) Ok None\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

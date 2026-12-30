@@ -3,7 +3,7 @@ new	Create a project: a program, a website, an API, an API with a TypeScript pag
 run	Build and run a program.	FILE [OPTIONS] [-- ARGS...]
 build	Compile a program to an executable or C.	FILE [-o OUT] [--dev | --quick] [--target PLATFORM] [--emit-c]\       [--grant KIND=VALUE]... [--limit KIND=VALUE]... [--without WHAT]...\       [--sign IDENTITY]
 flash	Put a program on a microcontroller that is plugged in.	FILE --target BOARD [--drive DIR]
-deploy	Make a container image and the Kubernetes YAML that runs a program.	[FILE] [--push] [--apply [--context NAME [--yes]]]\       limen deploy [FILE] --check
+deploy	Make a container image and the Kubernetes YAML that runs a program.	[FILE] [--helm] [--push] [--apply [--context NAME [--yes]]]\       limen deploy [FILE] --check
 eval	Run a program in the interpreter.	FILE [-- ARGS...]
 repl	Run code as you type it, keeping its variables.	[--grant KIND=VALUE]... [-- ARGS...]
 Check and test

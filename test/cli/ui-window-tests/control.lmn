@@ -1,0 +1,26 @@
+// A field that takes keys with Control, as a terminal does, but for one, which
+// stays the menu's. What came is written out at the end.
+use ui
+
+struct App {
+    heard: List[Str],
+}
+
+enum Msg {
+    In(ui.Input),
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let field = { ui.edit(10.0, 10.0, 100.0, 20.0, "", 0, 0) with takes: ["\u{1}", "\u{3}", "\u{1b}", "Up"] }
+    ui.Column([ui.Canvas({ ui.board([]) with edit: Some(field) }, "Keys", [], |i| In(i))])
+}
+
+fn step(mut a: App, m: Msg) {
+    if let In(ui.Pressed(k, held)) = m { a.heard.push("{k.to_bytes()[0]}{if held.command { "!" } else { "" }}") }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Control", App { heard: [] }, channel(0), view, step)?
+    root.stdout.print(end.heard.join(" "))
+    Ok(())
+}

@@ -4,7 +4,8 @@ A static Limen program (`limen build --target linux-x86_64`) boots as a
 virtual machine of its own on [Nanos](https://github.com/nanovms/nanos) and
 [Unikraft](https://unikraft.org), without a change to its source. These
 scripts build two small APIs and compare them as a container, on both
-unikernels, and in a small Linux VM.
+unikernels, and in a small Linux VM. The same program built with
+`limen build --target vm-x86_64` is a kernel itself, and is measured beside them.
 
 - `hello.lmn` answers `GET /json` with a small object.
 - `reads.lmn` answers `GET /items/ID` with a row of a SQLite database.
@@ -57,6 +58,37 @@ second should be better there; that has not been measured.
 - With one CPU the gap to a container is wider for `hello` (Nanos on
   Firecracker 34,200 requests/s, a container 92,900), and Nanos falls further
   behind with 64 connections (19,400 against 142,800, on another machine).
+
+### Limen's own kernel
+
+2026-12-30, `hello` only (it has no files, so no SQLite), Firecracker 1.11.0,
+QEMU 8.2.2, `--conns 32 --boots 5 --rounds 3`. Each table is one runner, and
+the two are different machines, so compare within a table.
+
+One CPU for the server (AMD EPYC 9V45):
+
+| | first answer | memory, idle | requests/s | p99 |
+|---|---|---|---|---|
+| **Limen, Firecracker** | 13 ms | 5 MB | 112,000 | 0.42 ms |
+| **Limen, QEMU** | 25 ms | 41 MB | 121,600 | 0.54 ms |
+| container (Docker) | 137 ms | 12 MB | 126,300 | 0.40 ms |
+| Nanos, Firecracker | 45 ms | 10 MB | 23,600 | 3.69 ms |
+| Nanos, QEMU | 97 ms | 111 MB | 29,700 | 2.24 ms |
+| Linux 6.1, Firecracker | 159 ms | 46 MB | 93,100 | 1.10 ms |
+
+Two CPUs (AMD EPYC 7763), of which Limen's kernel uses one:
+
+| | first answer | memory, idle | requests/s | p99 |
+|---|---|---|---|---|
+| **Limen, Firecracker** | 18 ms | 5 MB | 49,700 | 1.18 ms |
+| **Limen, QEMU** | 34 ms | 41 MB | 47,400 | 1.15 ms |
+| container (Docker) | 164 ms | 12 MB | 133,400 | 0.29 ms |
+| Nanos, Firecracker | 70 ms | 12 MB | 55,300 | 0.78 ms |
+| Nanos, QEMU | 172 ms | 113 MB | 66,400 | 0.62 ms |
+| Linux 6.1, Firecracker | 225 ms | 46 MB | 38,300 | 1.69 ms |
+
+It answered after each of 80 starts on both (Firecracker 13 to 17 ms), and
+needs a VM of 24 MB; Nanos 32 MB (`--min-mem`).
 
 ## What to know before using one
 

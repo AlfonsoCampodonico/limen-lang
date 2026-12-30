@@ -1,0 +1,13 @@
+{
+  "kind": "out",
+  "file": "http-files-sent.lmn",
+  "grants": [
+    "fs=@FIXTURE@",
+    "net=127.0.0.1",
+    "listen=127.0.0.1"
+  ],
+  "args": [],
+  "stdout": "200 true Some(\"text/plain; charset=utf-8\")\n200 0 true\n304 0\n206 true true\n416 true\n/page/: 200 <h1>hi</h1>\n/page: 301 ./page/\n/fixed: 200 <h1>hi</h1>\n/: 404 not found\n/../http-files-sent.lmn: 404 not found\n/big.txt/: 404 not found\n",
+  "stderr": "",
+  "exit": 0
+}

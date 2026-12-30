@@ -1,0 +1,19 @@
+use http
+
+// Many at once are counted as exactly as one after the other.
+fn main(root: Root) {
+    let limit = http.rate_limit(root.clock, 500, per: 24h)
+    let let_through = group g {
+        for _ in 0..<8 {
+            g.go(|| {
+                let mut n = 0
+                for i in 0..<1000 {
+                    if limit("everyone").is_none() { n = n + 1 }
+                    let _ = limit("client {i}")
+                }
+                n
+            })
+        }
+    }
+    root.stdout.print("{let_through.fold(0, |a, b| a + b)}")
+}

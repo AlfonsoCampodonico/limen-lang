@@ -1577,6 +1577,10 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
             self.set(ind + "  ", dst, "w{cs.sym.slice(5, cs.sym.len())}({xs.join(", ")})")
             self.line(ind, "}")
         },
+        CallC(cs, _, [run], _) if cs.lib == "limen" && cs.sym == "limen_vm_start" => {
+            self.line(ind, "w_vm_start((void (*)(void)){run.cname});")
+            self.set(ind, dst, "0")
+        },
         CallC(cs, args, _, sp) if cs.lib == "limen" => {
             // the runtime's own helpers (ffi.runtime_fns)
             let hd = self.cname(handle_ty())
@@ -1632,6 +1636,7 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                     self.line(ind, "w{cs.sym.slice(5, cs.sym.len())}({xs.join(", ")}, {self.where(sp)});")
                     self.set(ind, dst, "0")
                 },
+                ("limen_vm", _) => self.set(ind, dst, "w_vm({xs.join(", ")})"),
                 ("limen_hold", [n]) => {
                     self.line(ind, "w_current()->hold += (int)({n});")
                     self.set(ind, dst, "0")
@@ -1671,6 +1676,8 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                 ("limen_udp_conn_train" | "limen_udp_peer_train", [sock, b, n]) => self.set(ind, dst, "w_udp_train({sock}, {b}, {n})"),
                 ("limen_udp_same", [a, b]) => self.set(ind, dst, "w_udp_same({a}, {b})"),
                 ("limen_udp_again", [l, n]) => self.set(ind, dst, "w_udp_again({l}, {n})"),
+                ("limen_net_addresses", [n, a]) => self.set(ind, dst, "w_net_addresses({n}, {a})"),
+                ("limen_net_at", [n, ip]) => self.set(ind, dst, "w_net_at({n}, {ip})"),
                 ("limen_listen_again", [l, n]) => self.set(ind, dst, "w_listen_again({l}, {n})"),
                 ("limen_listen_last", [l]) => {
                     self.line(ind, "w_listen_last({l});")
@@ -4081,7 +4088,7 @@ pub fn stands_alone(r: ir.Rhs) -> Bool {
     match r {
         // the runtime's own functions (call_c)
         CallC(_, _, [], _) if uses_openssl(r) || uses_sqlite(r) => true,
-        CallC(cs, _, [], _) => cs.trusted && ["limen_copy", "limen_handle_new", "limen_handle_acquire", "limen_handle_release", "limen_handle_close", "limen_bytes_int", "limen_bytes_float", "limen_float_bits", "limen_float_from_bits", "limen_float_digits", "limen_float_exponent", "limen_hash_blocks", "limen_crc32", "limen_json_8", "limen_json_str", "limen_json_int", "limen_json_num", "limen_json_end", "limen_json_close", "limen_json_text", "limen_json_string", "limen_json_key", "limen_json_hash", "limen_json_number", "limen_json_next", "limen_json_field", "limen_json_pass", "limen_json_float", "limen_huff_decode", "limen_big_mul", "limen_big_div", "limen_runtime_stats", "limen_fs_dir", "limen_fs_items", "limen_fs_make", "limen_eprint", "limen_panic_where", "limen_arena_open", "limen_arena_close", "limen_mmio_load", "limen_mmio_store", "limen_mmio_virtual", "limen_mmio_feed", "limen_mmio_writes", "limen_mmio_buffer", "limen_mmio_bytes", "limen_mmio_done", "limen_irq_wait", "limen_irq_off", "limen_irq_raise", "limen_irq_handle"].contains(cs.sym),
+        CallC(cs, _, [], _) => cs.trusted && ["limen_copy", "limen_handle_new", "limen_handle_acquire", "limen_handle_release", "limen_handle_close", "limen_bytes_int", "limen_bytes_float", "limen_float_bits", "limen_float_from_bits", "limen_float_digits", "limen_float_exponent", "limen_hash_blocks", "limen_crc32", "limen_json_8", "limen_json_str", "limen_json_int", "limen_json_num", "limen_json_end", "limen_json_close", "limen_json_text", "limen_json_string", "limen_json_key", "limen_json_hash", "limen_json_number", "limen_json_next", "limen_json_field", "limen_json_pass", "limen_json_float", "limen_huff_decode", "limen_big_mul", "limen_big_div", "limen_runtime_stats", "limen_fs_dir", "limen_fs_items", "limen_fs_make", "limen_eprint", "limen_panic_where", "limen_arena_open", "limen_arena_close", "limen_mmio_load", "limen_mmio_store", "limen_mmio_virtual", "limen_mmio_feed", "limen_mmio_writes", "limen_mmio_buffer", "limen_mmio_bytes", "limen_mmio_done", "limen_irq_wait", "limen_irq_off", "limen_irq_raise", "limen_irq_handle", "limen_vm"].contains(cs.sym),
         Call(..) | CallMut(..) | MkClosure(..) | MkDyn(..) | CallC(..) | Static(..) => false,
         _ => true,
     }
@@ -4096,7 +4103,7 @@ pub fn stands_alone(r: ir.Rhs) -> Bool {
 fn straight(fns: List[ir.Fn]) -> Map[Str, Str] {
     let mut out: Map[Str, Str] = map()
     for f in fns {
-        if f.params.any(|p| p.ty == types.Ty.TStr && !p.by_ref && !f.borrowed.contains(p.id)) {
+        if f.params.any(|p| p.ty == TStr && !p.by_ref && !f.borrowed.contains(p.id)) {
             continue
         }
         for (name, sym) in [("_json_put_8", "limen_json_8"), ("_json_put_int_at", "limen_json_int"), ("_json_put_str_at", "limen_json_str")] {

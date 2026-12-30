@@ -1,0 +1,11 @@
+pub struct Store {
+    fs: Fs,
+}
+
+pub fn open(fs: Fs) -> Store {
+    Store { fs }
+}
+
+pub fn put(self: Store, s: Str) {
+    let _ = self.fs.write("f", s)
+}

@@ -1,0 +1,10 @@
+pub interface Reads {
+    fn exists(self, path: Str) -> Bool
+    fn both(self) -> Bool {
+        self.exists("a") && self.exists("b")
+    }
+}
+
+pub fn ask[T: Reads](t: T) {
+    let _ = t.both()
+}

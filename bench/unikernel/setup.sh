@@ -14,6 +14,8 @@ grants() { echo "--grant listen=0.0.0.0:8080"; [ "$1" = hello ] || echo "--grant
 for app in hello reads; do
   limen build --target linux-x86_64 $(grants $app) "$here/$app.lmn" -o "$app"
 done
+# the one that is its own kernel
+limen build --target vm-x86_64 $(grants hello) "$here/hello.lmn" -o vm-hello
 # the same for Unikraft, position-independent; its own cache, so that SQLite is
 # built that way too
 mkdir -p pie

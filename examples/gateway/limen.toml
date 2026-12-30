@@ -4,3 +4,16 @@ name = "gateway"
 
 [dependencies]
 k8s = { path = "../../packages/k8s" }
+
+# What each file may reach. The routing table, `build` and `api` only compute:
+# a file with no line of its own takes nothing.
+[modules]
+"*" = []
+limit = ["clock"]
+token = ["net", "clock"]
+proxy = ["net", "clock"]
+passes = ["net", "fs", "clock", "rand"]
+serve = ["net", "fs", "clock", "listen", "rand"]
+controller = ["net", "fs", "clock", "listen", "rand"]
+gateway_test = ["net", "fs", "clock", "listen", "rand"]
+controller_test = ["net", "fs"]

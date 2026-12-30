@@ -1,0 +1,7 @@
+pub struct Kept {
+    pub fs: Fs,
+}
+
+pub fn has(self: Kept, name: Str) -> Bool {
+    self.fs.exists(name)
+}
