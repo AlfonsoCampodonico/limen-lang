@@ -5,14 +5,83 @@ one goal and a test for when it's done; the items under it are what stands
 between here and that test. There are no dates: this is a one-person
 project, and the order matters more than the calendar.
 
-The short version: make a Limen server safe to run on the internet, then
-make the language less tedious to write, then make it pleasant to debug,
-then harden it, then promise not to break it.
+The short version: a Limen server is safe to run on the internet, and the
+language is less tedious to write, pleasant to debug and hardened. Left
+before the promise not to break it: what is listed first below.
 
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
 Updated 2026-12-30, after 0.9.30.
+
+## What is next
+
+Chosen on 2026-12-30. The goal it is ranked by: the best language for web,
+Kubernetes and small APIs. The sections after this one keep what was done
+and why, release by release.
+
+### Under way
+
+Before 1.0:
+
+- No memory leak in programs built with `--dev --target linux-x86_64` that
+  decode JSON or YAML, and CI builds with the two flags together.
+- What the promise of 1.0 leaves out. `quic` is out already; proposed: `ui`
+  and `--quick` too, unless they leave their experimental state first.
+- One commit with every test passing on Linux x86-64, Linux arm64 and macOS.
+- The book: Mac apps, HTTP requests and answers in pieces, and the packages
+  `image`, `pdf` and `mcp`.
+
+Getting Limen to people:
+
+- `image`, `pdf`, `mcp` and `workflow` through `limen add`. The index holds
+  only `k8s`, and a git dependency can't name a directory of a repository.
+- `limen-lang` on npm, with its Vite plugin.
+- The VS Code extension on the Marketplace, with debugging set up.
+- A GitHub action that installs Limen.
+- Short videos for the book.
+
+For web services and small APIs:
+
+- `http` serves a folder of files, with ETags and ranges.
+- Sign-in with Google, GitHub and OpenID Connect.
+- Rate limits for an `http` server.
+- Sending mail.
+- Jobs on a schedule, run by one replica at a time.
+- Postgres `LISTEN`, `NOTIFY` and `COPY`.
+- API descriptions with the ranges of refined types, and errors that name
+  the field.
+- Compression for WebSockets, and Brotli or zstd for `http`.
+- A page to look at `workflow` runs.
+- A TypeScript client that updates while you type, with React and Vue
+  helpers.
+
+For Kubernetes:
+
+- Operators and `limen deploy` run on a real EKS or GKE cluster.
+- gRPC health checks, reflection, compression and load balancing.
+- Running a command in a pod and forwarding a port, from `kube`.
+- A Helm chart from `limen deploy`.
+
+The rest:
+
+- Limits on what each module of a program's own may reach, as `caps` does
+  for dependencies.
+- Faster builds after an edit to a type.
+- `ui` out of its experimental state.
+- 3D models from code, as STL and glTF.
+
+### Later, the larger pieces
+
+- The outside security review of the sandbox and the capability checks. It
+  comes before 1.0.
+- Clients for NATS and Kafka.
+- SQL checked against the database's schema when the program builds.
+- In the API gateway: HTTP/2 to clients, gRPC, and TLS to the services.
+- A command that makes a virtual machine's image with no operating system.
+- Windows.
+- Contracts proven when the program builds.
+- Android, and builds for a real iPhone.
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
