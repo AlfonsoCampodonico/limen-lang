@@ -542,6 +542,8 @@ fn expr(mut self: F, ind: Int, e: ast.Expr, min: Int = 0, keep: Bool = false) {
         EPipe(..) => 1,
         // tighter than any binary operator, so `x ?? -1` needs no parentheses
         EUn(..) => 15,
+        // what follows `a?.b` is part of its chain, unless `(a?.b)` ends it
+        ESafe(..) => 16,
         EClosure(..) => 0,
         _ => 18,
     }
@@ -674,7 +676,7 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
                     self.expr(ind, f)
                     self.add(")")
                 },
-                _ => self.expr(ind, f, min: 16),
+                _ => self.expr(ind, f, min: 17),
             }
             self.call_args(ind, f.span.hi, e.span.hi, args)
         },
@@ -696,7 +698,7 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
             self.add(name)
         },
         EIndex(a, i) => {
-            self.expr(ind, a, min: 16)
+            self.expr(ind, a, min: 17)
             self.add("[")
             self.expr(ind, i)
             self.add("]")
@@ -888,7 +890,7 @@ fn receiver(mut self: F, ind: Int, r: ast.Expr, nsp: ast.Span) {
                     self.expr(ind, r)
                     self.add(")")
                 },
-                _ => self.expr(ind, r, min: 16),
+                _ => self.expr(ind, r, min: 17),
             }
             if self.has_newline(r.span.hi, nsp.lo) {
                 self.break_at_comments(ind + 4, r.span.hi, nsp.lo)
