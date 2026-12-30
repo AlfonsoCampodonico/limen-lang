@@ -20,6 +20,8 @@ fn main(root: Root) -> Result[(), IoError] {
             let got = time.within(clock, 100ms, || net.get("http://127.0.0.1:{port}/").map(|r| r.status))
             let took = clock.now_ms() - start
             out.print("{got} {took >= 100ms && took < 900ms}")
+            // on a busy machine the time can be over before it connects
+            l.close()
         })
     }
     out.print("{time.within(clock, 1s, || Ok(7))}")

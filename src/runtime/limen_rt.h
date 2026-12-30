@@ -385,6 +385,19 @@ typedef void (*WShowFn)(WBuf *, void *, int64_t);
    thread-locals are never inlined (W_TLS_FN). Code that only runs inside
    a walk (the kids, eq_k, cmp_k, show_k and hash functions) may read them
    directly: a walk never waits, and it starts in one of those functions. */
+/* `errno` is one of them: the C library declares the function that gives its
+   address as one whose answer never changes, so a compiler asks once and
+   keeps it over a wait, and the task then reads what a call failed with on
+   the thread that it has left. */
+#ifndef LIMEN_ONE
+__attribute__((noinline, unused)) static int *w_errno_at(void) {
+  int *e = &errno;
+  __asm__ volatile("" : "+r"(e) : : "memory");
+  return e;
+}
+#undef errno
+#define errno (*w_errno_at())
+#endif
 typedef struct { int busy, depth; } WShTls;
 typedef struct { int busy, depth; int64_t n; } WEqTls;
 typedef struct { WBuf *buf; int depth; int64_t n; } WShowTls;
