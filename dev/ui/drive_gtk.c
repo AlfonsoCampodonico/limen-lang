@@ -15,7 +15,7 @@
      kKINDN tick    oKINDN I choose    wKINDN I pick a row
    and for a canvas, whose kind is v:
      cvN X Y press and let go    gvN X Y X2 Y2 drag    rvN X Y the other button
-     uvN DX DY the wheel    tvN TEXT type in its field    ivN I choose line I
+     uvN DX DY the wheel    hvN X Y the pointer there, or hvN outside    tvN TEXT type in its field    ivN I choose line I
      of the menu the other button brought up    nvN KEY a key, as Pressed has
      it, with S- for shift, A- for alt or C- for Ctrl or Command before it
      rKINDN the other button on a widget, rwN I on row I of a list    i I choose
@@ -72,6 +72,7 @@ static void on_canvas(LimenCanvas *c, char step, char *text) {
     case 'g': canvas_down(c, at[0], at[1], 0); canvas_move(c, at[2], at[3]); canvas_up(c); break;
     case 'r': canvas_aside(c, at[0], at[1]); break;
     case 'u': ui_board_wheel(&c->board, at[0], at[1]); break;
+    case 'h': if (*text) on_over(NULL, at[0], at[1], c); else on_leave(NULL, c); break;
     case 't': {
       if (!c->text) { fprintf(stderr, "ui drive: no field for %s\n", text); break; }
       gtk_editable_delete_selection(GTK_EDITABLE(c->text));

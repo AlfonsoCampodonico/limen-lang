@@ -428,12 +428,16 @@ pub struct Board {
     // are in the first 78 by 28 points of it. Whether there is one is asked as
     // the window first shows it; elsewhere it changes nothing
     pub taken_by: Option[(Float, Float)],
+    // the canvas hears where the pointer is with no button down too, as
+    // Hovered and Unhovered. Each is a step of the program, so say it only
+    // where something comes of it. A finger does not hover: iOS says neither
+    pub hovers: Bool,
     ..
 }
 
 // One without a field: `{ ui.board(shapes) with edit: Some(e) }` has one.
 pub fn board(shapes: List[Shape]) -> Board {
-    Board { shapes: shapes, edit: None, grips: [], controls: [], taken_by: None }
+    Board { shapes: shapes, edit: None, grips: [], controls: [], taken_by: None, hovers: false }
 }
 
 // A button or a tab of the platform's over a Board's drawing. A press is the
@@ -534,6 +538,11 @@ pub enum Input {
     // where the pointer is, or the finger, just before a Wheel, when that is
     // another place than at the last one: which part of a drawing is to scroll
     WheelAt(Float, Float),
+    // the pointer moved over the drawing with no button down, and it is no
+    // longer over it, but outside or on one of the controls. Only a board that
+    // `hovers` hears these
+    Hovered(Float, Float),
+    Unhovered,
     // a key, by its name, or the text it types: "Left", "Right", "Up", "Down",
     // "Enter", "Tab", "Escape", "Backspace", "Delete", "Home", "End",
     // "PageUp", "PageDown", "F1" to "F12"
@@ -956,6 +965,7 @@ struct Face {
     controls: List[Str],
     // how wide and tall what its window is taken by is, or nothing
     taken_by: List[Str],
+    hovers: Bool,
     // an editor's text as the program last had it, and its colours
     wrote: Str,
     inks: Str,
@@ -965,7 +975,7 @@ struct Face {
 }
 
 fn plain(kind: Str) -> Face {
-    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, grips: [], controls: [], taken_by: [], wrote: "", inks: "", asks: "" }
+    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, grips: [], controls: [], taken_by: [], hovers: false, wrote: "", inks: "", asks: "" }
 }
 
 fn kind[M](n: Node[M]) -> Str {
@@ -1024,7 +1034,7 @@ fn face[M](n: Node[M]) -> Face {
         Drawing(d, s) => { own with text: s, data: traced(d) },
         Clickable(d, s, _) => { own with text: s, data: traced(d), value: 1 },
         // it has no size of its own: it takes the room there is
-        Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grips: b.grips.flat_map(|g| ["{near(g.0)}", "{near(g.1)}", "{near(g.2)}", "{near(g.3)}"]), controls: b.controls.flat_map(|c| controlled(c)), taken_by: b.taken_by.map(|t| ["{near(t.0)}", "{near(t.1)}"]) ?? [], grow: true },
+        Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grips: b.grips.flat_map(|g| ["{near(g.0)}", "{near(g.1)}", "{near(g.2)}", "{near(g.3)}"]), controls: b.controls.flat_map(|c| controlled(c)), taken_by: b.taken_by.map(|t| ["{near(t.0)}", "{near(t.1)}"]) ?? [], hovers: b.hovers, grow: true },
         Editor(d, s, _) | Page(d, s, _, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)), wrote: d.text, inks: tinted(d) },
     }
 }
@@ -1285,6 +1295,9 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     }
     if a.taken_by != b.taken_by {
         op(mut o, ["l", "{id}"] + b.taken_by)
+    }
+    if a.hovers != b.hovers {
+        op(mut o, ["o", "{id}", if b.hovers { "1" } else { "0" }])
     }
     // before the field, which comes with it
     let strip = b.edit.map(|e| e.strip) ?? []
@@ -1799,7 +1812,7 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, lates
         Canvas(_, _, _, f) => {
             let what = input(value, text)?
             match what {
-                Sized(_, _) | Moved(_, _) | Wheel(_, _) => { o.heard[id] = seq },
+                Sized(_, _) | Moved(_, _) | Wheel(_, _) | Hovered(_, _) => { o.heard[id] = seq },
                 // pressed in a field, which waits for what comes of it
                 Pressed(_, _) if seq > 0 => { o.heard[id] = seq },
                 Aside(_, _) => { o.asked = Some(id) },
@@ -1863,6 +1876,8 @@ fn input(what: Int, text: Str) -> Option[Input] {
         9 => Some(Clicked(whole(0))),
         10 => Some(Closed(whole(0))),
         11 => Some(WheelAt(at(0), at(1))),
+        12 => Some(Hovered(at(0), at(1))),
+        13 => Some(Unhovered),
         _ => None,
     }
 }

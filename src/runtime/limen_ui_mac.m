@@ -1579,6 +1579,7 @@ static char *sketch_key(const UiMark *m, double x, double y, size_t *len) {
 @property NSPoint last, aside;        // where the pointer was, and the menu goes
 @property NSTimer *held;              // while the button is down
 @property NSTimeInterval moved;
+@property NSTrackingArea *over;       // where the pointer is told of, for a board that hovers
 @property NSArray<NSString *> *takenBy;   // the box at its corner that moves the window: how wide and tall
 - (void)focus;
 - (void)shown;
@@ -2077,7 +2078,25 @@ static NSDictionary *ui_writing(LimenEditor *t);
   [self.held invalidate];
   self.held = nil;
   ui_board_at(&board, UI_UP, self.last.x, self.last.y);
+  // let go outside, where nothing says that it left
+  if (!NSPointInRect(self.last, self.bounds)) ui_board_unhover(&board);
 }
+// The pointer with no button down, for a board that hovers.
+- (void)hovers:(BOOL)on {
+  ui_board_hovers(&board, on);
+  if (self.over) [self removeTrackingArea:self.over];
+  self.over = on ? [[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect owner:self userInfo:nil] : nil;
+  if (on) [self addTrackingArea:self.over];
+}
+- (void)hover:(NSEvent *)e {
+  if (self.off || self.held) return;
+  NSPoint at = [self place:e];
+  for (NSView *v in self.controls.allValues) if (NSPointInRect(at, v.frame)) { ui_board_unhover(&board); return; }
+  if (NSPointInRect(at, self.bounds)) ui_board_hover(&board, at.x, at.y); else ui_board_unhover(&board);
+}
+- (void)mouseMoved:(NSEvent *)e { if (self.over) [self hover:e]; else [super mouseMoved:e]; }
+- (void)mouseEntered:(NSEvent *)e { if (self.over && e.trackingArea == self.over) [self hover:e]; else [super mouseEntered:e]; }
+- (void)mouseExited:(NSEvent *)e { if (!self.over || e.trackingArea != self.over) [super mouseExited:e]; else if (!self.held) ui_board_unhover(&board); }
 - (void)rightMouseDown:(NSEvent *)e {
   if (self.off) return;
   [self focus];
@@ -4743,6 +4762,7 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
       [(LimenCanvas *)u.inner place:[f subarrayWithRange:NSMakeRange(3, f.count - 3)] late:f[2].longLongValue < u.seq]; break;
     case 'x': [(LimenCanvas *)u.inner controls:[f subarrayWithRange:NSMakeRange(2, f.count - 2)]]; break;
     case 'l': ((LimenCanvas *)u.inner).takenBy = f.count > 3 ? [f subarrayWithRange:NSMakeRange(2, 2)] : nil; break;
+    case 'o': [(LimenCanvas *)u.inner hovers:f[2].boolValue]; break;
     case 'J': ui_tint(u, f[3].UTF8String, f[2].longLongValue < u.typed); break;
     case 'Y': ui_board_heard(&((LimenCanvas *)u.inner)->board, f[2].longLongValue); break;
     case 'U': ui_pop(u, [f subarrayWithRange:NSMakeRange(2, f.count - 2)]); break;
