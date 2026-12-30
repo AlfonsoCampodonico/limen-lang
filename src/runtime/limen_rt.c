@@ -2790,7 +2790,7 @@ __attribute__((noreturn, cold, noinline)) static void w_lim_end(const char *m) {
   sigset_t set; sigemptyset(&set); sigaddset(&set, SIGALRM);
   pthread_sigmask(SIG_UNBLOCK, &set, NULL);
   alarm(1);
-  if (ftrylockfile(stdout) == 0) fflush_unlocked(stdout);
+  if (ftrylockfile(stdout) == 0) fflush(stdout);   /* the lock is recursive */
   ssize_t w = write(2, m, strlen(m)); (void)w;
   _exit(W_LIM_STATUS);
 }
