@@ -1,0 +1,102 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "name": "the whole program",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 0,
+   "stderr_has": []
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "6\n"
+  },
+  {
+   "write": {
+    "shop.lmn": "pub struct Shop {\n    pub n: Int,\n    pub fs: Fs,\n}\n\npub fn open(r: Root) -> Shop {\n    Shop { n: 2, fs: r.fs }\n}\n"
+   }
+  },
+  {
+   "name": "a type of another module holds a capability now",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 1,
+   "stderr_has": [
+    "error[",
+    "prices.lmn:3"
+   ]
+  },
+  {
+   "write": {
+    "shop.lmn": "pub struct Shop {\n    pub n: Int,\n}\n\npub fn open(_r: Root) -> Shop {\n    Shop { n: 3 }\n}\n"
+   }
+  },
+  {
+   "name": "and no more",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 0,
+   "stderr_has": []
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "9\n"
+  },
+  {
+   "write": {
+    "prices.lmn": "use shop\n\npub fn of(s: shop.Shop) -> Int {\n    s.n * 3\n}\n\npub fn save(_f: Fs) {\n}\n"
+   }
+  },
+  {
+   "name": "a new function takes one",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 1,
+   "stderr_has": [
+    "error[",
+    "prices.lmn:7"
+   ]
+  }
+ ]
+}

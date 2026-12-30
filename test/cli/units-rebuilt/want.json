@@ -127,6 +127,9 @@
    },
    "exit": 0,
    "stderr_has": [
+    "(1 made)"
+   ],
+   "stderr_lacks": [
     "units kept)"
    ]
   },
