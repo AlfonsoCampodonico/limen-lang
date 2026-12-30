@@ -1,0 +1,57 @@
+// A program with two jobs, for kill.sh to run copies of. A job holds a lock
+// of the database while it runs, on a connection of its own, which the
+// server closes when the copy is killed: so if two ever ran at once, the
+// second would find the lock taken.
+use postgres
+use schedule
+
+// One run of a job, which `takes` so long.
+fn body(net: Net, rand: Rand, clock: Clock, address: Str, job: Str, lock: Int, takes: Int[ms], t: schedule.Turn) -> Result[(), dyn Error] {
+    let db = postgres.connect(net, rand, address)?
+    defer db.close()
+    let row = db.query_one(postgres"SELECT pg_try_advisory_lock({lock}) AS free")?
+    let free = row.flat_map(|r| r.int("free")) == Some(1)
+    db.exec(postgres"INSERT INTO ran (job, due, number, alone) VALUES ({job}, {t.due.value()}, {t.number}, {free})")?
+    clock.sleep(takes)
+    db.exec(postgres"UPDATE ran SET done = true WHERE job = {job} AND due = {t.due.value()} AND number = {t.number}")?
+    Ok(())
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let out = root.stdout
+    let clock = root.clock
+    let Some(address) = root.env.get("TEST_POSTGRES") else { return Err("no TEST_POSTGRES") }
+    let pool = postgres.pool(root.net, root.rand, address, 4)?
+    let store = postgres.schedule(pool)
+    let one = |q: postgres.Query| postgres.using(pool, |db| db.query_one(q)).map(|r| r.flat_map(|r| r.int("n")) ?? 0)
+    match root.args().get(0) ?? "" {
+        "setup" => {
+            postgres.using(pool, |db| db.exec(postgres"""
+                DROP TABLE IF EXISTS limen_schedule, ran;
+                CREATE TABLE ran (id BIGSERIAL, job TEXT, due BIGINT, number BIGINT, alone BOOLEAN, done BOOLEAN DEFAULT false, at TIMESTAMPTZ DEFAULT clock_timestamp())
+                """))?
+            (store.setup)()?
+        },
+        "work" => {
+            let jobs = [
+                schedule.job("quick", schedule.every(1s), |t| body(root.net, root.rand, clock, address, "quick", 1, 20ms, t)),
+                schedule.job("slow", schedule.every(3s), |t| body(root.net, root.rand, clock, address, "slow", 2, 700ms, t)),
+            ]
+            schedule.run(store, clock, jobs, root.signals.stop_requested(), |e| out.print(e.line()), lease: 1500ms, poll: 100ms)
+            out.print("stopped cleanly")
+        },
+        "result" => {
+            root.stderr.print("{one(postgres"SELECT count(*) AS n FROM ran")?} runs, {one(postgres"SELECT count(*) AS n FROM ran WHERE number > 1")?} of them again after a kill, {one(postgres"SELECT count(*) AS n FROM ran WHERE number = 5")?} for the last time, {one(postgres"SELECT count(*) AS n FROM ran WHERE done")?} done")
+            out.print("beside themselves: {one(postgres"SELECT count(*) AS n FROM ran WHERE NOT alone")?}")
+            out.print("done twice: {one(postgres"SELECT count(*) AS n FROM (SELECT 1 FROM ran WHERE done GROUP BY job, due HAVING count(*) > 1) x")?}")
+            // every time that was begun was done in the end, but for the last
+            // and those that five copies died with
+            out.print("left undone: {one(postgres"SELECT count(*) AS n FROM (SELECT 1 FROM ran r WHERE due < (SELECT max(due) FROM ran WHERE job = r.job) GROUP BY job, due HAVING NOT bool_or(done) AND max(number) < 5) x")?}")
+            // a second, a lease that ran out and some room
+            let gap = one(postgres"SELECT COALESCE(max(gap), 0)::bigint AS n FROM (SELECT extract(epoch FROM at - lag(at) OVER (ORDER BY id)) * 1000 AS gap FROM ran WHERE job = 'quick') x")?
+            root.stderr.print("longest rest of the quick one: {gap} ms")
+        },
+        _ => { return Err("setup, work or result") },
+    }
+    Ok(())
+}
