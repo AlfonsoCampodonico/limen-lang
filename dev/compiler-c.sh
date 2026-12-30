@@ -46,7 +46,7 @@ case "$1" in
     src=$2
     case "$src" in
       *.gz)
-        tmp=$(mktemp -d)
+        tmp=$(mktemp -d "${TMPDIR:-/tmp}/limen-cc.XXXXXX")
         trap 'rm -rf "$tmp"' EXIT
         gzip -dc "$src" > "$tmp/limen.c"
         src=$tmp/limen.c
@@ -57,7 +57,7 @@ case "$1" in
     # `prebuilt`), so that a build does not have to: the limen just built
     # writes that C, and is linked again with the object in it. PREBUILT=no
     # leaves it out, as an older limen's C does: that limen compiles it.
-    work=$(mktemp -d)
+    work=$(mktemp -d "${TMPDIR:-/tmp}/limen-cc.XXXXXX")
     trap 'rm -rf "$work" ${tmp:+"$tmp"}' EXIT
     # put what the object $1 uses of gcc's own libraries in it, on Linux,
     # where they are installed
