@@ -87,14 +87,15 @@ ln -s "$limen" "$out/limen-tsc"
 # FILE.expected beside it, `eval`'s stderr and status are compared with
 # that instead (a refusal, or the playground's own limit). `eval` is
 # granted what the loaders are (the program's package may reach outside
-# DIR) and works in DIR.
+# DIR) and `uname`, which says what platform the program is for, and works
+# in DIR.
 compare_eval() {
   base=${2%.lmn}
   input=${eval_input:-/dev/null}
   [ -f "$1/$base.in" ] && input="$1/$base.in"
   args=
   [ -f "$1/$base.args" ] && args=$(cat "$1/$base.args")
-  (cd "$1" && PWD=$(pwd) "$out/tsc" --seed "${eval_seed:-1}" --grant "fs=$grant:ro" --grant env=PWD -- eval "$2" -- $args) < "$input" > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got.err" || echo "exit $?" >> "$out/got.err"
+  (cd "$1" && PWD=$(pwd) "$out/tsc" --seed "${eval_seed:-1}" --grant "fs=$grant:ro" --grant env=PWD --grant exec=uname -- eval "$2" -- $args) < "$input" > "$out/got" 2> "$out/got.err" && echo "exit 0" >> "$out/got.err" || echo "exit $?" >> "$out/got.err"
   if [ -f "$1/$base.expected" ]; then
     cp "$1/$base.expected" "$out/want.err"
     : > "$out/want"
@@ -110,7 +111,7 @@ compare_eval() {
 # unless `eval` refuses it (counted in $refused) or it does not build
 # natively (not a program to run: an error case, a library)
 eval_corpus() {
-  (cd "$1" && PWD=$(pwd) "$out/tsc" --seed "${eval_seed:-1}" --grant "fs=$grant:ro" --grant env=PWD -- eval "$2") < "${eval_input:-/dev/null}" > /dev/null 2> "$out/refused" || true
+  (cd "$1" && PWD=$(pwd) "$out/tsc" --seed "${eval_seed:-1}" --grant "fs=$grant:ro" --grant env=PWD --grant exec=uname -- eval "$2") < "${eval_input:-/dev/null}" > /dev/null 2> "$out/refused" || true
   if head -1 "$out/refused" | grep -q '^limen eval: .*: not available in the playground: '; then
     refused=$((refused + 1))
     return 0
@@ -325,7 +326,7 @@ check "corpus programs run the same through eval or are refused" eval_corpus -- 
 echo "eval: $ran programs, $refused refused"
 # every Prim C generation knows, eval runs or refuses (eval_prims.handled)
 cg_prims=$(sed -n '/^fn prim(/,/^}/p' selfhost/cgen.lmn | grep -o '"\(keep\|\(array\|chan\|atomic\|shared\|map\|list\|str\|bytes\|int\|uint\|fixed\|float\|bool\|cap\)_[a-z0-9_]*\)"' | tr -d '"' | sort -u)
-ev_prims=$(awk '/^pub fn (in_eval|refused|here)\(\)/{on=1} on{print} on&&/^}/{on=0}' selfhost/eval_prims.lmn | grep -o '"[a-z][a-z0-9_]*"' | tr -d '"' | sort -u)
+ev_prims=$(awk '/^pub fn (in_eval|refused|unmade|here)\(\)/{on=1} on{print} on&&/^}/{on=0}' selfhost/eval_prims.lmn | grep -o '"[a-z][a-z0-9_]*"' | tr -d '"' | sort -u)
 missing=$(echo "$cg_prims" | grep -vxF "$ev_prims" || true)
 if [ -n "$missing" ]; then
   echo "eval lacks these built-ins C generation has (add them to selfhost/eval_prims.lmn, or to its refused list):" $missing
