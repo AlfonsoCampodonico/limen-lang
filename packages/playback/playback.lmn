@@ -1,0 +1,170 @@
+// Plays clips of video and sound files as one film, in a window of the std
+// `ui` module: AVFoundation decodes, mixes and shows them on macOS, and keeps
+// sound and picture together. Nothing is written: a cut is a new `Plan`.
+//
+//   let said: Chan[(Int, Float, Str)] = channel(64)
+//   playback.open(root.foreign, "Film", said)      // over the ui.Canvas with that name
+//   playback.set(root.foreign, plan, 0.0)?
+//   playback.play(root.foreign, 1.0)
+//   while let Some(e) = said.recv() { match playback.heard(e) { ... } }
+//
+// The files are read by the system, inside the program's sandbox: it plays
+// what an `Fs` grant reaches, by its absolute path.
+use json
+
+foreign "playback" {
+    fn playback_open(label: Str, tell: Kept[fn(Int, Float, Str)])
+    blocking fn playback_probe(path: Str) -> Str
+    blocking fn playback_set(plan: Str, at: Float) -> Str
+    fn playback_play(rate: Float)
+    fn playback_seek(to: Float)
+    blocking fn playback_still(path: Str, at: Float, tall: Float, mut out: Bytes, cap: Int) -> Int
+    blocking fn playback_frame(plan: Str, at: Float, w: Int, h: Int, mut out: Bytes, cap: Int) -> Int32
+    blocking fn playback_wave(path: Str, n: Int, mut out: Bytes) -> Int
+    blocking fn playback_mixed(plan: Str, n: Int, mut out: Bytes) -> Int
+}
+
+// What a file has in it.
+pub struct Media {
+    // why it can't be played, "" when it can
+    pub why: Str,
+    pub seconds: Float,
+    // of its pictures, once they are turned upright; 0 without any
+    pub width: Int,
+    pub height: Int,
+    pub fps: Float,
+    pub pictures: Bool,
+    pub sound: Bool,
+}
+
+// A film. All times are in seconds.
+pub struct Plan {
+    pub width: Int,
+    pub height: Int,
+    pub fps: Float,
+    pub seconds: Float,
+    // tracks, from the bottom up. The clips of one come in order and don't
+    // overlap; where there is none, it is black
+    pub pictures: List[List[Shown]],
+    // tracks, all of them heard at once
+    pub sounds: List[List[Heard]],
+}
+
+// The pictures of a file from one second of it to another, at a second of the
+// film, as large as they can be in a box, and in its middle.
+pub struct Shown {
+    pub file: Str,
+    pub at: Float,
+    pub from: Float,
+    pub to: Float,
+    pub x: Float,
+    pub y: Float,
+    pub w: Float,
+    pub h: Float,
+}
+
+// The same of its sound: `volume` 1.0 is as it was recorded, and the fades are
+// how long it takes to get there, and to go.
+pub struct Heard {
+    pub file: Str,
+    pub at: Float,
+    pub from: Float,
+    pub to: Float,
+    pub volume: Float,
+    pub fade_in: Float,
+    pub fade_out: Float,
+}
+
+// What the player says.
+pub enum Event {
+    // it plays, and is here
+    At(Float),
+    // it has come to the end, and stopped there
+    Ended(Float),
+    // it can't play the plan
+    Failed(Str),
+    // a plan from `set` is there
+    Ready,
+}
+
+pub fn heard(e: (Int, Float, Str)) -> Event {
+    match e.0 {
+        0 => At(e.1),
+        1 => Ended(e.1),
+        2 => Failed(e.2),
+        _ => Ready,
+    }
+}
+
+// Shows the film over the widget of the program's window whose words are
+// `label`, as large as that is. The pointer goes to what is under it.
+pub fn open(f: Foreign, label: Str, tell: Chan[(Int, Float, Str)]) { playback_open(f, label, tell) }
+
+// What is in a file, by its absolute path.
+pub fn probe(f: Foreign, path: Str) -> Media {
+    let said = playback_probe(f, path)
+    let media: Result[Media, Str] = json.decode(said)
+    match media {
+        Ok(m) => m,
+        Err(e) => {
+            let refused: Result[Refused, Str] = json.decode(said)
+            nothing(match refused {
+                Ok(r) => r.why,
+                Err(_) => e,
+            })
+        },
+    }
+}
+
+// All that is said of a file that can't be played.
+struct Refused {
+    why: Str,
+}
+
+fn nothing(why: Str) -> Media { Media { why: why, seconds: 0.0, width: 0, height: 0, fps: 0.0, pictures: false, sound: false } }
+
+// Plays another film from now on, at that second of it. It goes on playing if
+// it was.
+pub fn set(f: Foreign, p: Plan, at: Float) -> Result[(), Str] {
+    let why = playback_set(f, json.encode(p), at)
+    if why == "" { Ok(()) } else { Err(why) }
+}
+
+// 1.0 is its own speed, 0.0 a pause.
+pub fn play(f: Foreign, speed: Float) { playback_play(f, speed) }
+
+// Goes to the very frame at that second.
+pub fn seek(f: Foreign, to: Float) { playback_seek(f, to) }
+
+// A small picture of a file near a second of it, so many pixels high: a PNG's
+// bytes, for `ui.photo`.
+pub fn still(f: Foreign, path: Str, at: Float, tall: Int) -> Option[Bytes] {
+    let mut out = bytes_of(0, tall * tall * 16 + 4096)
+    let mut n = playback_still(f, path, at, tall.to_float(), mut out, out.len())
+    if n > out.len() {
+        out = bytes_of(0, n)
+        n = playback_still(f, path, at, tall.to_float(), mut out, n)
+    }
+    if n < 1 || n > out.len() { return None }
+    out.truncate(n)
+    Some(out)
+}
+
+// The very frame that a film has at a second: red, green, blue and 255 for
+// each of `w` by `h` pixels.
+pub fn frame(f: Foreign, p: Plan, at: Float, w: Int, h: Int) -> Option[Bytes] {
+    let mut out = bytes_of(0, w * h * 4)
+    if playback_frame(f, json.encode(p), at, w, h, mut out, out.len()).to_int() == 1 { Some(out) } else { None }
+}
+
+// How loud a file is in each of `n` equal parts of it, 0 to 255.
+pub fn wave(f: Foreign, path: Str, n: Int) -> Option[Bytes] {
+    let mut out = bytes_of(0, n)
+    if playback_wave(f, path, n, mut out) == n { Some(out) } else { None }
+}
+
+// The same of a film, with its volumes and fades.
+pub fn mixed(f: Foreign, p: Plan, n: Int) -> Option[Bytes] {
+    let mut out = bytes_of(0, n)
+    if playback_mixed(f, json.encode(p), n, mut out) == n { Some(out) } else { None }
+}

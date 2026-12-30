@@ -1,0 +1,161 @@
+// Whether films are cut, laid out and mixed as their plans say, and whether
+// the player goes where it is told. `check.sh` makes the files and runs it.
+use playback
+use ui
+
+// The number of the frame, which the test's files have as eight bars, white
+// for a 1, in the box of `w` at `x` of a picture 64 pixels wide.
+fn number(px: Bytes, x: Int, w: Int) -> Int {
+    let mut n = 0
+    for i in 0..<8 {
+        let at = (18 * 64 + x + i * w / 8 + w / 16) * 4
+        if px[at] > 127 { n = n + (1 << i) }
+    }
+    n
+}
+
+struct Tally {
+    good: Int,
+    bad: Int,
+}
+
+fn check(root: Root, mut t: Tally, what: Str, ok: Bool) {
+    if ok { t.good = t.good + 1 } else { t.bad = t.bad + 1 }
+    root.stdout.print("{if ok { "ok  " } else { "FAIL" }} {what}")
+}
+
+fn shown(file: Str, at: Float, from: Float, to: Float) -> playback.Shown {
+    playback.Shown { file: file, at: at, from: from, to: to, x: 0.0, y: 0.0, w: 640.0, h: 360.0 }
+}
+
+fn heard(file: Str, at: Float, from: Float, to: Float) -> playback.Heard {
+    playback.Heard { file: file, at: at, from: from, to: to, volume: 1.0, fade_in: 0.0, fade_out: 0.0 }
+}
+
+fn film(seconds: Float, pictures: List[List[playback.Shown]], sounds: List[List[playback.Heard]]) -> playback.Plan {
+    playback.Plan { width: 640, height: 360, fps: 30.0, seconds: seconds, pictures: pictures, sounds: sounds }
+}
+
+fn cuts(root: Root, mut t: Tally, a: Str, b: Str) {
+    let f = root.foreign
+    // b's second 1 to 2, a gap of half a second, then a's 0 to 2, with b small in a corner
+    let small = { shown(b, 2.0, 0.0, 1.0) with x: 320.0, w: 320.0, y: 0.0, h: 360.0 }
+    let p = film(4.0, [[shown(b, 0.0, 1.0, 2.0), shown(a, 1.5, 0.0, 2.0)], [small]], [])
+    let see = |at: Float| playback.frame(f, p, at, 64, 36)
+    let mut wrong: List[Str] = []
+    for (frame, want) in [(0, 30), (1, 31), (17, 47), (29, 59), (45, 0), (46, 1), (59, 14), (104, 59)] {
+        match see((frame.to_float() + 0.5) / 30.0) {
+            Some(px) => {
+                let got = number(px, 0, 64)
+                if got != want { wrong.push("frame {frame} shows {got}, not {want}") }
+            },
+            None => wrong.push("frame {frame}: none"),
+        }
+    }
+    check(root, mut t, "each frame of the cut is the right one {wrong.join("; ")}", wrong.is_empty())
+    let dark = match see(1.25) {
+        Some(px) => px[18 * 64 * 4 + 8] + px[18 * 64 * 4 + 200] < 12,
+        None => false,
+    }
+    check(root, mut t, "the gap is black", dark)
+    let laid = match see(2.0 + 10.5 / 30.0) {
+        Some(px) => number(px, 32, 32),
+        None => -1,
+    }
+    check(root, mut t, "the upper track is in its box: {laid} is 10", laid == 10)
+    let tail = match see(3.75) {
+        Some(px) => px[18 * 64 * 4 + 8] < 12,
+        None => false,
+    }
+    check(root, mut t, "after the last clip it is black", tail)
+}
+
+fn mixes(root: Root, mut t: Tally, tone: Str) {
+    let f = root.foreign
+    // a tone of 0.5 all along, heard from second 1 to 3 of 4, at half, with fades of half a second
+    let one = { heard(tone, 1.0, 0.0, 2.0) with volume: 0.5, fade_in: 0.5, fade_out: 0.5 }
+    match playback.mixed(f, film(4.0, [], [[one]]), 40) {
+        Some(b) => {
+            let at = |i: Int| b[i]
+            root.stdout.print("     {b}")
+            check(root, mut t, "silence before and after", at(8) == 0 && at(31) == 0)
+            check(root, mut t, "half as loud in the middle: {at(20)} is about 64", (at(20) - 64).abs() < 8)
+            check(root, mut t, "fades: {at(12)} and {at(27)} are about 35", (at(12) - 38).abs() < 12 && (at(27) - 38).abs() < 12)
+        },
+        None => check(root, mut t, "a mix can be read", false),
+    }
+    match playback.mixed(f, film(2.0, [], [[heard(tone, 0.0, 0.0, 2.0)], [heard(tone, 0.0, 0.0, 2.0)]]), 10) {
+        Some(b) => check(root, mut t, "two tracks are heard at once: {b[5]} is about 255", b[5] > 230),
+        None => check(root, mut t, "two tracks can be read", false),
+    }
+}
+
+enum Msg {
+    In(ui.Input),
+    Close,
+}
+
+// Plays the film in a window, and says how its time went.
+fn live(root: Root, mut t: Tally, a: Str) {
+    let f = root.foreign
+    let said: Chan[(Int, Float, Str)] = channel(64)
+    let inbox: Chan[Msg] = channel(4)
+    let done: Shared[Tally] = shared(Tally { good: 0, bad: 0 })
+    let _ = group g {
+        g.go(|| {
+            let mut t = Tally { good: 0, bad: 0 }
+            playback.open(f, "Film", said)
+            let p = film(3.0, [[shown(a, 0.0, 0.0, 3.0)]], [[heard(a, 0.0, 0.0, 3.0)]])
+            check(root, mut t, "the player takes a plan", playback.set(f, p, 0.0).is_ok())
+            let wait = |ms: Int, till: fn(playback.Event) -> Bool| {
+                let mut got = false
+                let end = root.clock.now_ns().value() + ms * 1000000
+                while !got && root.clock.now_ns().value() < end {
+                    select {
+                        e = said.recv() => {
+                            got = e.map(|e| {
+                                if let playback.Failed(why) = playback.heard(e) { root.stdout.print("     it says: {why}") }
+                                till(playback.heard(e))
+                            }) ?? true
+                        },
+                        root.clock.after(50ms) => (),
+                    }
+                }
+                got
+            }
+            check(root, mut t, "it is ready", wait(5000, |e| e == playback.Ready))
+            let from = root.clock.now_ns().value()
+            playback.play(f, 1.0)
+            let ended = wait(6000, |e| match e {
+                playback.Ended(_) => true,
+                _ => false,
+            })
+            let took = (root.clock.now_ns().value() - from) / 1000000
+            check(root, mut t, "3 seconds take 3: {took} ms", ended && took > 2900 && took < 3600)
+            done.set(t)
+            root.clock.sleep(200ms)
+            inbox.send(Close)
+            inbox.close()
+        })
+        if let Err(e) = ui.run(root.ui, "Playback", 0, inbox, |_: Int| ui.Canvas(ui.board([]), "Film", [], |i| In(i)), |mut _n: Int, _m: Msg| ()) { root.stderr.print("{e}") }
+    }
+    t.good = t.good + done.get().good
+    t.bad = t.bad + done.get().bad
+}
+
+fn main(root: Root) -> Int {
+    let dir = root.args().first() ?? "."
+    let mut t = Tally { good: 0, bad: 0 }
+    let (a, b, tone) = ("{dir}/a.mp4", "{dir}/b.mp4", "{dir}/tone.wav")
+    let m = playback.probe(root.foreign, a)
+    root.stdout.print("     {m}")
+    check(root, mut t, "a file says what it is", m.why == "" && m.width == 640 && m.height == 360 && m.pictures && m.sound && (m.seconds - 4.0).abs() < 0.1)
+    check(root, mut t, "a file that is none says why: {playback.probe(root.foreign, "{dir}/not.mp4").why}", playback.probe(root.foreign, "{dir}/not.mp4").why != "")
+    check(root, mut t, "a file has a small picture", playback.still(root.foreign, a, 1.0, 48).is_some())
+    check(root, mut t, "a file has a wave", (playback.wave(root.foreign, tone, 10).map(|w| w[5]) ?? 0) > 100)
+    cuts(root, mut t, a, b)
+    mixes(root, mut t, tone)
+    if root.args().contains("--window") { live(root, mut t, a) }
+    root.stdout.print("{t.good} good, {t.bad} bad")
+    if t.bad == 0 { 0 } else { 1 }
+}
