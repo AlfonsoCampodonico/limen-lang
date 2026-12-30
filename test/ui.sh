@@ -54,6 +54,12 @@ want=$(printf 'A1 éyz\nB1 7\nB2 431.50\nB3 18')
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/write.lmn" "1000 te0 é one;1500 cb0;2000 te0 two;2500 ze0;3000 cb1;3500 ze0;4000 te0 new;4500 cb1;5000 he0 0 3;5500 j0;6000 q") || { echo "ui: the editor failed"; exit 1; }
 want=$(printf 'a.md 5 [*é o*ne**]\nb.md 3 [newB]')
 [ "$said" = "$want" ] || { echo "ui: the editor left $said"; exit 1; }
+# keys with Control for a field that takes them, as the characters terminals
+# make of them: Control-A, Control-C and Control-[, not one it does not take
+if [ "$(uname -s)" = Linux ]; then
+  said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/control.lmn" "1000 nv0 C-a;1300 nv0 C-c;1600 nv0 C-v;1900 nv0 C-bracketleft;2200 nv0 C-Up;2500 nv0 c;3000 q" 2> /dev/null) || { echo "ui: the keys with Control failed"; exit 1; }
+  [ "$said" = "1 3 27 85!" ] || { echo "ui: the keys with Control are $said"; exit 1; }
+fi
 # a page, which has signs that are not seen and pictures among what is typed
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/page.lmn" "1000 he0 8 8;1500 te0 é;2000 he0 24 24;2500 te0 x;3000 ze0;3500 he0 14 15;4000 q") || { echo "ui: the page failed"; exit 1; }
 want=$(printf '16 17 [] [# é one\né\n- two\nsome *bold* words]')

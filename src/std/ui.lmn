@@ -553,7 +553,9 @@ pub enum Input {
     WheelAt(Float, Float),
     // a key, by its name, or the text it types: "Left", "Right", "Up", "Down",
     // "Enter", "Tab", "Escape", "Backspace", "Delete", "Home", "End",
-    // "PageUp", "PageDown", "F1" to "F12"
+    // "PageUp", "PageDown", "F1" to "F12". In a field that takes it, a letter
+    // with Control is the character that terminals make of the two: "\u{3}" is
+    // Control-C
     Pressed(Str, Held),
     // the field's text and what is selected in it, once the user has changed
     // either
@@ -2454,7 +2456,6 @@ fn chosen[M](lines: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
 // font's bytes, as `embed_bytes` gives them; which is the bold and which the
 // italic is read from them, and a face that is in none stays the platform's.
 // Call it before `run`. It needs the window's grant and installs nothing.
-// On Linux code stays in the desktop's font.
 pub fn code_font(ui: Ui, files: List[Bytes]) -> Result[(), IoError] {
     if !ui.allows("window") {
         return Err(Denied("ui: windows are not granted (--grant ui=window)"))
