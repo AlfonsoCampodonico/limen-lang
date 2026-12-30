@@ -194,6 +194,10 @@ fn fresh(name: Str, taken: List[Str]) -> Str {
 }
 
 fn call(sp: ast.Span, f: Str, args: List[ast.Expr]) -> ast.Expr {
+    if f == "Ok" {
+        // the module may have an enum with an `Ok` of its own
+        return ex(sp, EMethod(ex(sp, EVar("Result")), f, sp, args))
+    }
     ex(sp, ECall(ex(sp, EVar(f)), args))
 }
 
