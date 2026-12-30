@@ -1,0 +1,86 @@
+// The package's tests of the data. render_check.lmn has those that run ffmpeg.
+use edit
+
+fn example() -> edit.Edit {
+    edit.parse(embed("example.json")) ?? panic("the example can't be read")
+}
+
+fn film(length: Float) -> edit.Media {
+    edit.Media { seconds: length, width: 1280, height: 720, still: false, sound: true }
+}
+
+test "an edit is written as it was read" {
+    let e = example()
+    assert_eq(edit.check(e), [])
+    assert_eq(edit.parse(edit.write(e)), Ok(e))
+}
+
+test "what is wrong is said with its place" {
+    let r = edit.parse(embed("check_wrong.json"))
+    let Err(why) = r else { panic("it was read") }
+    assert_eq(why.lines(), [
+        "`fps` must be a number",
+        "pictures[0].clips[0]: there is no `too`; there is file, at, from, to, picture, sound",
+        "pictures[0].clips[1]: `file` is missing",
+    ])
+    assert(edit.parse("[1").is_err())
+    let bad = { edit.clip("a.mp4") with from: 3.0, to: Some(2.0) }
+    assert_eq(edit.check({ edit.empty() with pictures: [edit.track([bad])] }), ["pictures[0].clips[0]: `to` must be after `from`"])
+    assert_eq(edit.check({ edit.empty() with fps: 0.0 / 0.0 }), ["`fps` must be from 1 to 240"])
+}
+
+test "a moment is at the nearest frame" {
+    assert_eq(edit.frame(30.0, 0.0), 0)
+    assert_eq(edit.frame(30.0, 0.0166), 0)
+    assert_eq(edit.frame(30.0, 0.0167), 1)
+    assert_eq(edit.frame(29.97, 3600.0), 107892)
+    assert_eq(edit.rate(23.976), (24000, 1001))
+    assert_eq(edit.rate(59.94), (60000, 1001))
+    assert_eq(edit.rate(25.0), (25, 1))
+    assert_eq(edit.rate(12.5), (12500, 1000))
+    for f in 0..<100000 {
+        assert_eq(edit.frame(29.97, edit.seconds(29.97, f)), f)
+    }
+}
+
+test "clips follow each other and touch in frames" {
+    let part = { edit.clip("a.mp4") with from: 1.0, to: Some(1.35) }
+    let e = { edit.empty() with pictures: [edit.track([part, part, part, edit.clip("a.mp4")])] }
+    let s = edit.settle(e, map([("a.mp4", film(10.0))])) ?? panic("it is fine")
+    let fs = s.pictures[0].clips.map(|c| c.frames(30.0))
+    assert_eq(fs, [(0, 11), (11, 21), (21, 32), (32, 332)])
+    assert_eq(edit.length(s), 332)
+}
+
+test "files that don't fit the edit" {
+    let still = edit.Media { seconds: 0.0, width: 100, height: 100, still: true, sound: false }
+    let media = map([("a.mp4", film(10.0)), ("logo.png", still)])
+    let late = { edit.clip("a.mp4") with to: Some(11.0) }
+    let early = { edit.clip("a.mp4") with at: Some(5.0) }
+    let e = { edit.empty() with
+        pictures: [edit.track([late, early, edit.clip("logo.png")])],
+        sounds: [edit.track([edit.clip("logo.png"), edit.clip("b.mp3")])],
+    }
+    assert_eq(edit.settle(e, media), Err([
+        "pictures[0].clips[0]: `to` is 11.00, but `a.mp4` ends at 10.00",
+        "pictures[0].clips[1]: it begins at 5.00, before the clip before it ends at 11.00",
+        "pictures[0].clips[2]: `logo.png` is a still picture, so `to` has to say for how long it shows",
+        "sounds[0].clips[0]: `logo.png` has no sound",
+        "sounds[0].clips[0]: `logo.png` is a still picture, so `to` has to say for how long it shows",
+        "sounds[0].clips[1]: nothing is known of `b.mp3`",
+    ]))
+    assert_eq(edit.settle(edit.empty(), map()), Err(["there is nothing in it"]))
+}
+
+test "where a picture goes" {
+    let e = edit.empty()
+    let p = edit.picture()
+    let at = |s: edit.Spot| (s.x, s.y, s.width, s.height)
+    assert_eq(at(edit.spot(e, p, 1280, 720)), (0, 0, 1920, 1080))
+    assert_eq(at(edit.spot(e, p, 1440, 1080)), (240, 0, 1440, 1080))
+    assert_eq(at(edit.spot(e, p, 1080, 1920)), (656, 0, 608, 1080))
+    assert_eq(at(edit.spot(e, { p with fit: Cover }, 1440, 1080)), (0, -180, 1920, 1440))
+    assert_eq(at(edit.spot(e, { p with fit: Stretch }, 10, 10)), (0, 0, 1920, 1080))
+    let corner = Some(edit.Box { x: 0.75, y: 0.0, width: 0.25, height: 0.25 })
+    assert_eq(at(edit.spot(e, { p with box: corner }, 100, 100)), (1546, 0, 270, 270))
+}

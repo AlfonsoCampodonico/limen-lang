@@ -1,0 +1,4 @@
+[package]
+name = "edit"
+description = "Edits videos and sound: a description of the edit as plain data, rendered by ffmpeg"
+modules = ["ffmpeg"]
