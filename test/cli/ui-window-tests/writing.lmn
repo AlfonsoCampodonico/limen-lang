@@ -27,7 +27,8 @@ fn view(a: App) -> ui.Node[Msg] {
     let send = if a.text == "" { ui.NoAction(ui.Done, "Send") } else { ui.Action(ui.Done, "Send", Did("sent {a.text}")) }
     let more = ui.More(ui.Icon.Down, "Other ways", [ui.Item("Send Twice", "", Did("twice")), ui.Line, ui.Off(ui.Item("Never", "", Focus))])
     let side = ui.Sidebar(places, -1, |i| Go(i), ui.Searched("", "Find", |s| Did("find {s}"), ui.Label(a.log.join(", "))))
-    ui.Switched([(ui.Folder, "Files"), (ui.Lens, "Search")], a.way, |i| Way(i), ui.PlaceMenu(menu, ui.Writing(a.text, "A message", a.times, |s| Typed(s), [send, more, ui.Action(ui.Pencil, "Write", Focus)], side)))
+    let foot = [ui.Action(ui.Branch, "main", Did("branch")), ui.More(ui.Icon.Up, "Sync", [ui.Item("Pull", "", Did("pull"))]), ui.NoAction(ui.Done, "Up to date")]
+    ui.Dense(ui.Footed(foot, ui.Switched([(ui.Folder, "Files"), (ui.Lens, "Search")], a.way, |i| Way(i), ui.PlaceMenu(menu, ui.Writing(a.text, "A message", a.times, |s| Typed(s), [send, more, ui.Action(ui.Pencil, "Write", Focus)], side)))))
 }
 
 fn step(mut a: App, m: Msg) {
@@ -63,6 +64,14 @@ test "a message over the sidebar and its buttons" {
     assert(!t.menu("Never"))
     assert(t.click("Write"))
     assert_eq(t.state.times, 1)
+}
+
+test "the buttons at the sidebar's foot" {
+    let mut t = ui.start(first(), view, step)
+    assert(t.click("main"))
+    assert(t.menu("Pull"))
+    assert(!t.click("Up to date"))
+    assert_eq(t.state.log, ["branch", "pull"])
 }
 
 test "a place's buttons are the first lines of its menu" {
