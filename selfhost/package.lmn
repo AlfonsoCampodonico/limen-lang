@@ -16,6 +16,10 @@
 //     [caps]
 //     socket = ["net"]
 //
+//     [modules]
+//     pricing = []
+//     "handlers/*" = ["net"]
+//
 //     [trust]
 //     foreign = ["zlib"]
 //
@@ -68,12 +72,48 @@ pub struct Manifest {
     // the [caps] table: what the program lets the packages it does not
     // list take, those that its dependencies bring
     pub pkg_caps: List[(Str, List[Str], ast.Span)],
+    // the [modules] table: what the program lets modules of its own take
+    pub limits: List[Limit],
     // the [app] table
     pub app: App,
     // the [board.NAME] tables
     pub boards: List[board.Board],
     // the [deploy] tables
     pub deploy: cluster.Deploy,
+}
+
+// A line of [modules]: the modules it is for, `pricing`, `util/strings`,
+// `handlers/*` for all in that directory or `*` for all, by their paths from
+// limen.toml without .lmn, and the capabilities they may take.
+pub struct Limit {
+    pub name: Str,
+    pub caps: List[Str],
+    pub span: ast.Span,
+}
+
+// The directory whose modules a line of [modules] is for, "" for the
+// package's own; None when it names one module.
+pub fn directory(self: Limit) -> Option[Str] {
+    if self.name == "*" {
+        Some("")
+    } else if self.name.ends_with("/*") {
+        Some(self.name.slice(0, self.name.len() - 2))
+    } else { None }
+}
+
+// The line of [modules] for `module`: its own, else that of the nearest
+// directory it is in.
+pub fn limit_of(limits: List[Limit], module: Str) -> Option[Limit] {
+    if let Some(l) = limits.find(|l| l.name == module) {
+        return Some(l)
+    }
+    let mut best: Option[Limit] = None
+    for l in limits {
+        if let Some(d) = l.directory() && (d == "" || module.starts_with(d + "/")) && l.name.len() > (best.map(|b| b.name.len()) ?? 0) {
+            best = Some(l)
+        }
+    }
+    best
 }
 
 // What [app] says of the program as an app of a phone or a Mac (selfhost/bundle.lmn):
@@ -185,7 +225,7 @@ pub fn cap_grants() -> List[Str] {
 pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
     let dir = paths.dirname(path)
     let bad = |span: ast.Span, message: Str| diag.error("E0321", span, message)
-    let mut m = Manifest { name: "", path, modules: [], deps: [], grants: [], tests: [], trust: [], embed_roots: [], pkg_caps: [], app: no_app(), boards: [], deploy: cluster.none() }
+    let mut m = Manifest { name: "", path, modules: [], deps: [], grants: [], tests: [], trust: [], embed_roots: [], pkg_caps: [], limits: [], app: no_app(), boards: [], deploy: cluster.none() }
     let mut has_roots = false
     for t in tables.read(file, src)? {
         if t.name.starts_with("board.") && !t.array {
@@ -196,10 +236,10 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
             m = { m with boards: m.boards + [b] }
             continue
         }
-        let known = t.name == "" || ["package", "dependencies", "grants", "test", "trust", "caps", "embed", "app"].contains(t.name) || cluster.is_table(t.name)
+        let known = t.name == "" || ["package", "dependencies", "grants", "test", "trust", "caps", "modules", "embed", "app"].contains(t.name) || cluster.is_table(t.name)
         if t.array || !known {
             let header = if t.array { "[[{t.name}]]" } else { "[{t.name}]" }
-            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [test], [dependencies], [caps], [trust], [embed], [app], [board.NAME], [deploy], [deploy.grants], [deploy.env], [deploy.services] and [deploy.rbac]"))
+            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [test], [dependencies], [caps], [modules], [trust], [embed], [app], [board.NAME], [deploy], [deploy.grants], [deploy.env], [deploy.services] and [deploy.rbac]"))
         }
         if t.name == "deploy.grants" && m.deploy.grants.is_none() {
             // an empty one grants nothing
@@ -243,6 +283,16 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
                 },
                 ("caps", _) => {
                     return Err(bad(k.span, "write a line of [caps] as `name = [\"net\", ...]`: what a package that a dependency brings may use"))
+                },
+                ("modules", VArr(cs)) => {
+                    check_limit(k.name, cs, k.span)?
+                    if m.limits.any(|l| l.name == k.name) {
+                        return Err(bad(k.span, "`{k.name}` is in [modules] twice"))
+                    }
+                    { m with limits: m.limits + [Limit { name: k.name, caps: cs, span: k.span }] }
+                },
+                ("modules", _) => {
+                    return Err(bad(k.span, "write a line of [modules] as `name = [\"net\", ...]`, with `[]` for a module that may take nothing"))
                 },
                 ("grants", v) => { m with grants: m.grants + grant(k.name, v, k.span, dir, m.grants)? },
                 ("test", v) => {
@@ -295,7 +345,7 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
                 },
                 (table, _) if cluster.is_table(table) => { m with deploy: cluster.line(m.deploy, table, k)? },
                 _ => {
-                    return Err(bad(k.span, "keys belong in [package], [grants], [test], [dependencies], [caps], [trust], [embed], [app] or [deploy]"))
+                    return Err(bad(k.span, "keys belong in [package], [grants], [test], [dependencies], [caps], [modules], [trust], [embed], [app] or [deploy]"))
                 },
             }
         }
@@ -345,12 +395,16 @@ pub fn parse_package(name: Str, file: Int, path: Str, src: Str) -> Result[Packag
     Ok(Package { deps, modules })
 }
 
+// Whether `s` can be the name of a module, or of a directory of them.
+fn is_word(s: Str) -> Bool {
+    s != "" && s.bytes().all(|c| c == 95 || c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57)
+}
+
 // `modules = ["NAME", ...]` in [package]: files of the package by their
 // path from its root, without .lmn, each once.
 fn check_modules(ms: List[Str], span: ast.Span) -> Result[(), diag.Diag] {
-    let word = |s: Str| s != "" && s.bytes().all(|c| c == 95 || c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57)
     for (i, m) in ms.with_index() {
-        if !m.split("/").all(word) {
+        if !m.split("/").all(is_word) {
             return Err(diag.error("E0321", span, "`{m}` is not a module; write its path from the package's root without .lmn, as \"s3\" for s3.lmn"))
         }
         if ms.take(i).contains(m) {
@@ -414,6 +468,16 @@ fn check_caps(name: Str, caps: List[Str], span: ast.Span) -> Result[(), diag.Dia
         }
     }
     Ok(())
+}
+
+// A line of [modules]. A module of the program's own can be let call C, which
+// a dependency needs [trust] for.
+fn check_limit(name: Str, caps: List[Str], span: ast.Span) -> Result[(), diag.Diag] {
+    let dir = if name.ends_with("/*") { name.slice(0, name.len() - 2) } else { name }
+    if name != "*" && !dir.split("/").all(is_word) {
+        return Err(diag.error("E0321", span, "`{name}` in [modules] is not a module; write its path from limen.toml without .lmn, as `store` or `\"util/dates\"`, `\"util/*\"` for the modules in a directory, or `\"*\"` for all"))
+    }
+    check_caps(name, caps.filter(|c| c != "foreign"), span)
 }
 
 // `name = { path = "DIR", caps = [...] }` or `name = { git = "URL", tag = "v1" }`
@@ -799,4 +863,22 @@ pub fn tag_ok(t: Str) -> Bool {
 
 pub fn commit_ok(c: Str) -> Bool {
     c.len() >= 7 && c.len() <= 64 && c.bytes().all(|b| (b >= 48 && b <= 57) || (b >= 97 && b <= 102))
+}
+
+test "the nearest line of [modules] is a module's" {
+    let nowhere = ast.Span { file: 0, lo: 0, hi: 0 }
+    let limits = ["*", "a/*", "a/b/*", "a/x", "ab"].map(|name| Limit { name, caps: [], span: nowhere })
+    for (module, want) in [
+        ("a/x", "a/x"),
+        ("a/y", "a/*"),
+        ("a/b/x", "a/b/*"),
+        ("a/b/c/x", "a/b/*"),
+        ("a", "*"),
+        ("ab", "ab"),
+        ("ab/x", "*"),
+        ("b/a/x", "*"),
+    ] {
+        assert_eq(limit_of(limits, module).map(|l| l.name), Some(want))
+        assert_eq(limit_of(limits.skip(1), module).map(|l| l.name), if want == "*" { None } else { Some(want) })
+    }
 }

@@ -111,6 +111,15 @@ Three things follow from that:
     = note: to allow it, add "net" to its caps
   ```
 
+  Your own modules can have limits too, checked the same way:
+
+  ```toml
+  [modules]
+  pricing = []              # only computes
+  store = ["fs"]
+  "*" = []                  # any other module, new ones too
+  ```
+
 - **Grants narrow and stack.** `fs.under("data").read_only()`,
   `net.only("api.example.com")`, revocable handles, and an operating-system
   sandbox built from the same grants, so C code called through the foreign

@@ -36,7 +36,7 @@ map, in the order a program goes through them.
 | `exhaust.lmn`, `errsets.lmn`, `units.lmn`, `platforms.lmn`, `exports.lmn`, `ffi.lmn` | the rules of `match`, error sets, units, `@os` and `@arch`, `@export`, and `foreign` |
 | `builtins.lmn`, `prelude.lmn` | the built-in methods and types, and the items every program has |
 | `derive.lmn` | the conversions `json.encode(x)`, `sql.decode(row)` and the like write |
-| `caps.lmn` | what limen.toml lets each dependency do |
+| `caps.lmn` | what limen.toml lets each dependency and module do |
 | `diag.lmn`, `explain.lmn` | diagnostics, and `limen explain` |
 | `disk.lmn`, `paths.lmn`, `clocks.lmn`, `wrapping.lmn`, `release.lmn` | reading files, paths as text, times, arithmetic that wraps, and this release's version |
 

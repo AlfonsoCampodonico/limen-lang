@@ -62,8 +62,6 @@ For Kubernetes:
 
 The rest:
 
-- Limits on what each module of a program's own may reach, as `caps` does
-  for dependencies.
 - Faster builds after an edit to a type.
 - `ui` out of its experimental state.
 
@@ -506,6 +504,10 @@ kubeconfig.
   `limen remove` takes a package out, `limen deps` shows them as a tree.
   A package that uses one it does not list is E0401 (done; it was
   warning W0005 before 1.0).
+- Limits on what each module of a program's own may reach, as `caps` does
+  for dependencies. Done: `[modules]` in limen.toml, `pricing = []`,
+  `"handlers/*" = ["net"]` or `"*" = []` for every module with no line of
+  its own (SPEC 18). `limen caps --diff` says when a line lets one take more.
 - The self-hosted compiler as the only one, so building Limen needs only a
   C compiler. Done: `limen` builds from a C seed (`bootstrap/`), a release
   ships the compiler as one C file (`limen-VERSION.c.gz`), every command and
