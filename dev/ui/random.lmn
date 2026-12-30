@@ -1,0 +1,281 @@
+// Windows made at random, for what the backends do with whatever a view has
+// (test/ui_random.sh): `STEPS SEED` shows STEPS views one after the other, each
+// of which has nothing to do with the one before, and `STEPS SEED last` the
+// last one alone. Both must leave the same widgets on screen.
+use ui
+
+struct App {
+    seed: Int,
+    at: Int,
+    heard: Int,
+}
+
+enum Msg {
+    Next,
+    Heard,
+}
+
+// Numbers that follow from a seed.
+struct Dice {
+    n: Int,
+}
+
+fn roll(mut d: Dice, sides: Int) -> Int {
+    d.n = (d.n * 1103515245 + 12345) % 2147483648
+    d.n / 65536 % sides
+}
+
+fn text(mut d: Dice) -> Str {
+    let all = ["", "a", "some words", "é ü 漢字 🙂", "two\nlines", "a line that is so long that it has to wrap in any window that there is, or be cut", "tab\there", "  ", "<b>&amp;", "مرحبا"]
+    all[roll(mut d, all.len())]
+}
+
+fn some(mut d: Dice, most: Int) -> List[Str] {
+    let mut out: List[Str] = []
+    for _ in 0..<roll(mut d, most + 1) { out.push(text(mut d)) }
+    out
+}
+
+fn icon(mut d: Dice) -> ui.Icon {
+    let all = [ui.Plus, ui.Trash, ui.Sum, ui.Letters("H1"), ui.Web, ui.Folder, ui.Sparkles]
+    all[roll(mut d, all.len())]
+}
+
+fn ink(mut d: Dice) -> ui.Ink {
+    let all = [ui.Plain, ui.Faint, ui.Accent, ui.Red, ui.Paper, ui.Rgb(300, -1, 9), ui.Sheer(ui.Green, 0.4)]
+    all[roll(mut d, all.len())]
+}
+
+fn place(mut d: Dice) -> ui.Place {
+    match roll(mut d, 10) {
+        0 => ui.Place(icon(mut d), text(mut d)),
+        1 => ui.Counted(icon(mut d), text(mut d), text(mut d)),
+        2 => ui.Noted(text(mut d), text(mut d)),
+        3 => ui.Brief(text(mut d), text(mut d), text(mut d)),
+        4 => ui.Under(roll(mut d, 4), ui.Place(icon(mut d), text(mut d))),
+        5 => ui.Fold(roll(mut d, 2) == 0, ui.Place(icon(mut d), text(mut d))),
+        6 => ui.Inked(ink(mut d), ui.Brief(text(mut d), text(mut d), text(mut d))),
+        7 => ui.Section(text(mut d)),
+        8 => ui.WithMenu(ui.Place(icon(mut d), text(mut d))),
+        _ => ui.Doing([(icon(mut d), text(mut d))], ui.Fold(true, ui.Section(text(mut d)))),
+    }
+}
+
+fn places(mut d: Dice, most: Int) -> List[ui.Place] {
+    let mut out: List[ui.Place] = []
+    for _ in 0..<roll(mut d, most + 1) { out.push(place(mut d)) }
+    out
+}
+
+fn entries(mut d: Dice, deep: Int) -> List[ui.Entry[Msg]] {
+    let mut out: List[ui.Entry[Msg]] = []
+    for _ in 0..<roll(mut d, 5) {
+        out.push(match roll(mut d, 5) {
+            0 => ui.Item(text(mut d), ["", "S", "shift+T", "Up", "alt+é"][roll(mut d, 5)], Heard),
+            1 => ui.Tick(text(mut d), "", roll(mut d, 2) == 0, Heard),
+            2 => ui.Off(ui.Item(text(mut d), "", Heard)),
+            3 if deep > 0 => ui.Submenu(ui.Menu(text(mut d), entries(mut d, deep - 1))),
+            _ => ui.Line,
+        })
+    }
+    out
+}
+
+fn tools(mut d: Dice) -> List[ui.Tool[Msg]] {
+    let mut out: List[ui.Tool[Msg]] = []
+    for _ in 0..<roll(mut d, 7) {
+        out.push(match roll(mut d, 9) {
+            0 => ui.Action(icon(mut d), text(mut d), Heard),
+            1 => ui.NoAction(icon(mut d), text(mut d)),
+            2 => ui.Mode(icon(mut d), text(mut d), roll(mut d, 2) == 0, Heard),
+            3 => ui.Toggle(icon(mut d), text(mut d), roll(mut d, 2) == 0, Heard),
+            4 => ui.Trail(places(mut d, 3)),
+            5 => ui.TrailMenu(places(mut d, 3), text(mut d), entries(mut d, 1)),
+            6 => ui.More(icon(mut d), text(mut d), entries(mut d, 1)),
+            7 => ui.Search(text(mut d), text(mut d), |_| Heard),
+            _ => ui.Space,
+        })
+    }
+    out
+}
+
+fn shapes(mut d: Dice, deep: Int) -> List[ui.Shape] {
+    let mut out: List[ui.Shape] = []
+    for _ in 0..<roll(mut d, 6) {
+        let (x, y) = (roll(mut d, 200).to_float() - 20.0, roll(mut d, 200).to_float() - 20.0)
+        out.push(match roll(mut d, 9) {
+            0 => ui.Stroke([(x, y), (y, x), (0.0, 0.0)], 2.0, ink(mut d)),
+            1 => ui.Fill([(x, y), (y, x), (0.0, 0.0)], ink(mut d)),
+            2 => ui.Box(x, y, y, x, ink(mut d)),
+            3 => ui.Disc(x, y, x / 4.0, ink(mut d)),
+            4 => ui.Ring(x, y, y / 4.0, 3.0, ink(mut d)),
+            5 => ui.Words(x, y, text(mut d), x / 8.0, ui.Around, ink(mut d)),
+            6 => ui.Coded(x, y, text(mut d), 13.0, true, true, ui.Before, ink(mut d)),
+            7 if deep > 0 => ui.Within(x, y, 60.0, 60.0, shapes(mut d, deep - 1)),
+            8 if deep > 0 => ui.Placed(x, y, ui.picture(x, y, shapes(mut d, deep - 1))),
+            _ => ui.Shot(x, y, 20.0, 20.0, ui.no_photo(4.0, 4.0)),
+        })
+    }
+    out
+}
+
+fn board(mut d: Dice) -> ui.Board {
+    let mut controls: List[ui.Control] = []
+    for i in 0..<roll(mut d, 4) {
+        let style = [ui.Push, ui.Main, ui.Quiet, ui.Tab, ui.Unfocused][roll(mut d, 5)]
+        controls.push({ ui.control(i, style, roll(mut d, 300).to_float(), roll(mut d, 200).to_float(), 80.0, 24.0, text(mut d)) with
+            icon: if roll(mut d, 2) == 0 { Some(icon(mut d)) } else { None },
+            on: roll(mut d, 2) == 0,
+            off: roll(mut d, 3) == 0,
+            both: roll(mut d, 2) == 0,
+            glass: roll(mut d, 2) == 0,
+        })
+    }
+    let s = text(mut d)
+    let edit = if roll(mut d, 2) == 0 { None } else { Some({ ui.edit(9.0, 9.0, 90.0, 22.0, s, 0, s.len()) with bezel: roll(mut d, 2) == 0, takes: ["Enter"], hint: text(mut d) }) }
+    { ui.board(shapes(mut d, 2)) with controls: controls, edit: edit }
+}
+
+// A text whose looks, blocks and parts are some of its lines.
+fn page(mut d: Dice) -> ui.Node[Msg] {
+    let ls = some(mut d, 6)
+    let s = ls.join("\n")
+    let mut looks: List[ui.Look] = []
+    let mut blocks: List[ui.Block] = []
+    let mut at = 0
+    for l in ls {
+        let end = at + l.len()
+        if end > at && roll(mut d, 3) > 0 {
+            let shown = match roll(mut d, 4) {
+                0 => ui.Nothing,
+                1 => ui.Instead(ui.picture(30.0, 30.0, shapes(mut d, 0)), 4.0),
+                _ => ui.Itself,
+            }
+            looks.push({ ui.look(at, end, ink(mut d)) with size: [1.0, 1.6, 0.8][roll(mut d, 3)], bold: roll(mut d, 2) == 0, leads: roll(mut d, 2) == 0, struck: roll(mut d, 2) == 0, shown: shown })
+        }
+        if !l.contains("\n") && roll(mut d, 2) == 0 {
+            blocks.push({ ui.block(at, end) with before: 6.0, after: 3.0, inset: 20.0, hang: 10.0, side: Some(ink(mut d)), ground: Some(ink(mut d)) })
+        }
+        at = end + 1
+    }
+    let draft = { ui.draft("{roll(mut d, 3)}", s, 0, s.len()) with looks: looks, blocks: blocks, size: [0.0, 15.0][roll(mut d, 2)], measure: [0.0, 300.0][roll(mut d, 2)], hint: text(mut d) }
+    if roll(mut d, 2) == 0 { ui.Editor(ui.draft("e", s, s.len(), 0), text(mut d), |_, _, _| Heard) } else { ui.Page(draft, text(mut d), |_, _, _| Heard, |_| Heard) }
+}
+
+fn node(mut d: Dice, deep: Int) -> ui.Node[Msg] {
+    let n = roll(mut d, if deep > 0 { 27 } else { 18 })
+    match n {
+        0 => ui.Label(text(mut d)),
+        1 => ui.Heading(text(mut d)),
+        2 => ui.Note(text(mut d)),
+        3 => ui.Text(some(mut d, 9).join("\n")),
+        4 => ui.Button(text(mut d), Heard),
+        5 => ui.DefaultButton(text(mut d), Heard),
+        6 => ui.Field(text(mut d).replace("\n", " "), text(mut d), |_| Heard),
+        7 => ui.Check(text(mut d), roll(mut d, 2) == 0, |_| Heard),
+        8 => {
+            let all = some(mut d, 5)
+            ui.Choice(all, roll(mut d, all.len() + 1), |_| Heard)
+        },
+        9 => ui.Progress(roll(mut d, 13).to_float() / 10.0 - 0.1),
+        10 => {
+            let all = some(mut d, 9)
+            ui.RowMenu(|_| [ui.Item("one", "", Heard)], ui.Rows(all, if roll(mut d, 2) == 0 { None } else { Some(roll(mut d, all.len() + 1)) }, |_| Heard))
+        },
+        11 => {
+            let all = places(mut d, 6)
+            ui.Swipes(|_| [ui.Trailing(ui.Trash, "gone", ui.Red, Heard)], ui.Listed(all, None, |_| Heard))
+        },
+        12 => ui.Image([text(mut d).to_bytes(), bytes([])][roll(mut d, 2)], text(mut d)),
+        13 => ui.IconButton(icon(mut d), text(mut d), Heard),
+        14 => ui.Drawing(ui.sketch(roll(mut d, 300).to_float(), roll(mut d, 200).to_float(), shapes(mut d, 2)), text(mut d)),
+        15 => ui.Clickable(ui.sketch(90.0, 60.0, shapes(mut d, 1)), text(mut d), |_, _| Heard),
+        16 => ui.Canvas(board(mut d), text(mut d), entries(mut d, 1), |_| Heard),
+        17 => page(mut d),
+        18 => ui.Grow(node(mut d, deep - 1)),
+        19 => ui.Disabled(node(mut d, deep - 1)),
+        20 => ui.Scroll(node(mut d, deep - 1)),
+        21 => ui.ContextMenu(entries(mut d, 1), node(mut d, deep - 1)),
+        22 => ui.Group(text(mut d), nodes(mut d, deep - 1)),
+        23 | 24 => ui.Row(nodes(mut d, deep - 1)),
+        _ => ui.Column(nodes(mut d, deep - 1)),
+    }
+}
+
+fn nodes(mut d: Dice, deep: Int) -> List[ui.Node[Msg]] {
+    let mut out: List[ui.Node[Msg]] = []
+    for _ in 0..<roll(mut d, 6) { out.push(node(mut d, deep)) }
+    out
+}
+
+// What only goes around the whole view.
+fn around(mut d: Dice, inner: ui.Node[Msg]) -> ui.Node[Msg] {
+    let mut n = inner
+    if roll(mut d, 3) == 0 {
+        n = ui.Marks(tools(mut d), ui.Offers(places(mut d, 3), |_| Heard, Heard, n))
+        n = ui.Given(["png"], |_| Heard, ui.Parts([ui.part(0, 1, Some(true))], |_, _| Heard, |_| Heard, n))
+    }
+    if roll(mut d, 3) == 0 { n = ui.Tabs(places(mut d, 4), roll(mut d, 4), |_| Heard, |_| Heard, n) }
+    if roll(mut d, 2) == 0 {
+        let all = places(mut d, 8)
+        n = ui.Sidebar(all, roll(mut d, all.len() + 2) - 1, |_| Heard, n)
+        if roll(mut d, 2) == 0 { n = ui.Searched(text(mut d), text(mut d), |_| Heard, ui.Searching(roll(mut d, 3), n)) }
+        if roll(mut d, 3) == 0 { n = ui.Writing(text(mut d), text(mut d), roll(mut d, 2), |_| Heard, tools(mut d), n) }
+        if roll(mut d, 3) == 0 { n = ui.Switched([(icon(mut d), text(mut d)), (icon(mut d), text(mut d))], roll(mut d, 3), |_| Heard, n) }
+        if roll(mut d, 3) == 0 { n = ui.Footed(tools(mut d), n) }
+        if roll(mut d, 3) == 0 { n = ui.Dense(n) }
+        if roll(mut d, 3) == 0 { n = ui.Naming(roll(mut d, 6), text(mut d), |_| Heard, n) }
+        n = ui.PlaceMenu(|_| [ui.Item("one", "", Heard)], n)
+    }
+    if roll(mut d, 2) == 0 { n = ui.Toolbar(tools(mut d), n) }
+    if roll(mut d, 3) == 0 { n = ui.Titled(text(mut d), text(mut d), n) }
+    if roll(mut d, 2) == 0 { n = ui.Menus([ui.Menu("File", entries(mut d, 2)), ui.Menu(text(mut d), entries(mut d, 1))], n) }
+    if roll(mut d, 4) == 0 { n = ui.Stack(n, [ui.Screen("a", text(mut d), Heard, node(mut d, 2))]) }
+    n
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let mut d = Dice { n: a.seed * 1000 + a.at }
+    for _ in 0..<3 {
+        let _ = roll(mut d, 2)
+    }
+    let inner = node(mut d, 4)
+    let first = around(mut d, inner)
+    if roll(mut d, 4) > 0 { return first }
+    let mut more: List[ui.Window[Msg]] = []
+    for i in 0..<roll(mut d, 3) {
+        let inner = node(mut d, 3)
+        let shown = around(mut d, inner)
+        more.push(ui.Window("{roll(mut d, 3)}{i}", text(mut d), Heard, shown))
+    }
+    ui.Windows(first, more)
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Next => { a.at = a.at + 1 },
+        Heard => { a.heard = a.heard + 1 },
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let args = root.args()
+    let (steps, seed) = (args[0].parse_int() ?? 1, args[1].parse_int() ?? 1)
+    let inbox: Chan[Msg] = channel(1)
+    let done: Chan[()] = channel(0)
+    let ended: Shared[Result[(), IoError]] = shared(Ok(()))
+    let _ = group g until done.recv() {
+        if args.len() == 2 {
+            g.go(|| {
+                for _ in 0..<steps {
+                    inbox.send(Next)
+                    root.clock.sleep(30ms)
+                }
+            })
+        }
+        let first = App { seed: seed, at: if args.len() > 2 { steps } else { 0 }, heard: 0 }
+        ended.set(ui.run(root.ui, "Random", first, inbox, view, step).map(|_| ()))
+        done.close()
+    }
+    ended.get()
+}

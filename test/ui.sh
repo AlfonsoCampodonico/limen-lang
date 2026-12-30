@@ -93,6 +93,31 @@ M
     said=$(UI_PICK="${how##* }" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/given.lmn" "1000 te0 ab;2000 de0;4500 q") || { echo "ui: the dropped file failed"; exit 1; }
     [ "$said" = "${way#*|}" ] || { echo "ui: the dropped file left $said"; exit 1; }
   done
+  # the last part of a text put after its first, by its grip
+  said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/parts.lmn" "1000 ge0 20;1500 ge0 75 25;3000 q") || { echo "ui: the parts failed"; exit 1; }
+  [ "$said" = '["+one\nfour\ntwo\nthree"] false' ] || { echo "ui: the parts are $said"; exit 1; }
+else
+  # on Linux the user is asked for each file: yes, then no
+  printf 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8AAQv8BD/kD/YURmXYAAAAASUVORK5CYII=' | base64 -d > "$tmp/else/dot.png"
+  for way in "|1000 te0 ab;1500 he0 1 1;2000 ve0 picture;3000 q|2 [a#b] picture.png 40x30 " \
+    "yes|1000 te0 ab;2000 de0 $tmp/else/dot.png;3500 q|1 [#ab] dot.png 2x1 " "|1000 te0 ab;2000 ve0 $tmp/else/dot.png;3500 q|2 [ab] "; do
+    steps=${way#*|}
+    said=$(UI_PICK="${way%%|*}" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/given.lmn" "${steps%|*}") || { echo "ui: the given files failed"; exit 1; }
+    [ "$said" = "${steps##*|}" ] || { echo "ui: the given files left $said"; exit 1; }
+  done
+  # the parts of a text by hand: the first folded and the last put after it
+  said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/parts.lmn" "1000 ge0 20 f;1500 ge0 75 25;3000 q") || { echo "ui: the parts failed"; exit 1; }
+  [ "$said" = '["+one\nfour\ntwo\nthree"] true' ] || { echo "ui: the parts are $said"; exit 1; }
+  # a font of the program's own, under a name that no installed one has
+  mkdir "$tmp/font"
+  fc-match -f '%{file}' 'DejaVu Sans Mono:fontformat=TrueType' > "$tmp/font/at"
+  name=$(fc-match -f '%{family[0]}' 'DejaVu Sans Mono:fontformat=TrueType')
+  perl -0777 -pe 'BEGIN { $n = shift; $m = $n; $m =~ s/^../Zq/; $w = join "", map "\0$_", split //, $n; $v = join "", map "\0$_", split //, $m } s/\Q$w\E/$v/g; s/\Q$n\E/$m/g' "$name" "$(cat "$tmp/font/at")" > "$tmp/font/own.ttf"
+  said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/font.lmn" "1000 L;1500 q" --grant "fs=$tmp/font" -- own.ttf) || { echo "ui: the font failed"; exit 1; }
+  case $said in
+    *"not a font"*"Zq${name#??} "*) ;;
+    *) echo "ui: the font is $said"; exit 1 ;;
+  esac
 fi
 # a film and its sound, by the system's decoders, which Linux has none of here
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/film.lmn" "4000 q") || { echo "ui: the film failed"; exit 1; }
@@ -170,6 +195,8 @@ read only denied
 beside denied
 at once 40 true'
 [ "$said" = "$want" ] || { echo "ui: the work in a folder said $said"; exit 1; }
+# views made at random, one after another
+[ -z "$weston" ] || sh "$root/test/ui_random.sh" "$limen"
 # screen readers and the desktop's style, each over a D-Bus session of its own
 if [ -n "$weston" ]; then
   dbus-run-session -- sh "$root/test/ui_reader.sh" "$limen" 2> "$tmp/bus.log" || { cat "$tmp/bus.log"; exit 1; }

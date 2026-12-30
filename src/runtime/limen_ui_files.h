@@ -308,9 +308,22 @@ static void ui_recent_open(int to, const char *path) {
   free(dir);
   ui_files_answer(to, 'e', why, -1);
 }
-#ifdef __APPLE__
 enum { UI_GIVEN_MOST = 8 };   /* no more than the question can name */
 static int uf_given[UI_GIVEN_MOST], uf_givens, uf_gave;   /* the serving thread's own */
+/* where the open file is, or -1; a path has less than n */
+static int ui_files_where(int fd, char *at, size_t n) {
+#ifdef __APPLE__
+  (void)n;
+  return fcntl(fd, F_GETPATH, at) == 0 ? 0 : -1;
+#else
+  char link[40];
+  snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  ssize_t k = readlink(link, at, n - 1);
+  if (k <= 0 || (size_t)k == n - 1) return -1;
+  at[k] = 0;
+  return 0;
+#endif
+}
 /* Opens those that are files, and says where they are, one to a line. */
 static char *ui_files_hold(const char *paths) {
   while (uf_gave < uf_givens) close(uf_given[uf_gave++]);
@@ -323,7 +336,7 @@ static char *ui_files_hold(const char *paths) {
     struct stat st;
     int fd = *p == '/' ? open(p, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY) : -1;
     if (fd < 0) continue;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || fcntl(fd, F_GETPATH, at) != 0 || strchr(at, '\n')) { close(fd); continue; }
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || ui_files_where(fd, at, sizeof at) != 0 || strchr(at, '\n')) { close(fd); continue; }
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
     uf_given[uf_givens++] = fd;
     size_t k = strlen(at);
@@ -341,12 +354,11 @@ static void ui_files_next(int to) {
   if (uf_gave == uf_givens) { ui_files_answer(to, 'n', "", -1); return; }
   int fd = uf_given[uf_gave++];
   char at[4096] = "";
-  fcntl(fd, F_GETPATH, at);
+  if (ui_files_where(fd, at, sizeof at) != 0) at[0] = 0;
   const char *slash = strrchr(at, '/');
   ui_files_answer(to, 'f', slash ? slash + 1 : "file", fd);
   close(fd);
 }
-#endif
 static void *ui_files_serve(void *arg) {
   (void)arg;
   uint32_t n;
@@ -362,14 +374,12 @@ static void *ui_files_serve(void *arg) {
     if (a.kind == 'x') { ui_recent_clear(); a.kind = 'r'; }
     if (a.kind == 'r') { char *all = ui_recent_read(); ui_files_answer(3, 't', all, -1); free(all); free(b); continue; }
     if (a.kind == 'a') { ui_recent_open(3, a.name); free(b); continue; }
-#ifdef __APPLE__
     char *shown = NULL;
     if (a.kind == 'h') { ui_files_next(3); free(b); continue; }
     if (a.kind == 'g') {
       a.name = shown = ui_files_hold(a.name);
       if (!uf_givens) { ui_files_answer(3, 'n', "", -1); free(shown); free(b); continue; }
     }
-#endif
     pthread_mutex_lock(&uf_mu);
     uf_done = 0;
     uf_started = 1;
@@ -380,21 +390,16 @@ static void *ui_files_serve(void *arg) {
     while (!uf_done) pthread_cond_wait(&uf_cv, &uf_mu);
     char *path = uf_path, *why = uf_why;
     pthread_mutex_unlock(&uf_mu);
-#ifdef __APPLE__
     if (a.kind == 'g') {
       if (!path) free(ui_files_hold(""));
       ui_files_next(3);
-    } else
-#endif
-    if (why) ui_files_answer(3, 'e', why, -1);
+    } else if (why) ui_files_answer(3, 'e', why, -1);
     else if (path && a.kind == 'd') ui_files_folder(3, path);
     else if (path) ui_files_open(3, a.kind, path);
     else ui_files_answer(3, 'n', "", -1);
     free(path);
     free(why);
-#ifdef __APPLE__
     free(shown);
-#endif
     free(b);
   }
   _exit(0);

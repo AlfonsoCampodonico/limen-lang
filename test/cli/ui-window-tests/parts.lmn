@@ -1,5 +1,6 @@
 // The parts of a text by hand, and tabs, of the std `ui` module, without a
-// window: each line is a part, and one that starts with "+" folds.
+// window, and in one (test/ui.sh): each line is a part, and one that starts
+// with "+" folds.
 use ui
 
 struct Note {
@@ -48,6 +49,12 @@ fn step(mut n: Note, m: Msg) {
             n.at = 0
         },
     }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let n = ui.run(root.ui, "Parts", Note { texts: ["+one\ntwo\nthree\nfour"], at: 0, folded: false }, channel(1), view, step)?
+    root.stdout.print("{n.texts} {n.folded}")
+    Ok(())
 }
 
 test "parts by hand, and tabs" {
