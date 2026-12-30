@@ -1,0 +1,25 @@
+// Code in a font of the program's own, of the std `ui` module, in a window
+// (test/ui.sh): the font's file is the program's first argument.
+use ui
+
+enum Msg {
+    Wrote(Str, Int, Int),
+}
+
+fn view(s: Str) -> ui.Node[Msg] {
+    ui.Column([ui.Text("read"), ui.Grow(ui.Editor(ui.draft("a", s, 0, 0), "The code", |s, a, b| Wrote(s, a, b)))])
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    ui.code_font(root.ui, [(root.fs.read(root.args()[0])?).to_bytes()])?
+    match ui.code_font(root.ui, ["no font".to_bytes()]) {
+        Ok(_) => root.stdout.print("a font?"),
+        Err(e) => root.stdout.print("{e}"),
+    }
+    let _ = ui.run(root.ui, "Font", "fn main() => 0 // il1", channel(1), view, |mut s: Str, m: Msg| {
+        match m {
+            Wrote(t, _, _) => { s = t },
+        }
+    })?
+    Ok(())
+}
