@@ -37,13 +37,15 @@
    asks which they are, the last one first: 't' and their paths, one to a
    line. 'a' has one of them in the name's place, and is answered as 'd' is,
    without a dialog: that the user picked it once is what allows it, so any
-   other path is an error. */
+   other path is an error. 'x' has it forget them all, and is answered with
+   an empty 't'. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -281,6 +283,10 @@ static void ui_recent_put(const char *dir, int in) {
   } else if (fd >= 0) close(fd);
   free(all);
 }
+static void ui_recent_clear(void) {
+  char at[PATH_MAX + 64], self[PATH_MAX];
+  if (uf_recent && ui_recent_at(at, sizeof at, self) == 0) unlink(at);
+}
 /* One of them again. It has to be the folder it was: a link that has come to
    be there leads to one that nobody picked. */
 static void ui_recent_open(int to, const char *path) {
@@ -353,6 +359,7 @@ static void *ui_files_serve(void *arg) {
     if (a.name >= b + n) break;
     a.kinds = a.name + strlen(a.name) + 1;
     if (a.kinds >= b + n) break;
+    if (a.kind == 'x') { ui_recent_clear(); a.kind = 'r'; }
     if (a.kind == 'r') { char *all = ui_recent_read(); ui_files_answer(3, 't', all, -1); free(all); free(b); continue; }
     if (a.kind == 'a') { ui_recent_open(3, a.name); free(b); continue; }
 #ifdef __APPLE__

@@ -5,12 +5,13 @@ use ui
 enum Msg {
     Pick,
     Again(Str),
+    Forget,
 }
 
 fn base(path: Str) -> Str { path.split("/").last() ?? "" }
 
 fn view(a: List[Str]) -> ui.Node[Msg] {
-    ui.Column([ui.Button("Pick", Pick)] + a.map(|p| ui.Button(base(p), Again(p))))
+    ui.Column([ui.Button("Pick", Pick)] + a.map(|p| ui.Button(base(p), Again(p))) + [ui.Button("Forget", Forget)])
 }
 
 fn main(root: Root) -> Result[(), IoError] {
@@ -26,6 +27,7 @@ fn main(root: Root) -> Result[(), IoError] {
             while let Some(m) = asks.recv() {
                 match m {
                     Pick => if let Ok(Some(f)) = ui.open_folder(root.ui, "Open", []) { root.stdout.print("picked {base(f.path)}") },
+                    Forget => root.stdout.print("{ui.forget_recent(root.ui).is_ok()} {ui.recent_folders(root.ui) ?? []}"),
                     Again(p) => match ui.open_recent(root.ui, p) {
                         Ok(f) => root.stdout.print("{base(f.path)} {f.fs.read("a.md") ?? "-"}"),
                         Err(_) => root.stdout.print("no {base(p)}"),

@@ -136,8 +136,8 @@ said=$(kept "$tmp/pick/one;$tmp/pick/gone;" "1000 cb0;2500 cb0;4000 q") || { ech
 rmdir "$tmp/pick/gone"
 said=$(kept "" "1000 cb2;2000 cb1;3000 q") || { echo "ui: the kept folders failed"; exit 1; }
 [ "$said" = "$(printf '["gone", "one"]\nfalse\none a\n\nno gone')" ] || { echo "ui: the kept folders said $said"; exit 1; }
-said=$(kept "" "1000 q") || { echo "ui: the folders still kept failed"; exit 1; }
-[ "$said" = "$(printf '["one"]\nfalse')" ] || { echo "ui: the folders still kept said $said"; exit 1; }
+said=$(kept "" "1000 cb2;2000 q") || { echo "ui: the folders still kept failed"; exit 1; }
+[ "$said" = "$(printf '["one"]\nfalse\ntrue []')" ] || { echo "ui: the folders still kept said $said"; exit 1; }
 # all that can be done in one, which on Linux the helper does
 mkdir "$tmp/pick/three"
 echo no > "$tmp/pick/secret.txt"

@@ -10,13 +10,14 @@
      6 X Y  the wheel    7 HELD KEY  a key, or the text it types
      8 FROM TO TEXT      the field's text, and what is selected in bytes
      9 ID   a control was pressed           10 ID   a tab is to close
+     11 X Y where the pointer is, before a 6 when that is another place
    The pointer and the wheel say more than a program can draw. So of 1, 3 and
    6 there is one on its way at a time, with its number as the event's change;
    what comes meanwhile is kept, the last place and the sum of the wheel's,
    until the program has drawn what came of that one (the operation Y). */
-enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED };
+enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED, UI_OVER };
 enum { UI_SHIFT = 1, UI_ALT = 2, UI_COMMAND = 4 };
-typedef struct { int id; int64_t sent, heard; int sized, moved; double width, height, x, y, dx, dy; } UiBoard;
+typedef struct { int id; int64_t sent, heard; int sized, moved, over; double width, height, x, y, dx, dy, ox, oy; } UiBoard;
 
 static long long ui_mil(double x) { return x > -1e9 && x < 1e9 ? (long long)(x * 1000) : 0; }
 static void ui_board_say(UiBoard *b, int what, int64_t nth, double x, double y) {
@@ -30,6 +31,7 @@ static void ui_board_flush(UiBoard *b) {
   if (ui_mil(b->dx) || ui_mil(b->dy)) {
     double x = b->dx, y = b->dy;
     b->dx = b->dy = 0;
+    if (b->over) { b->over = 0; ui_board_say(b, UI_OVER, 0, b->ox, b->oy); }
     ui_board_say(b, UI_WHEEL, ++b->sent, x, y);
   }
   if (b->moved) { b->moved = 0; ui_board_say(b, UI_MOVED, ++b->sent, b->x, b->y); }
@@ -44,6 +46,8 @@ static void ui_board_size(UiBoard *b, double width, double height) {
   ui_board_next(b);
 }
 static void ui_board_move(UiBoard *b, double x, double y) { b->x = x; b->y = y; b->moved = 1; ui_board_next(b); }
+/* where the wheel that comes next turns */
+static void ui_board_over(UiBoard *b, double x, double y) { if (x != b->ox || y != b->oy) { b->ox = x; b->oy = y; b->over = 1; } }
 static void ui_board_wheel(UiBoard *b, double dx, double dy) { b->dx += dx; b->dy += dy; ui_board_next(b); }
 /* the others go at once, after what came before them */
 static void ui_board_down(UiBoard *b, double x, double y, int times, int held) {

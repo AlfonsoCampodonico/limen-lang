@@ -15,7 +15,7 @@
 #include <string.h>
 #include <unistd.h>
 
-typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
+typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far, bool recent); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #ifndef UI_BOARD   // dev/ui/drive_mac.m has one that is not the user's
 #define UI_BOARD NSPasteboard.generalPasteboard
@@ -2062,6 +2062,8 @@ static NSDictionary *ui_writing(LimenEditor *t);
   double by = e.hasPreciseScrollingDeltas ? 1 : 16, x = -e.scrollingDeltaX * by, y = -e.scrollingDeltaY * by;
   // fingers never go quite straight
   if (fabs(y) > 2 * fabs(x)) x = 0; else if (fabs(x) > 2 * fabs(y)) y = 0;
+  NSPoint at = [self place:e];
+  ui_board_over(&board, at.x, at.y);
   ui_board_wheel(&board, x, y);
 }
 

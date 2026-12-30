@@ -25,7 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
+typedef struct { void (*help)(const char *name, void (*allow)(const char *dir)); void (*files)(const char *(*picked)(const char *token, const char *dir), int far, bool recent); void (*connect)(int sandboxed); void (*loop)(void); void (*done)(void); char **(*args)(int *argc, char **argv); } WUiHooks;
 extern const WUiHooks *w_ui_hooks;
 #define UI_NO_HELPER   // iOS shows its dialogs for the program itself
 #include "limen_ui_files.h"
@@ -538,7 +538,10 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
   CGPoint p = s.contentOffset, was = self.looked;
   self.looked = p;
   self.rolled = NSProcessInfo.processInfo.systemUptime;
-  if (!self.off && (p.x != was.x || p.y != was.y)) ui_board_wheel(&board, p.x - was.x, p.y - was.y);
+  if (self.off || (p.x == was.x && p.y == was.y)) return;
+  // where the finger is, or was when it let go
+  if (s.dragging && !s.decelerating) { CGPoint at = [s.panGestureRecognizer locationInView:self]; ui_board_over(&board, at.x, at.y); }
+  ui_board_wheel(&board, p.x - was.x, p.y - was.y);
 }
 // at rest it goes back to the middle, so that there is always more
 - (void)rests {
@@ -2379,7 +2382,7 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
   static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;   // one dialog at a time
   @autoreleasepool {
     char k = kind[0];
-    if (k == 'r' || k == 'a') return ui_files_keep(k == 'r' ? 't' : 'e', -1, strdup(k == 'r' ? "" : "iOS keeps no folders that were picked before"));
+    if (k == 'r' || k == 'x' || k == 'a') return ui_files_keep(k != 'a' ? 't' : 'e', -1, strdup(k != 'a' ? "" : "iOS keeps no folders that were picked before"));
     NSMutableArray<UTType *> *types = [NSMutableArray array];
     for (NSString *s in [ui_string(kinds, strlen(kinds)) componentsSeparatedByString:@"\n"]) {
       UTType *t = s.length ? [UTType typeWithFilenameExtension:s] : nil;
@@ -2478,7 +2481,7 @@ static char **ui_args(int *argc, char **argv) {
 }
 static void ui_connect(int sandboxed) { (void)sandboxed; }
 static void ui_nothing(void) {}
-static void ui_no_files(const char *(*picked)(const char *token, const char *dir), int far) { (void)far; ui_folder_picked = picked; }
+static void ui_no_files(const char *(*picked)(const char *token, const char *dir), int far, bool recent) { (void)far; (void)recent; ui_folder_picked = picked; }
 static void ui_help(const char *name, void (*allow)(const char *dir)) { (void)name; (void)allow; }
 static jmp_buf ui_out;
 static void ui_run(void) {
