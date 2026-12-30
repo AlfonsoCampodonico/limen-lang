@@ -34,6 +34,105 @@ pub fn decode[T](b: Bytes) -> Result[T, Str] {
     panic("protobuf.decode: the compiler writes this for each type")
 }
 
+// A message type as a value, for a library that takes messages of any type
+// and needs nothing from the compiler: its conversions, and what it is made
+// of. `protobuf.of()` gives the `Of[T]` of the type expected where it is
+// written:
+//
+//   pub fn publish[T](q: Queue, msg: T, of: protobuf.Of[T]) { ... }
+//
+//   publish(q, OrderPlaced { id: 7 }, protobuf.of())
+//
+// `name` is the type's name without its module, and `types` every message
+// and enum it reaches, itself first, each once and by such a name: two
+// types of one name in two modules are `Item` and `Item2`, and `Page[Item]`
+// is `Page_Item`.
+pub struct Of[T] {
+    pub name: Str,
+    pub types: List[Type],
+    pub to: fn(T) -> Bytes,
+    pub from: fn(Bytes) -> Result[T, Str],
+}
+
+// A message with its fields, or an enum with its variants and their
+// numbers.
+pub enum Type {
+    Message(Str, List[Field]),
+    Enum(Str, List[(Str, Int)]),
+}
+
+// A field: its name and number, how often it is there, and what it holds:
+// `kind` is protobuf's word for a scalar (`int64`, `string`, `sfixed32`),
+// or `message` or `enum`, whose name is then `of`.
+pub struct Field {
+    pub name: Str,
+    pub number: Int,
+    pub label: Label,
+    pub kind: Str,
+    pub of: Str,
+}
+
+// How often a field is there: always, perhaps, any number of times, as the
+// values of a map whose keys are of the scalar named, or as one of the
+// choices of the oneof named.
+pub enum Label {
+    One,
+    Optional,
+    Repeated,
+    MapOf(Str),
+    OneOf(Str),
+}
+
+// The message type expected where this is written: `let p: protobuf.Of[Ping]
+// = protobuf.of()`, or an argument. The compiler puts the type's own
+// function in its place (E0212 where the type is not known or has no
+// protobuf form); this body never runs.
+pub fn of[T]() -> Of[T] {
+    panic("protobuf.of: the compiler writes this for each type")
+}
+
+// What the compiler's `of` calls: `about` has a line for each part of the
+// type (`proto_about` in the compiler's derive.lmn).
+fn made[T](about: Str, to: fn(T) -> Bytes, from: fn(Bytes) -> Result[T, Str]) -> Of[T] {
+    let mut types: List[Type] = []
+    let mut name = ""
+    let mut message = true
+    let mut fields: List[Field] = []
+    let mut variants: List[(Str, Int)] = []
+    for line in (about + "\nend").split("\n") {
+        let w = line.split(" ")
+        if w[0] == "f" {
+            let label = if w[3] == "optional" {
+                Optional
+            } else if w[3] == "repeated" {
+                Repeated
+            } else if w[3] == "oneof" {
+                OneOf(w[6])
+            } else if w[3].starts_with("map:") {
+                MapOf(w[3].slice(4, w[3].len()))
+            } else {
+                One
+            }
+            fields.push(Field { name: w[1], number: w[2].parse_int() ?? 0, label, kind: w[4], of: if w[5] == "-" { "" } else { w[5] } })
+        } else if w[0] == "v" {
+            variants.push((w[1], w[2].parse_int() ?? 0))
+        } else {
+            if name != "" {
+                types.push(if message { Message(name, fields) } else { Type.Enum(name, variants) })
+            }
+            name = w.get(1) ?? ""
+            message = w[0] == "m"
+            fields = []
+            variants = []
+        }
+    }
+    let first = match types[0] {
+        Message(n, _) => n,
+        Type.Enum(n, _) => n,
+    }
+    Of { name: first, types, to, from }
+}
+
 // How deep messages may be inside each other when decoding, as protobuf's
 // own libraries allow; deeper input is an error rather than a deep stack.
 pub fn max_depth() -> Int {

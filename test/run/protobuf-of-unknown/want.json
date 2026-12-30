@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "protobuf-of-unknown.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0212",
+  "says": "say the type: `let p: protobuf.Of[Ping] = protobuf.of()`"
+}
