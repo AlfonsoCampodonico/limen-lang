@@ -119,6 +119,34 @@ def layers():
     ok("a video in a box, over nothing", len(fr) == 150 and small == [60 + i for i in range(60)] and at(100, 20, 20) == grey, small)
 
 
+def many():
+    """More shots than one ffmpeg gets: a talk with cutaways in front, which
+    hide a small picture between the two, and a fade that goes on for long."""
+    away = [{"file": "b.mp4", "at": 0.3 + i * 0.4, "from": i * 0.2, "to": i * 0.2 + 0.2, "picture": {"fit": "stretch"}, "sound": {"mute": True}} for i in range(24)]
+    box = {"x": 0, "y": 0, "width": 0.25, "height": 0.25}
+    render({"width": 640, "height": 360, "fps": 29.97, "pictures": [
+        {"clips": [{"file": "a.mp4"}]},
+        {"clips": [{"file": "white.png", "at": 1, "to": 8, "picture": {"box": {**box, "width": 0.140625}, "fade_in": 4, "fade_out": 2}}]},
+        {"clips": away}]}, "many.mp4")
+    real = 30000 / 1001
+    fr, bad = frames("many.mp4", 640, 360), []
+    for n, f in enumerate(fr):
+        want = shown(30, 0, n, real)
+        for c in away:
+            first, after = frame(real, c["at"]), frame(real, c["at"] + 0.2)
+            if first <= n < after:
+                want = shown(60, c["from"], n - first, real)
+        corner, first, last = f[640 * 20 + 40], frame(real, 1), frame(real, 9)
+        cut = any(frame(real, c["at"]) <= n < frame(real, c["at"] + 0.2) for c in away)
+        part = min(1, (n - first) / 120, (last - n) / 60) if first <= n < last and not cut else 0
+        bar = f[640 * 340 + 40]
+        if number(f, 640, 360) not in want or abs(corner - (bar + (255 - bar) * part)) > 6:
+            bad.append((n, number(f, 640, 360), want, corner, bar, round(part, 2)))
+    ok("every frame of an edit made in parts", len(fr) == 300 and not bad, (len(fr), bad[:5]))
+    x = sound("many.mp4")
+    ok("its sound is whole", all(near(rms(x, t, t + 0.5), 0.0884) for t in range(1, 9)), [round(rms(x, t, t + 0.5), 4) for t in range(1, 9)])
+
+
 def sounds():
     render({"sounds": [{"volume": 0.5, "clips": [
         {"file": "loud.wav", "at": 1, "from": 2, "to": 4, "sound": {"volume": 0.8, "fade_in": 0.5, "fade_out": 1}}, {"file": "loud.wav", "at": 4, "to": 5}]}]}, "s.wav")
@@ -224,7 +252,7 @@ with ThreadPoolExecutor() as pool:
     ff("-i", "a.mp4", "-t", "2", "-vf", "scale=320:180", "-output_ts_offset", "2", "-c:v", "libx264", "-c:a", "copy", "g2.ts")
     with open("grows.ts", "wb") as f:
         f.write(open("g1.ts", "rb").read() + open("g2.ts", "rb").read())
-    tests = [lambda: cuts(30, "30.mp4"), lambda: cuts(29.97, "2997.mp4"), lambda: cuts(24, "24.mkv"), lambda: cuts(60, "60.mov"), lambda: cuts(25, "25.webm"), layers, sounds, ducks, together, words, odd_files, refused, joined]
+    tests = [lambda: cuts(30, "30.mp4"), lambda: cuts(29.97, "2997.mp4"), lambda: cuts(24, "24.mkv"), lambda: cuts(60, "60.mov"), lambda: cuts(25, "25.webm"), many, layers, sounds, ducks, together, words, odd_files, refused, joined]
 
     def attempt(t):
         try:

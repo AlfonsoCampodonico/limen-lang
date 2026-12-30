@@ -215,21 +215,100 @@ fn media(sources: Map[Str, Source]) -> Map[Str, edit.Media] {
     map(sources.entries().map(|p| (p.0, p.1.media)))
 }
 
+// ---------- what is seen ----------
+
+// A part of a clip that is seen, in frames of the edit.
+struct Shot {
+    clip: edit.Clip,
+    source: Source,
+    // the clip's own frames, for its fades
+    first: Int,
+    after: Int,
+    // those of them that this is
+    from: Int,
+    to: Int,
+    // Nothing is seen behind it, or only the background. Such shots follow
+    // each other, and only the others have to be laid over something.
+    ground: Bool,
+}
+
+// The parts of the clips that no clip in front covers whole: first the
+// ground in the order of time, then the others from the back to the front.
+fn shots(e: edit.Edit, sources: Map[Str, Source]) -> List[Shot] {
+    let mut covered: List[(Int, Int)] = []
+    let mut ground: List[Shot] = []
+    let mut over: List[Shot] = []
+    for (i, t) in e.pictures.with_index().reverse() {
+        let mut covers: List[(Int, Int)] = []
+        let mut here: List[Shot] = []
+        for c in t.clips {
+            if c.picture.opacity <= 0.0 { continue }
+            let source = sources[c.file]
+            let (first, after) = c.frames(e.fps)
+            let is_whole = is_solid(e, c, source) && fills(e, c, source)
+            for (from, to) in without((first, after), covered) {
+                let shot = Shot { clip: c, source, first, after, from, to, ground: is_whole || i == 0 }
+                if shot.ground { ground.push(shot) } else { here.push(shot) }
+            }
+            if is_whole { covers.push((first, after)) }
+        }
+        covered = covered + covers
+        over = here + over
+    }
+    ground.sort_by(|s| s.from) + over
+}
+
+// `span` less `holes`.
+fn without(span: (Int, Int), holes: List[(Int, Int)]) -> List[(Int, Int)] {
+    let mut left = [span]
+    for (from, to) in holes {
+        left = left.flat_map(|s| if to <= s.0 || from >= s.1 { [s] } else { [(s.0, from), (to, s.1)].filter(|x| x.0 < x.1) })
+    }
+    left
+}
+
+fn is_solid(e: edit.Edit, c: edit.Clip, s: Source) -> Bool {
+    let p = c.picture
+    !s.clear && p.opacity >= 1.0 && edit.frame(e.fps, p.fade_in) == 0 && edit.frame(e.fps, p.fade_out) == 0
+}
+
+fn fills(e: edit.Edit, c: edit.Clip, s: Source) -> Bool {
+    let at = edit.spot(e, c.picture, s.media.width, s.media.height)
+    let box = edit.box_spot(e, c.picture)
+    let (x, y) = (at.x.max(box.x), at.y.max(box.y))
+    x <= 0 && y <= 0 && (at.x + at.width).min(box.x + box.width) >= e.width && (at.y + at.height).min(box.y + box.height) >= e.height
+}
+
+// Where to cut the edit so that no part has more than `most` shots: each is
+// a file that ffmpeg holds open with some pictures of it in memory.
+fn cuts(all: List[Shot], total: Int, most: Int) -> List[(Int, Int)] {
+    let mut parts: List[(Int, Int)] = []
+    let mut from = 0
+    let mut count = 0
+    let mut last = 0
+    for s in all.sort_by(|s| s.from) {
+        if count >= most && s.from > last && s.from > from {
+            parts.push((from, s.from))
+            from = s.from
+            // those that go on in the next part
+            count = all.count(|x| x.from < from && x.to > from)
+        }
+        count = count + 1
+        last = s.from
+    }
+    parts + [(from, total)]
+}
+
 // ---------- the graph ----------
 
-// What ffmpeg is told: its inputs, and the filters between them and the
-// streams [v] and [a].
+// What ffmpeg is told: its inputs, and the filters from them to a stream.
 struct Plan {
     inputs: List[Str],
     graph: List[Str],
-    count: Int,
-    picture: Bool,
-    sound: Bool,
 }
 
 fn rate_text(fps: Float) -> Str {
     let (n, d) = edit.rate(fps)
-    // 12.5 is 12500/1000, which edit.rate leaves as it is
     "{n}/{d}"
 }
 
@@ -238,17 +317,17 @@ fn plain(x: Float) -> Str {
     x.to_fixed(6)
 }
 
-fn bt709() -> Str {
-    "out_color_matrix=bt709:out_range=tv"
+fn tags() -> Str {
+    "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 }
 
 // Reads a file from the last whole picture before `from`: what is earlier
 // has negative times, which the filters cut off exactly. Were ffmpeg to cut,
 // the picture that shows at `from`, but began before it, would be lost.
-fn input(s: Source, from: Float) -> List[Str] {
+fn input(s: Source, from: Float, only: Str) -> List[Str] {
     let seek = if s.media.still { [] } else { ["-noaccurate_seek", "-seek_timestamp", "1", "-ss", plain(from - early(s, from) + s.origin)] }
     // a file whose size changes in the middle goes on through the same filters
-    seek + ["-reinit_filter", "0", "-i", "file:{s.path}"]
+    seek + [only, "-reinit_filter", "0", "-i", "file:{s.path}"]
 }
 
 // How much earlier than `from` it is read, for the filters to take off.
@@ -256,39 +335,117 @@ fn early(s: Source, from: Float) -> Float {
     if !s.loose { 0.0 } else if from < 5.0 { from } else { 5.0 }
 }
 
-// The filters of one clip's picture, up to its place in time.
-fn picture_filters(e: edit.Edit, c: edit.Clip, s: Source, tone_map: Bool) -> Str {
+// The input of a shot, and the filters that make its frames of it.
+fn shot_plan(e: edit.Edit, shot: Shot, number: Int, tone_map: Bool) -> (List[Str], Str) {
+    let (c, s) = (shot.clip, shot.source)
     let p = c.picture
-    let (first, after) = c.frames(e.fps)
-    let n = after - first
-    let at = edit.spot(e, p, s.media.width, s.media.height)
-    let box = edit.box_spot(e, p)
+    let n = shot.after - shot.first
     let fade_in = edit.frame(e.fps, p.fade_in).min(n)
     let fade_out = edit.frame(e.fps, p.fade_out).min(n)
-    let before = early(s, c.from)
-    let mut fs = if before > 0.0 { ["setpts=PTS-{plain(before)}/TB"] } else { [] }
+    // The frames of the clip before the shot are not read, unless a fade is
+    // under way there: then they are made, and dropped.
+    let skip = shot.from - shot.first
+    let still = skip.min(n - fade_out)
+    let unread = if still < fade_in { 0 } else { still }
+    let count = shot.to - shot.first - unread
+    let from = c.from + edit.seconds(e.fps, unread)
+    let before = early(s, from)
+    let at = edit.spot(e, p, s.media.width, s.media.height)
+    let box = edit.box_spot(e, p)
+    let mut fs = if before > 0.0 && !s.media.still { ["setpts=PTS-{plain(before)}/TB"] } else { [] }
     fs.push("fps={rate_text(e.fps)}:start_time=0:round=near")
     if s.color == Bright && tone_map {
         fs.push("zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
     }
-    let from = if s.color == Untold { "in_color_matrix=bt709:" } else { "" }
-    fs.push("scale={at.width}:{at.height}:flags=bicubic:{from}out_color_matrix=bt709:out_range=tv")
+    let matrix = if s.color == Untold { "in_color_matrix=bt709:" } else { "" }
+    fs.push("scale={at.width}:{at.height}:flags=bicubic:{matrix}out_color_matrix=bt709:out_range=tv")
     if at.width > box.width || at.height > box.height {
         fs.push("crop={at.width.min(box.width)}:{at.height.min(box.height)}:{(box.x - at.x).max(0)}:{(box.y - at.y).max(0)}")
     }
-    let pixels = if s.clear || p.opacity < 1.0 || fade_in > 0 || fade_out > 0 { "yuva420p" } else { "yuv420p" }
+    let pixels = if is_solid(e, c, s) { "yuv420p" } else { "yuva420p" }
     fs.push("setsar=1,format={pixels},{tags()}")
-    fs.push("tpad=stop=-1:stop_mode=clone,trim=end_frame={n}")
+    fs.push("tpad=stop=-1:stop_mode=clone,trim=end_frame={count}")
     if p.opacity < 1.0 { fs.push("lutyuv=a=val*{plain(p.opacity)}") }
-    if fade_in > 0 { fs.push("fade=t=in:s=0:n={fade_in}:alpha=1") }
-    if fade_out > 0 { fs.push("fade=t=out:s={n - fade_out}:n={fade_out}:alpha=1") }
-    fs.push("setpts=PTS+{first}")
-    fs.join(",")
+    if fade_in > 0 && unread == 0 { fs.push("fade=t=in:s=0:n={fade_in}:alpha=1") }
+    if fade_out > 0 { fs.push("fade=t=out:s={n - fade_out - unread}:n={fade_out}:alpha=1") }
+    if skip > unread { fs.push("trim=start_frame={skip - unread},setpts=PTS-{skip - unread}") }
+    (input(s, from, "-an"), "[{number}:{s.picture}]{fs.join(",")}")
 }
 
-fn tags() -> Str {
-    "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+// Where the upper left corner of what shows of it is.
+fn corner(e: edit.Edit, shot: Shot) -> (Int, Int) {
+    let at = edit.spot(e, shot.clip.picture, shot.source.media.width, shot.source.media.height)
+    let box = edit.box_spot(e, shot.clip.picture)
+    (at.x.max(box.x), at.y.max(box.y))
 }
+
+fn background(e: edit.Edit, count: Int) -> Str {
+    "color=c=0x{e.background.slice(1, 7)}:s={e.width}x{e.height}:r={rate_text(e.fps)},format=rgb24,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1,{tags()},trim=end_frame={count}"
+}
+
+// The picture of the frames `from` up to `to`, as the stream [v].
+fn picture_plan(e: edit.Edit, all: List[Shot], from: Int, to: Int, ass: Option[Str], tone_map: Bool) -> Plan {
+    let here = all.filter(|s| s.from < to && s.to > from).map(|s| { s with from: s.from.max(from), to: s.to.min(to) })
+    let mut inputs: List[Str] = []
+    let mut graph: List[Str] = []
+    let mut count = 0
+    // the ground, one piece after another
+    let mut pieces: List[Str] = []
+    let mut at = from
+    for s in here.filter(|s| s.ground) {
+        if s.from > at {
+            graph.push("{background(e, s.from - at)}[g{pieces.len()}]")
+            pieces.push("[g{pieces.len()}]")
+        }
+        let (input, filters) = shot_plan(e, s, count, tone_map)
+        inputs = inputs + input
+        let name = "g{pieces.len()}"
+        let (x, y) = corner(e, s)
+        if is_solid(e, s.clip, s.source) && fills(e, s.clip, s.source) {
+            graph.push("{filters}[{name}]")
+        } else if is_solid(e, s.clip, s.source) && e.background == "#000000" {
+            graph.push("{filters},pad={e.width}:{e.height}:{x}:{y}:black[{name}]")
+        } else {
+            graph.push("{background(e, s.to - s.from)}[b{count}]")
+            graph.push("{filters}[c{count}]")
+            graph.push("[b{count}][c{count}]overlay=x={x}:y={y}:format=auto,format=yuv420p[{name}]")
+        }
+        pieces.push("[{name}]")
+        count = count + 1
+        at = s.to
+    }
+    if at < to {
+        graph.push("{background(e, to - at)}[g{pieces.len()}]")
+        pieces.push("[g{pieces.len()}]")
+    }
+    let one = if pieces.len() == 1 { "null" } else { "concat=n={pieces.len()}" }
+    let (n, d) = edit.rate(e.fps)
+    // numbered as in the edit, which the text goes by
+    graph.push("{pieces.join("")}{one},settb={d}/{n},setpts=N+{from}[p0]")
+    let mut behind = "p0"
+    let half = edit.seconds(e.fps, 1) / 2.0
+    for s in here.filter(|s| !s.ground) {
+        let (input, filters) = shot_plan(e, s, count, tone_map)
+        inputs = inputs + input
+        let (x, y) = corner(e, s)
+        graph.push("{filters},setpts=PTS+{s.from}[c{count}]")
+        // by time, since `n` counts the frames of either input
+        let when = "{plain(edit.seconds(e.fps, s.from) - half)},{plain(edit.seconds(e.fps, s.to) - half)}"
+        graph.push("[{behind}][c{count}]overlay=x={x}:y={y}:format=auto:enable='between(t,{when})',format=yuv420p[p{count + 1}]")
+        behind = "p{count + 1}"
+        count = count + 1
+    }
+    // The file is in the graph itself: ffmpeg opens it more than once, so it
+    // can't come through a pipe. `\\:` is a colon that ends nothing.
+    let write = match ass {
+        Some(text) => "subtitles=filename='data\\:text/plain;base64,{base64.encode_str(text)}':original_size={e.width}x{e.height},",
+        None => "",
+    }
+    graph.push("[{behind}]{write}format=yuv420p,setpts=PTS-{from},{tags()}[v]")
+    Plan { inputs, graph }
+}
+
+// ---------- what is heard ----------
 
 // The filters of one clip's sound, up to its place in time.
 fn sound_filters(e: edit.Edit, t: edit.Track, c: edit.Clip, s: Source) -> Str {
@@ -324,55 +481,27 @@ fn is_heard(t: edit.Track, c: edit.Clip, s: Source) -> Bool {
     s.media.channels > 0 && !t.mute && !c.sound.mute && t.volume * c.sound.volume > 0.0
 }
 
-// `e` is settled. `picture` is whether the output has one, and `words`
-// the text to draw, as an ASS file.
-fn plan(e: edit.Edit, sources: Map[Str, Source], picture: Bool, words: Option[Str], tone_map: Bool) -> Plan {
-    let total = edit.length(e)
+// All the sound, as the stream [a], when there is any. `count` inputs come
+// before its own.
+fn sound_plan(e: edit.Edit, sources: Map[Str, Source], before: Int) -> Option[Plan] {
     let mut inputs: List[Str] = []
     let mut graph: List[Str] = []
-    let mut count = 0
+    let mut count = before
     let mut voices: List[Str] = []
     let mut music: List[Str] = []
-    let mut behind = "p"
-    if picture {
-        graph.push("color=c=0x{e.background.slice(1, 7)}:s={e.width}x{e.height}:r={rate_text(e.fps)},format=rgb24,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1,{tags()},trim=end_frame={total}[p]")
-    }
-    for (is_front, t) in e.pictures.map(|t| (true, t)) + e.sounds.map(|t| (false, t)) {
+    for t in e.pictures + e.sounds {
         for c in t.clips {
             let s = sources[c.file]
-            let shown = picture && is_front && c.picture.opacity > 0.0
-            let heard = is_heard(t, c, s)
-            if !shown && !heard { continue }
-            inputs = inputs + input(s, c.from)
-            if shown {
-                let (first, after) = c.frames(e.fps)
-                let at = edit.spot(e, c.picture, s.media.width, s.media.height)
-                let box = edit.box_spot(e, c.picture)
-                // by time, since `n` counts the frames of either input
-                let half = edit.seconds(e.fps, 1) / 2.0
-                graph.push("[{count}:{s.picture}]{picture_filters(e, c, s, tone_map)}[c{count}]")
-                graph.push("[{behind}][c{count}]overlay=x={at.x.max(box.x)}:y={at.y.max(box.y)}:format=auto:enable='between(t,{plain(edit.seconds(e.fps, first) - half)},{plain(edit.seconds(e.fps, after) - half)})',format=yuv420p[p{count}]")
-                behind = "p{count}"
-            }
-            if heard {
-                graph.push("[{count}:{s.sound}]{sound_filters(e, t, c, s)}[s{count}]")
-                if t.duck { music.push("s{count}") } else { voices.push("s{count}") }
-            }
+            if !is_heard(t, c, s) { continue }
+            inputs = inputs + input(s, c.from, "-vn")
+            graph.push("[{count}:{s.sound}]{sound_filters(e, t, c, s)}[s{count}]")
+            if t.duck { music.push("s{count}") } else { voices.push("s{count}") }
             count = count + 1
         }
     }
-    if picture {
-        // The file is in the graph itself: ffmpeg opens it more than once, so
-        // it can't come through a pipe. `\\:` is a colon that ends nothing.
-        let write = match words {
-            Some(ass) => "subtitles=filename='data\\:text/plain;base64,{base64.encode_str(ass)}':original_size={e.width}x{e.height},",
-            None => "",
-        }
-        graph.push("[{behind}]{write}format=yuv420p,{tags()}[v]")
-    }
-    let samples = edit.sample(e.fps, total)
+    if inputs.is_empty() { return None }
     // as long as the edit: silence after the end, and nothing past it
-    let whole = "apad,atrim=end_sample={samples}"
+    let whole = "apad,atrim=end_sample={edit.sample(e.fps, edit.length(e))}"
     if !voices.is_empty() && !music.is_empty() {
         graph.push(mix(voices, "vs"))
         graph.push("[vs]{whole},asplit[v1][v2]")
@@ -380,12 +509,11 @@ fn plan(e: edit.Edit, sources: Map[Str, Source], picture: Bool, words: Option[St
         graph.push("[ms]{whole}[m1]")
         graph.push("[m1][v2]sidechaincompress=threshold=0.02:ratio=6:attack=30:release=500:knee=4[m2]")
         graph.push(mix(["v1", "m2"], "all"))
-    } else if !(voices + music).is_empty() {
+    } else {
         graph.push(mix(voices + music, "all"))
     }
-    let sound = !(voices + music).is_empty()
-    if sound { graph.push("[all]{whole},alimiter=limit=1:level=0:latency=1,{whole}[a]") }
-    Plan { inputs, graph, count, picture, sound }
+    graph.push("[all]{whole},alimiter=limit=1:level=0:latency=1,{whole}[a]")
+    Some(Plan { inputs, graph })
 }
 
 // ---------- text ----------
@@ -559,9 +687,9 @@ pub fn render(
     let sources = look_all(exec, e, folder)?
     let whole = edit.settle(e, media(sources)).map_error(|why| Wrong(why))?
     let total = edit.length(whole)
-    let (picture, sub) = match kind {
-        Movie(_, _, sub) => (true, sub),
-        Only(_) => (false, ""),
+    let picture = match kind {
+        Movie(_, _, _) => true,
+        Only(_) => false,
     }
     let mut lines: List[Str] = []
     let mut beside: List[Str] = []
@@ -584,26 +712,101 @@ pub fn render(
         if bright && !tone_map { notes.push("the colours of HDR video look paler than they should: this ffmpeg has no `zscale` filter") }
     }
     let ass = if text { Some(words(e, lines)) } else { None }
-    let p = plan(whole, sources, picture, ass, tone_map)
-    if !picture && !p.sound { return Err(Wrong(["there is no sound in it"])) }
-    // The graph goes through its input, since an argument can't be that long.
-    // ffmpeg 7 has a new name for the option.
-    let script = if is_old(exec)? { "-filter_complex_script" } else { "-/filter_complex" }
-    let mut args = ["-v", "error", "-nostdin", "-y", "-progress", "pipe:1", "-stats_period", "0.25"] + p.inputs + beside + [script, "pipe:0"]
+    let old = is_old(exec)?
+    let seen = if picture { shots(whole, sources) } else { [] }
+    // One ffmpeg does all of a short edit. A longer one has a part made after
+    // the other, each by its own, and sent here to the one that writes.
+    let parts = cuts(seen, total, 12)
+    let is_split = parts.len() > 1
+    let (base, count) = if !picture { (Plan { inputs: [], graph: [] }, 0) } else if is_split {
+        (Plan { inputs: raw_input(e), graph: [] }, 1)
+    } else {
+        (picture_plan(whole, seen, 0, total, ass, tone_map), seen.len())
+    }
+    let (heard, has_sound) = match sound_plan(whole, sources, count) {
+        Some(p) => (p, true),
+        None => (Plan { inputs: [], graph: [] }, false),
+    }
+    if !picture && !has_sound { return Err(Wrong(["there is no sound in it"])) }
+    let graph = (base.graph + heard.graph).join(";\n")
+    let mut args = ["-v", "error", "-nostdin", "-y", "-progress", "pipe:1", "-stats_period", "0.25"] + base.inputs + heard.inputs + beside
+    if graph != "" {
+        // Its input is taken by the pictures of the parts, and Linux has no
+        // longer argument.
+        if is_split && graph.len() > 130000 { return Err(Wrong(["it has too many clips with sound to render at once"])) }
+        args = args + if is_split { ["-filter_complex", graph] } else { script(old) }
+    }
     match kind {
         Movie(video, sound, sub) => {
-            args = args + ["-map", "[v]"] + video + ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
-            if p.sound { args = args + ["-map", "[a]"] + sound }
-            if !beside.is_empty() { args = args + ["-map", "{p.count}:s:0", "-c:s", sub] }
+            args = args + ["-map", if is_split { "0:v" } else { "[v]" }] + video
+            args = args + ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+            if has_sound { args = args + ["-map", "[a]"] + sound }
+            if !beside.is_empty() { args = args + ["-map", "{count + heard.inputs.count(|a| a == "-i")}:s:0", "-c:s", sub] }
         },
         Only(sound) => { args = args + ["-map", "[a]"] + sound },
     }
     // nothing of the files' own names, places and chapters
     args = args + ["-map_metadata", "-1", "-map_chapters", "-1", "-t", plain(edit.seconds(e.fps, total)), "file:{output}"]
     let run = exec.start("ffmpeg", args).map_error(program)?
-    // when it can't be written ffmpeg has ended, and `wait` says why
-    let _ = run.write(p.graph.join(";\n"))
-    run.close_input()
+    let report = |frame: Int| progress(Progress { frame: frame.max(0).min(total), total })
+    let ended = if is_split {
+        let results = group g interleaved {
+            g.go(|| {
+                let r = make_parts(exec, parts, run, old, |from: Int, to: Int| picture_plan(whole, seen, from, to, ass, tone_map))
+                // it can't end well without the rest
+                if r.is_err() { run.stop() }
+                r
+            })
+            g.go(|| follow(run, e.fps, report))
+        }
+        // `follow` was told to stop, or a part failed, or all is well
+        match (results[0], results[1]) {
+            (_, Err(Stopped)) => Err(Stopped),
+            (Err(why), _) => Err(why),
+            (_, r) => r,
+        }
+    } else {
+        // when it can't be written ffmpeg has ended, and `wait` says why
+        let _ = run.write(graph)
+        run.close_input()
+        follow(run, e.fps, report)
+    }
+    ended?
+    Ok(Done { frames: total, notes })
+}
+
+fn script(old: Bool) -> List[Str] {
+    [if old { "-filter_complex_script" } else { "-/filter_complex" }, "pipe:0"]
+}
+
+// Pictures without a file's format around them, as the parts are sent.
+fn raw_input(e: edit.Edit) -> List[Str] {
+    ["-f", "rawvideo", "-pixel_format", "yuv420p", "-video_size", "{e.width}x{e.height}", "-framerate", rate_text(e.fps)] + ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-i", "pipe:0"]
+}
+
+// Makes the parts in turn and gives their pictures to `to`.
+fn make_parts(exec: Exec, parts: List[(Int, Int)], to: Process, old: Bool, plan: fn(Int, Int) -> Plan) -> Result[(), Failure] {
+    for (from, after) in parts {
+        let p = plan(from, after)
+        let args = ["-v", "error", "-nostdin"] + p.inputs + script(old) + ["-map", "[v]", "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
+        let part = exec.start("ffmpeg", args).map_error(program)?
+        let _ = part.write(p.graph.join(";\n"))
+        part.close_input()
+        let mut piece = part.read().map_error(program)?
+        while piece != "" {
+            // it has ended: `follow` finds out why
+            if to.write(piece).is_err() { return Ok(()) }
+            piece = part.read().map_error(program)?
+        }
+        let o = part.wait().map_error(program)?
+        if o.code != 0 { return Err(Program("ffmpeg failed: {short(o.stderr)}")) }
+    }
+    to.close_input()
+    Ok(())
+}
+
+// Reads how far ffmpeg is until it ends, or stops it when `report` says so.
+fn follow(run: Process, fps: Float, report: fn(Int) -> Bool) -> Result[(), Failure] {
     let mut rest = ""
     while true {
         let piece = run.read().map_error(program)?
@@ -613,8 +816,7 @@ pub fn render(
         for l in ls.take(ls.len() - 1) {
             if !l.starts_with("out_time_us=") { continue }
             let at = l.slice(12, l.len()).parse_int() ?? 0
-            let frame = edit.frame(e.fps, at.max(0).to_float() / 1000000.0).min(total)
-            if !progress(Progress { frame, total }) {
+            if !report(edit.frame(fps, at.max(0).to_float() / 1000000.0)) {
                 run.stop()
                 return Err(Stopped)
             }
@@ -622,5 +824,5 @@ pub fn render(
     }
     let o = run.wait().map_error(program)?
     if o.code != 0 { return Err(Program("ffmpeg failed: {short(o.stderr)}")) }
-    Ok(Done { frames: total, notes })
+    Ok(())
 }
