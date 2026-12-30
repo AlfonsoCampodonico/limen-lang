@@ -126,8 +126,8 @@ fn words_in(toks: List[lexer.Token], uses: Map[Str, Bool], keep: fn(Str) -> Bool
                 for p in parts {
                     if let Interp(code, _) = p {
                         match lexer.lex(code) {
-                            Ok(ts) => {
-                                ok = words_in(ts, uses, keep, mut out) && ok
+                            Ok(toks) => {
+                                ok = words_in(toks, uses, keep, mut out) && ok
                             },
                             Err(_) => {
                                 ok = false
