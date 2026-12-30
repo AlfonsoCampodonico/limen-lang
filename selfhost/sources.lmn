@@ -38,6 +38,16 @@ pub fn board() -> Str {
     embed("../src/runtime/limen_board.c")
 }
 
+// What stands in for Linux in a virtual machine (native.lmn, allocator).
+pub fn vm() -> Str {
+    embed("../src/runtime/limen_vm.c")
+}
+
+// How `limen run --target` starts such a machine.
+pub fn vm_sh() -> Str {
+    embed("../src/runtime/vm.sh")
+}
+
 // What makes Zig's C library one for an Arm Cortex-M0+ (native.lmn, armv6m).
 pub fn armv6m() -> Str {
     embed("../src/runtime/armv6m.sh")

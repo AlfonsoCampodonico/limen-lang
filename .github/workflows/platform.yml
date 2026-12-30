@@ -153,6 +153,20 @@ jobs:
           python3 test/run.py --limen _build/limen --dir test/run --target qemu-m33 --shard 1/6
           python3 test/run.py --limen _build/limen --dir test/run --target qemu-rv32 --shard 2/6
 
+      # limen build --target vm-x86_64: programs that are the kernel of a
+      # virtual machine, and a sixth of the program tests in one
+      - name: Virtual machines
+        if: runner.os == 'Linux' && runner.arch == 'X64'
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+          PATH=$(dirname "$(find "$RUNNER_TEMP/zig" -path '*/ziglang/zig' -type f)"):$PATH
+          export PATH
+          python3 test/run.py --limen _build/limen virtual-machine
+          python3 test/run.py --limen _build/limen --dir test/run --target vm-x86_64 --no-eval --shard 3/6
+
       # limen build --target wasi-wasm32: a library called from Node, a
       # command, and a fifth of the program tests run under wasmtime
       - name: WebAssembly

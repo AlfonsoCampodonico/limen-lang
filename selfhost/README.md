@@ -36,7 +36,7 @@ map, in the order a program goes through them.
 | `exhaust.lmn`, `errsets.lmn`, `units.lmn`, `platforms.lmn`, `exports.lmn`, `ffi.lmn` | the rules of `match`, error sets, units, `@os` and `@arch`, `@export`, and `foreign` |
 | `builtins.lmn`, `prelude.lmn` | the built-in methods and types, and the items every program has |
 | `derive.lmn` | the conversions `json.encode(x)`, `sql.decode(row)` and the like write |
-| `caps.lmn` | what limen.toml lets each dependency do |
+| `caps.lmn` | what limen.toml lets each dependency and module do |
 | `diag.lmn`, `explain.lmn` | diagnostics, and `limen explain` |
 | `disk.lmn`, `paths.lmn`, `clocks.lmn`, `wrapping.lmn`, `release.lmn` | reading files, paths as text, times, arithmetic that wraps, and this release's version |
 
@@ -77,7 +77,7 @@ gives the same C.
 | `registry.lmn`, `pkgcmds.lmn` | `search`, `add` and `index`; `update`, `remove` and `deps` |
 | `schemagen.lmn`, `cbind.lmn`, `cdecl.lmn`, `cpre.lmn`, `svdgen.lmn` | `limen gen` from a schema, a C header or a chip's SVD file |
 | `watch.lmn` | `limen run --watch` |
-| `deploy.lmn`, `cluster.lmn`, `oci.lmn`, `manifests.lmn`, `roles.lmn` | `limen deploy`: the command, the `[deploy]` tables, the image and registries, the YAML, and the role from the program's calls |
+| `deploy.lmn`, `cluster.lmn`, `oci.lmn`, `manifests.lmn`, `chart.lmn`, `roles.lmn` | `limen deploy`: the command, the `[deploy]` tables, the image and registries, the YAML, the Helm chart, and the role from the program's calls |
 | `stamp.lmn`, `identity.lmn` | what a command said of a program, kept until one of its inputs changes |
 
 `identity.lmn` lists every `.lmn` file of this directory, since a digest of

@@ -1,0 +1,81 @@
+# Written by `limen deploy` from the program and limen.toml. Do not edit it: what an
+# installation changes is in ../values.yaml.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "sites.name" . }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector: { matchLabels: { app.kubernetes.io/name: sites, app.kubernetes.io/instance: {{ .Release.Name | quote }} } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: sites, app.kubernetes.io/instance: {{ .Release.Name | quote }} }
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "sites.name" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: sites
+          image: {{ include "sites.image" . | quote }}
+          # what the program may do: nothing that is not here
+          args:
+            - --grant
+            - fs=/var/run/secrets/kubernetes.io/serviceaccount:ro
+            - --grant
+            - env=KUBERNETES_SERVICE_HOST
+            - --grant
+            - env=KUBERNETES_SERVICE_PORT
+            - --grant
+            - net=$(KUBERNETES_SERVICE_HOST):$(KUBERNETES_SERVICE_PORT)
+            - --grant
+            - listen=0.0.0.0:9443
+            - --grant
+            - env=POD_NAME
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+          ports: [{ containerPort: 9443 }]
+          readinessProbe: { httpGet: { path: /ready, port: 9443, scheme: HTTPS }, periodSeconds: 5, timeoutSeconds: 3 }
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "sites.name" . }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector: { app.kubernetes.io/name: sites, app.kubernetes.io/instance: {{ .Release.Name | quote }} }
+  ports:
+    - { name: port-9443, port: 9443, targetPort: 9443 }

@@ -1,0 +1,133 @@
+use compress
+use http
+
+fn header(name: Str, value: Str) -> http.Header {
+    http.Header { name, value }
+}
+
+fn ask(site: http.Files, path: Str, headers: List[http.Header] = [], method: Str = "GET") -> http.Response {
+    site.answer(http.new_request(method, path, headers))
+}
+
+fn folder(fs: Fs) -> http.Files {
+    for dir in ["a b", "secret", ".git", ".well-known"] {
+        fs.make_dir(dir) ?? panic("no")
+    }
+    fs.write("index.html", "<h1>home</h1>") ?? panic("no")
+    fs.write("app.js", "let a = 1") ?? panic("no")
+    fs.write("a b/index.html", "inside") ?? panic("no")
+    fs.write("secret/.env", "KEY=1") ?? panic("no")
+    fs.write(".git/config", "x") ?? panic("no")
+    fs.write(".well-known/security.txt", "mail us") ?? panic("no")
+    fs.write("digits.bin", "0123456789") ?? panic("no")
+    http.files(fs.read_only())
+}
+
+test "a file, a folder, and what is not there" (fs: virtual Fs, clock: virtual Clock) {
+    let site = folder(fs)
+    let r = ask(site, "/app.js?v=3")
+    assert_eq((r.status, r.body), (200, "let a = 1"))
+    assert_eq(r.header("content-type"), Some("text/javascript; charset=utf-8"))
+    assert_eq(r.header("cache-control"), Some("no-cache"))
+    assert_eq(r.header("x-content-type-options"), Some("nosniff"))
+    assert_eq(ask(site, "/").body, "<h1>home</h1>")
+    assert_eq(ask(site, "/a%20b/").body, "inside")
+    // the links in a page go from its folder, on this site
+    let moved = ask(site, "//a%20b?x=1")
+    assert_eq((moved.status, moved.header("location")), (301, Some("./a%20b/?x=1")))
+    assert_eq(ask(site, "/.well-known/security.txt").status, 200)
+    for path in ["/nope", "/app.js/", "/app.js/x", "/secret", "/secret/.env", "/.git/config", "/../x", "/%2e%2e/x", "/..%2fx", "/a%00b"] {
+        assert_eq((path, ask(site, path).status), (path, 404))
+    }
+    assert_eq(ask(site, "/app.js", method: "POST").status, 405)
+    assert_eq(ask({ site with index: "" }, "/").status, 404)
+    assert_eq(ask({ site with hidden: true }, "/.git/config").status, 200)
+    assert_eq(site.answer_file(http.new_request("GET", "/x"), "app.js").body, "let a = 1")
+}
+
+test "what a browser has already" (fs: virtual Fs, clock: virtual Clock) {
+    let site = folder(fs)
+    let r = ask(site, "/app.js")
+    let tag = r.header("etag") ?? ""
+    let when = r.header("last-modified") ?? ""
+    assert(tag.starts_with("\"") && when.ends_with(" GMT"))
+    for h in [header("If-None-Match", tag), header("If-None-Match", "\"x\", W/{tag}"), header("If-None-Match", "*"), header("If-Modified-Since", when)] {
+        let same = ask(site, "/app.js", [h])
+        assert_eq((same.status, same.body, same.header("etag")), (304, "", Some(tag)))
+    }
+    assert_eq(ask(site, "/app.js", [header("If-None-Match", "\"x\""), header("If-Modified-Since", when)]).status, 200)
+    assert_eq(ask(site, "/app.js", [header("If-Match", "\"x\"")]).status, 412)
+    clock.sleep(5s)
+    fs.write("app.js", "let a = 2") ?? panic("no")
+    for h in [header("If-None-Match", tag), header("If-Modified-Since", when)] {
+        assert_eq(ask(site, "/app.js", [h]).body, "let a = 2")
+    }
+}
+
+test "a part of a file" (fs: virtual Fs, clock: virtual Clock) {
+    let site = folder(fs)
+    let part = |range: Str| {
+        let r = ask(site, "/digits.bin", [header("Range", range)])
+        "{r.status} {r.body} {r.header("content-range") ?? "-"}"
+    }
+    assert_eq(part("bytes=0-3"), "206 0123 bytes 0-3/10")
+    assert_eq(part("bytes=7-"), "206 789 bytes 7-9/10")
+    assert_eq(part("bytes=-2"), "206 89 bytes 8-9/10")
+    assert_eq(part("bytes=8-400"), "206 89 bytes 8-9/10")
+    assert_eq(part("bytes=10-"), "416 the file has 10 bytes\n bytes */10")
+    for whole in ["bytes=3-1", "bytes=0-1,4-5", "lines=1-2", "bytes=x-", "bytes=-"] {
+        assert_eq(part(whole), "200 0123456789 -")
+    }
+    let changed = ask(site, "/digits.bin", [header("Range", "bytes=0-3"), header("If-Range", "\"old\"")])
+    assert_eq((changed.status, changed.body), (200, "0123456789"))
+}
+
+test "compressed before, or on the way" (fs: virtual Fs, clock: virtual Clock) {
+    let text = (0..<500).map(|i| "line {i}").join("\n")
+    fs.write("a.txt", text) ?? panic("no")
+    fs.write("a.txt.br", "brotli, made before") ?? panic("no")
+    let site = { http.files(fs) with compressed: true }
+    let r = ask(site, "/a.txt", [header("Accept-Encoding", "gzip, br")])
+    assert_eq((r.header("content-encoding"), r.header("content-type"), r.body), (Some("br"), Some("text/plain; charset=utf-8"), "brotli, made before"))
+    assert_eq(ask(site, "/a.txt").body, text)
+    let app = http.compressed(|r| http.files(fs).answer(r))
+    let get = |accept: Str| app(http.new_request("GET", "/a.txt", [header("Accept-Encoding", accept)]))
+    let zstd = get("gzip, deflate, br, zstd")
+    assert_eq(zstd.header("content-encoding"), Some("zstd"))
+    assert_eq(compress.unzstd(zstd.body.to_bytes(), 100_000), Ok(text.to_bytes()))
+    assert((zstd.header("etag") ?? "").starts_with("W/\""))
+    assert_eq(get("gzip, zstd;q=0").header("content-encoding"), Some("gzip"))
+    assert_eq(get("br").header("content-encoding"), None)
+}
+
+test "so many requests of each" (clock: virtual Clock) {
+    let app = http.limited(|_| http.text(200, "ok"), http.rate_limit(clock, 60, per: 1min, burst: 3))
+    let get = |from: Str| {
+        let r = app(http.new_request("GET", "/", client: from))
+        "{r.status} {r.header("retry-after") ?? "-"}"
+    }
+    assert_eq((0..<4).map(|_| get("10.0.0.1:4000")), ["200 -", "200 -", "200 -", "429 1"])
+    // another port is the same client, and another address is not
+    assert_eq(get("10.0.0.1:4001"), "429 1")
+    assert_eq(get("10.0.0.2:4000"), "200 -")
+    clock.sleep(1s)
+    assert_eq([get("10.0.0.1:4000"), get("10.0.0.1:4000")], ["200 -", "429 1"])
+    clock.sleep(1h)
+    assert_eq((0..<4).map(|_| get("10.0.0.1:4000")), ["200 -", "200 -", "200 -", "429 1"])
+    // one visitor can take any address of its network
+    assert_eq((1..<5).map(|i| get("[2001:db8:0:7::{i}]:80")), ["200 -", "200 -", "200 -", "429 1"])
+    assert_eq(get("[2001:db8:0:8::1]:80"), "200 -")
+}
+
+test "more clients than are kept" (clock: virtual Clock) {
+    let limit = http.rate_limit(clock, 1, per: 1h, clients: 64)
+    let let_through = (0..<5000).filter(|i| limit("client {i}").is_none()).len()
+    assert_eq(let_through, 5000)
+}
+
+test "behind a proxy" {
+    let r = http.new_request("GET", "/", [header("X-Forwarded-For", "6.6.6.6, 9.9.9.9"), header("X-Forwarded-For", "10.0.0.7")], client: "10.0.0.1:99")
+    assert_eq((0..<5).map(|n| http.client_address(r, proxies: n)), ["10.0.0.1", "10.0.0.7", "9.9.9.9", "6.6.6.6", "6.6.6.6"])
+    let six = |a: Str| http.client_network(http.new_request("GET", "/", client: a))
+    assert_eq(["[2001:db8::7]:80", "[::1]:80", "[::ffff:10.1.2.3]:80", "10.0.0.7:4242"].map(six), ["2001:db8:0:0", "0:0:0:0", "10.1.2.3", "10.0.0.7"])
+}

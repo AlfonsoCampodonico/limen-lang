@@ -1,0 +1,17 @@
+use compress
+
+fn main(root: Root) {
+    let out = root.stdout
+    for text in ["", "a", "hello hello hello hello hello hello", (0..<3000).map(|i| "line {i % 50};").join("")] {
+        let small = compress.deflate_piece(text.to_bytes(), 6)
+        let end = small.slice(small.len() - 4, small.len())
+        out.print("{text.len()} {small.len() < text.len() + 12} {end} {compress.inflate_piece(small, text.len()) == Ok(text.to_bytes())}")
+    }
+    // pieces one after the other are one stream, for whoever reads them all
+    let both = compress.deflate_piece("one, ".to_bytes(), 6) + compress.deflate("two".to_bytes(), 6)
+    out.print("{compress.inflate(both, 100).map(|b| b.to_str())}")
+    let zeros = compress.deflate_piece(bytes((0..<100_000).map(|_| 0)), 6)
+    out.print("{compress.inflate_piece(zeros, 50_000)}")
+    out.print("{compress.inflate_piece(zeros.slice(0, 20), 100_000).is_err()}")
+    out.print("{compress.inflate_piece(bytes([255, 255, 255]), 100).is_err()}")
+}

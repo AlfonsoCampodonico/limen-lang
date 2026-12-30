@@ -1,0 +1,12 @@
+{
+  "kind": "out",
+  "file": "websocket-compressed.lmn",
+  "grants": [
+    "net=127.0.0.1",
+    "listen=127.0.0.1"
+  ],
+  "args": [],
+  "stdout": "true: 4 came back\nfalse: 4 came back\n.\nSec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover.\n.\nSec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover; server_max_window_bits=15.\n.\n136 closed with 1002\n136 closed with 1007\n136 closed with 1002\n136 closed with 1009\n193 true\n",
+  "stderr": "",
+  "exit": 0
+}

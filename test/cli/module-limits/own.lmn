@@ -1,0 +1,12 @@
+// What the program writes itself passes freely: a closure that uses a file,
+// and a type whose methods are in a module that may use one.
+use kept
+use pure
+
+fn main(root: Root) {
+    let fs = root.fs
+    pure.each([1, 2], |n| {
+        let _ = fs.exists("{n}")
+    })
+    root.stdout.print("{pure.ask(kept.Kept { fs })}")
+}
