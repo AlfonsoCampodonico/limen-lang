@@ -91,7 +91,7 @@ fn board(a: App) -> ui.Board {
         { ui.control(5, ui.Tab, 0.0, 52.0, 120.0, 27.0, "a tab") with on: true },
         { ui.control(6, ui.Unfocused, 130.0, 52.0, 120.0, 24.0, "") with hint: "to press" },
     ]
-    { ui.board(shapes) with edit: if a.on { Some(e) } else { None }, controls: controls }
+    { ui.board(shapes) with edit: if a.on { Some(e) } else { None }, controls: controls, taken_by: Some((90.0, 28.0)) }
 }
 
 fn shapes() -> ui.Sketch {
