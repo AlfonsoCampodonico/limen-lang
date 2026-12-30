@@ -3077,7 +3077,7 @@ static void w_shut_in(const char *becomes) {
     fprintf(stderr, g_built_in ? "limen: %s\n" : "limen: %s (run with --no-sandbox to go without it)\n", err);
     exit(1);
   }
-#if defined(__linux__) && !defined(LIMEN_TOOL)
+#if defined(__linux__) && !defined(LIMEN_TOOL) && !defined(LIMEN_VM)
   /* only C code can reach what the kernel leaves open: Limen's own checks
      hold on every kernel */
   if (g_nforeign > 0 && w_sandbox_gaps(&sb, err, sizeof err)) fprintf(stderr, "limen: warning: this kernel does not hold C code to every grant: it can %s\n", err);
@@ -10521,6 +10521,43 @@ static void w_irq_set(uint32_t at, WClo *run, const char *where) {
 }
 W_RT void w_irq_handle(uint32_t at, WClo *run, const char *where) { w_irq_set(at, run, where); }
 W_RT void w_irq_off(uint32_t at, const char *where) { w_irq_set(at, NULL, where); }
+
+/* ---------- a virtual machine's network (src/std/vmnet.lmn) ----------
+
+   The program is its own operating system (`limen build --target
+   vm-x86_64`), whose C part is limen_vm.c and whose network is a loop in
+   Limen, on a thread of its own that is no worker: it runs no tasks, and
+   waits only in w_vm(16). */
+#ifdef LIMEN_VM
+static void (*w_vm_run)(void);
+static void *w_vm_thread(void *arg) {
+  (void)arg;
+  static WWorker w;
+  static WFiber f;
+  w.current = &f;
+  f.in_cb = "the network";
+  WStacks *s = w_stk_get();
+  w_self_tls = &w; s->self = &w;
+  /* what it allocates is the kernel's, and no part of the program's counts */
+  pthread_mutex_lock(&w_stk_mu);
+  if (s->prev) s->prev->next = s->next; else w_stk_all = s->next;
+  if (s->next) s->next->prev = s->prev;
+  s->prev = s->next = NULL;
+  pthread_mutex_unlock(&w_stk_mu);
+  w_vm_run();
+  return NULL;
+}
+W_RT void w_vm_start(void (*run)(void)) {
+  w_vm_run = run;
+  pthread_t th;
+  if (pthread_create(&th, NULL, w_vm_thread, NULL) != 0) { fputs("panic: cannot start a thread\n", stderr); exit(1); }
+  pthread_detach(th);
+  vm_net_ready();   /* the program begins when it has an address, or there is none to have */
+}
+#else
+/* (this module is in no other program) */
+W_RT void w_vm_start(void (*run)(void)) { (void)run; }
+#endif
 
 /* ---------- the runtime's own numbers ----------
    `limen_runtime_stats()`, for the metrics module's `runtime`: ten int64s

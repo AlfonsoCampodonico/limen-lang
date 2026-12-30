@@ -294,11 +294,16 @@ fn sqlite(self: Builder) -> Result[Str, Str] {
 // setting, as glibc does: asking for them, mimalloc's default, makes a
 // small server take 20 MB instead of 2. -Os is as fast here as -O3, and
 // 65 KB smaller. Not with LIMEN_TARGET_CC, whose C
-// library we do not know.
+// library we do not know. In a virtual machine, the operating system comes
+// with it.
 fn allocator(self: Builder) -> Result[List[Str], Str] {
+    let kernel = if self.setting.target.map(|t| t.is_vm()) ?? false {
+        // no floating point or vector registers: a call from the program saves none
+        [self.object("vm", sources.vm(), ".c", ["-O2", "-w", "-mgeneral-regs-only", "-mno-red-zone", "-ffreestanding", "-fno-stack-protector"])?]
+    } else { [] }
     match self.setting.target {
-        Some(t) if t.is_static() => self.object("mimalloc", self.mimalloc, ".c", ["-Os", "-w", "-DNDEBUG", "-DMI_MALLOC_OVERRIDE", "-DMI_LIBC_MUSL", "-DMI_NO_THP", "-fvisibility=hidden", "-fno-builtin-malloc", "-ftls-model=local-exec"]).map(|o| [o]),
-        _ => Ok([]),
+        Some(t) if t.is_static() => self.object("mimalloc", self.mimalloc, ".c", ["-Os", "-w", "-DNDEBUG", "-DMI_MALLOC_OVERRIDE", "-DMI_LIBC_MUSL", "-DMI_NO_THP", "-fvisibility=hidden", "-fno-builtin-malloc", "-ftls-model=local-exec"]).map(|o| kernel + [o]),
+        _ => Ok(kernel),
     }
 }
 
@@ -481,7 +486,9 @@ pub fn key_vars() -> List[Str] {
 // the command line.
 fn context(self: Builder, argv: List[Str]) -> Str {
     let env = key_vars().map(|v| v + "=" + self.setting.var(v))
-    ([self.compiler_id()] + env + argv).join("\0")
+    // the kernel a program for a virtual machine is linked with
+    let kernel = if self.setting.target.map(|t| t.is_vm()) ?? false { [hash.md5_hex(sources.vm().to_bytes())] } else { [] }
+    ([self.compiler_id()] + env + argv + kernel).join("\0")
 }
 
 fn cache_key(self: Builder, c_text: Str, argv: List[Str]) -> Str {

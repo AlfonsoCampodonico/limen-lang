@@ -232,6 +232,9 @@ pub struct How {
     // the means to fetch git dependencies and keep limen.lock
     // (selfhost/gitdeps.lmn); without it a git dependency is refused
     pub git: Option[gitdeps.Git],
+    // whether the program is its own operating system, in a virtual
+    // machine: `main` starts its network first (src/std/vmnet.lmn)
+    pub vm: Bool,
     // says how long the phases take
     pub tm: Option[phases.Timer],
     // the modules a file uses are parsed, and the modules renamed, on every
@@ -259,7 +262,7 @@ pub struct How {
 }
 
 pub fn plain() -> How {
-    How { git: None, tm: None, tasks: false, text: None, overlay: map(), cache: None, packages: true, lazy: map() }
+    How { git: None, vm: false, tm: None, tasks: false, text: None, overlay: map(), cache: None, packages: true, lazy: map() }
 }
 
 // Load the program whose main file is `path`, a path relative to
@@ -507,6 +510,26 @@ fn with_std(items: List[ast.Item], uses: List[ast.Use]) -> List[ast.Use] {
     }
 }
 
+// The main file of a program for a virtual machine: `main` first calls
+// `start` of the standard library's vmnet module, under a name no program
+// can write.
+fn with_network(f: ast.File, mut next_id: Int) -> ast.File {
+    let mut items: List[ast.Item] = []
+    let mut uses = f.uses
+    for i in f.items {
+        if let IFn(d) = i && d.name == "main" && d.test.is_none() {
+            let module = ast.Expr { desc: EVar("vmnet$"), span: d.span, id: next_id }
+            let call = ast.Expr { desc: EMethod(module, "start", d.span, []), span: d.span, id: next_id + 1 }
+            next_id = next_id + 2
+            items.push(IFn({ d with body: { d.body with stmts: [ast.Stmt { desc: SExpr(call), span: d.span }] + d.body.stmts } }))
+            uses.push(ast.Use { path: "vmnet", alias: Some("vmnet$"), span: d.span })
+        } else {
+            items.push(i)
+        }
+    }
+    { f with items, uses }
+}
+
 fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, how: How) -> Program {
     let (tm, tasks) = (how.tm, how.tasks)
     let t0 = phases.now(tm)
@@ -611,6 +634,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, h
             return { failed(files, [d]) with inputs: Some(inputs) }
         },
     }
+    let f = if how.vm { with_network(f, mut next_id) } else { f }
     let (main_root, main_dir) = main_place(fs, place, path, f.items)
     let main = rename.new_module("", path, 0, f.items, with_std(f.items, property_uses(f)), main_root, main_dir, None, false)
     let start = Loading { mods: map(), resolved: map(), files, next_id, errors: [], warnings: [], warned: [], inputs, parsed: 1, parses: map() }

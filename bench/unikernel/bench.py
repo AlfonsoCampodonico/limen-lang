@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One Limen API, the same static program each time, as a container, as a
-unikernel (Nanos and Unikraft, on QEMU and on Firecracker) and in a small Linux
-VM on Firecracker: time to its first answer, memory on the host, requests per second.
+unikernel (Nanos, Unikraft and Limen's own kernel, on QEMU and on Firecracker)
+and in a small Linux VM on Firecracker: time to its first answer, memory on the host, requests per second.
 
   sudo python3 bench.py DIR [--boots N] [--rounds N] [--secs N] [--mem MB] [--cpus 1|2] [--conns N]
                                [--min-mem] [--no-kvm]
@@ -137,8 +137,27 @@ class UnikraftQemu(Vm):
             "-device", f"virtio-net-pci,mac={MAC},netdev=n0",
             "-netdev", f"tap,id=n0,ifname={TAP},script=no,downscript=no" + (",vhost=on" if os.path.exists("/dev/vhost-net") else "")]
 
-KINDS = {"container": Container, "nanos-qemu": NanosQemu, "nanos-firecracker": NanosFc, "unikraft-qemu": UnikraftQemu, "unikraft-firecracker": UnikraftFc, "linux-firecracker": LinuxFc}
+class LimenVm:            # the program is the kernel (limen build --target vm-x86_64)
+    apps = ["hello"]      # which has no files, so no SQLite
+    line = f"ip={GUEST}::{HOST}:255.255.255.0::eth0:off"
+class LimenFc(LimenVm, Firecracker):
+    kind = "limen-firecracker"
+    def __init__(s, app): s.app = app; s.image = None
+    def source(s): return {"kernel_image_path": f"vm-{s.app}.elf", "boot_args": f"{s.line} -- {ADDR}"}
+class LimenQemu(LimenVm, Vm):
+    kind = "limen-qemu"
+    def __init__(s, app): s.app = app; s.image = None
+    def cmd(s):
+        return ["qemu-system-x86_64", "-M", "microvm,acpi=off,pit=on,rtc=on,isa-serial=on" + (",accel=kvm" if KVM else ""), "-cpu", "host" if KVM else "max",
+            "-smp", str(A.cpus), "-m", f"{A.mem}M", "-nodefaults", "-no-user-config", "-display", "none", "-serial", "stdio", "-no-reboot",
+            "-global", "virtio-mmio.force-legacy=false", "-kernel", f"vm-{s.app}.elf", "-append", f"{s.line} -- {ADDR}",
+            "-device", f"virtio-net-device,mac={MAC},netdev=n0",
+            "-netdev", f"tap,id=n0,ifname={TAP},script=no,downscript=no" + (",vhost=on" if os.path.exists("/dev/vhost-net") else "")]
+
+KINDS = {"container": Container, "nanos-qemu": NanosQemu, "nanos-firecracker": NanosFc, "unikraft-qemu": UnikraftQemu, "unikraft-firecracker": UnikraftFc, "linux-firecracker": LinuxFc,
+         "limen-qemu": LimenQemu, "limen-firecracker": LimenFc}
 if A.only: KINDS = {k: KINDS[k] for k in A.only.split(",")}
+def kinds(app): return {k: K for k, K in KINDS.items() if app in getattr(K, "apps", [app])}
 
 def wrk(ip, app, secs):
     o = run("taskset", "-c", WRK, "wrk", "-t2", f"-c{A.conns}", f"-d{secs}", "--latency", f"http://{ip}:8080{PATH[app]}")
@@ -152,7 +171,7 @@ def wrk(ip, app, secs):
 
 if A.min_mem:
     for app in A.apps.split(","):
-        for k, K in KINDS.items():
+        for k, K in kinds(app).items():
             least = None
             for A.mem in (256, 192, 128, 96, 64, 48, 32, 24, 16, 12, 8, 6):
                 v = K(app)
@@ -164,10 +183,10 @@ if A.min_mem:
 
 R = {}
 for app in A.apps.split(","):
-    for k in KINDS: R[app + "/" + k] = {"boot": [], "rps": [], "p99": [], "errors": [], "dead boots": 0}
+    for k in kinds(app): R[app + "/" + k] = {"boot": [], "rps": [], "p99": [], "errors": [], "dead boots": 0}
     for phase, n in (("boot", A.boots), ("load", A.rounds)):
         for i in range(n):
-            for k, K in list(KINDS.items()):       # one of each in turn, so a slow minute hits all
+            for k, K in kinds(app).items():       # one of each in turn, so a slow minute hits all
                 r = R[app + "/" + k]
                 if "failed" in r: continue
                 v = K(app)

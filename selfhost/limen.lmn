@@ -94,6 +94,7 @@ use target
 use text
 use typecheck
 use types
+use vm
 use watch
 use wrapping
 
@@ -163,6 +164,8 @@ struct Ctx {
     // what is built for, or with None this machine, as `@os` and `@arch`
     // name it (selfhost/target.lmn)
     platform: fn(Option[target.Target]) -> (Str, Str),
+    // whether that is a virtual machine with no operating system
+    vm: Bool,
     // whether work may go on every core. Not in the playground, whose
     // WebAssembly has no tasks: its environment is empty.
     tasks: Bool,
@@ -218,7 +221,7 @@ fn main(root: Root) -> Int {
     let var = |name: Str| root.env.get(name) ?? ""
     let git = gitdeps.Git { exec: root.exec, rand: root.rand, limen_cache: var("LIMEN_CACHE"), xdg_cache_home: var("XDG_CACHE_HOME"), home: var("HOME"), write_lock: false, offline: false }
     let tm = phases.timer(root.env, err, root.clock)
-    let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git, tm, stamps: stamp.config(root.env, place, tm), platform: |on| target.platform(on, root.exec, root.env), tasks: root.env.get("PATH").is_some() }
+    let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git, tm, stamps: stamp.config(root.env, place, tm), platform: |on| target.platform(on, root.exec, root.env), vm: false, tasks: root.env.get("PATH").is_some() }
     match args {
         ["check"] => check_project(cx, None, false, false),
         ["check", "--json"] => check_project(cx, None, true, false),
@@ -546,7 +549,7 @@ fn front(cx: Ctx, file: Str) -> Front {
 
 // How a command loads a program.
 fn loading(cx: Ctx) -> loader.How {
-    { loader.plain() with git: Some(cx.git), tm: cx.tm, tasks: cx.tasks }
+    { loader.plain() with git: Some(cx.git), tm: cx.tm, tasks: cx.tasks, vm: cx.vm }
 }
 
 // The loaded program `p` checked, as `front` checks it.
@@ -1314,14 +1317,14 @@ fn default_output(file: Str) -> Str {
 
 // Where `m`'s build of `file` goes: `-o`, or the file's name without its
 // extension; a WebAssembly build's name ends with .wasm, and one for a
-// microcontroller with .elf.
+// microcontroller or a virtual machine with .elf.
 fn output(file: Str, m: Mode) -> Str {
     let exe = m.target ?? default_output(file)
     let end = if m.emit_c {
         ""
     } else if m.wasm() {
         ".wasm"
-    } else if m.board().is_some() {
+    } else if m.board().is_some() || m.vm() {
         ".elf"
     } else { "" }
     if exe.ends_with(end) { exe } else { exe + end }
@@ -1330,6 +1333,11 @@ fn output(file: Str, m: Mode) -> Str {
 // The microcontroller `m` builds for, if it is one.
 fn board(self: Mode) -> Option[board.Board] {
     self.on.flat_map(|t| t.board)
+}
+
+// Whether `m` builds a program that is its own operating system.
+fn vm(self: Mode) -> Bool {
+    self.on.map(|t| t.is_vm()) ?? false
 }
 
 // Whether the C compiler gets the program as one file, runtime and all.
@@ -1495,7 +1503,7 @@ fn build_granted(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, 
     let to = output(file, m)
     // linked under another name, so that a program without its grants is
     // never at this one, nor taken for the one a build without them made
-    let program = "{to}.program-{rand.int(0, 1 << 30)}"
+    let program = "{to}.program-{rand.int(0, 1 << 30)}" + (if m.vm() { ".elf" } else { "" })
     let (here, there) = (cx.place.locate(program), cx.place.locate(to))
     match built(cx, exec, env, rand, file, { m with target: Some(program), granted: true }, false) {
         Ok(_) => {},
@@ -1691,6 +1699,7 @@ struct Built {
 // `or_eval`: a build that needs a C compiler, where there is none, says
 // nothing and is Err(no_compiler()).
 fn built(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or_eval: Bool) -> Result[Built, Int] {
+    let cx = { cx with vm: m.vm() }
     let (err, fs) = (cx.err, cx.fs)
     let n = { native.setting(env, cx.place) with target: m.on }
     let builder = native.Builder { setting: n, exec, fs, dev: m.dev, fuzz: m.fuzz, runtime: sources.runtime(), header: sources.runtime_header(), tls_text: sources.tls(), ui_mac: sources.ui_mac(), ui_ios: sources.ui_ios(), ui_gtk: sources.ui_gtk(), mimalloc: sources.mimalloc(), quick: false, made_for: "", library_of, tests: m.for_test, say: |s| err.write(s), nonce: "{rand.int(0, 1 << 30)}-{rand.int(0, 1 << 30)}" }
@@ -1873,7 +1882,9 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
             }
         },
         None => {
-            let wrong = if m.tests { [] } else { bare.chipless(f.loaded.items, c) }
+            let wrong = if m.tests { [] } else {
+                bare.chipless(f.loaded.items, c) + (if m.vm() { bare.vm_refused(f.loaded.items, c) } else { [] })
+            }
             if !wrong.is_empty() {
                 let g = { f with errors: wrong, all: wrong + f.warnings }
                 if m.json { out.print(diag.list_to_json(wrong, f.files)) } else { report(err, g) }
@@ -5330,6 +5341,15 @@ fn run_emulated(cx: Ctx, root: Root, file: Str, t: target.Target, dir: Str, gs: 
         },
     }
     let flags = gs.flat_map(|g| if g.starts_with("seed=") { ["--seed", g.slice(5, g.len())] } else { ["--grant", g] })
+    if t.is_vm() {
+        return match root.exec.replace("sh", ["-c", sources.vm_sh(), "sh", dir] + vm.machine(b.path, dir, gs, flags + ["--"] + args)) {
+            Ok(_) => 0,
+            Err(e) => {
+                cx.err.print("limen: cannot run sh: {e}")
+                2
+            },
+        }
+    }
     let argv = t.board.flat_map(|c| c.emulated(b.path, flags + ["--"] + args)) ?? []
     // (the program's file goes when it ends, however it ends)
     match root.exec.replace("sh", ["-c", sources.emulate(), "sh", dir] + argv) {
@@ -5671,6 +5691,7 @@ fn emulated_board(cx: Ctx, root: Root, cmd: Str, name: Str, file: Option[Str]) -
     let no = |m: Str| Err(die_usage(cx.err, m))
     match target.named(name, boards, root.exec, root.env) {
         Err(m) => no(m),
+        Ok(t) if t.is_vm() && cmd == "run" => Ok(t),
         Ok(t) => match t.board {
             Some(b) if b.qemu != "" => Ok(t),
             Some(_) if boards.any(|b| b.name == name) => no("nothing says what plays {name}: `qemu = \"MACHINE\"` in [board.{name}] is the one of `qemu-system-arm -M help` with its processor and memory"),
@@ -5682,7 +5703,7 @@ fn emulated_board(cx: Ctx, root: Root, cmd: Str, name: Str, file: Option[Str]) -
 
 // What to say when the emulator that plays `t` is not on the PATH.
 fn no_emulator(root: Root, t: target.Target) -> Option[Str] {
-    let (e, package) = t.board.map(|b| b.emulator()) ?? ("qemu", "qemu")
+    let (e, package) = t.board.map(|b| b.emulator()) ?? ("qemu-system-x86_64", "qemu-system-x86")
     match root.exec.run(e, ["--version"]) {
         Ok(_) => None,
         Err(_) => Some("limen: running a program for {t.name} needs QEMU, and `{e}` is not on the PATH: install it (brew install qemu, or apt install {package})"),

@@ -66,7 +66,9 @@ foreign library are left out, and those that may use TLS when OpenSSL can't
 be downloaded for the target. --target wasi-wasm32 runs what a WebAssembly program can do, under
 wasmtime ($WASMTIME); it needs wasm-opt too. --target qemu-m33 runs what a
 microcontroller's program can do, under qemu-system-arm, and qemu-rv32 the
-same on a RISC-V one, under qemu-system-riscv32.
+same on a RISC-V one, under qemu-system-riscv32. --target vm-x86_64 runs what
+a program with no operating system under it can do, under qemu-system-x86_64
+(test/vm.py).
 
   python3 test/run.py [--limen PATH] [--asan] [--tsan] [--dev | --quick] [--target NAME [--runner CMD]] [--shard K/N] [-j N] [PREFIX...]
 
@@ -146,6 +148,8 @@ class Runner:
         self.native_env = dict(self.env)
         self.target = ["--target", opts.target] if opts.target else []
         self.runner = shlex.split(opts.runner or "")
+        if opts.target == VM and not self.runner:
+            self.runner = [sys.executable, os.path.join(HERE, "vm.py")]
         if opts.asan:
             self.native_env["CC"] = cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
         self.tsan_env = dict(self.env, CC=cc_wrapper(tmp, ["-O1", "-g", "-fsanitize=thread"]))
@@ -188,7 +192,7 @@ class Runner:
             return None, "check --json gave no JSON (exit %d): %s%s" % (code, out[:400], err[:400])
 
     def build(self, case, want, env, tag):
-        exe = os.path.join(self.tmp, "%s.%s" % (os.path.basename(case), tag))
+        exe = os.path.join(self.tmp, "%s.%s" % (os.path.basename(case), "elf" if self.opts.target == VM else tag))
         # a build from a cold cache, sanitized, beside other cases, can
         # take longer than a program may run
         code, out, err = self.sh([self.limen, "build"] + (["--dev"] if self.opts.dev else ["--quick"] if self.opts.quick else []) + [want["file"], "-o", exe] + self.target, case, env, timeout=3 * TIMEOUT)
@@ -226,6 +230,8 @@ class Runner:
         return r, None
 
     def run_native(self, case, want, env, tag, extra_env=None):
+        if self.opts.target == VM and any(g.startswith(("fs=", "exec=", "folder=")) for g in want.get("grants", [])):
+            return None, NO_FILES
         exe, problem = self.build(case, want, env, tag)
         if problem:
             return None, problem
@@ -234,7 +240,7 @@ class Runner:
         # own that ASan is not told about, and on arm64 Linux the fake
         # stacks made deep programs 60 times slower (deep-walks: 224 s,
         # 3.7 s without).
-        renv = dict(with_env(env, want), LIMEN_LEAKCHECK="1", ASAN_OPTIONS="detect_leaks=0:detect_stack_use_after_return=0")
+        renv = dict(with_env(env, want), VM_ENV=" ".join(want.get("env") or {}), LIMEN_LEAKCHECK="1", ASAN_OPTIONS="detect_leaks=0:detect_stack_use_after_return=0")
         if extra_env:
             renv.update(extra_env)
         if "stdin_cmd" in want:
@@ -303,6 +309,8 @@ class Runner:
                 return ["setup failed (exit %d): %s%s" % (code, out[:400], err[:400])]
         if "server" not in want:
             return self.case_run(case, want)
+        if self.opts.target == VM:
+            self.from_vm(case, want)
         server = subprocess.Popen(["sh", "-c", want["server"]], cwd=case, env=self.steps_env,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
@@ -317,6 +325,23 @@ class Runner:
         finally:
             server.kill()
             server.wait()
+
+    def from_vm(self, case, want):
+        """The case with its server where a program in QEMU finds this
+        computer: at 10.0.2.2, through the machine's network card."""
+        there = lambda v: v.replace("127.0.0.1", "10.0.2.2")
+        for n in os.listdir(case):
+            if n.endswith(".lmn"):
+                with open(os.path.join(case, n), "r+", encoding="utf-8") as f:
+                    text = there(f.read())
+                    f.seek(0)
+                    f.truncate()
+                    f.write(text)
+        for k in ("grants", "args"):
+            want[k] = [there(v) for v in want.get(k, [])]
+        if "stdout" in want:
+            want["stdout"] = there(want["stdout"])
+        want["env"] = dict(want.get("env") or {}, VM_NET="1")
 
     def case_run(self, case, want):
         kind = want["kind"]
@@ -354,7 +379,7 @@ class Runner:
             want = dict(want, stdout=want.get("board_stdout", want.get("stdout")))
         else:
             r, problem = self.run_native(case, want, self.env if want.get("blocks") else self.native_env, "bin")
-        if problem and self.target and ("links foreign libraries" in problem or "cannot download OpenSSL" in problem or "has no C libraries" in problem or "has no SQLite" in problem or "error[E0169]" in problem):
+        if problem and self.target and ("links foreign libraries" in problem or "cannot download OpenSSL" in problem or "has no C libraries" in problem or "has no SQLite" in problem or "error[E0169]" in problem or problem == NO_FILES):
             self.left_out += 1
             return []
         if problem:
@@ -578,6 +603,8 @@ def grant_flags(want):
 # has no file locks or shared memory, so SQLite has no WAL there, and two
 # connections to a file do not wait for each other.
 WASM = "wasi-wasm32"
+VM = "vm-x86_64"
+NO_FILES = "a virtual machine has no files"
 NOT_WASM = ["cancel-checkpoints", "stdin-all", "stdin-cancel", "stdin-lines", "stdin-ready", "crypto-vectors", "password", "std-jwt", "time-zones-system", "fs-links", "sql-wal", "sql-busy-cancel"]
 
 
@@ -617,6 +644,13 @@ NOT_BOARD += """
 """.split()
 # On a RISC-V one a task's stack is twice as large, so fewer tasks fit.
 NOT_RISCV = ["output-order-many"]
+
+
+# A virtual machine has one processor, on which these ones' busy task may be the
+# only one that starts before the deadline, as with LIMEN_THREADS=1; it has no
+# files, so none that say which certificates to trust or what the time zones
+# are; and no IPv6 or datagrams in pieces.
+NOT_VM = ["cancel-checkpoints", "group-until", "tls-cut", "time-zones-system", "udp-dual", "udp-echo"]
 
 
 def for_board(path, target):
@@ -661,6 +695,8 @@ def main():
         names = [n for n in names if any(n.startswith(p) for p in opts.prefixes)]
     if opts.target == WASM:
         names = [n for n in names if for_wasm(where[n])]
+    if opts.target == VM:
+        names = [n for n in names if n not in NOT_VM]
     if opts.target in BOARDS:
         names = [n for n in names if for_board(where[n], opts.target)]
     if opts.shard:
@@ -683,7 +719,7 @@ def main():
                 if problems:
                     failed += 1
                     print("FAIL %s: %s" % (n, "\n    ".join(problems)), flush=True)
-        print("%d cases, %d failed" % (len(names), failed) + (", %d left out (they link libraries it has not)" % runner.left_out if runner.left_out else ""))
+        print("%d cases, %d failed" % (len(names), failed) + (", %d left out (they need libraries or files it has not)" % runner.left_out if runner.left_out else ""))
         sys.exit(1 if failed else 0)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

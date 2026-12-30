@@ -325,6 +325,9 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_irq_wait", [Fixed(false, 32)], Unit),
         ("limen_irq_off", [Fixed(false, 32)], Unit),
         ("limen_irq_raise", [Fixed(false, 32)], Unit),
+        // a virtual machine's devices and sockets (src/std/vmnet.lmn)
+        ("limen_vm", [Int, Int, Int, Int, Int, Int], Int),
+        ("limen_vm_start", [Fn([], Unit)], Unit),
         ("limen_fuzz", [Int, Bytes], Int),
         ("limen_fuzz_bytes", [Int, Int], Bytes),
     ]

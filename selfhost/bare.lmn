@@ -54,3 +54,18 @@ pub fn chipless(items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] 
     }
     out
 }
+
+// Each use of what a virtual machine with no operating system has not, in a
+// program that is built for one.
+pub fn vm_refused(items: List[ast.Item], c: typecheck.Checked) -> List[diag.Diag] {
+    let gone = [("fs", "no files"), ("exec", "no other programs"), ("ui", "no windows")]
+    let mut out: List[diag.Diag] = []
+    for i in items {
+        for e in walk.item(i) {
+            if let EField(r, name, at) = e.desc {
+                if let (Some((_, why)), Some(t)) = (gone.find(|a| a.0 == name), c.state.types.get(r.id)) && c.state.subst.repr(t) == TCap("Root") { out.push(diag.error("E0169", at, "a program that is its own operating system has no `root.{name}`: it has {why}").note("what it needs of a file can be in it: `embed(\"config.json\")`")) }
+            }
+        }
+    }
+    out
+}

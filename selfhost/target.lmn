@@ -20,6 +20,10 @@
 // `qemu-m33`, `qemu-rv32`, `rp2350`, `rp2350-riscv` and `rp2040` are
 // microcontrollers, with no system, and so are the boards limen.toml describes (board.lmn).
 //
+// `vm-x86_64` is a program that is its own operating system, in a virtual
+// machine: the static Linux program of that processor, with
+// src/runtime/limen_vm.c in the place of Linux.
+//
 // `ios-simulator` is an app for the iPhone and iPad simulators of Apple's
 // Xcode, whose compiler and SDK it takes, and `macos-app` one for a Mac, made
 // with the same tools (bundle.lmn).
@@ -51,7 +55,7 @@ pub struct Target {
 
 // (`boards`: the ones limen.toml describes)
 pub fn names(boards: List[board.Board]) -> List[Str] {
-    ["linux-arm64", "linux-x86_64", "linux-arm64-gnu", "linux-x86_64-gnu", "macos-arm64", "macos-app", "ios-simulator", "wasi-wasm32"] + (board.all() + boards).map(|b| b.name)
+    ["linux-arm64", "linux-x86_64", "linux-arm64-gnu", "linux-x86_64-gnu", "macos-arm64", "macos-app", "ios-simulator", "wasi-wasm32", "vm-x86_64"] + (board.all() + boards).map(|b| b.name)
 }
 
 // The variables a target reads; a build's stamp includes them.
@@ -79,7 +83,7 @@ pub fn named(name: Str, boards: List[board.Board], exec: Exec, env: Env) -> Resu
         return Err("unknown target {name}: the targets are {names(boards).join(", ")}")
     }
     let parts = known.split("-")
-    let (os, arch) = if chip.is_some() { ("bare", chip.map(|b| b.arch()) ?? "") } else if parts[0] == "ios" { ("ios", "arm64") } else if known == "macos-app" { ("macos", "arm64") } else { (parts[0], parts[1]) }
+    let (os, arch) = if chip.is_some() { ("bare", chip.map(|b| b.arch()) ?? "") } else if parts[0] == "ios" { ("ios", "arm64") } else if known == "macos-app" { ("macos", "arm64") } else if parts[0] == "vm" { ("linux", parts[1]) } else { (parts[0], parts[1]) }
     let libs = env.get("LIMEN_TARGET_LIBS") ?? ""
     let root = if libs == "" { "" } else { libs + "/" + libraries(known) }
     let t = Target { name: known, os, arch, cc: [], libs: [], root, chosen: true, board: chip }
@@ -111,14 +115,17 @@ pub fn named(name: Str, boards: List[board.Board], exec: Exec, env: Env) -> Resu
         // musl gives a thread 128 KB of stack unless the program asks
         (cpu + "-linux-musl", ["-lunwind", "-Wl,-z,stack-size=2097152"])
     }
+    if t.is_vm() {
+        return Ok({ t with cc: ["zig", "cc", "-target", triple, "-fno-sanitize=undefined", "-DLIMEN_VM"], libs: more + ["-Wl,-e,vm_start64"] })
+    }
     // Zig turns UBSan on where there is no -O; overflow wraps in Limen's C
     Ok({ t with cc: ["zig", "cc", "-target", triple, "-fno-sanitize=undefined"], libs: more })
 }
 
 // The target whose C libraries those of the target `name` are: an app for a
-// Mac takes any Mac program's.
+// Mac takes any Mac program's, and one that is its own system Linux's.
 fn libraries(name: Str) -> Str {
-    if name == "macos-app" { "macos-arm64" } else { name }
+    if name == "macos-app" { "macos-arm64" } else if name.starts_with("vm-") { "linux-" + name.slice(3, name.len()) } else { name }
 }
 
 // The OpenSSL Limen gets for a target: static libraries this repository
@@ -169,6 +176,12 @@ pub fn sqlite(self: Target) -> fetched.Library {
 // libraries, and output that is not a program of this machine's kind.
 pub fn is_wasm(self: Target) -> Bool {
     self.os == "wasi"
+}
+
+// Whether the target's programs are their own operating system, in a virtual
+// machine.
+pub fn is_vm(self: Target) -> Bool {
+    self.name.starts_with("vm-")
 }
 
 // Whether the target's programs are apps for iOS.

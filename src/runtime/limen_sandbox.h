@@ -753,7 +753,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
   return 0;
 }
 
-#elif defined(__linux__) && !defined(LIMEN_ONE)
+#elif defined(__linux__) && !defined(LIMEN_ONE) && !defined(LIMEN_VM)
 
 /* Landlock restricts files (and, from ABI 6, abstract Unix sockets and
    signals); a seccomp filter refuses sockets without Net/Listen, execve
@@ -1274,7 +1274,7 @@ __attribute__((noinline)) static int w_fs_top_fd(const char *top) {
    WFsFar, then the folder, the root, the path and the other path or link's
    text. The answer is one: WFsErr, with kind 0 for none, and the descriptor. */
 enum { W_FAR_OPEN = 1, W_FAR_LIST, W_FAR_REMOVE, W_FAR_MKDIR, W_FAR_NEW, W_FAR_LINK, W_FAR_RENAME, W_FAR_COPY, W_FAR_ENTRY };
-#if defined(__linux__) && !defined(LIMEN_ONE)
+#if defined(__linux__) && !defined(LIMEN_ONE) && !defined(LIMEN_VM)
 #include <sys/socket.h>
 #include <sys/uio.h>
 typedef struct { int op, mode; size_t len[4]; } WFsFar;
