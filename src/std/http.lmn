@@ -729,28 +729,41 @@ fn error_css() -> Str {
 
 pub fn reason(status: Int) -> Str {
     match status {
+        101 => "Switching Protocols",
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
         204 => "No Content",
+        206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",
+        303 => "See Other",
         304 => "Not Modified",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        406 => "Not Acceptable",
         408 => "Request Timeout",
         409 => "Conflict",
+        410 => "Gone",
+        412 => "Precondition Failed",
         413 => "Payload Too Large",
         414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        421 => "Misdirected Request",
         422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Status",
     }
 }
@@ -1800,6 +1813,370 @@ pub fn post(net: Net, url: Str, content_type: Str, body: Str) -> Result[Response
     request(net, "POST", url, [Header { name: "Content-Type", value: content_type }], body)
 }
 
+// ---------- one server, streamed ----------
+
+// One server that requests go to, with connections kept open for the next
+// ones. An `Exchange` with it sends a request's body and reads the
+// response's as they come, so neither has to fit in memory:
+//
+//   let files = http.upstream(net, "http://files:8080")?
+//   let mut x = files.open("GET", "/large.iso")?
+//   let r = x.head()?
+//   while let Ok(piece) = x.read() && piece != "" {
+//       ...
+//   }
+//   x.end()
+//
+// Copies of an Upstream share the connections, and tasks may use it at once.
+pub struct Upstream {
+    net: Net,
+    tls: Bool,
+    addr: Str,
+    host: Str,         // for the Host header
+    name: Str,         // whose certificate it must show; "" for the host's
+    // an idle connection, and one put back
+    take: fn() -> Option[Conn],
+    give: fn(Conn),
+}
+
+// The server of `url`, whose path and query are not looked at. At most `idle` connections are kept
+// while nothing uses them. Over TLS, `name` is the name its certificate is
+// checked against when that is not the URL's host: for a server reached by
+// its address.
+pub fn upstream(net: Net, url: Str, idle: Int = 32, name: Str = "") -> Result[Upstream, IoError] {
+    let u = target(url)?
+    let kept: Chan[Conn] = channel(idle.max(1))
+    let take = || select {
+        c = kept.recv() => c,
+        _ => None,
+    }
+    let give = |c: Conn| select {
+        kept.send(c) => (),
+        // enough of them
+        _ => c.close(),
+    }
+    Ok(Upstream { net, tls: u.tls, addr: u.addr, host: u.host, name, take, give })
+}
+
+// A new connection, by `by`.
+fn dial(self: Upstream, by: By) -> Result[Conn, IoError] {
+    let go = || if !self.tls {
+        self.net.connect(self.addr)
+    } else if self.name == "" {
+        // HTTP/1.1, so no protocol is offered by ALPN
+        (self.net.offering([])?).connect_tls(self.addr)
+    } else {
+        let c = (self.net.offering([])?).connect(self.addr)?
+        if let Err(e) = c.start_tls(self.name) {
+            c.close()
+            return Err(e)
+        }
+        Ok(c)
+    }
+    match by {
+        Some((clock, at)) => time.within(clock, (at - clock.now_ms()).max(0ms), go),
+        None => go(),
+    }
+}
+
+// A connection that is still open, if one waits.
+fn waiting(self: Upstream) -> Option[Conn] {
+    while let Some(c) = (self.take)() {
+        if limen_conn_idle(c) == 1 {
+            return Some(c)
+        }
+        c.close()
+    }
+    None
+}
+
+// Closes the connections that wait for a request. The ones in use go on, and
+// the Upstream can be used again.
+pub fn close_idle(self: Upstream) {
+    while let Some(c) = (self.take)() {
+        c.close()
+    }
+}
+
+// A request to an `Upstream` and its response, both as they come. One task
+// may send while another one reads, each with its own copy; `end` is for the
+// one that reads.
+pub struct Exchange {
+    server: Upstream,
+    conn: Conn,
+    method: Str,
+    until: By,
+    text: Str,         // the request when it is a whole one, to send again
+    used: Bool,        // an earlier request's connection
+    writing: Writing,
+    // whether the whole request has gone out, for all copies; `true` says so
+    all_sent: fn(Bool) -> Bool,
+    got: Option[Response],
+    body: Body,
+    keep: Bool,        // the connection can take another request
+    over: Bool,
+}
+
+// Starts a request for `path`, as it is to stand in the request line, with
+// its query. A request with a body says its `length`, or that it is `chunked`
+// when that is not known yet, and the body follows with `send` and `finish`.
+// One without has gone out whole. `headers` needs no Host.
+//
+// `until`, a Clock and the moment on it, is when the exchange must be over.
+// A wait that runs out is an error, `"timed out after ..."`; `x.until`
+// changes it as the exchange goes on.
+//
+// A server may close a kept connection just as the request leaves. A request
+// without a body then goes out again on a new one, unless it is a POST or a
+// PATCH.
+pub fn open(self: Upstream, method: Str, path: Str, headers: List[Header] = [], length: Option[Int] = None, chunked: Bool = false, until: Option[(Clock, Int[ms])] = None) -> Result[Exchange, IoError] {
+    if !is_token(method) {
+        return Err(bad("the method is not a token"))
+    }
+    if !path.starts_with("/") && path != "*" || !path.bytes().all(|b| b > 32 && b != 127) {
+        return Err(bad("the path does not start with /, or holds a space or control character"))
+    }
+    check_framed(headers)?
+    if length.is_some() && chunked || (length ?? 0) < 0 {
+        return Err(bad("a body has a length, 0 or more, or is chunked"))
+    }
+    let sized = match length {
+        Some(n) => "Content-Length: {n}\r\n",
+        None if chunked => "Transfer-Encoding: chunked\r\n",
+        // a server may insist on a length for these
+        None => if ["POST", "PUT", "PATCH"].contains(method) { "Content-Length: 0\r\n" } else { "" },
+    }
+    let mut out = "".to_bytes()
+    out.reserve(256 + path.len())
+    out.push_all(method.to_bytes())
+    out.push(32)
+    out.push_all(path.to_bytes())
+    out.push_all(" HTTP/1.1\r\n".to_bytes())
+    if find_header(headers, "Host").is_none() {
+        put_header(mut out, "Host", self.host)
+    }
+    for h in headers {
+        put_header(mut out, h.name, h.value)
+    }
+    out.push_all(sized.to_bytes())
+    out.push_all("\r\n".to_bytes())
+    let kept = self.waiting()
+    let used = kept.is_some()
+    let conn = kept ?? self.dial(until)?
+    let whole = !chunked && (length ?? 0) == 0
+    let nothing = Body { conn, limits: None, coming: Coming { rest: "", left: 0, chunked: false, expects: false, to_end: false }, size: 0, started: false, ended: true, failed: false, by: None }
+    let mut x = Exchange { server: self, conn, method, until, text: if whole { out.to_str() } else { "" }, used, writing: Writing { head: "", left: length ?? 0, chunked, done: whole }, all_sent: flag(whole), got: None, body: nothing, keep: false, over: false }
+    if !whole {
+        // it goes out with the first piece of the body
+        x.writing.head = out.to_str()
+        return Ok(x)
+    }
+    match write_by(conn, x.text, until) {
+        Ok(_) => Ok(x),
+        // `head` sees what is wrong with it, and sends it again
+        Err(_) if used && x.may_repeat() => Ok(x),
+        Err(e) => {
+            conn.close()
+            Err(e)
+        },
+    }
+}
+
+// False until a call with true, or true from the start.
+fn flag(on: Bool) -> fn(Bool) -> Bool {
+    if on {
+        return |_| true
+    }
+    let on = atomic(0)
+    |now| {
+        if now { on.set(1) }
+        on.get() == 1
+    }
+}
+
+// Changes the moment by which the exchange must be over; None is never.
+pub fn until(mut self: Exchange, until: Option[(Clock, Int[ms])]) {
+    self.until = until
+}
+
+// Whether the request can go out twice.
+fn may_repeat(self: Exchange) -> Bool {
+    self.text != "" && self.method != "POST" && self.method != "PATCH"
+}
+
+// Sends a piece of the request's body.
+pub fn send(mut self: Exchange, data: Str) -> Result[(), IoError] {
+    self.writing.put(self.conn, data, self.until)
+}
+
+// Ends the request's body, which has the length that was given for it.
+pub fn finish(mut self: Exchange) -> Result[(), IoError] {
+    self.writing.end(self.conn, self.until)?
+    let _ = (self.all_sent)(true)
+    Ok(())
+}
+
+// Whether the whole request has gone out, by this copy or another.
+pub fn sent(self: Exchange) -> Bool {
+    (self.all_sent)(false)
+}
+
+// Waits for the response's status and headers. Its `body` is empty: `read`
+// gives it. A 100 or another response that comes before the real one is
+// passed over, but not a 101, after which the connection speaks another
+// protocol (`take`).
+pub fn head(mut self: Exchange) -> Result[Response, IoError] {
+    if let Some(r) = self.got {
+        return Ok(r)
+    }
+    let mut first = read_by(self.conn, self.until)
+    if self.used && self.may_repeat() && (first == Ok("") || is_cut(first)) {
+        self.used = false
+        self.conn.close()
+        self.conn = self.server.dial(self.until)?
+        write_by(self.conn, self.text, self.until)?
+        first = read_by(self.conn, self.until)
+    }
+    let mut data = first?
+    if data == "" {
+        return Err(bad("connection closed before the response"))
+    }
+    while true {
+        let (text, end) = read_head(self.conn, data, self.until, false)? ?? { return Err(bad("connection closed before the response")) }
+        let (r, rest) = status_of(text, end)?
+        if r.status >= 100 && r.status < 200 && r.status != 101 {
+            data = rest
+            continue
+        }
+        let coming = self.framing(r, rest)?
+        self.body = Body { conn: self.conn, limits: None, coming, size: coming.left, started: false, ended: !coming.chunked && !coming.to_end && coming.left == 0, failed: false, by: None }
+        self.keep = r.status != 101 && !coming.to_end && text.starts_with("HTTP/1.1") && !has_token(r.headers, "Connection", "close")
+        self.got = Some(r)
+        return Ok(r)
+    }
+    Err(bad("connection closed before the response"))
+}
+
+// An error of a connection that ended, and not of one that is slow.
+fn is_cut(r: Result[Str, IoError]) -> Bool {
+    match r {
+        Err(e) => !is_timeout(e),
+        Ok(_) => false,
+    }
+}
+
+// How the body of `r` comes, by RFC 9112 6.3.
+fn framing(self: Exchange, r: Response, rest: Str) -> Result[Coming, IoError] {
+    let none = Coming { rest, left: 0, chunked: false, expects: false, to_end: false }
+    if self.method == "HEAD" || r.status == 101 || r.status == 204 || r.status == 304 {
+        return Ok(none)
+    }
+    let length = content_length(r.headers)?
+    match (transfer_codings(r.headers), length) {
+        (Some(_), Some(_)) => Err(bad("both Transfer-Encoding and Content-Length")),
+        (Some(codings), None) if codings.last() == Some("chunked") => Ok({ none with chunked: true }),
+        (None, Some(n)) => Ok({ none with left: n }),
+        _ => Ok({ none with to_end: true }),
+    }
+}
+
+// The next piece of the response's body as soon as there is one, `""` at its
+// end.
+pub fn read(mut self: Exchange) -> Result[Str, IoError] {
+    let _ = self.head()?
+    self.body.by = self.until
+    self.body.read()
+}
+
+// Whether `read` has something to give without waiting, once the head is there:
+// a piece that came with it, or the end. A proxy that has to wait sends the
+// head on first (`flush`).
+pub fn arrived(self: Exchange) -> Bool {
+    self.body.ended || self.body.coming.rest != ""
+}
+
+// The connection after a 101, and what the server has already sent on it.
+// The connection is then the caller's to close.
+pub fn take(mut self: Exchange) -> (Conn, Str) {
+    self.over = true
+    (self.conn, self.body.coming.rest)
+}
+
+// Done with the exchange. Its connection waits for the next request if this
+// one was sent whole and its response read to the end, and is closed
+// otherwise.
+pub fn end(mut self: Exchange) {
+    if self.over {
+        return
+    }
+    self.over = true
+    let clean = self.keep && self.body.ended && !self.body.failed && self.body.coming.rest == "" && (self.all_sent)(false)
+    if clean { (self.server.give)(self.conn) } else { self.conn.close() }
+}
+
+// A message being written: its head until something follows it, and what the
+// body still needs.
+struct Writing {
+    head: Str,
+    left: Int,       // of a body with a Content-Length
+    chunked: Bool,
+    done: Bool,
+}
+
+fn put(mut self: Writing, c: Conn, data: Str, by: By) -> Result[(), IoError] {
+    if data == "" {
+        return Ok(())
+    }
+    if self.done || (!self.chunked && data.len() > self.left) {
+        return Err(bad("more of a body than its length"))
+    }
+    let head = self.head
+    self.head = ""
+    if self.chunked {
+        let size = format.hex(data.len())
+        let mut out = "".to_bytes()
+        out.reserve(head.len() + size.len() + data.len() + 4)
+        out.push_all(head.to_bytes())
+        out.push_all(size.to_bytes())
+        out.push_all("\r\n".to_bytes())
+        out.push_all(data.to_bytes())
+        out.push_all("\r\n".to_bytes())
+        return write_by(c, out.to_str(), by)
+    }
+    self.left = self.left - data.len()
+    write_by(c, if head == "" { data } else { head + data }, by)
+}
+
+fn end(mut self: Writing, c: Conn, by: By) -> Result[(), IoError] {
+    if self.done {
+        return Ok(())
+    }
+    if !self.chunked && self.left > 0 {
+        return Err(bad("the body is {self.left} bytes short of its length"))
+    }
+    self.done = true
+    let rest = self.head + if self.chunked { "0\r\n\r\n" } else { "" }
+    self.head = ""
+    if rest == "" { Ok(()) } else { write_by(c, rest, by) }
+}
+
+// Refuse headers that are bad, or that say how long the body is, for a
+// message that says that itself.
+fn check_framed(headers: List[Header]) -> Result[(), IoError] {
+    check_headers(headers)?
+    if headers.any(|h| same_name(h.name, "content-length") || same_name(h.name, "transfer-encoding")) {
+        return Err(bad("the length is given apart, not in a Content-Length or Transfer-Encoding header"))
+    }
+    Ok(())
+}
+
+fn put_header(mut out: Bytes, name: Str, value: Str) {
+    out.push_all(name.to_bytes())
+    out.push_all(": ".to_bytes())
+    out.push_all(value.to_bytes())
+    out.push_all("\r\n".to_bytes())
+}
+
 // ---------- server ----------
 
 // Tells a client that sent `Expect: 100-continue` to send the body.
@@ -1962,6 +2339,7 @@ struct Coming {
     left: Int,
     chunked: Bool,
     expects: Bool,   // the client waits to be told to send it
+    to_end: Bool,    // a response's that ends where the connection does
 }
 
 // `r`, whose body is still to come, with all of it, and the bytes after it.
@@ -2041,7 +2419,7 @@ fn read_front(c: Conn, buf: Str, limits: Option[Server], head_by: By) -> Result[
     let n = length ?? 0
     let method = text.slice(0, sp)
     let rest = after_head(text, end)
-    Ok(Some((Request { method, path, version, headers, body: "" }, Coming { rest, left: n, chunked, expects })))
+    Ok(Some((Request { method, path, version, headers, body: "" }, Coming { rest, left: n, chunked, expects, to_end: false })))
 }
 
 // A request's body as it arrives, for a handler of a `Server`'s `uploads`.
@@ -2053,6 +2431,7 @@ pub struct Body {
     started: Bool,
     ended: Bool,
     failed: Bool,
+    by: By,           // for all of it, when not by `limits`
 }
 
 // The next piece of the body, as soon as there is one, `""` at its end. An
@@ -2075,8 +2454,23 @@ pub fn length(self: Body) -> Option[Int] {
     if self.coming.chunked { None } else { Some(self.size) }
 }
 
+// Drops a body that has come whole already.
+fn skip_come(mut self: Body) {
+    let b = self.coming
+    if !self.ended && !self.started && !b.chunked && !b.to_end && b.rest.len() >= b.left {
+        self.coming.rest = b.rest.slice(b.left, b.rest.len())
+        self.coming.left = 0
+        self.ended = true
+    }
+}
+
+// Whether all of the body has been read, or there was none.
+pub fn ended(self: Body) -> Bool {
+    self.ended
+}
+
 fn piece(mut self: Body) -> Result[Str, IoError] {
-    let by = deadline(self.limits, |s| s.body_ms)
+    let by = if self.limits.is_some() { deadline(self.limits, |s| s.body_ms) } else { self.by }
     if !self.started { go_ahead(self.conn, self.coming, self.limits)? }
     if self.coming.chunked && self.coming.left == 0 {
         if self.started { self.coming.rest = chunk_end(self.conn, self.coming.rest, by)? }
@@ -2094,9 +2488,16 @@ fn piece(mut self: Body) -> Result[Str, IoError] {
     self.coming.rest = ""
     if data == "" {
         data = read_by(self.conn, by)?
+        if data == "" && self.coming.to_end {
+            self.ended = true
+            return Ok("")
+        }
         if data == "" {
             return Err(cut("connection closed before the body was complete"))
         }
+    }
+    if self.coming.to_end {
+        return Ok(data)
     }
     if data.len() > self.coming.left {
         self.coming.rest = data.slice(self.coming.left, data.len())
@@ -2351,7 +2752,7 @@ pub fn serve_conn(c: Conn, handler: fn(Request) -> Response) -> Int {
 // when there is none: the bytes after its body when the connection goes on.
 fn uploaded(c: Conn, r: Request, b: Coming, limits: Option[Server], told: Told, stamp: Stamp) -> Option[Option[Str]] {
     let s = limits?
-    let mut body = Body { conn: c, limits, coming: b, size: b.left, started: false, ended: !b.chunked && b.left == 0, failed: false }
+    let mut body = Body { conn: c, limits, coming: b, size: b.left, started: false, ended: !b.chunked && b.left == 0, failed: false, by: None }
     let mut date = stamp
     let resp = match catch(|| (s.uploads)(r)) {
         Ok(None) => { return None },
@@ -2819,6 +3220,236 @@ pub fn serve_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Reques
 // `stop` too and ends it there, or is cut off after `stop_ms`.
 pub fn serve_stream_until(self: Server, l: Listener, stop: Chan[()], handler: fn(Request, Conn) -> Result[(), IoError]) -> Result[(), IoError] {
     accept_until(l, stop, self.clock, self.stop_ms, |c, told| self.whole_conn(c, |count| stream_loop(c, Some(self), Some(told), handler, count)))
+}
+
+// ---------- calls ----------
+
+// One request, answered by a handler that reads its body and writes the
+// response as they come: for a proxy, or anything whose body or answer is
+// too large or too slow to have whole.
+//
+//   fn count(mut c: http.Call) -> Result[(), IoError] {
+//       c.send_head(200, [http.Header { name: "Content-Type", value: "text/plain" }])?
+//       for i in 0..<1000 {
+//           c.send("{i}\n")?
+//       }
+//       c.finish()
+//   }
+//
+//   http.server(root.clock).serve_calls_until(l, stop, count)?
+pub struct Call {
+    pub request: Request,   // with an empty `body`
+    pub client: Str,        // who asks, as `ip:port` or `[ipv6]:port`
+    // The request's body: `c.body.read()?` is the next piece of it. A task of
+    // its own may read a copy while this one answers, and the copy is put
+    // back here before the handler returns: the next request comes after it.
+    pub body: Body,
+    conn: Conn,
+    limits: Option[Server],
+    writing: Writing,
+    started: Bool,    // the head is written
+    bare: Bool,       // a response without a body, to a HEAD or a 304
+    keep: Bool,
+    taken: Bool,
+    begin: fn(),      // something of the response goes out
+    date: Str,
+}
+
+// Starts the response. `length` is that of its body when it is known. The
+// server adds Connection and Date headers, and what says how long the body
+// is.
+pub fn send_head(mut self: Call, status: Int, headers: List[Header] = [], length: Option[Int] = None) -> Result[(), IoError] {
+    if self.started {
+        return Err(bad("this request already has an answer"))
+    }
+    if status < 100 || status > 999 {
+        return Err(bad("the status {status} is not three digits"))
+    }
+    check_framed(headers)?
+    let empty = status < 200 || status == 204 || status == 304
+    let chunked = length.is_none() && self.request.version == "HTTP/1.1"
+    if has_token(headers, "Connection", "close") || (length.is_none() && !chunked && !empty) {
+        self.keep = false
+    }
+    let mut out = "".to_bytes()
+    out.reserve(512)
+    out.push_all("HTTP/1.1 {status} {reason(status)}\r\n".to_bytes())
+    let mut dated = false
+    let mut said = false
+    for h in headers {
+        put_header(mut out, h.name, h.value)
+        dated = dated || same_name(h.name, "date")
+        said = said || same_name(h.name, "connection")
+    }
+    if !said {
+        out.push_all(if self.keep { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" }.to_bytes())
+    }
+    if !dated {
+        out.push_all(self.date.to_bytes())
+    }
+    if !empty || (status == 304 && length.is_some()) {
+        match length {
+            Some(n) => put_header(mut out, "Content-Length", n.to_str()),
+            None => if chunked { out.push_all("Transfer-Encoding: chunked\r\n".to_bytes()) },
+        }
+    }
+    out.push_all("\r\n".to_bytes())
+    self.bare = empty || self.request.method == "HEAD"
+    self.started = true
+    // a body without either ends with the connection
+    let left = length ?? if chunked { 0 } else { 9_223_372_036_854_775_807 }
+    self.writing = Writing { head: out.to_str(), left, chunked, done: false }
+    Ok(())
+}
+
+// Sends a piece of the response's body, the head with the first one. One for
+// a HEAD request goes nowhere.
+pub fn send(mut self: Call, data: Str) -> Result[(), IoError] {
+    if !self.started {
+        return Err(bad("the body comes after `send_head`"))
+    }
+    if self.bare {
+        return Ok(())
+    }
+    (self.begin)()
+    self.writing.put(self.conn, data, deadline(self.limits, |s| s.write_ms))
+}
+
+// Sends the head when no piece has come to send it with.
+pub fn flush(mut self: Call) -> Result[(), IoError] {
+    let head = self.writing.head
+    self.writing.head = ""
+    if head == "" {
+        return Ok(())
+    }
+    (self.begin)()
+    write_by(self.conn, head, deadline(self.limits, |s| s.write_ms))
+}
+
+// Ends the response.
+pub fn finish(mut self: Call) -> Result[(), IoError] {
+    if !self.started {
+        return Err(bad("the body comes after `send_head`"))
+    }
+    if self.bare || (!self.writing.chunked && self.request.version == "HTTP/1.0" && !self.keep) {
+        self.flush()?
+        self.writing.done = true
+        return Ok(())
+    }
+    (self.begin)()
+    self.writing.end(self.conn, deadline(self.limits, |s| s.write_ms))
+}
+
+// Answers with a whole response.
+pub fn respond(mut self: Call, r: Response) -> Result[(), IoError] {
+    let r = sendable(r)
+    self.body.skip_come()
+    // the next request comes after a body, so not after one left unread
+    self.keep = self.keep && self.body.ended
+    self.send_head(r.status, r.headers.filter(|h| !same_name(h.name, "content-length")), Some(r.body.len()))?
+    self.send(r.body)?
+    self.finish()
+}
+
+// Whether the response has begun.
+pub fn answered(self: Call) -> Bool {
+    self.started
+}
+
+// The connection, and what the client has already sent after this request,
+// for a protocol that goes on in place of HTTP. A head that was begun with
+// `send_head` goes out first. The server closes the connection once the
+// handler returns.
+pub fn take(mut self: Call) -> Result[(Conn, Str), IoError] {
+    self.flush()?
+    self.taken = true
+    Ok((self.conn, self.body.coming.rest))
+}
+
+// Answers the requests on `c` with `handler`, within these limits: `body_ms`
+// is the longest wait for a piece of a request's body, which `max_body` does
+// not limit, and `write_ms` for a write. A handler that panics, or that
+// returns an error before its answer has begun, has 500 sent for it. One that
+// stops later ends the connection, which tells the client that the answer is cut
+// short. What the handler has not read of a body is dropped, with the
+// connection. Returns how many requests were answered.
+pub fn serve_calls(self: Server, c: Conn, handler: fn(mut Call) -> Result[(), IoError]) -> Int {
+    self.whole_conn(c, |count| call_loop(c, self, None, handler, count))
+}
+
+// `serve_until` for such a handler.
+pub fn serve_calls_until(self: Server, l: Listener, stop: Chan[()], handler: fn(mut Call) -> Result[(), IoError]) -> Result[(), IoError] {
+    accept_until(l, stop, self.clock, self.stop_ms, |c, told| self.whole_conn(c, |count| call_loop(c, self, Some(told), handler, count)))
+}
+
+fn call_loop(c: Conn, s: Server, told: Told, handler: fn(mut Call) -> Result[(), IoError], answered: Atomic) -> Int {
+    let limits = Some(s)
+    let client = c.address()
+    let mut buf = ""
+    let mut stamp = no_stamp()
+    let begun = atomic(0)
+    let begin = || begun.set(1)
+    while true {
+        // the first bytes of a request, as in `conn_loop`
+        let first = answered.get() == 0
+        let mut head_by = deadline(limits, |s| s.head_ms)
+        if buf == "" {
+            buf = first_bytes(c, if first { head_by } else { deadline(limits, |s| s.idle_ms) }, limits, told, first) ?? ""
+            if buf == "" {
+                return answered.get()
+            }
+            if !first { head_by = deadline(limits, |s| s.head_ms) }
+        }
+        let (request, coming) = match read_front(c, buf, limits, head_by) {
+            Ok(Some(x)) => x,
+            Ok(None) => { return answered.get() },
+            Err(e) => {
+                let _ = send(c, refused(e, limits), false, false, deadline(limits, |s| s.write_ms), stamp.line(limits))
+                return answered.get()
+            },
+        }
+        let body = Body { conn: c, limits, coming, size: coming.left, started: false, ended: !coming.chunked && coming.left == 0, failed: false, by: None }
+        let keep = keeps_alive(request) && !is_told(told)
+        let mut call = Call { request, client, body, conn: c, limits, writing: Writing { head: "", left: 0, chunked: false, done: false }, started: false, bare: false, keep, taken: false, begin, date: stamp.line(limits) }
+        begun.set(0)
+        match catch(|| {
+            let mut mine = call
+            let r = handler(mut mine)
+            (mine, r.is_ok())
+        }) {
+            Ok((mine, fine)) => {
+                call = mine
+                // a head that did not go out gives way to the 500
+                if !fine && begun.get() == 0 && !call.taken { call.started = false }
+            },
+            Err(msg) => {
+                report_panic(limits, request.method, request.path, msg)
+                if begun.get() == 1 {
+                    return answered.get()
+                }
+                // how far it read the body is not known
+                call.body.failed = true
+            },
+        }
+        if call.taken {
+            return answered.add(1) + 1
+        }
+        if !call.started {
+            call.keep = call.keep && call.body.ended && !call.body.failed
+            let _ = call.respond(error_for(request, 500, "The server ran into an error while answering this request.", "internal error"))
+        }
+        if !call.writing.done {
+            return answered.get()
+        }
+        let _ = answered.add(1)
+        call.body.skip_come()
+        if !call.body.ended && !call.body.failed { drain(c, s) }
+        if !call.keep || !call.body.ended || call.body.failed {
+            return answered.get()
+        }
+        buf = call.body.coming.rest
+    }
+    answered.get()
 }
 
 // ---------- raw handlers ----------

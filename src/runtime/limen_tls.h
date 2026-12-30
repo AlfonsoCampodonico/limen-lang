@@ -703,6 +703,45 @@ static SSL_CTX *vtls_now(SSL_CTX *c) {
   return n;
 }
 
+/* The contexts of a listener's other certificates, kept with its first one,
+   whose sessions go to the one made for the name the client asks for. */
+typedef struct { int n; SSL_CTX *c[]; } VTlsNames;
+static int vtls_names_index = -1;
+static pthread_once_t vtls_names_once = PTHREAD_ONCE_INIT;
+static void vtls_names_drop(VTlsNames *s) {
+  if (!s) return;
+  for (int i = 0; i < s->n; i++) SSL_CTX_free(s->c[i]);
+  free(s);
+}
+static void vtls_names_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx, long argl, void *argp) {
+  (void)parent; (void)ad; (void)idx; (void)argl; (void)argp;
+  vtls_names_drop((VTlsNames *)ptr);
+}
+static void vtls_names_init(void) { vtls_names_index = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, vtls_names_free); }
+static int vtls_names_has(SSL_CTX *c, const char *name) {
+  X509 *x = SSL_CTX_get0_certificate(c);
+  return x && X509_check_host(x, name, 0, 0, NULL) == 1;
+}
+static int vtls_names_pick(SSL *s, int *alert, void *arg) {
+  (void)alert;
+  SSL_CTX *first = (SSL_CTX *)arg;
+  const char *name = SSL_get_servername(s, TLSEXT_NAMETYPE_host_name);
+  if (!name || vtls_names_has(first, name)) return SSL_TLSEXT_ERR_OK;
+  VTlsNames *l = (VTlsNames *)SSL_CTX_get_ex_data(first, vtls_names_index);
+  for (int i = 0; l && i < l->n; i++)
+    if (vtls_names_has(l->c[i], name)) { SSL_set_SSL_CTX(s, l->c[i]); break; }
+  ERR_clear_error();
+  return SSL_TLSEXT_ERR_OK;
+}
+/* Give the context c the others, which are its to free from then on */
+static int vtls_names_add(SSL_CTX *c, VTlsNames *others) {
+  pthread_once(&vtls_names_once, vtls_names_init);
+  if (vtls_names_index < 0 || SSL_CTX_set_ex_data(c, vtls_names_index, others) != 1) { vtls_names_drop(others); return 0; }
+  SSL_CTX_set_tlsext_servername_callback(c, vtls_names_pick);
+  SSL_CTX_set_tlsext_servername_arg(c, c);
+  return 1;
+}
+
 /* Why this thread's last vtls_step failed, as an errno: ECONNRESET when the
    other side is gone, 0 for what only the message tells. */
 static __thread int vtls_errno;

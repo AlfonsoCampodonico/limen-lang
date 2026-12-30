@@ -1,0 +1,13 @@
+{
+  "kind": "out",
+  "file": "tls-certificates.lmn",
+  "grants": [
+    "net=127.0.0.1",
+    "listen=127.0.0.1:0",
+    "fs=@TEST@/tls:ro"
+  ],
+  "args": [],
+  "stdout": "one: localhost h2 hello, other.test tls: certificate verify failed: hostname mismatch\nOk(())\ntwo: localhost h2 hello, other.test h2 hello\nunknown.test: tls: certificate verify failed: hostname mismatch\nOk(())\nthree: localhost h2 hello, other.test h2 hello\nErr(Failed(\"tls: no certificate\"))\nErr(Failed(\"tls: no unencrypted PEM private key in the key text (certificate 2)\"))\nthree: localhost h2 hello, other.test h2 hello\nfailed: 0\nOk(())\none: localhost tls: certificate verify failed: hostname mismatch, other.test h2 hello\nErr(Failed(\"tls: the listener does not speak TLS\"))\n",
+  "stderr": "",
+  "exit": 0
+}

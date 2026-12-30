@@ -2335,6 +2335,7 @@ W_RT void w_prof_start(const char *const *names, int64_t *calls, int64_t *sample
 #define W_PROF(id) int32_t w_prof_prev_ __attribute__((cleanup(w_prof_leave))) = w_prof_enter(id)
 W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key);
 W_RT WIo Cap_listener_replace(WCap *l, WStr *cert, WStr *key);
+W_RT WIo Cap_listener_replace_all(WCap *l, L_Str *all);
 
 /* ---------- stdin ----------
    Read through the poller like a socket: a task waiting for input parks,

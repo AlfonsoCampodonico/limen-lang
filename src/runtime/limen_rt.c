@@ -9271,17 +9271,32 @@ W_RT int64_t w_udp_same(WCap *a, WCap *b) {
     return x->to.v6.sin6_port == y->to.v6.sin6_port && !memcmp(&x->to.v6.sin6_addr, &y->to.v6.sin6_addr, sizeof x->to.v6.sin6_addr);
   return x->to.v4.sin_port == y->to.v4.sin_port && x->to.v4.sin_addr.s_addr == y->to.v4.sin_addr.s_addr;
 }
+/* `address()` of a UdpPeer and of a Conn: the other side's `ip:port`; "" for a
+   Conn that is no socket, or whose other side has gone. */
 W_RT WStr *Cap_udp_address(WCap *peer) {
-  WUdpTo *to = (WUdpTo *)peer->to;
-  char ip[INET6_ADDRSTRLEN] = "", m[INET6_ADDRSTRLEN + 16];
-  if (to->to.a.sa_family == AF_INET6) {
-    struct in6_addr *a = &to->to.v6.sin6_addr;
+  union { struct sockaddr a; struct sockaddr_in v4; struct sockaddr_in6 v6; } at;
+  socklen_t n = sizeof at;
+  memset(&at, 0, sizeof at);
+  if (peer->to) {
+    WUdpTo *to = (WUdpTo *)peer->to;
+    if (to->to.a.sa_family == AF_INET6) at.v6 = to->to.v6; else at.v4 = to->to.v4;
+  } else {
+    int fd = w_sock_enter(peer);
+    if (fd >= 0) {
+      if (w_is_mem(fd)) { at.v4.sin_family = AF_INET; at.v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK); }
+      else if (getpeername(fd, &at.a, &n) != 0) at.a.sa_family = AF_UNSPEC;
+      w_sock_leave(peer);
+    }
+  }
+  char ip[INET6_ADDRSTRLEN] = "", m[INET6_ADDRSTRLEN + 16] = "";
+  if (at.a.sa_family == AF_INET6) {
+    struct in6_addr *a = &at.v6.sin6_addr;
     bool v4 = IN6_IS_ADDR_V4MAPPED(a);
     inet_ntop(v4 ? AF_INET : AF_INET6, v4 ? (void *)&a->s6_addr[12] : (void *)a, ip, sizeof ip);
-    snprintf(m, sizeof m, v4 ? "%s:%d" : "[%s]:%d", ip, ntohs(to->to.v6.sin6_port));
-  } else {
-    inet_ntop(AF_INET, &to->to.v4.sin_addr, ip, sizeof ip);
-    snprintf(m, sizeof m, "%s:%d", ip, ntohs(to->to.v4.sin_port));
+    snprintf(m, sizeof m, v4 ? "%s:%d" : "[%s]:%d", ip, ntohs(at.v6.sin6_port));
+  } else if (at.a.sa_family == AF_INET) {
+    inet_ntop(AF_INET, &at.v4.sin_addr, ip, sizeof ip);
+    snprintf(m, sizeof m, "%s:%d", ip, ntohs(at.v4.sin_port));
   }
   return Str_from(m, (int64_t)strlen(m));
 }
@@ -9657,6 +9672,33 @@ W_RT WIo Cap_listener_replace(WCap *l, WStr *cert, WStr *key) {
   vtls_now_set((SSL_CTX *)l->tls, ctx);
   return io_ok(NULL);
 }
+/* Listener.replace_certificates(all): the same with several, each one text
+   of a certificate, its chain and its key. A connection gets the first that
+   is for the name its client asks for, or else the first of all. */
+W_RT WIo Cap_listener_replace_all(WCap *l, L_Str *all) {
+  char err[300], why[400];
+  if (!l->tls) return io_err(2, "tls: the listener does not speak TLS");
+  if (all->len == 0) return io_err(2, "tls: no certificate");
+  VTlsAlpn *a = vtls_alpn_index < 0 ? NULL : (VTlsAlpn *)SSL_CTX_get_ex_data((SSL_CTX *)l->tls, vtls_alpn_index);
+  VTlsNames *others = (VTlsNames *)w_raw(sizeof *others + (size_t)all->len * sizeof(SSL_CTX *));
+  others->n = 0;
+  SSL_CTX *first = NULL;
+  for (int64_t i = 0; i < all->len; i++) {
+    WStr *t = all->data[i];
+    SSL_CTX *c = vtls_server_ctx(t->data, (size_t)t->len, t->data, (size_t)t->len, a ? a->data : NULL, a ? a->len : 0, err, sizeof err);
+    if (!c) {
+      if (first) SSL_CTX_free(first);
+      vtls_names_drop(others);
+      if (all->len == 1) return io_err(2, err);
+      snprintf(why, sizeof why, "%s (certificate %lld)", err, (long long)i + 1);
+      return io_err(2, why);
+    }
+    if (first) others->c[others->n++] = c; else first = c;
+  }
+  if (!vtls_names_add(first, others)) { SSL_CTX_free(first); return io_err(2, "tls: out of memory"); }
+  vtls_now_set((SSL_CTX *)l->tls, first);
+  return io_ok(NULL);
+}
 #else
 #define W_NO_TLS "tls: this program was built without TLS (OpenSSL was not found when it was compiled)"
 W_RT void w_tls_release(WCap *c) { c->tls = NULL; }
@@ -9714,6 +9756,7 @@ W_RT WStr *w_quic(WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr 
   WStr *s = Str_new((int64_t)strlen(m) + 1); s->data[0] = 1; memcpy(s->data + 1, m, strlen(m)); return s;
 }
 W_RT WIo Cap_listener_replace(WCap *l, WStr *cert, WStr *key) { (void)l; (void)cert; (void)key; return io_err(2, W_NO_TLS); }
+W_RT WIo Cap_listener_replace_all(WCap *l, L_Str *all) { (void)l; (void)all; return io_err(2, W_NO_TLS); }
 W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) {
   (void)cert; (void)key;
   if (w_revoked(l)) return io_err(1, "listen: revoked");
@@ -13062,6 +13105,7 @@ W_REFUSE(void, w_sock_release_fd, (int fd))
 W_RT WIo Cap_listen_on(WCap *l, WStr *addr) { return w_one_addr(l, addr, false, "listen"); }
 W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) { (void)cert; (void)key; return w_one_addr(l, addr, false, "listen"); }
 W_REFUSE(WIo, Cap_listener_replace, (WCap *l, WStr *cert, WStr *key))
+W_REFUSE(WIo, Cap_listener_replace_all, (WCap *l, L_Str *all))
 W_RT WIo Cap_listen_udp(WCap *l, WStr *addr) { return w_one_addr(l, addr, true, "listen"); }
 W_RT WIo Cap_net_udp(WCap *n, WStr *addr) { return w_one_addr(n, addr, true, "net"); }
 W_RT WIo Cap_net_trusting(WCap *n, WStr *pem) { (void)pem; return w_one_no_tls(n); }
