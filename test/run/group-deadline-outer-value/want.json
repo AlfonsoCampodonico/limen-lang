@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "group-deadline-outer-value.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Some([\"one 0\", \"two\"]) 0\n[\"old 0\"]\n[\"a 0\", \"more\", \"more\"]\n0,.1,.2,.\n[\"x 0\", \"y 0\", \"z 0\", \"w 0\", \"y 1\", \"z 1\", \"w 1\"]\nleft [\"h 0\", \"0\"]\nErr(\"no\")\n",
+  "stderr": "",
+  "exit": 0
+}

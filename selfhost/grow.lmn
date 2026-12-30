@@ -12,7 +12,9 @@
 // copies it once when something does.
 //
 // (`s = s + x` for a local variable needs none of this: own.lmn sees that
-// `s` is not read again and moves it into the join.)
+// `s` is not read again and moves it into the join. But what stops a block
+// with a `defer`, or the body of a group with a deadline, midway leaves `s`
+// to be read, so there it is added to like any other place.)
 //
 // And where what is added is a slice made only for that,
 //
@@ -179,7 +181,8 @@ fn mentions(c: Chain, ids: List[Int]) -> Bool {
 // ---------- the rewrite ----------
 
 // The temporary `t` at index `i`, when it reads a place or adds to a chain.
-fn chain(open: Map[Int, Chain], uses: Map[Int, Int], i: Int, t: ir.Var, r: ir.Rhs) -> Option[Chain] {
+// `held`: after a `defer`, or in the body of a group with a deadline.
+fn chain(open: Map[Int, Chain], uses: Map[Int, Int], held: Bool, i: Int, t: ir.Var, r: ir.Rhs) -> Option[Chain] {
     let once = |v: ir.Var| uses.get(v.id) == Some(1)
     match r {
         Get(V(p), _, steps) => {
@@ -201,7 +204,7 @@ fn chain(open: Map[Int, Chain], uses: Map[Int, Int], i: Int, t: ir.Var, r: ir.Rh
         Bin(Add, TStr | TBytes, V(u), x, _) if once(t) => {
             let c = match open.get(u.id) {
                 Some(c) => c,
-                None if u.by_ref => Chain { root: u, steps: [], parts: [], gone: [] },
+                None if u.by_ref || held => Chain { root: u, steps: [], parts: [], gone: [] },
                 None => {
                     return None
                 },
@@ -241,13 +244,13 @@ fn closed(open: Map[Int, Chain], s: ir.Stmt) -> Option[Chain] {
     }
 }
 
-fn block(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
+fn block(ss: List[ir.Stmt], uses: Map[Int, Int], held: Bool) -> List[ir.Stmt] {
     let mut links: List[(List[ir.Stmt], ir.Atom, List[ir.Stmt])] = []
     let mut ss = ss
     while true {
         match ss.last() {
             Some(If(c, a, b)) if !b.is_empty() => {
-                links.push((straight(ss.take(ss.len() - 1), uses), c, block(a, uses)))
+                links.push((straight(ss.take(ss.len() - 1), uses, held), c, block(a, uses, held)))
                 ss = b
             },
             _ => {
@@ -255,7 +258,7 @@ fn block(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
             },
         }
     }
-    let mut out = straight(ss, uses)
+    let mut out = straight(ss, uses, held)
     for l in links.reverse() {
         out = l.0 + [If(l.1, l.2, out)]
     }
@@ -273,7 +276,7 @@ fn put(mut out: List[ir.Stmt], s: ir.Stmt, uses: Map[Int, Int]) {
     }
 }
 
-fn straight(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
+fn straight(ss: List[ir.Stmt], uses: Map[Int, Int], held: Bool) -> List[ir.Stmt] {
     let mut open: Map[Int, Chain] = map()
     // what stands for a statement instead of it
     let mut instead: Map[Int, List[ir.Stmt]] = map()
@@ -298,7 +301,7 @@ fn straight(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
             }
         }
         if let Let(t, r) = s {
-            if let Some(c) = chain(open, uses, i, t, r) {
+            if let Some(c) = chain(open, uses, held, i, t, r) {
                 open[t.id] = c
             }
         }
@@ -312,10 +315,10 @@ fn straight(ss: List[ir.Stmt], uses: Map[Int, Int]) -> List[ir.Stmt] {
                 }
             },
             None => put(mut out, match s {
-                If(c, a, b) => If(c, block(a, uses), block(b, uses)),
-                Guard(n, a, b) => Guard(n, block(a, uses), block(b, uses)),
-                Loop(b) => Loop(block(b, uses)),
-                Scope(g, b) => Scope(g, block(b, uses)),
+                If(c, a, b) => If(c, block(a, uses, held), block(b, uses, held)),
+                Guard(n, a, b) => Guard(n, block(a, uses, held), block(b, uses, true)),
+                Loop(b) => Loop(block(b, uses, held)),
+                Scope(g, b) => Scope(g, block(b, uses, true)),
                 _ => s,
             }, uses),
         }
@@ -327,5 +330,5 @@ pub fn body(ss: List[ir.Stmt]) -> List[ir.Stmt] {
     if !joins(ss) {
         return ss
     }
-    block(ss, count(ss))
+    block(ss, count(ss), false)
 }
