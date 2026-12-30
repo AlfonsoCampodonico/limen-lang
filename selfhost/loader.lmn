@@ -53,6 +53,8 @@ pub struct Program {
     // library's: what each dependency and each std module may take
     pub manifest: Option[package.Manifest],
     pub std_manifest: Option[package.Manifest],
+    // the program's own modules that [modules] in limen.toml limits
+    pub limited: List[Limited],
     // the id the checker can give the next expression it makes
     pub next_id: Int,
     // the methods struct embedding added (selfhost/forwarders.lmn), by name
@@ -71,6 +73,14 @@ pub struct Program {
     pub placed: List[Placed],
 }
 
+// A module of the program's own and the line of [modules] in limen.toml that
+// is for it: its file's number, and its path from limen.toml without .lmn.
+pub struct Limited {
+    pub file: Int,
+    pub module: Str,
+    pub limit: package.Limit,
+}
+
 // Where a load found a module: its file's number, the name the program
 // shows it by, its package's root and its directory under it, the
 // dependency it belongs to and whether it is the module that is named
@@ -83,6 +93,8 @@ pub struct Placed {
     pub package: Option[Str],
     pub main: Bool,
     pub uses: List[(Str, Int)],
+    // whether [modules] in limen.toml limits it
+    pub limited: Bool,
 }
 
 // What the language server keeps between loads (`How.cache`): the
@@ -142,8 +154,10 @@ pub enum Input {
     Lock(Str),
     // a git dependency's directory in the cache, checked against limen.lock
     Tree(Str),
-    // an embed root, which is a directory
+    // an embed root, or a directory [modules] names, which is there
     IsDir(Str),
+    // the file of a module [modules] names, which is there
+    IsFile(Str),
     // `use NAME` in the file `from`: whether NAME.lmn beside it (`local`)
     // is the module (`beside`); a file created there is the module from
     // then on, before a dependency or the standard library's
@@ -162,7 +176,7 @@ pub enum Input {
 }
 
 pub fn failed(files: List[diag.Source], diags: List[diag.Diag]) -> Program {
-    Program { items: [], diags, warnings: [], files, packages: [], uses: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, next_id: 0, forwarders: [], alias_uses: [], inputs: None, only: "", cache: no_cache(), placed: [] }
+    Program { items: [], diags, warnings: [], files, packages: [], uses: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, limited: [], next_id: 0, forwarders: [], alias_uses: [], inputs: None, only: "", cache: no_cache(), placed: [] }
 }
 
 // What finding modules needs, the same for the whole load.
@@ -523,6 +537,27 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, h
             }
             inputs.push(IsDir(full))
         }
+        // a line of [modules] is for something: a module renamed would lose
+        // its limit without a word otherwise
+        let toml_dir = paths.dirname(toml)
+        for l in m.limits {
+            let (what, there) = match l.directory() {
+                Some("") => {
+                    continue
+                },
+                Some(d) => ("directory", IsDir(paths.concat(toml_dir, d))),
+                None => ("module", IsFile(paths.concat(toml_dir, l.name + ".lmn"))),
+            }
+            let (wanted, ok) = match there {
+                IsDir(p) => (p, fs.is_dir(place.locate(p))),
+                IsFile(p) => (p, is_file(fs, place, p)),
+                _ => ("", false),
+            }
+            if !ok {
+                return failed(files, [diag.error("E0321", l.span, "`{l.name}` in [modules] names no {what} (looked for {wanted})").note("if it has another name now, use that; if it is gone, remove the line")])
+            }
+            inputs.push(there)
+        }
         // every package of the program, its dependencies' own included:
         // git ones fetched or found in the cache and checked against
         // limen.lock, given the means to (the compiler); refused
@@ -667,14 +702,15 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, h
     let (promoted, next_id) = forwarders.forwarders(items, next_id)
     let names = promoted.map(rename.item_name)
     let uses = order.map(|m| (m.file, view(m, named, loading.resolved).values().map(|x| x.name)))
+    let limited = manifest.map(|m| limited_modules(place, m, order)) ?? []
     let placed = if tasks {
         order.map(|m| {
             let uses = view(m, named, loading.resolved).entries().map(|e| (e.0, e.1.file))
-            Placed { file: m.file, name: m.name, root: m.root, dir: m.dir, package: m.package, main: m.main, uses }
+            Placed { file: m.file, name: m.name, root: m.root, dir: m.dir, package: m.package, main: m.main, uses, limited: limited.any(|l| l.file == m.file) }
         })
     } else { [] }
     let _ = phases.mark(tm, "rename", t0)
-    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, uses, std_modules, embedded: st.embedded, manifest, std_manifest, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), only: "", cache: Cache { parses: loading.parses, renamed: if reused { setup.how.cache.flat_map(|c| c.renamed) } else { renamed } }, placed }
+    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, uses, std_modules, embedded: st.embedded, manifest, std_manifest, limited, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), only: "", cache: Cache { parses: loading.parses, renamed: if reused { setup.how.cache.flat_map(|c| c.renamed) } else { renamed } }, placed }
 }
 
 // Some modules of a program that an earlier build loaded whole
@@ -877,6 +913,48 @@ fn main_place(fs: Fs, place: disk.Place, path: Str, items: List[ast.Item]) -> (S
         a = parent
     }
     (written, rel.join("/"))
+}
+
+pub fn is_file(fs: Fs, place: disk.Place, path: Str) -> Bool {
+    let p = place.locate(path)
+    fs.exists(p) && !fs.is_dir(p)
+}
+
+// The modules of `mods` that are the program's own and that [modules] in its
+// limen.toml `m` limits. A file with a `main` is a program, which is handed
+// all that the program may do, so no line is for it.
+fn limited_modules(place: disk.Place, m: package.Manifest, mods: List[rename.Module]) -> List[Limited] {
+    if m.limits.is_empty() {
+        return []
+    }
+    let home = full_path(place, paths.dirname(m.path))
+    let has_main = |x: rename.Module| x.file == 0 && x.items.any(|i| match i {
+        IFn(f) => f.name == "main" && f.test.is_none(),
+        _ => false,
+    })
+    mods.filter(|x| x.package.is_none() && !rename.is_std(x) && !has_main(x)).flat_map(|x| {
+        let path = full_path(place, x.path)
+        let path = if path.starts_with(home + "/") { path.slice(home.len() + 1, path.len()) } else { path }
+        let module = if path.ends_with(".lmn") { path.slice(0, path.len() - 4) } else { path }
+        match package.limit_of(m.limits, module) {
+            Some(limit) => [Limited { file: x.file, module, limit }],
+            None => [],
+        }
+    })
+}
+
+// `path`, as the loader writes it, from the root and without `.` and `..`.
+fn full_path(place: disk.Place, path: Str) -> Str {
+    let full = if paths.is_relative(path) { paths.concat(place.absolute(place.cwd), path) } else { path }
+    let mut names: List[Str] = []
+    for n in full.split("/") {
+        if n == ".." {
+            names = names.take(names.len() - 1)
+        } else if n != "" && n != "." {
+            names.push(n)
+        }
+    }
+    "/" + names.join("/")
 }
 
 pub fn find_manifest(fs: Fs, place: disk.Place, path: Str) -> Option[Str] {

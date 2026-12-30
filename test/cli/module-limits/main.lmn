@@ -1,0 +1,15 @@
+use pricing
+use store
+use handlers/web
+
+fn main(root: Root) {
+    root.stdout.print("{pricing.total(2)}")
+    pricing.save(root.fs)
+    pricing.log(store.open(root.fs))
+    pricing.all(root)
+    let f = pricing.job()
+    f(root.net)
+    let slot = pricing.slot()
+    slot.set(Some(root.fs))
+    web.get(root.net, root.stdout)
+}

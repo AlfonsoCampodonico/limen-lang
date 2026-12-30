@@ -1,0 +1,4 @@
+pub fn get(n: Net, out: Stdout) {
+    let _ = n.get("http://x")
+    out.print("got")
+}

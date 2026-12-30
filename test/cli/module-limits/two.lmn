@@ -1,0 +1,5 @@
+use hold
+
+fn main(root: Root) {
+    root.stdout.print("{hold.run(root.fs)}")
+}

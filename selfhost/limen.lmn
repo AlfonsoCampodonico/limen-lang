@@ -606,7 +606,7 @@ fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How) -> Front {
         _ => (p, c),
     }
     let t2 = phases.now(tm)
-    let found = caps.check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.items, c)
+    let found = caps.check(fs, place, files, files.len() - 1, p.std_manifest, p.std_modules, p.manifest, p.packages, p.limited, p.items, c)
     let _ = phases.mark(tm, "caps", t2)
     // the errors, then the loading warnings, then the checker's
     let diags = found.filter(|d| !d.warning) + p.warnings + found.filter(|d| d.warning)
@@ -1005,7 +1005,8 @@ fn caps_json(cx: Ctx, file: Str) -> Int {
         let libs = users.find(|u| u.0 == d.name).map(|u| u.1) ?? []
         "\{\"name\":{diag.jstr(d.name)},\"version\":{diag.jstr(package.version_text(d))},\"listed\":{d.listed},\"from\":[{strs(d.by)}],\"caps\":[{strs(d.caps)}],\"libs\":[{strs(libs)}]}"
     })
-    cx.out.print("\{\"functions\":[" + infos.map(one).join(",") + "],\"embed_roots\":[" + roots.join(",") + "],\"embeds\":[" + f.loaded.embedded.map(emb).join(",") + "],\"grants\":[" + strs(grants) + "],\"packages\":[" + pkgs.join(",") + "]}")
+    let limits = (f.loaded.manifest.map(|m| m.limits) ?? []).map(|l| "\{\"name\":{diag.jstr(l.name)},\"caps\":[{strs(l.caps)}]}")
+    cx.out.print("\{\"functions\":[" + infos.map(one).join(",") + "],\"embed_roots\":[" + roots.join(",") + "],\"embeds\":[" + f.loaded.embedded.map(emb).join(",") + "],\"grants\":[" + strs(grants) + "],\"packages\":[" + pkgs.join(",") + "],\"modules\":[" + limits.join(",") + "]}")
     0
 }
 
@@ -1100,6 +1101,10 @@ fn caps_of(cx: Ctx, file: Str, all: Bool) -> Int {
         let from = if d.listed { "" } else { " (from {d.by.join(", ")})" }
         let libs = users.find(|u| u.0 == d.name).map(|u| "; calls C: " + u.1.join(", ")) ?? ""
         out.print("package {d.name}{at}{from}: {if d.caps.is_empty() { "no capabilities" } else { d.caps.join(", ") }}{libs}")
+    }
+    // and what it lets the program's own modules take
+    for l in f.loaded.manifest.map(|m| m.limits) ?? [] {
+        out.print("module {l.name}: {if l.caps.is_empty() { "no capabilities" } else { l.caps.join(", ") }}")
     }
     0
 }
@@ -1288,7 +1293,7 @@ fn front_reach(cx: Ctx, exec: Exec, env: Env, file: Str) -> Result[reach.Reach, 
         reach.Pkg { name: d.name, version: package.version_text(d), takes: (d.caps + if m.trust.contains(d.name) { ["any C code"] + libs } else { [] }).distinct() }
     })
     let grant = |deploy: Bool| |g: (Str, Str)| reach.Grant { kind: g.0, value: if g.0 == "fs" { reach.tidy(g.1) } else { g.1 }, deploy }
-    Ok({ r with packages, grants: m.grants.map(grant(false)) + (m.deploy.grants ?? []).map(grant(true)), embed_roots: m.embed_roots.map(|e| e.0), acts: (asked + reach.acts(m.deploy.rules)).distinct(), toml: f.files.find(|s| s.path == m.path) })
+    Ok({ r with packages, limits: m.limits, grants: m.grants.map(grant(false)) + (m.deploy.grants ?? []).map(grant(true)), embed_roots: m.embed_roots.map(|e| e.0), acts: (asked + reach.acts(m.deploy.rules)).distinct(), toml: f.files.find(|s| s.path == m.path) })
 }
 
 fn spaces(n: Int) -> Str {
@@ -3299,7 +3304,7 @@ struct Ran {
 }
 
 fn checked_magic() -> Str {
-    "limen checked 7"
+    "limen checked 8"
 }
 
 // Where the record of a build of `file` is, if there is a cache.
@@ -3581,7 +3586,7 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 // The rest of the record, each with its numbers those of the `F` lines:
 //   w PART             what the part's key begins with (Units)
 //   F PATH ID          each file, in order (file_id)
-//   P FILE NAME ROOT DIR PACKAGE MAIN
+//   P FILE NAME ROOT DIR PACKAGE MAIN LIMITED
 //                      each module (loader.Placed), the package `=NAME` or `-`
 //   L FILE NAME USED   what a module uses, by which name
 //   X FILE OTHER       a file that has methods of the module FILE
@@ -3623,7 +3628,7 @@ fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stam
         lines.push(("P ", ["{x.file}", x.name, x.root, x.dir, match x.package {
             Some(d) => "=" + d,
             None => "-",
-        }, "{x.main}"]))
+        }, "{x.main}", "{x.limited}"]))
         for (name, used) in x.uses {
             lines.push(("L ", ["{x.file}", name, "{used}"]))
         }
@@ -3708,9 +3713,9 @@ fn whole_of(text: Str) -> Option[Whole] {
                 w.part = p
             },
             ("F ", [path, id]) => w.files.push((path, id)),
-            ("P ", [file, name, root, dir, package, main]) => {
+            ("P ", [file, name, root, dir, package, main, limited]) => {
                 let package = if package == "-" { None } else { Some(package.slice(1, package.len())) }
-                w.placed.push(loader.Placed { file: file.parse_int()?, name, root, dir, package, main: main == "true", uses: [] })
+                w.placed.push(loader.Placed { file: file.parse_int()?, name, root, dir, package, main: main == "true", uses: [], limited: limited == "true" })
             },
             ("L ", [file, name, used]) => {
                 let k = file.parse_int()?
@@ -4199,8 +4204,19 @@ fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: Li
     }
     // whether a dependency may have what a bound gives it, all the program
     // says (caps.check)
-    if w.placed.any(|m| m.package.is_some()) && typecheck.lends(c) {
+    if w.placed.any(|m| m.package.is_some() || m.limited) && typecheck.lends(c) {
         return None
+    }
+    // and so is whether a limited module may have what a closure in it takes,
+    // or reach the C libraries a function does
+    if w.placed.any(|m| m.limited) {
+        let mut held: Map[Int, Bool] = map()
+        for m in w.placed.filter(|m| m.limited && full.contains(m.file)) {
+            held[m.file] = true
+        }
+        if typecheck.closure_takes(c, held) || typecheck.takes_foreign(c, full) {
+            return None
+        }
     }
     if !copies {
         return Some(part_of(p, c, methods))

@@ -1,0 +1,8 @@
+// A `Shared` it returns can carry a file to it later.
+pub fn slot() -> Shared[Option[Fs]] {
+    shared(None)
+}
+
+pub fn dial(n: Net) -> Bool {
+    n.get("http://127.0.0.1:1").is_ok()
+}
