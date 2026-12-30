@@ -1,0 +1,44 @@
+# Installs Limen in a workflow: the released binary, on the PATH, and the
+# build cache kept between runs. README.md here says how to use it.
+name: Set up Limen
+description: Install the Limen compiler, and keep its build cache between runs
+author: Alfonso Campodonico
+branding:
+  icon: download
+  color: blue
+
+inputs:
+  version:
+    description: The release to install, `1.2.0`; the latest without it
+    default: ""
+  cache:
+    description: Keep Limen's build cache between runs
+    default: "true"
+
+outputs:
+  version:
+    description: The version that was installed
+    value: ${{ steps.install.outputs.version }}
+  cache-hit:
+    description: Whether the cache is of the same sources, `true` or not
+    value: ${{ steps.cache.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Limen
+      id: install
+      shell: sh
+      env:
+        LIMEN_VERSION: ${{ inputs.version }}
+      run: sh "$GITHUB_ACTION_PATH/setup.sh"
+
+    # every job has a cache of its own: what one builds is no use to another
+    - name: Limen's build cache
+      id: cache
+      if: inputs.cache == 'true'
+      uses: actions/cache@v6
+      with:
+        path: ${{ steps.install.outputs.cache }}
+        key: limen-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ github.workflow }}-${{ github.job }}-${{ hashFiles('**/*.lmn', '**/limen.toml', '**/limen.lock') }}
+        restore-keys: limen-${{ runner.os }}-${{ runner.arch }}-${{ steps.install.outputs.version }}-${{ github.workflow }}-${{ github.job }}-
