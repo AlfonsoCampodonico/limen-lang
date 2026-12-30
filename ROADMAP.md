@@ -91,6 +91,8 @@ Done when a crash in a native build shows the Limen line that caused it
 - Encryption and public-key signatures beyond TLS. Done: the `crypto`
   module, ChaCha20-Poly1305, Ed25519 and X25519 on OpenSSL, with no
   algorithm to choose.
+- Sign-in tokens for APIs. Done: the `jwt` module signs JSON Web Tokens
+  and checks them, a provider's against the keys it publishes too.
 - Integer types besides `Int` outside FFI (bytes, `u32`) and a character
   type with Unicode beyond `chars()` (case folding, normalisation). Done:
   `UInt8` to `UInt64`, wrapping, never mixed with `Int`. Decided: no

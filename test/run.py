@@ -578,7 +578,7 @@ def grant_flags(want):
 # has no file locks or shared memory, so SQLite has no WAL there, and two
 # connections to a file do not wait for each other.
 WASM = "wasi-wasm32"
-NOT_WASM = ["cancel-checkpoints", "stdin-all", "stdin-cancel", "stdin-lines", "stdin-ready", "crypto-vectors", "password", "time-zones-system", "fs-links", "sql-wal", "sql-busy-cancel"]
+NOT_WASM = ["cancel-checkpoints", "stdin-all", "stdin-cancel", "stdin-lines", "stdin-ready", "crypto-vectors", "password", "std-jwt", "time-zones-system", "fs-links", "sql-wal", "sql-busy-cancel"]
 
 
 def for_wasm(path):
@@ -599,7 +599,7 @@ BOARDS = {
     "qemu-m33": ["qemu-system-arm", "-M", "mps2-an505"],
     "qemu-rv32": ["qemu-system-riscv32", "-M", "virt", "-bios", "none", "-cpu", "rv32,smepmp=true"],
 }
-NOT_BOARD = ["blocking-left-at-exit", "cancel-checkpoints", "crypto-vectors", "password"]
+NOT_BOARD = ["blocking-left-at-exit", "cancel-checkpoints", "crypto-vectors", "password", "std-jwt"]
 # These need more memory than its 520 KB, or a deeper stack than its 32.
 NOT_BOARD += """
     bytes-build-linear bytes-mutable cell-in-place chan-many-tasks clock-sleep deep-json

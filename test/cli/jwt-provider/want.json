@@ -1,0 +1,7 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "jwt-provider", "run": ["limen", "test", "provider.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["7 tests, 0 failed"]},
+    {"name": "jwt-provider-fmt", "run": ["limen", "fmt", "--check", "provider.lmn"], "exit": 0}
+  ]
+}

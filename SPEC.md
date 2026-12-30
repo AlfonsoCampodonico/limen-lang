@@ -3496,6 +3496,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `crypto` | `rand` (keys and nonces); trusted with the runtime's own helper, which calls OpenSSL as TLS does |
 | `password` | `rand` (salts) |
 | `session` | `rand` (ids) and `clock` (when they end) |
+| `jwt` | `clock` (when tokens end) and `net` (`fetched` and `provider`, for a provider's keys); trusted with the same helper as `crypto` |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
 | `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic`, and with the runtime's own numbers (tasks, memory, CPU time, descriptors) for `runtime` |
 | `trace` | `clock` (a span's times), `rand` (its ids) and `net` (`otlp_http`, `otlp_grpc` and a span's `request`), and what a Logger holds (`stdout`, `stderr`, `fs`), for `span.logger`; nothing trusted |
@@ -4818,6 +4819,50 @@ fn routes(sessions: session.Sessions, or_500: fn(Result[http.Response, IoError])
 - The browser gets 32 random bytes in a cookie that goes over HTTPS only and that page scripts cannot read. The store keeps their SHA-256, so who reads it cannot sign in with what is there.
 - **Other sites' forms.** For a POST, PUT, PATCH or DELETE that another site's page made the browser send (`http.from_other_site`), `user` is `None`, and `start` and `end` answer 403. So forms need no hidden token. A GET is not checked, and must change nothing.
 - Each `start` also removes some of the sessions that have expired, so the table does not grow for good.
+
+### jwt
+
+JSON Web Tokens (RFC 7519), the sign-in tokens of APIs: who somebody is and until when, signed, so that a service can check one without asking anybody. It signs them, and checks your own and those of a provider (Auth0, Keycloak, Google, Entra, a Kubernetes cluster) against the keys it publishes. All but `HS256` need OpenSSL. For people signing in to a website, `session` is the better choice: a session can be ended, and a token counts until it ends by itself, so keep `lasts` short.
+
+| Item | Meaning |
+| --- | --- |
+| `enum Algorithm` | `HS256`; `RS256`, `RS384`, `RS512`; `PS256`, `PS384`, `PS512`; `ES256`, `ES384`, `ES512`; `EdDSA` (Ed25519). `algorithm("RS256")` finds one by its name, for settings |
+| `hs256(key: secret.Secret[Str], id = "") -> Result[Signer, Str]` | signs with a secret of at least 32 random bytes, which whoever checks has too |
+| `ed25519(key: secret.Secret[Bytes], id = "")`, `private_key(algorithm, pem: secret.Secret[Str], id = "") -> Result[Signer, Str]` | signs with a private key: `crypto.signing_key(rand)`, or one in PEM (RSA of 2048 bits or more, or on the algorithm's curve). Others check with its public key. `id` names the key in the tokens; without one it is the public key's thumbprint (RFC 7638) |
+| `s.token(clock, subject, issuer, audience, lasts, claims: List[json.Field] = []) -> Str` | a token for the user `subject`, made by `issuer` for the service `audience`, that ends after `lasts`. `claims` is what else it says, which anyone can read: it is signed, not encrypted |
+| `s.sign(claims: json.Value) -> Str` | the token that says just that |
+| `keys_of(signers)`, `public_key(algorithm, pem)`, `key_set(text)` | `Keys` to check with: those of your own signers, one public key in PEM, or a JWK set's (RFC 7517). The last two are Results |
+| `provider(net, clock, issuer, plain = false) -> Keys` | the keys of a provider of OpenID Connect, whose `/.well-known/openid-configuration` says where they are |
+| `fetched(net, clock, url, plain = false)`, `fetched_by(clock, ask: fn() -> Result[Str, IoError]) -> Keys` | the keys at a `jwks_uri`, and those that a function of yours gets, from a Kubernetes API server say |
+| `published(signers) -> Str` | your signers' public keys as a JWK set, to serve to others. Panics for `HS256`, whose key is secret |
+| `checker(clock, keys, allowed: List[Algorithm], issuer: Str, audience: Option[Str], leeway = 30s) -> Checker` | lets in tokens that one of `keys` signed with one of the `allowed` algorithms, whose `iss` is `issuer`, whose `aud` has `audience`, and that have not ended. `audience: None` lets in those for any other service too, for providers that name none |
+| `c.bearer(request) -> Result[Claims, Refused]`, `c.check(token)` | who sent a request, by its `Authorization: Bearer`, and what a token says |
+| `struct Claims { subject: Option[Str], issuer, audience: List[Str], expires: Int[ms], all: json.Value }` | with `get(name)` for any other claim and `scopes()` for the names in `scope` or `scp`; `json.from_value(who.all)` reads a type of your own |
+| `enum Refused { Missing, Expired, Invalid(Str), Unavailable(Str) }` | with `message()`, `status()` (401, or 503 when the keys could not be fetched) and `response()`, the answer to send, with `WWW-Authenticate` |
+
+```
+use http
+use jwt
+
+fn routes(tokens: jwt.Checker) -> List[http.Route] {
+    [http.on("POST /orders", |r, _| match tokens.bearer(r) {
+        Ok(who) if who.scopes().contains("orders:write") => http.text(201, "ordered for {who.subject ?? "nobody"}"),
+        Ok(_) => http.text(403, "this token may not order"),
+        Err(e) => e.response(),
+    })]
+}
+
+fn from_provider(net: Net, clock: Clock) -> jwt.Checker {
+    let issuer = "https://login.example.com/"
+    jwt.checker(clock, jwt.provider(net, clock, issuer), [jwt.RS256], issuer: issuer, audience: Some("orders"))
+}
+```
+
+- **The token chooses nothing.** Its algorithm has to be one the checker names, and a key works with the algorithms of its own kind only, so a public key is never taken for an `HS256` secret. There is no `none`. Keys inside a token (`jwk`, `x5c`) and addresses of keys (`jku`, `x5u`) are not looked at, and a `crit` header is refused.
+- A token without `exp` is refused. So are padding, a header or claims that are not one JSON object, and a request with two `Authorization` headers.
+- **Fetched keys** are asked for when the first token comes, and again after an hour, or when a token names a key that is not there, though at most every ten seconds whatever tokens come. One task asks and the others wait, or go on with the keys there are. When the provider does not answer, its last keys count for a day; with none, `Refused.Unavailable`. Secret keys (`oct`), RSA keys below 2048 bits and keys for encryption in a set are left out.
+- `fetched` and `provider` take https addresses, and http ones on this machine only (another panics, unless `plain: true` lets it in): who can change the answer can sign tokens. The program needs `net` to each host, and a provider can keep its keys on another (`www.googleapis.com` for `accounts.google.com`).
+- To change your own key, check with both, `keys_of([new, old])`, until the old one's last token has ended.
 
 ### csv
 

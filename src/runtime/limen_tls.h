@@ -1195,10 +1195,140 @@ static void vtls_free(VTls *t) {
    the log2 of N, r, p and the length wanted), slow on purpose, which w_crypto runs
    on the blocking-call pool. For P-256, 13 gives the public point (65 bytes)
    of a private key (a: 32 bytes) and 14 an ECDSA signature in DER, with
-   SHA-256 (a: the private key, d: the message). 0 and *out (malloc'd) on success, -1 and err
-   on failure. */
+   SHA-256 (a: the private key, d: the message). JSON Web Tokens (RFC 7518)
+   have 15, which verifies the signature c of d against a public key (a: a
+   DER SubjectPublicKeyInfo; out: one byte, 1 or 0), 16, the
+   SubjectPublicKeyInfo of a private key (a: PEM), and 17, a signature of d
+   (a: the private key in PEM). For all three b is a byte for the kind, 0
+   RSA with PKCS #1 v1.5, 1 RSA with PSS, 2 ECDSA and 3 Ed25519, and one for
+   the hash, 1 SHA-256, 2 SHA-384 and 3 SHA-512 (0 for Ed25519). An ECDSA
+   signature is its two numbers side by side, as those tokens have it.
+   0 and *out (malloc'd) on success, -1 and err on failure. */
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/rsa.h>
+#include <openssl/ecdsa.h>
+
+/* ---------- the signatures of JSON Web Tokens ---------- */
+
+static const EVP_MD *vjwt_hash(int h) { return h == 1 ? EVP_sha256() : h == 2 ? EVP_sha384() : h == 3 ? EVP_sha512() : NULL; }
+
+/* Reading a key costs more than using it, up to twenty times as much to sign
+   with ECDSA, and a server has the same few for every request: so each
+   thread keeps those it used last, by the text or DER they were read from. */
+typedef struct { int private, last; size_t n; unsigned char *from; EVP_PKEY *k; } VJKey;
+enum { VJ_SLOTS = 8 };
+static __thread VJKey *vjwt_tls;
+static pthread_key_t vjwt_key;
+static pthread_once_t vjwt_once = PTHREAD_ONCE_INIT;
+static void vjwt_clear(VJKey *s) {
+  EVP_PKEY_free(s->k);
+  if (s->from) OPENSSL_cleanse(s->from, s->n);
+  free(s->from);
+  memset(s, 0, sizeof *s);
+}
+static void vjwt_free(void *p) {
+  for (int i = 0; i < VJ_SLOTS; i++) vjwt_clear((VJKey *)p + i);
+  free(p);
+}
+static void vjwt_init(void) { pthread_key_create(&vjwt_key, vjwt_free); }
+
+static EVP_PKEY *vjwt_read(int private, const unsigned char *a, size_t an) {
+  if (!private) return d2i_PUBKEY(NULL, &a, (long)an);
+  BIO *t = BIO_new_mem_buf(a, (int)an);
+  EVP_PKEY *k = t ? PEM_read_bio_PrivateKey(t, NULL, vtls_no_pass, NULL) : NULL;
+  BIO_free(t);
+  return k;
+}
+
+/* The key in a: for the caller to use and not to free. NULL when there is
+   none. */
+static EVP_PKEY *vjwt_get(int private, const unsigned char *a, size_t an) {
+  VJKey *t = vjwt_tls, *old;
+  if (!t) {
+    pthread_once(&vjwt_once, vjwt_init);
+    t = (VJKey *)calloc(VJ_SLOTS, sizeof *t);
+    if (!t) return NULL;
+    pthread_setspecific(vjwt_key, t);
+    vjwt_tls = t;
+  }
+  old = t;
+  for (int i = 0; i < VJ_SLOTS; i++) {
+    if (t[i].last < INT_MAX) t[i].last++;   /* how long ago it was used */
+    if (t[i].last > old->last) old = &t[i];
+  }
+  for (int i = 0; i < VJ_SLOTS; i++)
+    if (t[i].k && t[i].private == private && t[i].n == an && memcmp(t[i].from, a, an) == 0) { t[i].last = 0; return t[i].k; }
+  EVP_PKEY *k = an ? vjwt_read(private, a, an) : NULL;
+  unsigned char *from = k ? (unsigned char *)malloc(an) : NULL;
+  if (!from) { EVP_PKEY_free(k); return NULL; }
+  memcpy(from, a, an);
+  vjwt_clear(old);
+  *old = (VJKey){ .private = private, .n = an, .from = from, .k = k };
+  return k;
+}
+
+/* Whether k is a key for signatures of this kind, and long enough. */
+static int vjwt_fits(const EVP_PKEY *k, int kind) {
+  int id = EVP_PKEY_base_id(k);
+  return kind == 2 ? id == EVP_PKEY_EC : kind == 3 ? id == EVP_PKEY_ED25519 : id == EVP_PKEY_RSA && EVP_PKEY_bits(k) >= 2048;
+}
+
+/* The padding of an RSA signature. */
+static int vjwt_pad(EVP_PKEY_CTX *x, int kind, const EVP_MD *md) {
+  if (kind == 0) return EVP_PKEY_CTX_set_rsa_padding(x, RSA_PKCS1_PADDING) == 1;
+  if (kind != 1) return 1;
+  return EVP_PKEY_CTX_set_rsa_padding(x, RSA_PKCS1_PSS_PADDING) == 1 && EVP_PKEY_CTX_set_rsa_pss_saltlen(x, EVP_MD_size(md)) == 1 &&
+         EVP_PKEY_CTX_set_rsa_mgf1_md(x, md) == 1;
+}
+
+static int vjwt_verify(EVP_PKEY *k, int kind, const EVP_MD *md, const unsigned char *sig, size_t sn, const unsigned char *d, size_t dn) {
+  unsigned char *der = NULL;
+  if (kind == 2) {
+    size_t n = ((size_t)EVP_PKEY_bits(k) + 7) / 8;
+    if (sn != 2 * n) return 0;
+    BIGNUM *r = BN_bin2bn(sig, (int)n, NULL), *s = BN_bin2bn(sig + n, (int)n, NULL);
+    ECDSA_SIG *e = ECDSA_SIG_new();
+    int m = -1;
+    if (r && s && e && ECDSA_SIG_set0(e, r, s) == 1) { r = s = NULL; m = i2d_ECDSA_SIG(e, &der); }
+    BN_free(r); BN_free(s); ECDSA_SIG_free(e);
+    if (m <= 0) return 0;
+    sig = der; sn = (size_t)m;
+  }
+  EVP_MD_CTX *m = EVP_MD_CTX_new();
+  EVP_PKEY_CTX *x = NULL;
+  int ok = m && EVP_DigestVerifyInit(m, &x, md, NULL, k) == 1 && vjwt_pad(x, kind, md) && EVP_DigestVerify(m, sig, sn, d, dn) == 1;
+  EVP_MD_CTX_free(m);
+  OPENSSL_free(der);
+  return ok;
+}
+
+/* The signature in *out (malloc'd), and its length, or 0. */
+static size_t vjwt_sign(EVP_PKEY *k, int kind, const EVP_MD *md, const unsigned char *d, size_t dn, unsigned char **out) {
+  EVP_MD_CTX *m = EVP_MD_CTX_new();
+  EVP_PKEY_CTX *x = NULL;
+  size_t n = 0;
+  unsigned char *o = NULL;
+  int ok = m && EVP_DigestSignInit(m, &x, md, NULL, k) == 1 && vjwt_pad(x, kind, md) && EVP_DigestSign(m, NULL, &n, d, dn) == 1 &&
+           (o = (unsigned char *)malloc(n)) != NULL && EVP_DigestSign(m, o, &n, d, dn) == 1;
+  EVP_MD_CTX_free(m);
+  if (ok && kind == 2) {
+    size_t half = ((size_t)EVP_PKEY_bits(k) + 7) / 8;
+    const unsigned char *at = o;
+    ECDSA_SIG *e = d2i_ECDSA_SIG(NULL, &at, (long)n);
+    unsigned char *raw = (unsigned char *)malloc(2 * half);
+    const BIGNUM *r = NULL, *s = NULL;
+    if (e) ECDSA_SIG_get0(e, &r, &s);
+    ok = e && raw && BN_bn2binpad(r, raw, (int)half) == (int)half && BN_bn2binpad(s, raw + half, (int)half) == (int)half;
+    ECDSA_SIG_free(e);
+    free(o);
+    o = raw; n = 2 * half;
+  }
+  if (!ok) { free(o); return 0; }
+  *out = o;
+  return n;
+}
+
 static int vcrypto(int op, const unsigned char *a, size_t an, const unsigned char *b, size_t bn,
                    const unsigned char *c, size_t cn, const unsigned char *d, size_t dn,
                    unsigned char **out, size_t *outn, char *err, size_t en) {
@@ -1377,6 +1507,33 @@ static int vcrypto(int op, const unsigned char *a, size_t an, const unsigned cha
     if (!ok) { free(o); ERR_clear_error(); snprintf(err, en, "crypto: P-256 cannot use that private key"); return -1; }
     *out = o; *outn = n;
     return 0;
+  }
+  if (op >= 15 && op <= 17) {
+    int kind = bn == 2 ? b[0] : -1;
+    const EVP_MD *md = bn == 2 ? vjwt_hash(b[1]) : NULL;
+    if (kind < 0 || kind > 3 || (kind == 3) != (md == NULL) || an > INT_MAX) { snprintf(err, en, "crypto: no such signature"); return -1; }
+    EVP_PKEY *k = vjwt_get(op != 15, a, an);
+    if (op != 15 && !k) { ERR_clear_error(); snprintf(err, en, "no private key in PEM without a password"); return -1; }
+    int fits = k && vjwt_fits(k, kind);
+    if (op == 15) {
+      unsigned char *o = (unsigned char *)malloc(1);
+      if (!o) { snprintf(err, en, "crypto: out of memory"); return -1; }
+      o[0] = fits && vjwt_verify(k, kind, md, c, cn, d, dn);
+      *out = o; *outn = 1;
+    } else if (!fits) {
+      snprintf(err, en, "the key is of another kind than the algorithm's, or an RSA key of less than 2048 bits");
+    } else if (op == 16) {
+      unsigned char *spki = NULL;
+      int n = i2d_PUBKEY(k, &spki);
+      unsigned char *o = n > 0 ? (unsigned char *)malloc((size_t)n) : NULL;
+      if (o) { memcpy(o, spki, (size_t)n); *out = o; *outn = (size_t)n; }
+      else snprintf(err, en, "cannot make the public key");
+      OPENSSL_free(spki);
+    } else if ((*outn = vjwt_sign(k, kind, md, d, dn, out)) == 0) {
+      snprintf(err, en, "cannot sign with that key");
+    }
+    ERR_clear_error();
+    return *outn ? 0 : -1;
   }
   snprintf(err, en, "crypto: unknown operation %d", op);
   return -1;

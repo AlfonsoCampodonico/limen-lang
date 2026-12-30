@@ -1,0 +1,26 @@
+// Many tasks signing and checking at once, with more keys than a thread
+// keeps ready.
+use jwt
+use secret
+
+fn main(root: Root) {
+    let clock = root.clock
+    let signers = (1..<13).map(|n| jwt.ed25519(secret.hide(bytes_of(n, 32))) ?? panic("signer"))
+    let checker = jwt.checker(clock, jwt.key_set(jwt.published(signers)) ?? panic("keys"), [jwt.EdDSA], issuer: "me", audience: Some("you"))
+    let good = group g {
+        for t in 0..<16 {
+            g.go(|| {
+                let mut n = 0
+                for i in 0..<60 {
+                    let who = "{t}-{i}"
+                    let token = signers[(t * 5 + i) % 12].token(clock, who, issuer: "me", audience: "you", lasts: 1min)
+                    if checker.check(token).map(|c| c.subject) == Ok(Some(who)) {
+                        n = n + 1
+                    }
+                }
+                n
+            })
+        }
+    }
+    root.stdout.print("{good.fold(0, |a, b| a + b)}")
+}

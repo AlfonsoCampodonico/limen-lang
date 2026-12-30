@@ -1,0 +1,161 @@
+// Keys that a provider publishes: fetched when they are needed, again when
+// they change but not at every token's word, and kept while the provider does
+// not answer. On a network in memory, where hours cost nothing.
+use http
+use jwt
+use secret
+
+fn issuer() -> Str {
+    "http://id.internal/"
+}
+
+fn signer(n: Int) -> jwt.Signer {
+    jwt.ed25519(secret.hide(bytes_of(n, 32))) ?? panic("no signer")
+}
+
+fn token(clock: Clock, s: jwt.Signer) -> Str {
+    s.token(clock, "ada", issuer: issuer(), audience: "api", lasts: 1h)
+}
+
+fn said(r: Result[jwt.Claims, jwt.Refused]) -> Str {
+    match r {
+        Ok(c) => c.subject ?? "nobody",
+        Err(e) => "{e.status()} {e.message()}",
+    }
+}
+
+struct Provider {
+    // the signers whose keys it has from now on
+    has: fn(List[jwt.Signer]),
+    // the status it answers with from now on
+    answers: fn(Int),
+    // how often its keys were asked for
+    asked: fn() -> Int,
+}
+
+// Runs `f` beside a provider.
+fn beside(listen: Listen, clock: Clock, f: fn(Provider)) {
+    let signers = shared([signer(1)])
+    let status = atomic(200)
+    let asked = atomic(0)
+    let l = listen.on("id.internal:80") ?? panic("cannot listen")
+    let stop: Chan[()] = channel(1)
+    let _ = group g {
+        g.go(|| {
+            let _ = http.server(clock).serve_until(l, stop, |r| match r.path {
+                "/.well-known/openid-configuration" => http.json(200, "\{\"issuer\":\"{issuer()}\",\"jwks_uri\":\"http://id.internal/keys\"}"),
+                "/keys" => {
+                    let _ = asked.add(1)
+                    clock.sleep(200ms)
+                    http.json(status.get(), jwt.published(signers.get()))
+                },
+                _ => http.text(404, "no"),
+            })
+        })
+        f(Provider { has: |s| signers.set(s), answers: |n| status.set(n), asked: || asked.get() })
+        stop.close()
+    }
+}
+
+fn checker(net: Net, clock: Clock) -> jwt.Checker {
+    jwt.checker(clock, jwt.provider(net, clock, issuer(), plain: true), [jwt.EdDSA], issuer: issuer(), audience: Some("api"))
+}
+
+test "many first tokens ask once" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, clock, |p| {
+        let c = checker(net, clock)
+        let t = token(clock, signer(1))
+        let got = group g {
+            for _ in 0..<50 {
+                g.go(|| said(c.check(t)))
+            }
+        }
+        assert(got.all(|x| x == "ada"))
+        assert_eq((p.asked)(), 1)
+    })
+}
+
+test "a new key is found, and unknown ones do not flood the provider" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, clock, |p| {
+        let c = checker(net, clock)
+        assert_eq(said(c.check(token(clock, signer(1)))), "ada")
+        clock.sleep(11s)
+        (p.has)([signer(1), signer(2)])
+        assert_eq(said(c.check(token(clock, signer(2)))), "ada")
+        assert_eq((p.asked)(), 2)
+        for n in 10..<200 {
+            assert_eq(said(c.check(token(clock, signer(n)))), "401 the token is signed with an unknown key")
+        }
+        assert_eq((p.asked)(), 2)
+        // the good ones are not held up meanwhile
+        assert_eq(said(c.check(token(clock, signer(1)))), "ada")
+        clock.sleep(11s)
+        assert_eq(said(c.check(token(clock, signer(10)))), "401 the token is signed with an unknown key")
+        assert_eq((p.asked)(), 3)
+    })
+}
+
+test "a key taken away stops counting within an hour" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, clock, |p| {
+        let c = checker(net, clock)
+        assert_eq(said(c.check(token(clock, signer(1)))), "ada")
+        (p.has)([signer(2)])
+        clock.sleep(59min)
+        assert_eq(said(c.check(token(clock, signer(1)))), "ada")
+        clock.sleep(2min)
+        assert_eq(said(c.check(token(clock, signer(1)))), "401 the token is signed with an unknown key")
+        assert_eq((p.asked)(), 2)
+    })
+}
+
+test "the last keys count for a day when the provider is down" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, clock, |p| {
+        let c = checker(net, clock)
+        assert_eq(said(c.check(token(clock, signer(1)))), "ada")
+        (p.answers)(500)
+        clock.sleep(2h)
+        for _ in 0..<20 {
+            assert_eq(said(c.check(token(clock, signer(1)))), "ada")
+        }
+        assert_eq((p.asked)(), 2)
+        clock.sleep(23h)
+        assert_eq(said(c.check(token(clock, signer(1)))), "503 the keys could not be fetched: http://id.internal/keys answered 500")
+        (p.answers)(200)
+        clock.sleep(1min)
+        assert_eq(said(c.check(token(clock, signer(1)))), "ada")
+    })
+}
+
+test "a provider that is not there" (net: virtual Net, clock: virtual Clock) {
+    let c = checker(net, clock)
+    let r = c.check(token(clock, signer(1)))
+    assert(said(r).starts_with("503 the keys could not be fetched: "))
+    // a token that is no good anyway asks nobody
+    assert_eq(said(c.check("a.b.c")), "401 the token is malformed")
+    match r {
+        Ok(_) => assert(false),
+        Err(e) => assert(!e.response().body.contains("id.internal")),
+    }
+}
+
+test "another issuer's configuration, and keys over plain http" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("id.internal:80") ?? panic("cannot listen")
+    let _ = group g {
+        g.go(|| http.serve(l, 1, |_| http.json(200, "\{\"issuer\":\"http://evil/\",\"jwks_uri\":\"http://evil/keys\"}")))
+        assert(said(checker(net, clock).check(token(clock, signer(1)))).ends_with("is about another issuer than http://id.internal/"))
+    }
+    let local = listen.on("localhost:80") ?? panic("cannot listen")
+    let _ = group g {
+        g.go(|| http.serve(local, 1, |_| http.json(200, "\{\"issuer\":\"http://localhost\",\"jwks_uri\":\"http://id.internal/keys\"}")))
+        let c = jwt.checker(clock, jwt.provider(net, clock, "http://localhost"), [jwt.EdDSA], issuer: "http://localhost", audience: None)
+        assert(said(c.check(token(clock, signer(1)))).ends_with("`http://id.internal/keys` is not an https address, so its keys could be anyone's"))
+    }
+    assert(catch(|| jwt.fetched(net, clock, "http://id.internal/keys")).is_err())
+    assert(catch(|| jwt.fetched(net, clock, "file:///keys", plain: true)).is_err())
+}
+
+test "keys by a function of the program's own" (clock: virtual Clock) {
+    let keys = jwt.fetched_by(clock, || Ok(jwt.published([signer(3)])))
+    let c = jwt.checker(clock, keys, [jwt.EdDSA], issuer: issuer(), audience: Some("api"))
+    assert_eq(said(c.check(token(clock, signer(3)))), "ada")
+}

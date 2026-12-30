@@ -1,0 +1,215 @@
+// The `jwt` module: the RFCs' own tokens and keys, every algorithm there and
+// back, and tokens that must not count.
+use base64
+use hash
+use hex
+use http
+use json
+use jwt
+use secret
+
+// Keys made for this test, of no use anywhere else.
+fn rsa() -> secret.Secret[Str] {
+    secret.hide("-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCtylu7n7uIMYwQ\nfP8TOLd4Vi/VddY0T33vLN1a3BvtLrsb4CKujceKa6roBDmNl9um7QNECS9ObUrV\ntA4YaP1XqleA3GfdsYm1z1zC63PkeoCIqxb6g7MqOFu8qaXOZM2qka3os87dxmg3\ni8BXJ/tUOV+/33k3Z2kUyUPU5RrqWVYXAWmHs++gfzcm8mCK4uyu2J2oes+wTHXj\nccDCKjXJZmmOoCbM/n7syBBxxXqSAd9ZXZNpZs0MmacGlCOWQKvKyYZWZgmmL4L7\nqgx5Lro0tRbb7nbHK7XbS4kpUArGHprGIdxEduGXiXJnIy4xNwJbr+gercUJWDEh\nzukv+jELAgMBAAECggEAAOei4jP66edma+4gY0iWz/PLfqzyvg7Wdzr3WqRkl2ac\n9OvXLdB6cdcfhgeUvo7oxu3tZ+zrdaIlCfUV0WqTF6tBBGBhZTO8XHTlbhmD3uIE\nrpYM4e8pv0h0jKzXcV7d/LAAe94I756EnfX9YXI3M478oLTBp5hDTydTGyhMNaX+\nxuEsPq7VF7I+PZXTXGP52je6rg5Uxa8sd+QKARJVwBnpi6jWgGn/xXahoo3cl8Ko\nI7SIg28fFE0NULk7j7BsV6WNhYRCx9yLF8AM/52verF565g9lILUO0fkT+UHtX3D\nkgvrZ4E8NGIrxG/LjPQKIQAD2fU8Vh7l9d/UavBr9QKBgQDz7oKGh87z9MbkhwQr\niMRB/WQTyiy2l/QWzo54hTv5i1aB6E6sSIneWMJHDCutuV7rLhlnI/3SiEPPTxYa\niQehaBQh8I+c73m9Edd50zq0mFyMSn+3t+scU0XoCGEjcPuxGNzu5gAYHJou0imr\nOJCdQmPnoW4RK+AHRt17RvvtvwKBgQC2Y3uGPHJqQmDAE8vXtNuoWcYt9jKufidG\niuNA+VA5czVqP56wL7qjO3UgcuTFCaUecq304irN09Fw/fsdhzSfXgSGlvtyWyY9\nTmkioIKADEaA3l/gvWGXCZBbrN5EPeYKq3RkLnMlgzotUJmztnO+gtCkR+o4SXAr\n2RBmUB0ntQKBgQDO5MNsm4/atwhjGGlfC1d6qRLS/i3CiUuMdJG+gzMFSzuKX6Eq\n2zOklR/i5t29MXbifm0pYAuPH+hz0x5qT0NbkU1SJBmLAEr/JDzgpVorhvcoPp/p\nEWOm2LJ4RXMufkvcP7xUHFyEFu5nO/X/tbBi0cau1ernQZF4WpDMWL6hPQKBgFQX\nOfSCGh5zzDfC6NDjSgMsoPq/8E4TS/hyQKTMTfiu7Ym3G2sQFnT8DNyRHHjcIY0Q\nQrQNMr8DUiVOdGEA3Xo81slXA0eOTuslI8QbTQ/MmRUBciMkLcJ9XllmMnQ0NcPl\nmRw3bk91WXVbHAKHtIW5uoiDv7GD6nvM8Iq7lTWhAoGBAKXmQbnbAtVI2O9MKKOL\ndiswgCOsQw5n51ee43kXy9SFAEfcnCZDns9JMxUkKaskKv4NsRmFcTTMFUkV8sA4\nZMXICII5IGWXgyd4zolAS0/8qI0rUuNgTnzh4gjaLbpaMpUAglesipS/EiOYNhVl\nzsMwMHc2mGxxij5aVZbnG0rD\n-----END PRIVATE KEY-----\n")
+}
+
+fn p256() -> secret.Secret[Str] {
+    secret.hide("-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgcKFWudO1A+obykkZ\njcgNDPLvBJA8jFIZFFdXzYlyGRKhRANCAARmpkkdi81P+DroHVo8M7WjuXtyjj/8\nvMyo0uqTvFCtQs1Zxw5pTAs6IzS4GN/P0fKbXUkED2zOr0f4P6BY0GmI\n-----END PRIVATE KEY-----\n")
+}
+
+fn p384() -> secret.Secret[Str] {
+    secret.hide("-----BEGIN PRIVATE KEY-----\nMIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDBkcPI8At7+TtVlWJYl\nPY+q6q0O6PEteH1QEFn7NHae0LWyKhDMxh8QiHoC7NWzDIKhZANiAAREMa3+Q38M\nsTPnNMuaBPBmlF1fEudj6RG7Sfl0u7Hc/DMWwzoDXSWWTY4uKdnicspcw958w9UH\nfgDnn8WrL5THFj6lPAPEMvK5EeVIxS+S0Ygtl6wyg6s9lrTYKMtvEiM=\n-----END PRIVATE KEY-----\n")
+}
+
+fn p521() -> secret.Secret[Str] {
+    secret.hide("-----BEGIN PRIVATE KEY-----\nMIHuAgEAMBAGByqGSM49AgEGBSuBBAAjBIHWMIHTAgEBBEIBYI8nHC+Fxj8H5SbI\n7CfoEHDEFT4Y5W/7PdUeIzJT2XoJAWSgEmO2fBb2wFb2Kh7VJmRFoWaOl0gOMFv0\nMT/vr2+hgYkDgYYABACqthN8BWQ505Dulg9+NvZkJ6CcFzNXewYE949Y8ZYfHmdg\nUGu+NbFP/jhvd7dLHKM+lZPbYo7zSXnH8CxMhAwHagE8FMgCrEFkVCNhWEjVTY0s\nrJQuIKc2O62NQ/1VGOHVV1S2KkA9Wq1D3hK6lSBD/zgzxqV/J1nAoJYfdFV4CX/k\n5g==\n-----END PRIVATE KEY-----\n")
+}
+
+fn weak() -> secret.Secret[Str] {
+    secret.hide("-----BEGIN PRIVATE KEY-----\nMIICdwIBADANBgkqhkiG9w0BAQEFAASCAmEwggJdAgEAAoGBAMRC+SAk0hm3/rrU\nl9dLNqwLx62n8Bkf21mEatwFCdaDFcQtxwyOOim49IyXFO6DeI4xlUZs80AvQ36r\n3tW2vb4dL06QCfVViAGF4F8kOIp2yMCgvHcfR0vwDdowjP34OEWNvddsgRcQOKdk\nkyG8yRx8mU8tWFR6bO417J2pZethAgMBAAECgYEAh1XHhKrfVmzScvL2Ybez05+r\n6cvMfQbCs0/kgCPZTNrHv6fxgm7xHKQ1vlzQSkjOcP8v+IhYlQICgO7zkluZKrI0\nChK86o+XQ3dOXAWfiKlrLoVsya1t6bqI8kTNPBUwaGuR47+tdbmMvJPbvI4fUTB3\n8D8XnOGU1C8bFlrP1qECQQDuAw1OSvZTafZfZQKXR90ApCJMTIaWXHFDOFDEF5q9\ndFzMDDHyXgtP4Lly5xzREYVSoqr2BbM98T9qfwUWwzjDAkEA0xgnqMJR0tcx0ID2\nSoeM08sGjqbeqsWnMQ5iJVuYyApkUMtYbZO4doHEs5W4dY1EgWuaQG60TurzVo7I\ncLPpCwJAXJZHWMuEYxJ3SsiqZ1sHN7ahuPiT6m3viWygzoc4JLbdWmrsCxJWaC5N\nNct9xD6ClJC+3JF/FnuAZdcfjalHrQJAOhJCDsXuVo9Gr/JaTuR9VGJc2m+Df/1B\n4lfvnhFVtWpOcH+QQwzJSSin4TOF/CixuNzOIX2S8sblzGEZOQ/1QwJBAI+/pytu\nLObC9EKEI1OiIJ3wDeAQH6080IESs0TXlSofe6t4knCR2K6De9Mwifc0+eZtCAxq\nFZ0gkd73ELsXzT4=\n-----END PRIVATE KEY-----\n")
+}
+
+fn bitcoin() -> secret.Secret[Str] {
+    secret.hide("-----BEGIN PRIVATE KEY-----\nMIGEAgEAMBAGByqGSM49AgEGBSuBBAAKBG0wawIBAQQg3hT1yaOIEF26+XgXpG0O\nNzQUl02udBc2OvfSpkyQyKOhRANCAARLUpggFJW7iJMLGm8PskdGPkMY634C9k2i\nn6mIH+21X2rcHE7UfiU2XA09X4P9oSxHnVGvtpZ1tiXPYLglHvGJ\n-----END PRIVATE KEY-----\n")
+}
+
+fn h(s: Str) -> Bytes {
+    hex.decode(s) ?? bytes([])
+}
+
+fn signer(r: Result[jwt.Signer, Str]) -> jwt.Signer {
+    r ?? panic("no signer: {r.map(|_| ())}")
+}
+
+fn b(s: Str) -> Str {
+    base64.encode_url(s.to_bytes())
+}
+
+fn said(r: Result[jwt.Claims, jwt.Refused]) -> Str {
+    match r {
+        Ok(c) => "{c.subject ?? "nobody"} for {c.audience}",
+        Err(e) => "{e}",
+    }
+}
+
+// A token of HS256 with this header and these claims.
+fn forged(key: Str, head: Str, claims: Str) -> Str {
+    let text = b(head) + "." + b(claims)
+    "{text}.{base64.encode_url(hash.hmac_sha256(key.to_bytes(), text.to_bytes()))}"
+}
+
+fn main(root: Root) {
+    let say = |s: Str| root.stdout.print(s)
+    let clock = root.clock
+
+    say("-- the RFCs")
+    // RFC 7515, A.1, A.2 and A.3: they ended in 2011, so with much leeway
+    let old = "eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
+    let hs = "\{\"keys\": []}"
+    say("{jwt.key_set(hs).map(|_| ())}")
+    let rs = jwt.key_set("\{\"keys\":[\{\"kty\":\"RSA\",\"n\":\"ofgWCuLjybRlzo0tZWJjNiuSfb4p4fAkd_wWJcyQoTbji9k0l8W26mPddxHmfHQp-Vaw-4qPCJrcS2mJPMEzP1Pt0Bm4d4QlL-yRT-SFd2lZS-pCgNMsD1W_YpRPEwOWvG6b32690r2jZ47soMZo9wGzjb_7OMg0LOL-bSf63kpaSHSXndS5z5rexMdbBYUsLA9e-KXBdQOS-UTo7WTBEMa2R2CapHg665xsmtdVMTBQY4uDZlxvb3qCo5ZwKh9kG4LT6_I5IhlJH7aGhyxXFvUK-DWNmoudF8NAco9_h9iaGNj8q2ethFkMLs91kzk2PAcDTW9gb54h4FRWyuXpoQ\",\"e\":\"AQAB\"}]}") ?? panic("no RSA key")
+    let es = jwt.key_set("\{\"keys\":[\{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\"}]}") ?? panic("no P-256 key")
+    let a2 = "eyJhbGciOiJSUzI1NiJ9.{old}.cC4hiUPoj9Eetdgtv3hF80EGrhuB__dzERat0XF9g2VtQgr9PJbu3XOiZj5RZmh7AAuHIm4Bh-0Qc_lF5YKt_O8W2Fp5jujGbds9uJdbF9CUAr7t1dnZcAcQjbKBYNX4BAynRFdiuB--f_nZLgrnbyTyWzO75vRK5h6xBArLIARNPvkSjtQBMHlb1L07Qe7K0GarZRmB_eSN9383LcOLn6_dO--xi12jzDwusC-eOkHWEsqtFZESc6BfI7noOPqvhJ1phCnvWh6IeYI2w9QOYEUipUTI8np6LbgGY9Fs98rqVt5AXLIhWkWywlVmtVrBp0igcN_IoypGlUPQGe77Rw"
+    let a3 = "eyJhbGciOiJFUzI1NiJ9.{old}.DtEhU3ljbEg8L38VWAfUAqOyKAM6-Xx-F4GawxaepmXFCgfTjDxw5djxLa8ISlSApmWQxfKTUJqPP3-Kg6NU1Q"
+    let then = |keys: jwt.Keys, a: jwt.Algorithm| jwt.checker(clock, keys, [a], issuer: "joe", audience: None, leeway: 40000d)
+    say("RS256 {said(then(rs, jwt.RS256).check(a2))}")
+    say("ES256 {said(then(es, jwt.ES256).check(a3))}")
+    say("{said(jwt.checker(clock, rs, [jwt.RS256], issuer: "joe", audience: None).check(a2))}")
+    // a signature of A.2 for A.3's key, and the other way around
+    say("{said(then(es, jwt.RS256).check(a2))}, {said(then(rs, jwt.ES256).check(a3))}")
+    // RFC 8037, A.1 to A.4
+    let ed = signer(jwt.ed25519(secret.hide(h("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))))
+    say(jwt.published([ed]))
+
+    say("-- there and back")
+    let hs256 = signer(jwt.hs256(secret.hide("0123456789abcdef0123456789abcdef"), id: "one"))
+    say("{hs256}")
+    let all = [
+        (jwt.HS256, Ok(hs256)),
+        (jwt.EdDSA, Ok(ed)),
+        (jwt.RS256, jwt.private_key(jwt.RS256, rsa())),
+        (jwt.RS384, jwt.private_key(jwt.RS384, rsa())),
+        (jwt.RS512, jwt.private_key(jwt.RS512, rsa())),
+        (jwt.PS256, jwt.private_key(jwt.PS256, rsa())),
+        (jwt.PS384, jwt.private_key(jwt.PS384, rsa())),
+        (jwt.PS512, jwt.private_key(jwt.PS512, rsa())),
+        (jwt.ES256, jwt.private_key(jwt.ES256, p256())),
+        (jwt.ES384, jwt.private_key(jwt.ES384, p384())),
+        (jwt.ES512, jwt.private_key(jwt.ES512, p521())),
+    ]
+    let algorithms = all.map(|x| x.0)
+    let mut signers: List[jwt.Signer] = []
+    for (a, r) in all {
+        let s = signer(r)
+        signers.push(s)
+        let keys = if a == jwt.HS256 { jwt.keys_of([s]) } else { jwt.key_set(jwt.published([s])) ?? panic("no keys") }
+        let t = s.token(clock, "ada", issuer: "me", audience: "you", lasts: 1h)
+        let check = |allowed: List[jwt.Algorithm], t: Str| said(jwt.checker(clock, keys, allowed, issuer: "me", audience: Some("you")).check(t))
+        let [head, body, sig] = t.split(".") else { panic("not three parts") }
+        let raw = base64.decode_url(sig) ?? bytes([])
+        // every byte of the signature matters, and its length
+        let mut passed = 0
+        for i in 0..<raw.len() {
+            let mut bad = raw
+            bad[i] = bad[i] ^ (1 << (i % 8))
+            if check([a], "{head}.{body}.{base64.encode_url(bad)}").contains("ada") {
+                passed = passed + 1
+            }
+        }
+        let cut = ["", base64.encode_url(raw.slice(0, raw.len() - 1)), base64.encode_url(raw + bytes([0])), base64.encode_url(bytes_of(0, raw.len()))].map(|s| check([a], "{head}.{body}.{s}").contains("ada"))
+        let eve = b("\{\"iss\":\"me\",\"sub\":\"eve\",\"aud\":\"you\",\"exp\":99999999999}")
+        let other = "{head}.{eve}.{sig}"
+        say("{a} {raw.len()} bytes: {check([a], t)}; changed {passed} {cut} {check([a], other)}; {check(algorithms.filter(|x| x != a), t)}")
+    }
+    let fine = "bo for [\"you\"]"
+    // each token with all the keys: only the key it names is tried
+    let everyone = jwt.checker(clock, jwt.keys_of(signers), algorithms, issuer: "me", audience: Some("you"))
+    say("{signers.map(|s| said(everyone.check(s.token(clock, "bo", issuer: "me", audience: "you", lasts: 1h)))).filter(|x| x != fine)}")
+
+    say("-- keys")
+    say("{jwt.hs256(secret.hide("short")).map(|_| ())}")
+    say("{jwt.hs256(rsa()).map(|_| ())}")
+    say("{jwt.ed25519(secret.hide(bytes([1]))).map(|_| ())}")
+    say("{jwt.private_key(jwt.HS256, rsa()).map(|_| ())}")
+    say("{jwt.private_key(jwt.RS256, weak()).map(|_| ())}")
+    say("{jwt.private_key(jwt.RS256, p256()).map(|_| ())}")
+    say("{jwt.private_key(jwt.ES256, p384()).map(|_| ())}")
+    say("{jwt.private_key(jwt.ES256, bitcoin()).map(|_| ())}")
+    say("{jwt.private_key(jwt.EdDSA, secret.hide("nothing")).map(|_| ())}")
+    say("{jwt.public_key(jwt.ES256, p256_public()).is_ok()} {jwt.public_key(jwt.ES384, p256_public()).map(|_| ())}")
+    say("{jwt.algorithm("PS512")} {jwt.algorithm("none")} {jwt.algorithm("rs256")}")
+    say("{catch(|| jwt.published([hs256]))}")
+    // what a set has that is no use here, or must not be used
+    let set = |k: Str| jwt.key_set("\{\"keys\":[{k}]}").map(|_| "a key")
+    let ec = "\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"f83OJ3D2xF1Bg8vub9tLe1gHMzV76e8Tus9uPHvRVEU\",\"y\":\"x_FEzRu9m36HLN_tue659LNpXW6pCyStikYjKIWI5a0\""
+    for k in ["\{{ec}}", "\{{ec},\"use\":\"sig\",\"alg\":\"ES256\",\"key_ops\":[\"verify\"]}", "\{{ec},\"use\":\"enc\"}", "\{{ec},\"alg\":\"ECDH-ES\"}", "\{{ec},\"key_ops\":[\"deriveKey\"]}", "\{\"kty\":\"oct\",\"k\":\"MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY\"}", "\{\"kty\":\"RSA\",\"n\":\"AQAB\",\"e\":\"AQAB\"}", "\{\"kty\":\"EC\",\"crv\":\"secp256k1\",\"x\":\"AA\",\"y\":\"AA\"}", "7"] {
+        say("{set(k)}")
+    }
+    say("{jwt.key_set("[]").map(|_| ())} {jwt.key_set("<html>").map(|_| ())}")
+
+    say("-- what a token says")
+    let key = "0123456789abcdef0123456789abcdef"
+    let own = jwt.keys_of([signer(jwt.hs256(secret.hide(key)))])
+    let c = jwt.checker(clock, own, [jwt.HS256], issuer: "me", audience: Some("you"))
+    let head = "\{\"alg\":\"HS256\"}"
+    let now = clock.now_ms().value() / 1000
+    let with = |claims: Str| said(c.check(forged(key, head, claims)))
+    let good = "\"iss\":\"me\",\"sub\":\"ada\",\"aud\":\"you\""
+    say(with("\{{good},\"exp\":{now + 60}}"))
+    say(with("\{{good},\"exp\":{now + 60}.5}"))
+    say(with("\{{good},\"exp\":{now - 20}}"))
+    say(with("\{{good},\"exp\":{now - 40}}"))
+    say(with("\{{good}}"))
+    for exp in ["\"{now + 60}\"", "null", "-1", "1e300", "true", "9223372036854775807"] {
+        say(with("\{{good},\"exp\":{exp}}"))
+    }
+    say(with("\{{good},\"exp\":{now + 60},\"nbf\":{now + 20}}"))
+    say(with("\{{good},\"exp\":{now + 60},\"nbf\":{now + 50}}"))
+    say(with("\{\"iss\":\"me\",\"aud\":[\"them\",\"you\"],\"exp\":{now + 60}}"))
+    say(with("\{\"iss\":\"me\",\"aud\":[\"them\"],\"exp\":{now + 60}}"))
+    say(with("\{\"iss\":\"me\",\"exp\":{now + 60}}"))
+    say(with("\{\"iss\":\"me/\",\"aud\":\"you\",\"exp\":{now + 60}}"))
+    say(with("\{\"iss\":\"me\",\"sub\":7,\"aud\":\"you\",\"exp\":{now + 60}}"))
+    say(with("\{{good},\"exp\":{now + 60},\"exp\":{now + 90}}"))
+    say(with("[]"))
+    let more = signer(jwt.hs256(secret.hide(key))).token(clock, "ada", issuer: "me", audience: "you", lasts: 1min, claims: [json.field("scope", json.Str("a:read  a:write")), json.field("role", json.Str("admin"))])
+    if let Ok(who) = c.check(more) {
+        say("{who.scopes()} {who.get("role")} {who.get("none")} {who.expires.value() / 1000 - now - 60 < 3}")
+    }
+    say("{catch(|| signer(jwt.hs256(secret.hide(key))).token(clock, "ada", issuer: "me", audience: "you", lasts: 1min, claims: [json.field("exp", json.Int(1))]))}")
+
+    say("-- headers")
+    let body = "\{{good},\"exp\":{now + 60}}"
+    for head in ["\{\"alg\":\"none\"}", "\{\"alg\":\"None\"}", "\{\"alg\":\"\"}", "\{}", "\{\"alg\":[\"HS256\"]}", "\{\"alg\":\"RS256\"}", "\{\"alg\":\"HS256\",\"crit\":[\"exp\"]}", "\{\"alg\":\"HS256\",\"kid\":3}", "\{\"alg\":\"HS256\",\"alg\":\"none\"}", "\{\"alg\":\"HS256\",\"kid\":\"../../x\"}", "HS256"] {
+        say(said(c.check(forged(key, head, body))))
+    }
+    let t = forged(key, head, body)
+    let none = b("\{\"alg\":\"none\"}")
+    for bad in ["", ".", "..", "...", "{t}.", "{t}=", " {t}", t.replace(".", " "), "{none}.{b(body)}.", "{b(head)}.{b(body)}."] {
+        say(said(c.check(bad)))
+    }
+    // a public key is no secret: the token of RS256's key as if it were HS256's
+    let spki = base64.decode(rsa_public().split("\n").filter(|l| !l.starts_with("-")).join("")) ?? bytes([])
+    let both = jwt.checker(clock, jwt.public_key(jwt.RS256, rsa_public()) ?? panic("no key"), [jwt.RS256, jwt.HS256], issuer: "me", audience: Some("you"))
+    say("{said(both.check(forged(rsa_public(), head, body)))}, {said(both.check(forged(spki.to_str(), head, body)))}")
+
+    say("-- requests")
+    let ask = |hs: List[Str]| c.bearer(http.new_request("GET", "/", hs.map(|h| http.Header { name: "Authorization", value: h })))
+    for hs in [["Bearer {t}"], ["bearer  {t}"], [], [""], ["Bearer"], ["Bearer "], ["Basic {t}"], ["Bearer {t}", "Bearer {t}"]] {
+        say(said(ask(hs)))
+    }
+    for e in [jwt.Missing, jwt.Expired, jwt.Invalid("the token is for another audience"), jwt.Unavailable("db7: connection refused")] {
+        let r = e.response()
+        say("{r.status} {r.header("www-authenticate")} {r.body}")
+    }
+    say("{catch(|| jwt.checker(clock, own, [], issuer: "me", audience: None)).map(|_| ())}")
+    say("{catch(|| jwt.checker(clock, own, [jwt.HS256], issuer: "me", audience: Some(""))).map(|_| ())}")
+}
+
+fn rsa_public() -> Str {
+    "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArcpbu5+7iDGMEHz/Ezi3\neFYv1XXWNE997yzdWtwb7S67G+Airo3Himuq6AQ5jZfbpu0DRAkvTm1K1bQOGGj9\nV6pXgNxn3bGJtc9cwutz5HqAiKsW+oOzKjhbvKmlzmTNqpGt6LPO3cZoN4vAVyf7\nVDlfv995N2dpFMlD1OUa6llWFwFph7PvoH83JvJgiuLsrtidqHrPsEx143HAwio1\nyWZpjqAmzP5+7MgQccV6kgHfWV2TaWbNDJmnBpQjlkCrysmGVmYJpi+C+6oMeS66\nNLUW2+52xyu120uJKVAKxh6axiHcRHbhl4lyZyMuMTcCW6/oHq3FCVgxIc7pL/ox\nCwIDAQAB\n-----END PUBLIC KEY-----\n"
+}
+
+fn p256_public() -> Str {
+    "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEZqZJHYvNT/g66B1aPDO1o7l7co4/\n/LzMqNLqk7xQrULNWccOaUwLOiM0uBjfz9Hym11JBA9szq9H+D+gWNBpiA==\n-----END PUBLIC KEY-----\n"
+}

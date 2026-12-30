@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "std-jwt-tasks.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "960\n",
+  "stderr": "",
+  "exit": 0
+}

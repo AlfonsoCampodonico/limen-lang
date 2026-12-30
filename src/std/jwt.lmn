@@ -1,0 +1,789 @@
+// JSON Web Tokens (RFC 7519), the sign-in tokens of APIs: who somebody is
+// and until when, signed, so that a service can check one without asking
+// anybody. Signing them, and checking your own and those of a provider
+// (Auth0, Keycloak, Google, Entra, a Kubernetes cluster) against the keys it
+// publishes.
+//
+//   // a token for ada, for a quarter of an hour, signed with 32 random bytes
+//   let signer = jwt.hs256(secret.hide(root.env.get("TOKEN_KEY") ?? ""))?
+//   let token = signer.token(root.clock, "ada", issuer: "shop", audience: "orders", lasts: 15min)
+//
+//   // what a service checks them with; it names what it lets in
+//   let tokens = jwt.checker(root.clock, jwt.keys_of([signer]), [jwt.HS256], issuer: "shop", audience: Some("orders"))
+//   match tokens.bearer(request) {
+//       Ok(who) => http.text(200, "hello {who.subject ?? "nobody"}"),
+//       Err(e) => e.response(),                    // a 401
+//   }
+//
+//   // tokens that a provider signs
+//   let at = "https://login.example.com/"
+//   let tokens = jwt.checker(root.clock, jwt.provider(net, root.clock, at), [jwt.RS256], issuer: at, audience: Some("orders"))
+//
+// What is taken care of: a token counts only under an algorithm that the
+// checker names, and a key only for the algorithms it was made for, so what
+// a token says of itself chooses nothing (there is no `none`). One that
+// never ends is refused, and so is one from another issuer, for another
+// audience, or with a header that has to be understood and is not. Keys in a
+// token, or addresses of keys, are never looked at.
+//
+// A token cannot be taken back: it counts until it ends, so keep `lasts`
+// short. For people signing in to a website, `session` is the better choice.
+use base64
+use hash
+use hex
+use http
+use json
+use secret
+use time
+use url
+
+foreign "limen" {
+    fn limen_crypto(op: Int, a: Bytes, b: Bytes, c: Bytes, d: Bytes) -> Bytes
+}
+
+// How a token is signed (RFC 7518, 3.1 and RFC 8037). `HS256` has one secret
+// key that signs and checks; the others sign with a private key and check
+// with its public one, which anyone may have.
+pub enum Algorithm {
+    // HMAC with SHA-256
+    HS256,
+    // RSA, PKCS #1 v1.5: what most providers use
+    RS256,
+    RS384,
+    RS512,
+    // RSA with PSS
+    PS256,
+    PS384,
+    PS512,
+    // ECDSA on P-256, P-384 and P-521
+    ES256,
+    ES384,
+    ES512,
+    // Ed25519
+    EdDSA,
+}
+
+// The algorithm called `name`, `"RS256"` say, for settings.
+pub fn algorithm(name: Str) -> Option[Algorithm] {
+    [HS256, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512, EdDSA].find(|a| "{a}" == name)
+}
+
+// ---------- keys ----------
+
+// What a key can do.
+enum Kind {
+    Hmac,
+    Rsa,
+    P256,
+    P384,
+    P521,
+    Ed25519,
+}
+
+fn kind_of(a: Algorithm) -> Kind {
+    match a {
+        HS256 => Hmac,
+        RS256 | RS384 | RS512 | PS256 | PS384 | PS512 => Rsa,
+        ES256 => P256,
+        ES384 => P384,
+        ES512 => P521,
+        EdDSA => Ed25519,
+    }
+}
+
+// The runtime's names for the kind of signature and its hash.
+fn way(a: Algorithm) -> Bytes {
+    match a {
+        // hash.lmn's, not the runtime's
+        HS256 => bytes([]),
+        RS256 => bytes([0, 1]),
+        RS384 => bytes([0, 2]),
+        RS512 => bytes([0, 3]),
+        PS256 => bytes([1, 1]),
+        PS384 => bytes([1, 2]),
+        PS512 => bytes([1, 3]),
+        ES256 => bytes([2, 1]),
+        ES384 => bytes([2, 2]),
+        ES512 => bytes([2, 3]),
+        EdDSA => bytes([3, 0]),
+    }
+}
+
+// A key that checks tokens.
+struct Key {
+    // its `kid`, or ""
+    id: Str,
+    kind: Kind,
+    // the only algorithm it is for, if it says so
+    only: Option[Algorithm],
+    // the secret of an `Hmac`, or a DER SubjectPublicKeyInfo
+    data: secret.Secret[Bytes],
+}
+
+// The keys that a checker checks with: `keys_of`, `public_key`, `key_set`,
+// `fetched` and `provider` give them.
+pub struct Keys {
+    // the keys there are, when a token names the key `id` ("" for none), or
+    // why they cannot be had
+    find: fn(Str) -> Result[List[Key], Str],
+}
+
+fn answers(self: Key, id: Str) -> Bool {
+    id == "" || self.id == "" || self.id == id
+}
+
+fn checks(self: Key, a: Algorithm, text: Bytes, signature: Bytes) -> Bool {
+    if self.kind != kind_of(a) || (self.only ?? a) != a {
+        return false
+    }
+    match a {
+        HS256 => hash.equal(hash.hmac_sha256(self.data.reveal(), text), signature),
+        _ => run(15, self.data.reveal(), way(a), signature, text) == Ok(bytes([1])),
+    }
+}
+
+// ---------- signing ----------
+
+// Makes tokens. It prints without its key.
+pub struct Signer {
+    algorithm: Algorithm,
+    // what its tokens call its key
+    id: Str,
+    // the secret of HS256, or a private key in PEM
+    private: secret.Secret[Bytes],
+    // a DER SubjectPublicKeyInfo, empty for HS256
+    public: Bytes,
+}
+
+// Signs with a secret that whoever checks the tokens has too, so it suits a
+// service that checks its own. The secret is at least 32 bytes, and random:
+// `openssl rand -hex 32` makes one. `id` names the key in the tokens, for
+// changing it: check with the old one too until its last token has ended.
+pub fn hs256(key: secret.Secret[Str], id: Str = "") -> Result[Signer, Str] {
+    let n = key.reveal().len()
+    if n < 32 {
+        return Err("jwt: a key for HS256 is at least 32 random bytes, not {n}")
+    }
+    if key.reveal().contains("-----BEGIN ") {
+        return Err("jwt: this is a key in PEM, for `private_key`, and no secret for HS256")
+    }
+    Ok(Signer { algorithm: HS256, id, private: key.map(|k| k.to_bytes()), public: bytes([]) })
+}
+
+// Signs with Ed25519, whose keys are 32 random bytes
+// (`crypto.signing_key(rand)`). `id` names the key in the tokens; without
+// one it is made from the public key (RFC 7638), as for `private_key`.
+pub fn ed25519(key: secret.Secret[Bytes], id: Str = "") -> Result[Signer, Str] {
+    let n = key.reveal().len()
+    if n != 32 {
+        return Err("jwt: a key for Ed25519 is 32 bytes, not {n}")
+    }
+    private_key(EdDSA, key.map(|k| "-----BEGIN PRIVATE KEY-----\n{base64.encode(known("302e020100300506032b657004220420") + k)}\n-----END PRIVATE KEY-----\n"), id)
+}
+
+// Signs with the private key `pem`, in PEM and without a password, as
+// `openssl genpkey` writes it: an RSA key of 2048 bits or more, one on the
+// algorithm's curve, or an Ed25519 key. The key is for `algorithm` alone.
+pub fn private_key(algorithm: Algorithm, pem: secret.Secret[Str], id: Str = "") -> Result[Signer, Str] {
+    if algorithm == HS256 {
+        return Err("jwt: HS256 has a secret and no private key: use `hs256`")
+    }
+    let private = pem.map(|p| p.to_bytes())
+    let public = run(16, private.reveal(), way(algorithm), bytes([]), bytes([])).map_error(|e| "jwt: {e}")?
+    let kind = kind_of(algorithm)
+    if kind_in(public) != Some(kind) {
+        return Err("jwt: the key is on another curve than {algorithm}'s")
+    }
+    let id = if id != "" { id } else { base64.encode_url(hash.sha256(json.stringify(json.Obj(jwk(kind, public))).to_bytes())) }
+    Ok(Signer { algorithm, id, private, public })
+}
+
+// A signed token for `subject`, the user's id say, which ends after `lasts`.
+// `issuer` is who signs it, and `audience` the service it is for: a checker
+// asks for both. `claims` are what else it says, for anyone to read, since a
+// token is signed and not encrypted:
+// `claims: [json.field("role", json.Str("admin"))]`.
+pub fn token(self: Signer, clock: Clock, subject: Str, issuer: Str, audience: Str, lasts: Int[ms], claims: List[json.Field] = []) -> Str {
+    for c in claims {
+        if ["iss", "sub", "aud", "exp", "iat"].contains(c.key) {
+            panic("jwt: `{c.key}` has an argument of its own and cannot be in `claims`")
+        }
+    }
+    let now = clock.now_ms().value()
+    self.sign(json.Obj([
+        json.field("iss", json.Str(issuer)),
+        json.field("sub", json.Str(subject)),
+        json.field("aud", json.Str(audience)),
+        json.field("iat", json.Int(now / 1000)),
+        json.field("exp", json.Int((now + lasts.value()) / 1000)),
+    ] + claims))
+}
+
+// The token that says `claims` and nothing else, for one that `token` does
+// not make: `signer.sign(json.to_value(mine))`. Checkers want an `exp`, in
+// seconds since 1970, an `iss` and mostly an `aud`.
+pub fn sign(self: Signer, claims: json.Value) -> Str {
+    let id = if self.id == "" { [] } else { [json.field("kid", json.Str(self.id))] }
+    let head = json.Obj([json.field("alg", json.Str("{self.algorithm}")), json.field("typ", json.Str("JWT"))] + id)
+    let text = base64.encode_url(json.stringify(head).to_bytes()) + "." + base64.encode_url(json.stringify(claims).to_bytes())
+    let signature = match self.algorithm {
+        HS256 => hash.hmac_sha256(self.private.reveal(), text.to_bytes()),
+        a => match run(17, self.private.reveal(), way(a), bytes([]), text.to_bytes()) {
+            Ok(s) => s,
+            Err(e) => panic("jwt: {e}"),
+        },
+    }
+    "{text}.{base64.encode_url(signature)}"
+}
+
+// ---------- where keys come from ----------
+
+// The keys of these signers, for a service that checks its own tokens. More
+// than one while a key is being changed.
+pub fn keys_of(signers: List[Signer]) -> Keys {
+    fixed(signers.map(|s| Key {
+        id: s.id,
+        kind: kind_of(s.algorithm),
+        only: Some(s.algorithm),
+        data: if s.algorithm == HS256 { s.private } else { secret.hide(s.public) },
+    }))
+}
+
+// The public keys of these signers as a JWK set (RFC 7517), to serve to
+// those who check their tokens, at `/.well-known/jwks.json` by custom. It
+// panics for HS256, whose key is secret.
+pub fn published(signers: List[Signer]) -> Str {
+    json.stringify(json.Obj([json.field("keys", json.Arr(signers.map(|s| {
+        if s.algorithm == HS256 {
+            panic("jwt: the key of HS256 is secret: whoever has it can sign, so it cannot be published")
+        }
+        json.Obj(jwk(kind_of(s.algorithm), s.public) + [
+            json.field("kid", json.Str(s.id)),
+            json.field("alg", json.Str("{s.algorithm}")),
+            json.field("use", json.Str("sig")),
+        ])
+    })))]))
+}
+
+// One public key in PEM (`-----BEGIN PUBLIC KEY-----`), for `algorithm`
+// alone.
+pub fn public_key(algorithm: Algorithm, pem: Str) -> Result[Keys, Str] {
+    let no = "jwt: no key for {algorithm} in PEM, from `-----BEGIN PUBLIC KEY-----` on"
+    let start = "-----BEGIN PUBLIC KEY-----"
+    let Some(from) = pem.index_of(start) else { return Err(no) }
+    let rest = pem.slice(from + start.len(), pem.len())
+    let Some(to) = rest.index_of("-----END PUBLIC KEY-----") else { return Err(no) }
+    let data = base64.decode(rest.slice(0, to).replace("\r", "").replace("\n", "").trim()).map_error(|_| no)?
+    let kind = kind_of(algorithm)
+    if algorithm == HS256 || kind_in(data) != Some(kind) {
+        return Err(no)
+    }
+    Ok(fixed([Key { id: "", kind, only: Some(algorithm), data: secret.hide(data) }]))
+}
+
+// The public keys of a JWK set, the JSON that a provider publishes. Keys of
+// other kinds, for encryption or too weak are left out, and secret ones too;
+// it is an Err when none is left.
+pub fn key_set(text: Str) -> Result[Keys, Str] {
+    read_set(text).map(fixed)
+}
+
+fn fixed(keys: List[Key]) -> Keys {
+    Keys { find: |_| Ok(keys) }
+}
+
+// The keys published at `at`, a provider's `jwks_uri`. They are fetched when
+// the first token comes, and again after an hour, or when a token names a
+// key that is not there, since providers change theirs; at most every ten
+// seconds, whatever tokens come. When the provider does not answer, the keys
+// it gave last count for a day.
+//
+// `at` is an https address, or one on this machine; `plain: true` lets in
+// any http address, for a network that you trust, since who can change the
+// answer can sign tokens.
+pub fn fetched(net: Net, clock: Clock, at: Str, plain: Bool = false) -> Keys {
+    if let Err(e) = safe(at, plain) {
+        panic(e)
+    }
+    fetched_by(clock, || page(net, clock, at))
+}
+
+// The keys of the provider `issuer`, whose
+// `/.well-known/openid-configuration` says where they are: any provider of
+// OpenID Connect. Fetched as `fetched` does. The program needs `net` to the
+// issuer and to where it keeps its keys, which can be another host
+// (www.googleapis.com for accounts.google.com).
+pub fn provider(net: Net, clock: Clock, issuer: Str, plain: Bool = false) -> Keys {
+    if let Err(e) = safe(issuer, plain) {
+        panic(e)
+    }
+    let base = if issuer.ends_with("/") { issuer.slice(0, issuer.len() - 1) } else { issuer }
+    let at = base + "/.well-known/openid-configuration"
+    fetched_by(clock, || {
+        let about = json.parse(page(net, clock, at)?).map_error(|_| Failed("{at} did not answer with JSON"))?
+        if about.get("issuer") != Some(json.Str(issuer)) {
+            return Err(Failed("{at} is about another issuer than {issuer}"))
+        }
+        let keys = about.get("jwks_uri").flat_map(|v| v.as_str()) ?? ""
+        safe(keys, plain).map_error(|e| Failed("{at}: {e}"))?
+        page(net, clock, keys)
+    })
+}
+
+// The keys in the JWK set that `ask` gives, for what `fetched` cannot reach
+// by itself: a Kubernetes cluster's, which wants the pod's own token, is
+// `kube.Client`'s `/openid/v1/jwks`. `ask` is called when `fetched` would
+// fetch, by one task at a time.
+pub fn fetched_by(clock: Clock, ask: fn() -> Result[Str, IoError]) -> Keys {
+    let held = shared(Held { keys: [], at: None, times: 0, tried: None, why: "" })
+    let turn: Chan[()] = channel(1)
+    Keys { find: |id| {
+        let s = held.get()
+        let now = clock.now_ms()
+        let known = s.keys.any(|k| k.answers(id))
+        if known && within(s.at, now, 1h) || within(s.tried, now, if s.at == None { 1s } else if known { 1min } else { 10s }) {
+            return s.usable(now)
+        }
+        if known && s.usable(now).is_ok() {
+            // one asks; the others go on with the keys there are
+            let mine = select {
+                turn.send(()) => true,
+                _ => false,
+            }
+            if !mine {
+                return Ok(s.keys)
+            }
+        } else {
+            turn.send(())
+        }
+        defer turn.recv()
+        let before = held.get()
+        if before.times != s.times {
+            // another task asked in the meantime
+            return before.usable(clock.now_ms())
+        }
+        let got = match ask() {
+            Ok(text) => read_set(text),
+            Err(e) => Err(e.message()),
+        }
+        let then = clock.now_ms()
+        let after = match got {
+            Ok(keys) => Held { keys, at: Some(then), times: s.times + 1, tried: Some(then), why: "" },
+            Err(why) => { before with times: s.times + 1, tried: Some(then), why },
+        }
+        held.set(after)
+        after.usable(then)
+    } }
+}
+
+// What was fetched last.
+struct Held {
+    keys: List[Key],
+    at: Option[Int[ms]],
+    // how many times it was asked for, and when last, even if in vain
+    times: Int,
+    tried: Option[Int[ms]],
+    why: Str,
+}
+
+fn usable(self: Held, now: Int[ms]) -> Result[List[Key], Str] {
+    if within(self.at, now, 1d) { Ok(self.keys) } else { Err("the keys could not be fetched: {self.why}") }
+}
+
+// Whether `at` is less than `span` ago. A clock that was set back counts as
+// long ago.
+fn within(at: Option[Int[ms]], now: Int[ms], span: Int[ms]) -> Bool {
+    match at {
+        Some(t) => now >= t && now - t < span,
+        None => false,
+    }
+}
+
+fn page(net: Net, clock: Clock, at: Str) -> Result[Str, IoError] {
+    let r = time.within(clock, 5s, || http.get(net, at))?
+    if r.status == 200 { Ok(r.body) } else { Err(Failed("{at} answered {r.status}")) }
+}
+
+fn safe(at: Str, plain: Bool) -> Result[(), Str] {
+    let u = url.parse(at).map_error(|e| "jwt: `{at}`: {e}")?
+    if u.scheme == "https" || u.scheme == "http" && (plain || ["localhost", "127.0.0.1", "::1", "[::1]"].contains(u.host)) {
+        Ok(())
+    } else {
+        Err("jwt: `{at}` is not an https address, so its keys could be anyone's")
+    }
+}
+
+// ---------- checking ----------
+
+// What a token says, once it was checked.
+pub struct Claims {
+    // who it is about (`sub`); not every token for a program has one
+    pub subject: Option[Str],
+    pub issuer: Str,
+    // whom it is for (`aud`)
+    pub audience: List[Str],
+    // when it ends
+    pub expires: Int[ms],
+    // all of it: `json.from_value` reads it into a type of your own
+    pub all: json.Value,
+}
+
+// The claim `name`: `who.get("email").flat_map(|v| v.as_str())`.
+pub fn get(self: Claims, name: Str) -> Option[json.Value] {
+    self.all.get(name)
+}
+
+// What the token lets its bearer do, by the names that `scope` (or `scp`, as
+// some providers write it) lists: `who.scopes().contains("orders:write")`.
+pub fn scopes(self: Claims) -> List[Str] {
+    match self.get("scope") ?? (self.get("scp") ?? json.Null) {
+        Str(s) => s.split(" ").filter(|x| x != ""),
+        Arr(xs) => xs.flat_map(|x| match x {
+            Str(s) => [s],
+            _ => [],
+        }),
+        _ => [],
+    }
+}
+
+// Why a token does not count.
+pub enum Refused {
+    // the request has none
+    Missing,
+    // it was good, and has ended
+    Expired,
+    // what is wrong with it
+    Invalid(Str),
+    // the keys to check it with could not be fetched, and why: for the log
+    Unavailable(Str),
+}
+
+pub fn message(self: Refused) -> Str {
+    match self {
+        Missing => "no token",
+        Expired => "the token has expired",
+        Invalid(why) => why,
+        Unavailable(why) => why,
+    }
+}
+
+// The answer's status: 401, or 503 when the keys could not be fetched.
+pub fn status(self: Refused) -> Int {
+    match self {
+        Unavailable(_) => 503,
+        _ => 401,
+    }
+}
+
+// The answer to a request without a good token (RFC 6750): JSON with the
+// reason, which `WWW-Authenticate` says too. Why keys could not be fetched is
+// not in it: log `message()`.
+pub fn response(self: Refused) -> http.Response {
+    let why = match self {
+        Unavailable(_) => "tokens cannot be checked right now",
+        _ => self.message(),
+    }
+    let r = http.json(self.status(), json.stringify(json.Obj([json.field("error", json.Str(why))])))
+    let how = match self {
+        Unavailable(_) => { return r },
+        Missing => "Bearer",
+        _ => "Bearer error=\"invalid_token\", error_description=\"{why}\"",
+    }
+    { r with headers: r.headers + [http.Header { name: "WWW-Authenticate", value: how }] }
+}
+
+// Checks tokens; made with `checker`.
+pub struct Checker {
+    clock: Clock,
+    keys: Keys,
+    allowed: List[Algorithm],
+    issuer: Str,
+    audience: Option[Str],
+    leeway: Int[ms],
+}
+
+// Lets in the tokens that one of `keys` signed with one of the `allowed`
+// algorithms, that `issuer` made for `audience`, and that have not ended.
+// `issuer` is the token's `iss` to the letter, with the `/` at its end when
+// the provider writes one. `audience: None` takes tokens for any other
+// service too, for a provider whose tokens name none (Cognito's access
+// tokens): then check for yourself whom they are for. `leeway` is how far
+// the clocks may be apart.
+pub fn checker(clock: Clock, keys: Keys, allowed: List[Algorithm], issuer: Str, audience: Option[Str], leeway: Int[ms] = 30s) -> Checker {
+    if allowed.is_empty() {
+        panic("jwt: a checker needs an algorithm that it allows")
+    }
+    if issuer == "" || audience == Some("") {
+        panic("jwt: a checker needs the name of the issuer and of the audience")
+    }
+    Checker { clock, keys, allowed, issuer, audience, leeway }
+}
+
+// What the token of request `r` says, from `Authorization: Bearer ...`.
+pub fn bearer(self: Checker, r: http.Request) -> Result[Claims, Refused] {
+    match r.headers.filter(|h| h.name.to_lower() == "authorization") {
+        [] => Err(Missing),
+        [h] => {
+            let v = h.value.trim()
+            if v.len() > 7 && v.slice(0, 7).to_lower() == "bearer " { self.check(v.slice(7, v.len()).trim()) } else { Err(Missing) }
+        },
+        // which one counts would depend on who reads it
+        _ => Err(Invalid("the request has more than one Authorization header")),
+    }
+}
+
+// What `token` says, or why it does not count.
+pub fn check(self: Checker, token: Str) -> Result[Claims, Refused] {
+    let [head, body, signature] = token.split(".") else { return Err(Invalid("this is not a signed token")) }
+    let h = object(head)?
+    let named = match h.get("alg") {
+        Some(Str(s)) => algorithm(s),
+        _ => None,
+    }
+    let Some(a) = self.allowed.find(|a| Some(a) == named) else { return Err(Invalid("the token is signed with an algorithm that is not allowed")) }
+    if h.get("crit").is_some() {
+        return Err(Invalid("the token's header asks for what is not understood"))
+    }
+    let id = match h.get("kid") {
+        None => "",
+        Some(Str(s)) => s,
+        _ => { return Err(malformed()) },
+    }
+    let given = part(signature)?
+    let says = part(body)?
+    let all = (self.keys.find)(id).map_error(|e| Unavailable(e))?
+    let keys = all.filter(|k| k.answers(id))
+    if keys.is_empty() {
+        return Err(Invalid("the token is signed with an unknown key"))
+    }
+    let text = token.slice(0, head.len() + 1 + body.len()).to_bytes()
+    if !keys.any(|k| k.checks(a, text, given)) {
+        return Err(Invalid("the token's signature is wrong"))
+    }
+    match json.parse(says.to_str()) {
+        Ok(Obj(fields)) => self.claims(json.Obj(fields)),
+        _ => Err(Invalid("the token's claims are not a JSON object")),
+    }
+}
+
+// `v`, whose signature is good, if its claims are.
+fn claims(self: Checker, v: json.Value) -> Result[Claims, Refused] {
+    if v.get("iss") != Some(json.Str(self.issuer)) {
+        return Err(Invalid("the token is from another issuer"))
+    }
+    let audience = match v.get("aud") {
+        Some(Str(s)) => [s],
+        Some(Arr(xs)) => xs.flat_map(|x| match x {
+            Str(s) => [s],
+            _ => [],
+        }),
+        _ => [],
+    }
+    if let Some(mine) = self.audience && !audience.contains(mine) {
+        return Err(Invalid("the token is for another audience"))
+    }
+    let now = self.clock.now_ms()
+    let Some(expires) = moment(v, "exp")? else { return Err(Invalid("the token says no time when it ends")) }
+    if now >= expires + self.leeway {
+        return Err(Expired)
+    }
+    if let Some(from) = moment(v, "nbf")? && now + self.leeway < from {
+        return Err(Invalid("the token does not count yet"))
+    }
+    let subject = match v.get("sub") {
+        None => None,
+        Some(Str(s)) => Some(s),
+        _ => { return Err(malformed()) },
+    }
+    Ok(Claims { subject, issuer: self.issuer, audience, expires, all: v })
+}
+
+// The claim `name`, seconds since 1970, which may have a fraction.
+fn moment(v: json.Value, name: Str) -> Result[Option[Int[ms]], Refused] {
+    let Some(n) = v.get(name) else { return Ok(None) }
+    match n.as_num() {
+        // up to the year 9999
+        Some(s) if s >= 0.0 && s < 253402300800.0 => Ok(Some((s * 1000.0).to_int().with_unit(ms))),
+        _ => Err(malformed()),
+    }
+}
+
+fn malformed() -> Refused {
+    Invalid("the token is malformed")
+}
+
+// Base64url as RFC 7515 has it: without padding.
+fn part(s: Str) -> Result[Bytes, Refused] {
+    if s.ends_with("=") {
+        return Err(malformed())
+    }
+    base64.decode_url(s).map_error(|_| malformed())
+}
+
+fn object(s: Str) -> Result[json.Value, Refused] {
+    match json.parse((part(s)?).to_str()) {
+        Ok(Obj(fields)) => Ok(json.Obj(fields)),
+        _ => Err(malformed()),
+    }
+}
+
+// ---------- public keys: JWK and DER ----------
+
+fn read_set(text: Str) -> Result[List[Key], Str] {
+    let v = json.parse(text).map_error(|_| "jwt: a set of keys is JSON, and this is not")?
+    let Some(all) = v.get("keys").flat_map(|k| k.as_list()) else { return Err("jwt: a set of keys has a list `keys`, and this has none") }
+    let keys = all.flat_map(|k| match read_jwk(k) {
+        Some(k) => [k],
+        None => [],
+    })
+    if keys.is_empty() { Err("jwt: there is no key for checking signatures in the set") } else { Ok(keys) }
+}
+
+// None for a key that is not for checking tokens, as RFC 7517 asks.
+fn read_jwk(v: json.Value) -> Option[Key] {
+    let text = |name: Str| match v.get(name) {
+        Some(Str(s)) => s,
+        _ => "",
+    }
+    if v.get("use").is_some() && text("use") != "sig" {
+        return None
+    }
+    if let Some(ops) = v.get("key_ops") && !(ops.as_list() ?? []).contains(json.Str("verify")) {
+        return None
+    }
+    let only = match v.get("alg") {
+        None => None,
+        _ => Some(algorithm(text("alg"))?),
+    }
+    let number = |name: Str| base64.decode_url(text(name)).ok()
+    let (kind, data) = match (text("kty"), text("crv")) {
+        ("RSA", _) => (Rsa, rsa(number("n")?, number("e")?)?),
+        ("EC", "P-256") => (P256, on_curve(P256, number("x")?, number("y")?)?),
+        ("EC", "P-384") => (P384, on_curve(P384, number("x")?, number("y")?)?),
+        ("EC", "P-521") => (P521, on_curve(P521, number("x")?, number("y")?)?),
+        ("OKP", "Ed25519") => (Ed25519, on_curve(Ed25519, number("x")?, bytes([]))?),
+        _ => { return None },
+    }
+    Some(Key { id: text("kid"), kind, only, data: secret.hide(data) })
+}
+
+// The members that make a public key, in the order of RFC 7638.
+fn jwk(kind: Kind, public: Bytes) -> List[json.Field] {
+    let text = |name: Str, b: Bytes| json.field(name, json.Str(base64.encode_url(b)))
+    if kind == Rsa {
+        let (n, e) = rsa_numbers(public) ?? (bytes([]), bytes([]))
+        return [text("e", e), json.field("kty", json.Str("RSA")), text("n", n)]
+    }
+    let (head, size) = before(kind)
+    let x = text("x", public.slice(head.len(), head.len() + size))
+    let name = match kind {
+        P256 => "P-256",
+        P384 => "P-384",
+        P521 => "P-521",
+        _ => { return [json.field("crv", json.Str("Ed25519")), json.field("kty", json.Str("OKP")), x] },
+    }
+    [json.field("crv", json.Str(name)), json.field("kty", json.Str("EC")), x, text("y", public.slice(head.len() + size, public.len()))]
+}
+
+// What a SubjectPublicKeyInfo (RFC 5480, RFC 8410) of this kind has before
+// the key's numbers, always the same, and how many bytes each number is.
+fn before(kind: Kind) -> (Bytes, Int) {
+    match kind {
+        P256 => (known("3059301306072a8648ce3d020106082a8648ce3d03010703420004"), 32),
+        P384 => (known("3076301006072a8648ce3d020106052b8104002203620004"), 48),
+        P521 => (known("30819b301006072a8648ce3d020106052b810400230381860004"), 66),
+        _ => (known("302a300506032b6570032100"), 32),
+    }
+}
+
+fn on_curve(kind: Kind, x: Bytes, y: Bytes) -> Option[Bytes] {
+    let (head, size) = before(kind)
+    if x.len() == size && y.len() == (if kind == Ed25519 { 0 } else { size }) { Some(head + x + y) } else { None }
+}
+
+// The kind of key in a SubjectPublicKeyInfo.
+fn kind_in(public: Bytes) -> Option[Kind] {
+    for kind in [P256, P384, P521, Ed25519] {
+        let (head, size) = before(kind)
+        if public.len() == head.len() + (if kind == Ed25519 { size } else { 2 * size }) && public.slice(0, head.len()) == head {
+            return Some(kind)
+        }
+    }
+    let (n, e) = rsa_numbers(public)?
+    if rsa(n, e) == Some(public) { Some(Rsa) } else { None }
+}
+
+// An RSA key's SubjectPublicKeyInfo. None when it is too weak, below 2048
+// bits, or so large that checking with it takes long.
+fn rsa(n: Bytes, e: Bytes) -> Option[Bytes] {
+    let n = trimmed(n)
+    let e = trimmed(e)
+    if n.len() < 256 || n.len() == 256 && n[0] < 128 || n.len() > 1024 || e.is_empty() || e.len() > 4 {
+        return None
+    }
+    Some(der(48, rsa_name() + der(3, bytes([0]) + der(48, der_number(n) + der_number(e)))))
+}
+
+fn rsa_name() -> Bytes {
+    known("300d06092a864886f70d0101010500")
+}
+
+fn rsa_numbers(public: Bytes) -> Option[(Bytes, Bytes)] {
+    let (info, _) = der_read(public, 0, 48)?
+    let (_, at) = der_read(info, 0, 48)?
+    let (bits, _) = der_read(info, at, 3)?
+    let (key, _) = der_read(bits, 1, 48)?
+    let (n, at) = der_read(key, 0, 2)?
+    let (e, _) = der_read(key, at, 2)?
+    Some((trimmed(n), trimmed(e)))
+}
+
+// `b` without the zeros it starts with.
+fn trimmed(b: Bytes) -> Bytes {
+    let mut i = 0
+    while i < b.len() && b[i] == 0 {
+        i = i + 1
+    }
+    b.slice(i, b.len())
+}
+
+fn der_number(b: Bytes) -> Bytes {
+    der(2, if b[0] > 127 { bytes([0]) + b } else { b })
+}
+
+fn der(tag: Int, body: Bytes) -> Bytes {
+    let n = body.len()
+    bytes([tag] + (if n < 128 { [n] } else if n < 256 { [129, n] } else { [130, n / 256, n % 256] })) + body
+}
+
+// The body of the DER value at `at`, which has this tag, and where the next
+// value starts.
+fn der_read(b: Bytes, at: Int, tag: Int) -> Option[(Bytes, Int)] {
+    if b.get(at)? != tag {
+        return None
+    }
+    let first = b.get(at + 1)?
+    let (n, from) = match first {
+        129 => (b.get(at + 2)?, at + 3),
+        130 => (b.get(at + 2)? * 256 + b.get(at + 3)?, at + 4),
+        _ => (first, at + 2),
+    }
+    if first > 130 || first == 128 || from + n > b.len() { None } else { Some((b.slice(from, from + n), from + n)) }
+}
+
+fn known(digits: Str) -> Bytes {
+    match hex.decode(digits) {
+        Ok(b) => b,
+        Err(e) => panic(e),
+    }
+}
+
+// ---------- the runtime's side ----------
+
+// The runtime's signatures (`vcrypto` in limen_tls.h): 15 checks one, 16
+// gives a private key's public one, 17 signs.
+fn run(op: Int, key: Bytes, way: Bytes, signature: Bytes, text: Bytes) -> Result[Bytes, Str] {
+    let r = limen_crypto(op, key, way, signature, text)
+    let rest = r.slice(1.min(r.len()), r.len())
+    if r.get(0) == Some(0) { Ok(rest) } else { Err(rest.to_str()) }
+}
