@@ -1146,8 +1146,10 @@ static int vtls_drained(VTls *t) {
    the stream; VTLS_WRITE the bytes written (at least 1); VTLS_HANDSHAKE 0
    once the handshake is done. Otherwise VTLS_WANT_READ / VTLS_WANT_WRITE
    (wait for the socket, then repeat the same call) or VTLS_ERROR with a
-   message in err. */
-static int vtls_step(VTls *t, int op, void *buf, int n, char *err, size_t en) {
+   message in err. Never inlined: a caller that waits between steps may go on
+   on another thread, while the address of errno or vtls_errno that the
+   compiler kept from the step before is the old thread's. */
+__attribute__((noinline)) static int vtls_step(VTls *t, int op, void *buf, int n, char *err, size_t en) {
   pthread_mutex_lock(&t->mu);
   int own = op != VTLS_HANDSHAKE && vtls_owns(t);
   if (!own) ERR_clear_error();
