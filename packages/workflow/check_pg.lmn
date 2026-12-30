@@ -150,6 +150,10 @@ test "an order, with two workers" (net: Net, env: Env, rand: Rand, clock: Clock)
         }
         let all = workflow.list(store, name: Some("order"), state: Some(workflow.Done)) ?? panic("no store")
         assert_eq(all.map(|s| (s.id, s.result(shape.str()))).sort_by(|x| x.0), (0..<3).map(|i| ("o{i}", Some("ch{i} [4, 3] porch"))))
+        let d = (workflow.details(store, "o1") ?? panic("no store")) ?? panic("no run")
+        assert_eq((d.version, d.cancel, d.result, d.events), (1, false, "\"ch1 [4, 3] porch\"", [("delivered", "\"porch\"")]))
+        assert_eq(d.steps.map(|s| (s.name, s.tries)).take(2), [("charge", 2), ("take stock", 1)])
+        assert_eq(workflow.details(store, "none"), Ok(None))
         // each charge failed once, and kept its key
         assert_eq(did.get().sort(), ["o0/charge", "o0/charge", "o1/charge", "o1/charge", "o2/charge", "o2/charge"])
         assert_eq(stock(pool), 4)

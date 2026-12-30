@@ -1,0 +1,20 @@
+memory
+[Ok(()), Ok(()), Ok(()), Ok(())] 1 of 8 1 of 8 0 of 8 0 of 8 0 of 8
+None [schedule.Row { name: "o'\195\169", plan: "p", due: 1798633800123, until: 2, tries: 0, began: 4, ended: 5, why: "", epoch: 2 }]
+true true false
+sqlite
+[Ok(()), Ok(()), Ok(()), Ok(())] 1 of 8 1 of 8 0 of 8 0 of 8 0 of 8
+None [schedule.Row { name: "o'\195\169", plan: "p", due: 1798633800123, until: 2, tries: 0, began: 4, ended: 5, why: "", epoch: 2 }]
+true true false
+postgres
+[Ok(()), Ok(()), Ok(()), Ok(())] 1 of 8 1 of 8 0 of 8 0 of 8 0 of 8
+Some(true) [schedule.Row { name: "o'\195\169", plan: "p", due: 1798633800123, until: 2, tries: 0, began: 4, ended: 5, why: "", epoch: 2 }]
+true true false
+mysql
+[Ok(()), Ok(()), Ok(()), Ok(())] 1 of 8 1 of 8 0 of 8 0 of 8 0 of 8
+Some(true) [schedule.Row { name: "o'\195\169", plan: "p", due: 1798633800123, until: 2, tries: 0, began: 4, ended: 5, why: "", epoch: 2 }]
+true true false
+mariadb
+[Ok(()), Ok(()), Ok(()), Ok(())] 1 of 8 1 of 8 0 of 8 0 of 8 0 of 8
+Some(true) [schedule.Row { name: "o'\195\169", plan: "p", due: 1798633800123, until: 2, tries: 0, began: 4, ended: 5, why: "", epoch: 2 }]
+true true false

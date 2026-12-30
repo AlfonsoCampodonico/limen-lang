@@ -34,6 +34,7 @@ websocket = { path = ".", caps = ["net", "rand"] }
 crypto = { path = ".", caps = ["rand"] }
 password = { path = ".", caps = ["rand"] }
 session = { path = ".", caps = ["rand", "clock"] }
+schedule = { path = ".", caps = ["clock"] }
 jwt = { path = ".", caps = ["net", "clock"] }
 api = { path = ".", caps = [] }
 unicode = { path = ".", caps = [] }

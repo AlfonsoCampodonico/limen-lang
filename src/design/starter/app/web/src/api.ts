@@ -53,5 +53,7 @@ export function client(base = "", init: RequestInit = {}) {
       call("PATCH", `/api/todos/${encodeURIComponent(id)}`, init, body),
     remove: (id: string | number, init?: RequestInit): Promise<void> =>
       call("DELETE", `/api/todos/${encodeURIComponent(id)}`, init),
+    /** The methods that only read, with the place of `init` in each: for limen-lang/react and limen-lang/vue. */
+    $reads: { list: 0 },
   };
 }
