@@ -1,0 +1,377 @@
+// Takes away what joining leaves behind: points in the middle of a flat face
+// or of a straight edge, edges too short to matter, and triangles without a
+// height. Nothing moves by more than `eps`, and the surface stays closed.
+use mesh
+use vec
+
+struct Work {
+    points: List[vec.Vec],
+    from: List[Int],
+    twin: List[Int],
+    normals: List[vec.Vec],
+    paint: List[Int],
+    dead: List[Bool],
+    // for each point an edge that leaves it, or -1
+    leaving: List[Int],
+}
+
+fn corner(self: Work, e: Int) -> vec.Vec {
+    self.points[self.from[e]]
+}
+
+// How far to the left of the line from `a` to `b` the point `c` is, seen from
+// where `n` points to, times the line's length.
+fn side(a: vec.Vec, b: vec.Vec, c: vec.Vec, n: vec.Vec) -> Float {
+    (b - a).cross(c - a).dot(n)
+}
+
+// The edges that leave the point where `e` starts, all around it.
+fn around(self: Work, e: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    let mut k = e
+    while true {
+        out.push(k)
+        k = self.twin[mesh.prev(k)]
+        if k == e {
+            break
+        }
+    }
+    out
+}
+
+// Whether the start of `e` can move to its end, and nothing be lost. A
+// `short` edge may go though the faces around it are not flat.
+fn can_close(w: Work, e: Int, short: Bool, eps: Float) -> Bool {
+    let t = w.twin[e]
+    let (v, u) = (w.from[e], w.from[mesh.next(e)])
+    let ring = w.around(e)
+    let to = w.points[u]
+    let x = w.from[mesh.prev(e)]
+    let y = w.from[mesh.prev(t)]
+    if x == y || v == u {
+        return false
+    }
+    let mut borders = 0
+    let mut on_border = false
+    // where two faces lie on each other, a move could make both larger
+    let mut before = 0.0
+    let mut after = 0.0
+    for k in ring {
+        let tri = k / 3
+        if w.paint[tri] != w.paint[w.twin[k] / 3] {
+            borders = borders + 1
+            // the border must go on straight over the point that goes
+            let away = w.corner(mesh.next(k))
+            if k == e {
+                on_border = true
+            } else if !short && (away - w.points[v]).cross(to - w.points[v]).length() > eps * (to - away).length() {
+                return false
+            }
+        }
+        let n = w.normals[tri]
+        let b = w.corner(mesh.next(k))
+        let c = w.corner(mesh.prev(k))
+        let was = side(b, c, w.points[v], n)
+        before = before + was.abs()
+        if tri == e / 3 || tri == t / 3 {
+            continue
+        }
+        if !short && (to - w.points[v]).dot(n).abs() > eps {
+            return false
+        }
+        // the triangle must not turn over, nor lose its height if it has one
+        let now = side(b, c, to, n)
+        if now <= eps * (c - b).length() && now < was {
+            return false
+        }
+        after = after + now.abs()
+    }
+    if !short && after > before + eps * ring.len().to_float() * (to - w.points[v]).length() * 4.0 {
+        return false
+    }
+    if !short && borders > 0 && !(borders == 2 && on_border) {
+        return false
+    }
+    // the two points may share no neighbor but the two that the edge's
+    // triangles have, and all must keep three triangles
+    let mine = ring.map(|k| w.from[mesh.next(k)])
+    let other = w.around(t)
+    if ring.len() + other.len() < 7 {
+        return false
+    }
+    for k in other {
+        let p = w.from[mesh.next(k)]
+        if p != x && p != y && p != v && mine.contains(p) {
+            return false
+        }
+    }
+    mine.count(|p| p == u) == 1 && mine.count(|p| p == x) == 1 && mine.count(|p| p == y) == 1 && w.around(mesh.prev(e)).len() > 3 && w.around(mesh.prev(t)).len() > 3
+}
+
+fn pair(mut w: Work, a: Int, b: Int) {
+    w.twin[a] = b
+    w.twin[b] = a
+}
+
+// Moves the start of `e` to its end; the two triangles at the edge go.
+fn close(mut w: Work, e: Int) {
+    let t = w.twin[e]
+    let (v, u) = (w.from[e], w.from[mesh.next(e)])
+    for k in w.around(e) {
+        w.from[k] = u
+    }
+    for k in [e, t] {
+        let a = w.twin[mesh.next(k)]
+        let b = w.twin[mesh.prev(k)]
+        pair(mut w, a, b)
+        w.dead[k / 3] = true
+        w.leaving[w.from[a]] = a
+        w.leaving[w.from[b]] = b
+    }
+    w.leaving[v] = -1
+}
+
+// Whether the two triangles at the edge `e` can have the other diagonal.
+fn can_turn(w: Work, e: Int) -> Bool {
+    let t = w.twin[e]
+    let d = w.from[mesh.prev(t)]
+    w.from[mesh.prev(e)] != d && e / 3 != t / 3 && !w.around(mesh.prev(e)).any(|k| w.from[mesh.next(k)] == d)
+}
+
+// Gives it to them.
+fn turn(mut w: Work, e: Int) {
+    let t = w.twin[e]
+    let (a, b, c, d) = (w.from[e], w.from[t], w.from[mesh.prev(e)], w.from[mesh.prev(t)])
+    // e: a -> b, b -> c, c -> a and t: b -> a, a -> d, d -> b
+    // become a -> d, d -> c, c -> a and d -> b, b -> c, c -> d
+    let old = [mesh.next(e), mesh.prev(e), mesh.next(t), mesh.prev(t)]
+    let twins = old.map(|k| w.twin[k])
+    let i = e / 3 * 3
+    let j = t / 3 * 3
+    let new = [j + 1, i + 2, i, j]
+    for (k, v) in [(i, a), (i + 1, d), (i + 2, c), (j, d), (j + 1, b), (j + 2, c)] {
+        w.from[k] = v
+        w.leaving[v] = k
+    }
+    for k in 0..<4 {
+        // an outer edge may have been one of these four itself
+        let mut there = twins[k]
+        for m in 0..<4 {
+            if old[m] == twins[k] {
+                there = new[m]
+            }
+        }
+        pair(mut w, new[k], there)
+    }
+    pair(mut w, i + 1, j + 2)
+}
+
+// Turns the edge `e` if its triangle is a sliver whose third corner lies on
+// it, so that the corner is on an edge of the neighbor's instead.
+fn turn_sliver(mut w: Work, e: Int, eps: Float) -> Bool {
+    let (a, b, c) = (w.corner(e), w.corner(mesh.next(e)), w.corner(mesh.prev(e)))
+    let long = (b - a).length()
+    if long < (c - b).length() || long < (a - c).length() || (b - a).cross(c - a).length() > eps * long {
+        return false
+    }
+    let t = w.twin[e]
+    let (tri, other) = (e / 3, t / 3)
+    let n = w.normals[other]
+    let d = w.corner(mesh.prev(t))
+    let least = eps * (c - d).length()
+    if side(a, d, c, n) <= least || side(d, b, c, n) <= least || !can_turn(w, e) {
+        return false
+    }
+    turn(mut w, e)
+    w.normals[tri] = n
+    w.paint[tri] = w.paint[other]
+    true
+}
+
+// Takes out the two triangles at the edge `e`, which have the same corners.
+fn drop_flap(mut w: Work, e: Int) {
+    let t = w.twin[e]
+    let corners = [w.from[e], w.from[t], w.from[mesh.prev(e)]]
+    w.dead[e / 3] = true
+    w.dead[t / 3] = true
+    for v in corners {
+        w.leaving[v] = -1
+    }
+    for (k, m) in [(mesh.next(e), mesh.prev(t)), (mesh.prev(e), mesh.next(t))] {
+        let (a, b) = (w.twin[k], w.twin[m])
+        if a != m {
+            pair(mut w, a, b)
+        }
+    }
+    // the triangles around a corner may be in two rings now, or in none
+    for (k, m) in [(mesh.next(e), mesh.prev(t)), (mesh.prev(e), mesh.next(t))] {
+        for s in [w.twin[k], w.twin[m]] {
+            if w.dead[s / 3] {
+                continue
+            }
+            let v = w.from[s]
+            if w.leaving[v] < 0 {
+                w.leaving[v] = s
+            } else if !w.around(w.leaving[v]).contains(s) {
+                let p = w.points[v]
+                for r in w.around(s) {
+                    w.from[r] = w.points.len()
+                }
+                w.points.push(p)
+                w.leaving.push(s)
+            }
+        }
+    }
+}
+
+// Two triangles that lie on each other, with nothing between them, hold no
+// space. Turning the edge where they meet leaves only what one has over the
+// other.
+fn turn_fold(mut w: Work, e: Int, eps: Float) -> Bool {
+    let t = w.twin[e]
+    let n = w.normals[e / 3]
+    if n.dot(w.normals[t / 3]) > -0.999 {
+        return false
+    }
+    if w.from[mesh.prev(e)] == w.from[mesh.prev(t)] {
+        drop_flap(mut w, e)
+        return true
+    }
+    let (a, b, c, d) = (w.corner(e), w.corner(t), w.corner(mesh.prev(e)), w.corner(mesh.prev(t)))
+    if (d - a).dot(n).abs() > eps {
+        return false
+    }
+    let x = side(a, d, c, n)
+    let y = side(d, b, c, n)
+    let long = (b - a).length() + (c - a).length() + (d - a).length()
+    if x.abs() + y.abs() > side(a, b, c, n).abs() + side(b, a, d, n).abs() - eps * long || e / 3 == t / 3 {
+        return false
+    }
+    turn(mut w, e)
+    w.normals[e / 3] = if x < 0.0 { -n } else { n }
+    w.normals[t / 3] = if y < 0.0 { -n } else { n }
+    true
+}
+
+pub fn tidy(m: mesh.Mesh, eps: Float) -> mesh.Mesh {
+    let mut leaving = m.points.map(|_| -1)
+    for (e, v) in m.from.with_index() {
+        leaving[v] = e
+    }
+    let mut w = Work {
+        points: m.points,
+        from: m.from,
+        twin: m.twin,
+        normals: m.normals,
+        paint: m.paint,
+        dead: m.paint.map(|_| false),
+        leaving,
+    }
+    crumbs(mut w, eps)
+    for _ in 0..<12 {
+        let mut changed = 0
+        for e in 0..<w.from.len() {
+            if !w.dead[e / 3] && (w.corner(e) - w.corner(mesh.next(e))).length() <= eps && can_close(w, e, true, eps) {
+                close(mut w, e)
+                changed = changed + 1
+            }
+        }
+        for e in 0..<w.from.len() {
+            if !w.dead[e / 3] && (turn_fold(mut w, e, eps) || turn_sliver(mut w, e, eps)) {
+                changed = changed + 1
+            }
+        }
+        for v in 0..<w.points.len() {
+            if w.leaving[v] < 0 {
+                continue
+            }
+            // the nearest point that this one can move to
+            let mut best = -1
+            let mut least = 0.0
+            for e in w.around(w.leaving[v]) {
+                let d = (w.corner(mesh.next(e)) - w.points[v]).length()
+                if (best < 0 || d < least) && can_close(w, e, false, eps) {
+                    best = e
+                    least = d
+                }
+            }
+            if best >= 0 {
+                close(mut w, best)
+                changed = changed + 1
+            }
+        }
+        if changed == 0 {
+            break
+        }
+    }
+    pack(w)
+}
+
+// Drops parts of the surface that hold no more than rounding does: flakes
+// between two faces that were meant to be one.
+fn crumbs(mut w: Work, eps: Float) {
+    let n = w.dead.len()
+    let mut part = w.dead.map(|_| false)
+    for t in 0..<n {
+        if part[t] {
+            continue
+        }
+        let mut all = [t]
+        part[t] = true
+        let mut at = 0
+        let mut volume = 0.0
+        let mut area = 0.0
+        let o = w.corner(t * 3)
+        while at < all.len() {
+            let k = all[at] * 3
+            at = at + 1
+            let a = w.corner(k) - o
+            let b = w.corner(k + 1) - o
+            let c = w.corner(k + 2) - o
+            volume = volume + a.dot(b.cross(c)) / 6.0
+            area = area + (b - a).cross(c - a).length() / 2.0
+            for i in 0..<3 {
+                let next = w.twin[k + i] / 3
+                if !part[next] {
+                    part[next] = true
+                    all.push(next)
+                }
+            }
+        }
+        if volume.abs() <= eps * area {
+            for k in all {
+                w.dead[k] = true
+                for i in 0..<3 {
+                    w.leaving[w.from[k * 3 + i]] = -1
+                }
+            }
+        }
+    }
+}
+
+fn pack(w: Work) -> mesh.Mesh {
+    let mut place: List[Int] = []
+    let mut n = 0
+    for d in w.dead {
+        place.push(n)
+        if !d {
+            n = n + 1
+        }
+    }
+    let mut from: List[Int] = []
+    let mut twin: List[Int] = []
+    let mut normals: List[vec.Vec] = []
+    let mut paint: List[Int] = []
+    for t in 0..<w.dead.len() {
+        if w.dead[t] {
+            continue
+        }
+        for e in t * 3..<t * 3 + 3 {
+            from.push(w.from[e])
+            twin.push(place[w.twin[e] / 3] * 3 + w.twin[e] % 3)
+        }
+        normals.push(w.normals[t])
+        paint.push(w.paint[t])
+    }
+    mesh.split(mesh.Mesh { points: w.points, from, twin, normals, paint })
+}

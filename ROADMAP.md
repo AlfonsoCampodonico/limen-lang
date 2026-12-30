@@ -26,20 +26,19 @@ Before 1.0:
 
 - No memory leak in programs built with `--dev --target linux-x86_64` that
   decode JSON or YAML, and CI builds with the two flags together.
-- What the promise of 1.0 leaves out. `quic` is out already; proposed: `ui`
-  and `--quick` too, unless they leave their experimental state first.
+- What the promise of 1.0 leaves out: `quic`, `--quick` and microcontrollers,
+  decided on 2026-12-30 (SPEC.md section 20). `ui` is out too, unless it
+  leaves its experimental state first.
 - One commit with every test passing on Linux x86-64, Linux arm64 and macOS.
-- The book: Mac apps, HTTP requests and answers in pieces, and the packages
-  `image`, `pdf` and `mcp`.
 
 Getting Limen to people:
 
-- `image`, `pdf`, `mcp` and `workflow` through `limen add`. The index holds
-  only `k8s`, and a git dependency can't name a directory of a repository.
+- `image`, `pdf`, `mcp`, `workflow`, `edit` and `solid` through `limen add`:
+  built, and their index entries go out with 0.9.31
+  (`dev/release/index.sh`).
 - `limen-lang` on npm, with its Vite plugin.
 - The VS Code extension on the Marketplace, with debugging set up.
 - A GitHub action that installs Limen.
-- Short videos for the book.
 
 For web services and small APIs:
 
@@ -69,7 +68,6 @@ The rest:
   for dependencies.
 - Faster builds after an edit to a type.
 - `ui` out of its experimental state.
-- 3D models from code, as STL and glTF.
 
 ### Later, the larger pieces
 
@@ -498,6 +496,10 @@ kubeconfig.
   `limen add` use github.com/AlfonsoCampodonico/limen-index unless
   `LIMEN_INDEX` names another, and publishing a version is a pull request
   there with what `limen index entry` prints.
+- Packages that are one directory of their repository. Done: `dir` after
+  `git` in limen.toml, limen.lock and the index, so this repository's own
+  (`packages/image`, `pdf`, `mcp`, `workflow`, `edit` and `solid`) install
+  with `limen add` from the first release that has it, 0.9.31.
 - Packages with dependencies of their own. Done: a program lists what it
   uses, and what its packages need comes with them, each package at one
   version, the latest anyone asks for (E0325 when that does not fit).
@@ -522,8 +524,8 @@ kubeconfig.
   Fs, Listen, Env, Exec and Foreign capabilities); `dev/release/wasm.sh`
   writes the two files a release adds. `eval` is only in the self-hosted
   compiler: the one deliberate exception to every change going into both
-  compilers. The book's `/play` page runs it in a worker. Left: the
-  short videos.
+  compilers. The book's `/play` page runs it in a worker. The
+  videos are six, drawn from the book's own examples (`make videos` there).
 
 Done when someone can install Limen, add a package and publish their own
 without reading anything but the book.
@@ -701,6 +703,11 @@ of it breaks code, so it can land in a 1.x.
   font, Arabic and Hebrew, pictures, links, and tags for screen readers. Left
   for later: the scripts of India, Burmese and Khmer, and PDF/A with an
   electronic invoice inside.
+- 3D models from code, done: the package `solid` (`packages/solid`)
+  describes parts to print or show on a page, in pure Limen: shapes,
+  outlines pulled up or turned, `+` and `-` between solids, and STL and GLB
+  files. Its solids have the volume that Manifold's have on 120,000 random
+  models. Left for later: text, rounding any edge, and 3MF.
 - `bits` types, done: an integer whose bits have names, for registers,
   packet headers and flags (SPEC.md section 4). Fields say where they are,
   so there is no layout to guess, and bits without a name survive a change.

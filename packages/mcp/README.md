@@ -23,14 +23,16 @@ fn server(db: Db, report: fn(Str)) -> mcp.Server {
 
 `example.lmn` is a whole program: one API of todos for people, over HTTP, and for agents.
 
-It needs Limen 0.9.29. Copy this folder into your project. The program that uses the package says
-what it may have: `listen` is for HTTP and the other two are for standard input and output, and the package needs all
-three whichever you use. It gets only what you then hand it:
+Add it to your program, with Limen 0.9.31 or later:
 
-```toml
-[dependencies]
-mcp = { path = "../mcp", caps = ["listen", "stdin", "stdout"] }
+```sh
+limen add mcp
 ```
+
+That lets it have `net`, for the connections it answers over HTTP, and `stdin` and `stdout`. The package needs
+all three whichever you use, and gets only what you then hand it. `listen` does as well as `net` in its `caps`,
+and then no later version can make connections of its own. It builds with Limen 0.9.29 too: copy this folder into your project, and
+write `mcp = { path = "mcp", caps = ["listen", "stdin", "stdout"] }` under `[dependencies]` in `limen.toml`.
 
 ## An API you have already
 

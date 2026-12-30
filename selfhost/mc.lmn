@@ -1884,7 +1884,7 @@ fn dtype(mut self: Mc, t: types.Ty) -> Int {
             }
             self.o.debug.types[i] = Record(k, self.lay.shape(t).size, fields)
         },
-        TStr | TList(_) => {
+        TStr | TBytes | TList(_) => {
             // a pointer to a count, a length, and the contents
             self.type_at[k] = i
             let int = self.dtype(TInt)
@@ -1894,6 +1894,16 @@ fn dtype(mut self: Mc, t: types.Ty) -> Int {
             }
             let to = self.new_dtype(Pointer(elem))
             let body = self.new_dtype(Record(k, 32, [("len", 8, int), ("cap", cap, int), ("data", data, to)]))
+            self.o.debug.types[i] = Pointer(body)
+        },
+        TMap(key, val) => {
+            // a pointer to the runtime's map (LIMEN_MAP_STRUCT): `n` places
+            // for entries, of which `live` says the ones that have one
+            self.type_at[k] = i
+            let int = self.dtype(TInt)
+            let (key, val, live) = (self.dtype(key), self.dtype(val), self.dtype(TFixed(false, 8)))
+            let (keys, vals, live) = (self.new_dtype(Pointer(key)), self.new_dtype(Pointer(val)), self.new_dtype(Pointer(live)))
+            let body = self.new_dtype(Record(k, 88, [("len", 8, int), ("n", 16, int), ("keys", 40, keys), ("vals", 48, vals), ("live", 56, live)]))
             self.o.debug.types[i] = Pointer(body)
         },
         _ => {

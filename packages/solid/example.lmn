@@ -1,0 +1,64 @@
+// A case for a small circuit board, and its lid, to print: case.stl and
+// lid.stl. case.glb shows both on a web page or in a 3D program, the lid
+// lifted off. Change the board's size and all that depends on it follows.
+// Run: limen run example.lmn --grant fs=.
+use solid
+
+struct Board {
+    x: Float,
+    y: Float,
+    // room above and below it
+    z: Float,
+}
+
+fn wall() -> Float { 2.0 }
+
+// How far a screw is from the inner sides.
+fn inset() -> Float { 4.0 }
+
+// One of them in each corner of the case.
+fn corners(b: Board, s: solid.Solid) -> solid.Solid {
+    let (x, y) = (b.x + wall() * 2.0, b.y + wall() * 2.0)
+    let e = wall() + inset()
+    solid.union([s.move(e, e), s.move(x - e, e), s.move(e, y - e), s.move(x - e, y - e)])
+}
+
+fn case(b: Board) -> solid.Solid {
+    let w = wall()
+    let (x, y, z) = (b.x + w * 2.0, b.y + w * 2.0, b.z + w)
+    // twice as high as needed, so that the cut leaves the upper edge sharp
+    let outside = solid.rounded_box(x, y, z * 2.0, 4.0) - solid.box(x, y, z * 2.0).move(z: z)
+    let room = solid.box(b.x, b.y, z).move(w, w, w)
+    let post = solid.cylinder(3.5, z - w).move(z: w)
+    let thread = solid.cylinder(1.25, z).move(z: w)
+    let usb = solid.hull([solid.cylinder(1.6, w * 4.0), solid.cylinder(1.6, w * 4.0).move(6.0)]).turn(x: 90.0)
+    let slit = solid.box(1.5, w * 4.0, b.z * 0.5)
+    let mut slits: List[solid.Solid] = []
+    for i in 0..<8 {
+        slits.push(slit.move(x * 0.5 - 14.0 + i.to_float() * 3.5, y - w * 2.0, z * 0.35))
+    }
+    let shell = outside - room + corners(b, post).intersect(outside)
+    shell - corners(b, thread) - usb.move(x * 0.5 - 3.0, w * 2.0, w + 5.0) - solid.union(slits)
+}
+
+fn lid(b: Board) -> solid.Solid {
+    let w = wall()
+    let (x, y) = (b.x + w * 2.0, b.y + w * 2.0)
+    let round = solid.cylinder(4.0, w)
+    let plate = solid.hull([round.move(4.0, 4.0), round.move(x - 4.0, 4.0), round.move(4.0, y - 4.0), round.move(x - 4.0, y - 4.0)])
+    let screw = solid.cylinder(1.6, 10.0).move(z: -1.0) + solid.cone(3.0, 1.6, 1.4).move(z: -0.001)
+    plate - corners(b, screw)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let b = Board { x: 60.0, y: 40.0, z: 18.0 }
+    let bottom = case(b)
+    let top = lid(b)
+    root.fs.write("case.stl", bottom.stl().to_str())?
+    root.fs.write("lid.stl", top.stl().to_str())?
+    let above = top.turn(x: 180.0).move(0.0, b.y + wall() * 2.0, b.z + 22.0)
+    let model = solid.glb([("case", bottom.color(0x3b82f6)), ("lid", above.color(0xf59e0b))])
+    root.fs.write("case.glb", model.to_str())?
+    root.stdout.print("case {bottom.volume() / 1000.0:.1} cm3, lid {top.volume() / 1000.0:.1} cm3")
+    Ok(())
+}

@@ -10,6 +10,9 @@
 //     description = "Colors for terminal output"
 //     caps = ["stdout"]
 //
+// `dir = "packages/color"` after `git` is for a package that is one
+// directory of its repository.
+//
 // The index is the git repository `default_index()`, cloned on each use;
 // LIMEN_INDEX names another: a git URL, a directory (every .toml file at its
 // top) or one file. Packages are fetched as git dependencies are
@@ -70,6 +73,8 @@ pub struct Ctx {
 struct Entry {
     name: Str,
     git: Str,
+    // the package's directory in the repository, "" for its top
+    dir: Str,
     tag: Str,
     commit: Str,
     description: Str,
@@ -134,6 +139,13 @@ fn parse_index(shown: Str, src: Str) -> Result[List[Entry], Str] {
         if !package.commit_ok(commit) {
             return Err(bad(sp("commit"), "`commit` is the commit the tag points at, in lowercase hex"))
         }
+        let dir = match get("dir") {
+            None => "",
+            Some(_) => str("dir")?,
+        }
+        if get("dir").is_some() && !package.repo_dir_ok(dir) {
+            return Err(bad(sp("dir"), package.repo_dir_error()))
+        }
         let description = match get("description") {
             None => "",
             Some(_) => str("description")?,
@@ -154,7 +166,7 @@ fn parse_index(shown: Str, src: Str) -> Result[List[Entry], Str] {
                 },
             },
         }
-        entries.push((Entry { name, git, tag, commit, description, caps: cs }, t.span))
+        entries.push((Entry { name, git, dir, tag, commit, description, caps: cs }, t.span))
     }
     for (i, (e, span)) in entries.with_index() {
         if entries.take(i).any(|x| x.0.name == e.name && x.0.tag == e.tag) {
@@ -406,8 +418,10 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
             return Err(not_repo)
         },
     }
-    if top != dir {
-        return Err("run this at the top of the repository ({top}): a git dependency is the whole repository")
+    // the package's directory in the repository
+    let part = if top == dir { "" } else { dir.slice(top.len() + 1, dir.len()) }
+    if part != "" && !package.repo_dir_ok(part) {
+        return Err("the package is in {part} of its repository, which limen.toml cannot name: {package.repo_dir_error()}")
     }
     let toml = paths.concat(dir, "limen.toml")
     let all = if fs.exists(cx.place.locate(toml)) {
@@ -428,7 +442,7 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
     if !fs.exists(cx.place.locate(file)) {
         return Err("there is no {name}.lmn in {dir}: a package is a directory holding NAME.lmn")
     }
-    if (git(["status", "--porcelain", "--untracked-files=no"]) ?? "") != "" {
+    if (git(["status", "--porcelain", "--untracked-files=no", "--", "."]) ?? "") != "" {
         return Err("{dir} has uncommitted changes; commit them and tag the commit, so the entry describes what is in the tag")
     }
     let tag = git(["describe", "--tags", "--exact-match", "HEAD"]).map_error(|_| "the current commit has no tag; tag this version first, for example `git tag v1.0.0`")?
@@ -440,7 +454,7 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
     let deps = (manifest(cx, file)?).map(|m| m.deps) ?? []
     for d in deps {
         if d.git.is_none() && !((real_dir(cx, d.dir) ?? d.dir) + "/").starts_with(dir + "/") {
-            return Err("its dependency `{d.name}` is at {d.dir}, outside the repository, where nobody who fetches it with git has it: give it as `git`, with a `tag`")
+            return Err("its dependency `{d.name}` is at {d.dir}, outside {if part == "" { "the repository" } else { "the package's directory" }}, where nobody who fetches it with git has it: give it as `git`, with a `tag`")
         }
     }
     let itself = package.Dep { name, dir, caps: [], span: diag.nowhere(), git: None, listed: true, by: [], needs: [], modules: [] }
@@ -453,6 +467,9 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
         out.print("# no git remote named origin: put the repository's public URL here")
     }
     out.print("git = {quote(url)}")
+    if part != "" {
+        out.print("dir = {quote(part)}")
+    }
     out.print("tag = {quote(tag)}")
     out.print("commit = {quote(commit)}")
     out.print("description = {quote(package_key("description") ?? "")}")
@@ -561,14 +578,14 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
         return Err("`{name}` is already a dependency in {toml}; to change its version, edit its tag there")
     }
     // the tag must still point where it did when the package was indexed
-    let commit = cx.git.fetch(fs, cx.place, e.git, "tag:" + e.tag).map_error(|m| "cannot fetch `{name}` from {e.git}: {m}")?
+    let commit = cx.git.fetch(fs, cx.place, e.git, e.dir, "tag:" + e.tag).map_error(|m| "cannot fetch `{name}` from {e.git}: {m}")?
     if !commit.starts_with(e.commit) {
         return Err("tag {e.tag} of {e.git} now points at commit {commit}, but the index recorded {e.commit}: the tag was moved after the package was indexed. Not adding it; ask its author or the index which commit is right")
     }
-    let dir = cx.git.commit_dir(e.git, commit)
+    let dir = cx.git.commit_dir(e.git, e.dir, commit)
     let cs = e.caps.filter(|c| c != "foreign")
     let calls_c = e.caps.contains("foreign")
-    let line = "{name} = \{ git = {quote(e.git)}, tag = {quote(e.tag)}, caps = {list(cs)} \}"
+    let line = "{name} = \{ git = {quote(e.git)}{package.dir_field(e.dir)}, tag = {quote(e.tag)}, caps = {list(cs)} \}"
     // a package others brought until now has its caps on its own line
     let old = match pkg.flat_map(|p| p.pkg_caps.find(|c| c.0 == name)) {
         Some((_, _, span)) => remove_line(old, span),
@@ -577,7 +594,7 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
     let text = insert_line("dependencies", old, line)
     // the packages of the program with it in, at the versions it will get
     let hash = gitdeps.content_hash(fs, cx.place.locate(dir)).map_error(|m| "cannot fetch `{name}` from {e.git}: {m}")?
-    let known = gitdeps.Line { name, url: e.git, rev: "tag:" + e.tag, commit, hash }
+    let known = gitdeps.Line { name, url: e.git, rev: "tag:" + e.tag, commit, hash, dir: e.dir }
     let deps = packages_with(cx, name, toml, text, known, false)?
     let got = match deps.find(|d| d.name == name) {
         Some(d) => d,

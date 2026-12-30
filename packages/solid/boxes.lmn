@@ -1,0 +1,88 @@
+// Finds the triangles near a point or an edge: their boxes in a tree, each
+// box around the two below it.
+use mesh
+use vec
+
+pub struct Boxes {
+    // the triangles, those close to each other side by side
+    order: List[Int],
+    // where the leaves start; node 1 is the top, and 2n and 2n + 1 are below n
+    leaves: Int,
+    lo: List[vec.Vec],
+    hi: List[vec.Vec],
+}
+
+fn least(a: vec.Vec, b: vec.Vec) -> vec.Vec {
+    vec.vec(mesh.low(a.x, b.x), mesh.low(a.y, b.y), mesh.low(a.z, b.z))
+}
+
+fn most(a: vec.Vec, b: vec.Vec) -> vec.Vec {
+    vec.vec(mesh.high(a.x, b.x), mesh.high(a.y, b.y), mesh.high(a.z, b.z))
+}
+
+// The bits of a number below 2^20 with two free places after each.
+fn spread(n: Int) -> Int {
+    let mut out = 0
+    for i in 0..<20 {
+        out = out | (n >> i & 1) << 3 * i
+    }
+    out
+}
+
+pub fn boxes(m: mesh.Mesh) -> Boxes {
+    let (lo, hi) = m.bounds()
+    let size = hi - lo
+    let widest = mesh.high(size.x, mesh.high(size.y, size.z))
+    let k = if widest > 0.0 { 1048575.0 / widest / 3.0 } else { 0.0 }
+    let mut keys: List[(Int, Int)] = []
+    for t in 0..<m.count() {
+        let c = (m.corner(t, 0) + m.corner(t, 1) + m.corner(t, 2) - lo * 3.0) * k
+        let key = spread(c.x.to_int().max(0)) | spread(c.y.to_int().max(0)) << 1 | spread(c.z.to_int().max(0)) << 2
+        keys.push((key, t))
+    }
+    let order = keys.sort().map(|p| p.1)
+    let mut leaves = 1
+    while leaves < order.len() {
+        leaves = leaves * 2
+    }
+    // a box that nothing touches, for the places without a triangle
+    let far = 1.0e300
+    let mut los = (0..<leaves * 2).map(|_| vec.vec(far, far, far))
+    let mut his = (0..<leaves * 2).map(|_| vec.vec(-far, -far, -far))
+    for (i, t) in order.with_index() {
+        let (a, b, c) = (m.corner(t, 0), m.corner(t, 1), m.corner(t, 2))
+        los[leaves + i] = least(a, least(b, c))
+        his[leaves + i] = most(a, most(b, c))
+    }
+    let mut n = leaves - 1
+    while n > 0 {
+        los[n] = least(los[n * 2], los[n * 2 + 1])
+        his[n] = most(his[n * 2], his[n * 2 + 1])
+        n = n - 1
+    }
+    Boxes { order, leaves, lo: los, hi: his }
+}
+
+// Adds to `found` the triangles whose boxes touch the one from `lo` to `hi`.
+pub fn near(self: Boxes, lo: vec.Vec, hi: vec.Vec, mut found: List[Int]) {
+    let mut n = 1
+    // down the left first, then on to the next branch that was not seen
+    while n > 0 {
+        let a = self.lo[n]
+        let b = self.hi[n]
+        let touches = a.x <= hi.x && b.x >= lo.x && a.y <= hi.y && b.y >= lo.y && a.z <= hi.z && b.z >= lo.z
+        if touches && n < self.leaves {
+            n = n * 2
+        } else {
+            if touches {
+                found.push(self.order[n - self.leaves])
+            }
+            while n % 2 == 1 {
+                n = n / 2
+            }
+            if n > 0 {
+                n = n + 1
+            }
+        }
+    }
+}

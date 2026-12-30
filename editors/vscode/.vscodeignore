@@ -6,3 +6,6 @@ node_modules/vscode-oniguruma/**
 node_modules/@vscode/**
 tools/**
 README.md.bak
+.gitignore
+.vscodeignore
+images/debug.png
