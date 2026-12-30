@@ -1,0 +1,77 @@
+// What a stopped body leaves in the variables around it is theirs to use
+// and to release, also where the body was going to write a new value first.
+fn spin(v: List[Str]) -> Int {
+    let mut x = 0
+    while v.len() > 0 { x = x + 1 }
+    x
+}
+
+fn longer(v: List[Str], clock: Clock) -> List[Str] {
+    let mut v = v
+    v.push("more")
+    if v.len() > 3 { clock.sleep(10s) }
+    v
+}
+
+fn main(root: Root) {
+    let clock = root.clock
+    let out = root.stdout
+    // busy, then a new value: the one before is still there
+    let mut at: Option[List[Str]] = None
+    let mut n = 0
+    let _ = group g until clock.after(200ms) {
+        let v = ["one {n}", "two"]
+        at = Some(v)
+        n = spin(v)
+        at = None
+    }
+    out.print("{at} {n}")
+    // the value from before the group, which the body never gets to replace
+    let mut old = ["old {n}"]
+    let _ = group g until clock.after(100ms) {
+        clock.sleep(10s)
+        old = ["new {n}"]
+    }
+    out.print("{old}")
+    // given away, and stopped before what comes back is there
+    let mut all = ["a {n}"]
+    let _ = group g until clock.after(200ms) {
+        while true { all = longer(all, clock) }
+    }
+    out.print("{all}")
+    // text that grows, and one piece that never comes
+    let mut text = ""
+    let _ = group g until clock.after(500ms) {
+        for i in 0..<3 {
+            text = text + "{i},"
+            text = "{text}."
+        }
+        clock.sleep(10s)
+        text = ""
+    }
+    out.print(text)
+    // a body around another
+    let mut both = ["x {n}"]
+    for i in 0..<2 {
+        let _ = group g until clock.after(5s) {
+            let _ = group h until clock.after(100ms) {
+                both = both + ["y {i}"]
+                clock.sleep(10s)
+                both = []
+            }
+            both.push("z {i}")
+            both.push("w {i}")
+        }
+    }
+    out.print("{both}")
+    // the same for what a panic leaves to a `defer`
+    let r = catch(|| {
+        let mut held = ["h {n}"]
+        defer { out.print("left {held}") }
+        for i in 0..<3 {
+            held = longer(held + ["{i}"], clock).take(if i == 2 { panic("no") } else { 2 })
+        }
+        held.len()
+    })
+    out.print("{r}")
+}
