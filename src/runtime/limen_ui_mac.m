@@ -83,6 +83,17 @@ static NSImage *ui_icon(NSString *names, NSString *text) {
   return [NSImage imageWithSystemSymbolName:s accessibilityDescription:text];
 }
 
+// The small grey text of a line. The system's own is let through by the glass
+// of a sidebar until it is hard to read, so this one is as dark as it says.
+static NSColor *ui_soft(void) {
+  static NSColor *c;
+  if (!c) c = [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *a) {
+    BOOL dark = [[a bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+    return [NSColor colorWithWhite:dark ? 1 : 0 alpha:0.62];
+  }];
+  return c;
+}
+
 // A place's title without what is before it: a tab for each step it is in, and
 // what else it is, a bit for each sign: 2 for a section, 3 and 4 for one that
 // is open and closed, 5 for one that has a menu, 6 for one that has a + too,
@@ -133,9 +144,9 @@ static NSColor *ui_own_ink(NSString *icon);
   NSTextField *text = [NSTextField labelWithString:@""], *note = [NSTextField labelWithString:@""], *aside = [NSTextField labelWithString:@""];
   image.contentTintColor = NSColor.secondaryLabelColor;
   note.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-  note.textColor = NSColor.secondaryLabelColor;
+  note.textColor = ui_soft();
   aside.font = note.font;
-  aside.textColor = NSColor.secondaryLabelColor;
+  aside.textColor = ui_soft();
   // it is the first to give way
   [aside setContentCompressionResistancePriority:200 forOrientation:NSLayoutConstraintOrientationHorizontal];
   for (NSTextField *k in @[text, note, aside]) k.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -213,7 +224,7 @@ static NSColor *ui_own_ink(NSString *icon);
   [NSLayoutConstraint activateConstraints:over ? self.alone : one ? self.brief : two ? self.under : self.beside];
   [self.title setContentHuggingPriority:one ? 251 : 1 forOrientation:NSLayoutConstraintOrientationHorizontal];
   self.aside.stringValue = one ? brief[1] : @"";
-  self.note.textColor = (one && brief[2].length ? ui_own_ink([@"\x1d" stringByAppendingString:brief[2]]) : nil) ?: NSColor.secondaryLabelColor;
+  self.note.textColor = (one && brief[2].length ? ui_own_ink([@"\x1d" stringByAppendingString:brief[2]]) : nil) ?: ui_soft();
   self.ink = ui_own_ink(icon);
   icon = [icon componentsSeparatedByString:@"\x1d"].firstObject;
   if (is & UI_FOLDS) self.arrow.image = [NSImage imageWithSystemSymbolName:is & UI_OPEN ? @"chevron.down" : @"chevron.right" accessibilityDescription:is & UI_OPEN ? @"open" : @"closed"];
@@ -222,7 +233,7 @@ static NSColor *ui_own_ink(NSString *icon);
   self.imageView.hidden = !icon.length;
   self.note.stringValue = n;
   [self weigh];
-  self.title.textColor = over ? NSColor.secondaryLabelColor : NSColor.labelColor;
+  self.title.textColor = over ? ui_soft() : NSColor.labelColor;
   self.title.stringValue = s;
   self.start.constant = self.side + 14 * (CGFloat)steps;
   self.startUnder.constant = self.side + 2 + 14 * (CGFloat)steps;
@@ -355,6 +366,9 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property int wrote;                       // that number
 @property NSArray<NSString *> *switches;   // the row at the sidebar's top: which is on, then two to each, or nothing
 @property NSSegmentedControl *switcher;    // where
+@property NSArray<NSString *> *below;      // under the sidebar's list: whether its lines are close, then four to a button, or nothing
+@property NSStackView *foot;               // where
+@property NSArray<NSLayoutConstraint *> *whole, *over_foot;   // the list to the window's end, and to those
 @property NSSearchField *seeker;           // the one in the toolbar, the same while there is one,
 @property (weak) NSSearchToolbarItem *seeking;   // and its item
 @property NSArray<NSString *> *seeks;      // its text, and how often the keys were to go there, or nothing
@@ -365,6 +379,7 @@ static NSArray<NSString *> *ui_parts(NSString *s) {
 @property NSArray<NSLayoutConstraint *> *plain, *under;   // the sidebar's list without that field, and with it
 - (NSMenu *)more:(NSUInteger)i;
 - (NSArray<NSString *> *)beneath;
+- (NSArray<NSString *> *)footing;
 @end
 static void ui_words_main(LimenWin *w);
 static void ui_named(LimenWin *w, NSString *name, BOOL on);
@@ -706,15 +721,18 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
   NSUInteger i = (NSUInteger)c.selectedSegment * 2 + 2;
   if (c.selectedSegment >= 0 && i < self.switches.count) ui_event(-21, self.ident, c.selectedSegment, self.switches[i].UTF8String);
 }
-- (void)deed:(NSButton *)b {
+- (NSArray<NSString *> *)footing { return self.below.count > 1 ? [self.below subarrayWithRange:NSMakeRange(1, self.below.count - 1)] : @[]; }
+- (void)deed:(NSButton *)b { [self press:b of:self.beneath as:-20 does:@selector(inDeed:)]; }
+- (void)stands:(NSButton *)b { [self press:b of:self.footing as:-22 does:@selector(inFoot:)]; }
+- (void)press:(NSButton *)b of:(NSArray<NSString *> *)f as:(int)what does:(SEL)in {
   NSUInteger i = (NSUInteger)b.tag * 4;
-  NSArray<NSString *> *f = self.beneath;
   if (i + 3 >= f.count) return;
-  if (![f[i] isEqual:@"o"]) { ui_event(-20, self.ident, b.tag, f[i + 2].UTF8String); return; }
-  NSMenu *m = [self more:(NSUInteger)b.tag of:f does:@selector(inDeed:)];
+  if (![f[i] isEqual:@"o"]) { ui_event(what, self.ident, b.tag, f[i + 2].UTF8String); return; }
+  NSMenu *m = [self more:(NSUInteger)b.tag of:f does:in];
   ui_popped = m;
   [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, b.flipped ? NSMaxY(b.bounds) + 4 : -4) inView:b];
 }
+- (void)inFoot:(NSMenuItem *)it { ui_event(-22, self.ident, it.tag, ((NSString *)it.representedObject).UTF8String); }
 - (void)inDeed:(NSMenuItem *)it { ui_event(-20, self.ident, it.tag, ((NSString *)it.representedObject).UTF8String); }
 - (void)owns:(NSMenu *)m {
   for (NSMenuItem *it in m.itemArray) if (it.submenu) [self owns:it.submenu]; else if (it.action) it.target = self;
@@ -725,7 +743,10 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
 // a place without an icon has two lines
 - (BOOL)noted:(NSInteger)i { return self.places[(NSUInteger)i * 3].length == 0 && ![self.places[(NSUInteger)i * 3 + 2] containsString:@"\x1c"]; }
 - (BOOL)section:(NSInteger)i { return ui_is_section(self.places[(NSUInteger)i * 3 + 1]); }
-- (CGFloat)tableView:(NSTableView *)t heightOfRow:(NSInteger)i { return [self section:i] ? 34 : [self noted:i] ? 44 : t.rowHeight; }
+- (CGFloat)tableView:(NSTableView *)t heightOfRow:(NSInteger)i {
+  BOOL close = self.below.count && self.below[0].length;
+  return [self section:i] ? (close ? 32 : 34) : [self noted:i] ? (close ? 40 : 44) : close ? 26 : t.rowHeight;
+}
 - (BOOL)tableView:(NSTableView *)t shouldSelectRow:(NSInteger)i { return !(ui_signs(self.places[(NSUInteger)i * 3 + 1]) & (UI_SECTION | UI_FOLDS)); }
 - (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)i {
   LimenLine *v = [t makeViewWithIdentifier:@"line" owner:nil] ?: [[LimenLine alloc] initWith:2];
@@ -4067,6 +4088,46 @@ static void ui_switch(LimenWin *w) {
   }
   c.selectedSegment = f[0].integerValue < n ? f[0].integerValue : -1;
 }
+// The buttons at the sidebar's foot, plain as those of a canvas are.
+static void ui_foot(LimenWin *w) {
+  if (!w.foot) return;
+  NSArray<NSString *> *f = w.footing;
+  NSMutableArray<NSNumber *> *at = [NSMutableArray array];
+  for (NSUInteger i = 0, in = 0; i + 3 < f.count; i += 4) {
+    if ([f[i] isEqual:@">"]) in--;
+    if ([f[i] isEqual:@"<"]) in++;
+    if (!in && ([f[i] isEqual:@"a"] || [f[i] isEqual:@"o"])) [at addObject:@(i / 4)];
+    if ([f[i] isEqual:@"o"]) in++;
+  }
+  w.foot.hidden = !at.count;
+  [NSLayoutConstraint deactivateConstraints:at.count ? w.whole : w.over_foot];
+  [NSLayoutConstraint activateConstraints:at.count ? w.over_foot : w.whole];
+  while (w.foot.arrangedSubviews.count > at.count) [w.foot.arrangedSubviews.lastObject removeFromSuperview];
+  for (NSUInteger k = 0; k < at.count; k++) {
+    if (k == w.foot.arrangedSubviews.count) {
+      NSButton *b = [NSButton buttonWithTitle:@"" target:w action:@selector(stands:)];
+      b.bezelStyle = NSBezelStyleRecessed;
+      [b setButtonType:NSButtonTypeMomentaryPushIn];
+      b.showsBorderOnlyWhileMouseInside = YES;
+      b.refusesFirstResponder = YES;
+      b.lineBreakMode = NSLineBreakByTruncatingTail;
+      b.imagePosition = NSImageLeading;
+      b.imageHugsTitle = YES;
+      b.font = [NSFont systemFontOfSize:12];
+      b.contentTintColor = ui_soft();
+      // the first gives way where there is no room for all
+      [b setContentCompressionResistancePriority:k ? 499 : 200 forOrientation:NSLayoutConstraintOrientationHorizontal];
+      [w.foot addView:b inGravity:NSStackViewGravityLeading];
+    }
+    NSButton *b = w.foot.arrangedSubviews[k];
+    NSUInteger i = at[k].unsignedIntegerValue * 4;
+    b.tag = at[k].integerValue;
+    if (![b.title isEqual:f[i + 2]]) b.title = f[i + 2];
+    b.image = f[i + 1].length ? ui_icon(f[i + 1], f[i + 2]) : nil;
+    b.toolTip = f[i + 2];   // it may be cut
+    b.enabled = [f[i + 3] containsString:@"u"];
+  }
+}
 // The main button stands out once something is written, and is grey while it
 // is off, as macOS has them.
 static void ui_words_main(LimenWin *w) {
@@ -4232,6 +4293,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
     w.words = nil;
     w.deeds = nil;
     w.switcher = nil;
+    w.foot = nil;
     [w.page removeFromSuperview];
     if (f) {
       LimenPlaces *t = [[LimenPlaces alloc] init];
@@ -4286,7 +4348,10 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       over.spacing = UI_NEAR;
       for (NSView *k in @[row, q, words, deeds]) [k.widthAnchor constraintEqualToAnchor:over.widthAnchor].active = YES;
       row.hidden = words.hidden = deeds.hidden = YES;
-      for (NSView *k in @[s, over]) {
+      NSStackView *foot = [[NSStackView alloc] init];
+      foot.spacing = 2;
+      foot.hidden = YES;
+      for (NSView *k in @[s, over, foot]) {
         k.translatesAutoresizingMaskIntoConstraints = NO;
         [all addSubview:k];
       }
@@ -4294,6 +4359,9 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       w.words = words;
       w.deeds = deeds;
       w.switcher = row;
+      w.foot = foot;
+      w.whole = @[[s.bottomAnchor constraintEqualToAnchor:all.bottomAnchor]];
+      w.over_foot = @[[s.bottomAnchor constraintEqualToAnchor:foot.topAnchor constant:-4]];
       w.plain = @[[s.topAnchor constraintEqualToAnchor:all.topAnchor]];
       w.under = @[[s.topAnchor constraintEqualToAnchor:over.bottomAnchor constant:UI_NEAR]];
       [NSLayoutConstraint activateConstraints:@[
@@ -4302,7 +4370,10 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
         [over.trailingAnchor constraintEqualToAnchor:all.trailingAnchor constant:-10],
         [s.leadingAnchor constraintEqualToAnchor:all.leadingAnchor],
         [s.trailingAnchor constraintEqualToAnchor:all.trailingAnchor],
-        [s.bottomAnchor constraintEqualToAnchor:all.bottomAnchor]]];
+        // clear of the window's round corner
+        [foot.leadingAnchor constraintEqualToAnchor:all.leadingAnchor constant:12],
+        [foot.trailingAnchor constraintEqualToAnchor:all.trailingAnchor constant:-12],
+        [foot.bottomAnchor constraintEqualToAnchor:all.bottomAnchor constant:-7]]];
       BOOL wide = (f.count && !f[0].length) || w.searched.count > 1 || w.writing.count > 2;   // for lines of two, for steps under sections, and for a field
       for (NSUInteger i = 1; i < f.count; i += 3) wide = wide || ui_is_section(f[i]);
       all.frame = NSMakeRect(0, 0, wide ? 260 : 200, NSHeight(w.page.frame));
@@ -4310,6 +4381,7 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
       ui_search(w);
       ui_words(w);
       ui_switch(w);
+      ui_foot(w);
       b.view = w.page;
       NSSplitViewController *split = [[NSSplitViewController alloc] init];
       NSSplitViewItem *side = [NSSplitViewItem sidebarWithViewController:a];
@@ -4586,7 +4658,7 @@ static void ui_show(LimenWin *w, LimenUi *u) {
 static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
   unichar op = [f[0] characterAtIndex:0];
   if (op == 'N') { ui_new(f[1].intValue, (char)[f[2] characterAtIndex:0]); return; }
-  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'b' || op == 'c' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F' || op == 'g' || op == 'h' || op == 't') {   // a window's
+  if (op == 'W' || op == 'X' || op == 'M' || op == 'C' || op == 'B' || op == 'S' || op == 'b' || op == 'c' || op == 'd' || op == 'Q' || op == 'q' || op == 'L' || op == 'Z' || op == 'O' || op == 'F' || op == 'g' || op == 'h' || op == 't') {   // a window's
     LimenWin *w = ui_wins[@(f[1].intValue)];
     if (op == 'W') {
       if (!w) { ui_win_new(f[1].intValue, f[2], 480, 360); return; }
@@ -4608,6 +4680,11 @@ static void ui_do(NSArray<NSString *> *f, const char *raw, size_t len) {
     else if (op == 'b') {
       w.switches = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
       ui_switch(w);
+    } else if (op == 'd') {
+      NSString *was = w.below.firstObject ?: @"";
+      w.below = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
+      ui_foot(w);
+      if (![was isEqual:w.below.firstObject ?: @""]) [w.side noteHeightOfRowsWithIndexesChanged:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, (NSUInteger)w.side.numberOfRows)]];
     } else if (op == 'c') {
       w.writing = [f subarrayWithRange:NSMakeRange(2, f.count - 2)];
       ui_words(w);
