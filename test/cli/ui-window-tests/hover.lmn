@@ -1,0 +1,36 @@
+// A canvas that hears where the pointer is, while its board asks for it: a
+// press on the drawing turns that on and off. What was heard is printed at
+// the end.
+use ui
+
+struct App {
+    hovers: Bool,
+    said: List[Str],
+}
+
+fn view(a: App) -> ui.Node[ui.Input] {
+    let quiet = ui.control(1, ui.Push, 100.0, 0.0, 60.0, 24.0, "Push it")
+    ui.Canvas({ ui.board([ui.Box(0.0, 0.0, 90.0, 90.0, ui.Blue)]) with hovers: a.hovers, controls: [quiet] }, "a canvas", [], |i| i)
+}
+
+fn step(mut a: App, i: ui.Input) {
+    match i {
+        ui.Hovered(x, y) => { a.said.push("{x.to_int()},{y.to_int()}") },
+        ui.Unhovered => { a.said.push("gone") },
+        ui.Up(_, _) => { a.hovers = !a.hovers },
+        _ => {},
+    }
+}
+
+test "the pointer over a canvas" {
+    let mut t = ui.start(App { hovers: true, said: [] }, view, step)
+    assert(t.hear("a canvas", ui.Hovered(4.0, 5.0)))
+    assert(t.hear("a canvas", ui.Unhovered))
+    assert_eq(t.state.said, ["4,5", "gone"])
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Hover", App { hovers: false, said: [] }, channel(0), view, step)?
+    root.stdout.print(end.said.join(" "))
+    Ok(())
+}

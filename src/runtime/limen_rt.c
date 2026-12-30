@@ -5525,6 +5525,8 @@ static int w_tell_one(void) {
    to look for work, so it takes some, and starts the next if there is more.
    w_pool_made of them have started, or are about to. */
 static long w_pool_most, w_pool_made;
+static WWorker *w_worker_make(void);
+static void w_worker_drop(WWorker *w);
 /* Start one, if there may be more and `looking` still says how many look for
    work. 0 when this worker is to be woken in another way. */
 static int w_pool_grow(int64_t looking) {
@@ -5537,10 +5539,16 @@ static int w_pool_grow(int64_t looking) {
   }
   if (looking < 0) __atomic_fetch_add(&w_nspinning, 1, __ATOMIC_SEQ_CST);
   __atomic_fetch_add(&w_waking, 1, __ATOMIC_RELAXED);
-  pthread_t th;
-  if (pthread_create(&th, NULL, w_worker_thread, NULL) == 0) { pthread_detach(th); return 1; }
-  /* the system has no more threads: those there are have to do */
-  __atomic_store_n(&w_pool_most, 0, __ATOMIC_RELEASE);
+  /* With no descriptor left for its poller, as in a server with too many
+     connections, the workers there are have to do until there is one. */
+  WWorker *w = w_worker_make();
+  if (w) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, w_worker_thread, w) == 0) { pthread_detach(th); return 1; }
+    w_worker_drop(w);
+    /* the system has no more threads: those there are have to do */
+    __atomic_store_n(&w_pool_most, 0, __ATOMIC_RELEASE);
+  }
   __atomic_fetch_sub(&w_pool_made, 1, __ATOMIC_SEQ_CST);
   __atomic_fetch_sub(&w_waking, 1, __ATOMIC_RELAXED);
   __atomic_fetch_sub(&w_nspinning, 1, __ATOMIC_SEQ_CST);
@@ -5832,15 +5840,23 @@ W_RT void w_stack_fault_install(void) {
   sigaction(SIGBUS, &sa, &w_old_bus);
 }
 
-static void w_poll_make(WWorker *w);
-W_RT WWorker *w_worker_new(void) {
+static bool w_poll_make(WWorker *w);
+/* A worker for a thread to come, or NULL when there is no descriptor left
+   for its poller. */
+static WWorker *w_worker_make(void) {
   void *at = NULL;
   if (posix_memalign(&at, _Alignof(WWorker), sizeof(WWorker)) != 0) w_oom();
   WWorker *w = (WWorker *)at;
   memset(w, 0, sizeof *w);
   w->spin_ns = W_SPIN_NS;
   pthread_mutex_init(&w->tm.mu, NULL); w->tm.next = W_NEVER;
-  w_poll_make(w);
+  if (w_poll_make(w)) return w;
+  pthread_mutex_destroy(&w->tm.mu);
+  free(w);
+  return NULL;
+}
+/* The calling thread becomes that worker. */
+static void w_worker_enter(WWorker *w) {
 #ifdef W_TSAN
   w->sched.tsan = __tsan_get_current_fiber();
 #endif
@@ -5849,13 +5865,12 @@ W_RT WWorker *w_worker_new(void) {
   __atomic_fetch_add(&w_nworkers, 1, __ATOMIC_RELEASE);
   w_self_tls = w; w_stk_get()->self = w;
   w_altstack();
-  return w;
 }
 
 W_RT void *w_worker_thread(void *arg) {
-  (void)arg;
+  WWorker *w = (WWorker *)arg;
   w_mu_lock(&w_global_mu);
-  WWorker *w = w_worker_new();
+  w_worker_enter(w);
   pthread_mutex_unlock(&w_global_mu);
   __atomic_fetch_sub(&w_waking, 1, __ATOMIC_RELAXED);
   w_sched_loop(w, 0);
@@ -6052,8 +6067,10 @@ static void w_run_here(void (*entry)(void *), void *arg) {
   if (e) { w_guard_mark = 0; w_guards_max = atol(e); }
 #endif
   w_stack_fault_install();
+  WWorker *w = w_worker_make();
+  if (!w) { fputs("panic: cannot create the socket poller\n", stderr); exit(1); }
   w_mu_lock(&w_global_mu);
-  WWorker *w = w_worker_new();
+  w_worker_enter(w);
   pthread_mutex_unlock(&w_global_mu);
   WFiber *m = w_fiber_new(entry, arg, (size_t)1 << 30); /* main gets a large, lazily committed stack */
   w_main_fiber = m;
@@ -8123,13 +8140,13 @@ W_RT void w_fd_event(int fd, int readable, int writable) {
   if (ww) w_wake(ww);
 }
 
-static void w_poll_make(WWorker *w) {
+static bool w_poll_make(WWorker *w) {
 #ifdef W_KQUEUE
 #define W_KICK_ID ((uintptr_t)1)   /* w_poll_kick's event: a number of its own, as filters do not share them */
   int pfd = kqueue();
   struct kevent ev;
   EV_SET(&ev, W_KICK_ID, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-  if (pfd >= 0 && kevent(pfd, &ev, 1, NULL, 0, NULL) < 0) pfd = -1;
+  if (pfd >= 0 && kevent(pfd, &ev, 1, NULL, 0, NULL) < 0) { close(pfd); pfd = -1; }
 #else
   int pfd = epoll_create1(EPOLL_CLOEXEC);
   w->kick_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -8137,10 +8154,23 @@ static void w_poll_make(WWorker *w) {
   memset(&ev, 0, sizeof ev);
   ev.events = EPOLLIN | EPOLLET;
   ev.data.fd = w->kick_fd;
-  if (pfd >= 0 && (w->kick_fd < 0 || epoll_ctl(pfd, EPOLL_CTL_ADD, w->kick_fd, &ev) < 0)) pfd = -1;
+  if (pfd < 0 || w->kick_fd < 0 || epoll_ctl(pfd, EPOLL_CTL_ADD, w->kick_fd, &ev) < 0) {
+    if (pfd >= 0) close(pfd);
+    if (w->kick_fd >= 0) close(w->kick_fd);
+    pfd = -1;
+  }
 #endif
-  if (pfd < 0) { fputs("panic: cannot create the socket poller\n", stderr); exit(1); }
   w->poll_fd = pfd;
+  return pfd >= 0;
+}
+/* A worker whose thread did not start. */
+static void w_worker_drop(WWorker *w) {
+  close(w->poll_fd);
+#ifndef W_KQUEUE
+  close(w->kick_fd);
+#endif
+  pthread_mutex_destroy(&w->tm.mu);
+  free(w);
 }
 static void w_poll_kick(WWorker *w) {
 #ifdef W_KQUEUE

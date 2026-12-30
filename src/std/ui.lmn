@@ -67,6 +67,7 @@ foreign "limen_ui" {
     fn limen_ui_decoder_reset(id: Int)
     fn limen_ui_decoder_close(id: Int)
     blocking fn limen_ui_pick(kind: Str, title: Str, name: Str, kinds: Str) -> Int
+    blocking fn limen_ui_print(title: Str, from: Bytes, n: Int) -> Int
     fn limen_ui_file_kind(id: Int) -> Str
     fn limen_ui_file_text(id: Int) -> Str
     fn limen_ui_file_size(id: Int) -> Int
@@ -446,12 +447,54 @@ pub struct Board {
     // are in the first 78 by 28 points of it. Whether there is one is asked as
     // the window first shows it; elsewhere it changes nothing
     pub taken_by: Option[(Float, Float)],
+    // what a screen reader finds on the drawing, in the order it is read in,
+    // each with an `id` of its own among these. On macOS alone. They need not
+    // be made before the canvas hears `Listened`
+    pub spoken: List[Spoken],
+    // the canvas hears where the pointer is with no button down too, as
+    // Hovered and Unhovered. Each is a step of the program, so say it only
+    // where something comes of it. A finger does not hover: iOS says neither
+    pub hovers: Bool,
     ..
 }
 
 // One without a field: `{ ui.board(shapes) with edit: Some(e) }` has one.
 pub fn board(shapes: List[Shape]) -> Board {
-    Board { shapes: shapes, edit: None, grips: [], controls: [], taken_by: None }
+    Board { shapes: shapes, edit: None, grips: [], controls: [], taken_by: None, hovers: false, spoken: [] }
+}
+
+// A part of a Board's drawing for those who cannot see it.
+pub struct Spoken {
+    pub id: Int,
+    pub what: Means,
+    // where it is drawn. One that is beside what the canvas shows can be there
+    // too: the canvas hears `Sought` when the reader goes to it
+    pub x: Float,
+    pub y: Float,
+    pub width: Float,
+    pub height: Float,
+    // what it says: a picture's is what can be seen in it
+    pub text: Str,
+    ..
+}
+
+pub enum Means {
+    // text to read, and the title of what follows
+    Prose,
+    Titling,
+    // what can be pressed, which the canvas hears as `Reached(id)`: what
+    // leads to another place, a button, a box with whether it is ticked, and
+    // a field with what is in it
+    Linking,
+    Pushing,
+    Ticking(Bool),
+    Filling(Str),
+    Picturing,
+    ..
+}
+
+pub fn spoken(id: Int, what: Means, x: Float, y: Float, width: Float, height: Float, text: Str) -> Spoken {
+    Spoken { id: id, what: what, x: x, y: y, width: width, height: height, text: text }
 }
 
 // A button or a tab of the platform's over a Board's drawing. A press is the
@@ -465,7 +508,8 @@ pub struct Control {
     pub height: Float,
     // what is on it, or what it does in words where it has a picture alone
     pub text: Str,
-    // what a field shows while there is no text
+    // what a field shows while there is no text, and what a tab is called that
+    // has none
     pub hint: Str,
     pub icon: Option[Icon],
     // the text is shown beside the picture too
@@ -552,6 +596,11 @@ pub enum Input {
     // where the pointer is, or the finger, just before a Wheel, when that is
     // another place than at the last one: which part of a drawing is to scroll
     WheelAt(Float, Float),
+    // the pointer moved over the drawing with no button down, and it is no
+    // longer over it, but outside or on one of the controls. Only a board that
+    // `hovers` hears these
+    Hovered(Float, Float),
+    Unhovered,
     // a key, by its name, or the text it types: "Left", "Right", "Up", "Down",
     // "Enter", "Tab", "Escape", "Backspace", "Delete", "Home", "End",
     // "PageUp", "PageDown", "F1" to "F12". In a field that takes it, a letter
@@ -564,6 +613,15 @@ pub enum Input {
     // one of the board's controls was pressed, or a tab is to close
     Clicked(Int),
     Closed(Int),
+    // a screen reader looks at the canvas for the first time: from now on what
+    // the board says as `spoken` is of use
+    Listened,
+    // it pressed one of those, or went to one, which should come into view
+    Reached(Int),
+    Sought(Int),
+    // whether the platform's style is the dark one: before the first Sized
+    // when it is, and whenever it changes
+    Dark(Bool),
     ..
 }
 
@@ -976,6 +1034,8 @@ struct Face {
     controls: List[Str],
     // how wide and tall what its window is taken by is, or nothing
     taken_by: List[Str],
+    spoken: List[Str],
+    hovers: Bool,
     // an editor's text as the program last had it, and its colours
     wrote: Str,
     inks: Str,
@@ -985,7 +1045,7 @@ struct Face {
 }
 
 fn plain(kind: Str) -> Face {
-    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, grips: [], controls: [], taken_by: [], wrote: "", inks: "", asks: "" }
+    Face { kind: kind, text: "", hint: "", value: 0, items: [], data: bytes([]), grow: false, off: false, edit: None, grips: [], controls: [], taken_by: [], hovers: false, spoken: [], wrote: "", inks: "", asks: "" }
 }
 
 fn kind[M](n: Node[M]) -> Str {
@@ -1044,7 +1104,7 @@ fn face[M](n: Node[M]) -> Face {
         Drawing(d, s) => { own with text: s, data: traced(d) },
         Clickable(d, s, _) => { own with text: s, data: traced(d), value: 1 },
         // it has no size of its own: it takes the room there is
-        Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grips: b.grips.flat_map(|g| ["{near(g.0)}", "{near(g.1)}", "{near(g.2)}", "{near(g.3)}"]), controls: b.controls.flat_map(|c| controlled(c)), taken_by: b.taken_by.map(|t| ["{near(t.0)}", "{near(t.1)}"]) ?? [], grow: true },
+        Canvas(b, s, _, _) => { own with text: s, data: traced(sketch(0.0, 0.0, b.shapes)), edit: b.edit, grips: b.grips.flat_map(|g| ["{near(g.0)}", "{near(g.1)}", "{near(g.2)}", "{near(g.3)}"]), controls: b.controls.flat_map(|c| controlled(c)), taken_by: b.taken_by.map(|t| ["{near(t.0)}", "{near(t.1)}"]) ?? [], hovers: b.hovers, spoken: b.spoken.flat_map(|s| voiced(s)), grow: true },
         Editor(d, s, _) | Page(d, s, _, _) => { own with text: s, hint: d.key, edit: Some(edit(0.0, 0.0, 0.0, 0.0, d.text, d.from, d.to)), wrote: d.text, inks: tinted(d) },
     }
 }
@@ -1308,6 +1368,12 @@ fn dress(mut o: Out, id: Int, a: Face, b: Face) {
     if a.taken_by != b.taken_by {
         op(mut o, ["l", "{id}"] + b.taken_by)
     }
+    if a.spoken != b.spoken {
+        op(mut o, ["y", "{id}"] + b.spoken)
+    }
+    if a.hovers != b.hovers {
+        op(mut o, ["u", "{id}", if b.hovers { "1" } else { "0" }])
+    }
     // before the field, which comes with it
     let strip = b.edit.map(|e| e.strip) ?? []
     if strip != (a.edit.map(|e| e.strip) ?? []) {
@@ -1356,6 +1422,20 @@ fn controlled(c: Control) -> List[Str] {
     }
     let flags = (if c.on { 1 } else { 0 }) + (if c.off { 2 } else { 0 }) + (if c.both { 4 } else { 0 }) + (if c.glass { 8 } else { 0 })
     ["{c.id}", "{near(c.x)}", "{near(c.y)}", "{near(c.width)}", "{near(c.height)}", style, c.text, c.icon.map(|i| drawn(i)) ?? "", "{flags}", c.hint]
+}
+
+// What a screen reader finds as they know it.
+fn voiced(s: Spoken) -> List[Str] {
+    let (what, holds) = match s.what {
+        Prose => ("p", ""),
+        Titling => ("h", ""),
+        Linking => ("l", ""),
+        Pushing => ("b", ""),
+        Ticking(on) => ("t", if on { "1" } else { "0" }),
+        Filling(text) => ("f", text),
+        Picturing => ("i", ""),
+    }
+    ["{s.id}", "{near(s.x)}", "{near(s.y)}", "{near(s.width)}", "{near(s.height)}", what, s.text, holds]
 }
 
 fn make[M](n: Node[M], mut o: Out) -> Shown[M] {
@@ -1824,7 +1904,7 @@ fn said[M](panes: List[Pane[M]], id: Int, seq: Int, value: Int, text: Str, lates
         Canvas(_, _, _, f) => {
             let what = input(value, text)?
             match what {
-                Sized(_, _) | Moved(_, _) | Wheel(_, _) => { o.heard[id] = seq },
+                Sized(_, _) | Moved(_, _) | Wheel(_, _) | Hovered(_, _) => { o.heard[id] = seq },
                 // pressed in a field, which waits for what comes of it
                 Pressed(_, _) if seq > 0 => { o.heard[id] = seq },
                 Aside(_, _) => { o.asked = Some(id) },
@@ -1888,6 +1968,12 @@ fn input(what: Int, text: Str) -> Option[Input] {
         9 => Some(Clicked(whole(0))),
         10 => Some(Closed(whole(0))),
         11 => Some(WheelAt(at(0), at(1))),
+        12 => Some(Hovered(at(0), at(1))),
+        13 => Some(Unhovered),
+        14 => Some(Input.Dark(whole(0) == 1)),
+        15 => Some(Listened),
+        16 => Some(Reached(whole(0))),
+        17 => Some(Sought(whole(0))),
         _ => None,
     }
 }
@@ -2884,6 +2970,22 @@ pub fn edit_file(ui: Ui, title: Str, kinds: List[Str]) -> Result[Option[File], I
 // keeps what it holds until `write`.
 pub fn save_file(ui: Ui, title: Str, name: Str) -> Result[Option[File], IoError] {
     pick(ui, "s", title, name, [])
+}
+
+// Print a PDF, with the platform's dialog for it: whether the user did. A page
+// is made as large as the paper lets it be. The platform reads the PDF outside
+// the program's sandbox, so print what the program made itself, and not what
+// came from somebody else. The task waits, as for a file.
+pub fn print(ui: Ui, title: Str, pdf: Bytes) -> Result[Bool, IoError] {
+    if !ui.allows("files") {
+        return Err(Denied("ui: files the user picks are not granted (--grant ui=files)"))
+    }
+    let id = limen_ui_print(title, pdf, pdf.len())
+    match limen_ui_file_kind(id) {
+        "t" => Ok(true),
+        "n" => Ok(false),
+        _ => Err(Failed("ui: " + limen_ui_file_text(id))),
+    }
 }
 
 // A folder the user picked, and all that is in it.

@@ -1,0 +1,28 @@
+// What a canvas hears of the platform's style: test/ui_style.sh runs it.
+use ui
+
+struct Seen {
+    said: List[Str],
+}
+
+fn view(_: Seen) -> ui.Node[ui.Input] { ui.Canvas(ui.board([]), "Nothing", [], |i| i) }
+
+fn step(mut s: Seen, i: ui.Input) {
+    match i {
+        ui.Sized(..) => if s.said.last() != Some("sized") { s.said.push("sized") },
+        ui.Dark(yes) => s.said.push(if yes { "dark" } else { "light" }),
+        _ => {},
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let s = ui.run(root.ui, "Style", Seen { said: [] }, channel(0), view, step)?
+    root.stdout.print(s.said.join(" "))
+    Ok(())
+}
+
+test "the style" {
+    let mut t = ui.start(Seen { said: [] }, view, step)
+    assert(t.hear("Nothing", ui.Dark(true)))
+    assert_eq(t.state.said, ["dark"])
+}

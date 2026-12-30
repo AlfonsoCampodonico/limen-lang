@@ -31,6 +31,11 @@
    asks the user, by where they really are, before the first is handed over;
    'h' asks for the next, until there is none.
 
+   'p' prints: the title is the document's, the name's place has how many
+   bytes of a PDF follow the request, and the answer is an empty 't', or 'n'
+   when the user would not. The dialog and the printer are out of the
+   sandbox's reach too.
+
    Under `--grant ui=recent` the helper is called UI_RECENT_NAME and writes
    down the folders the user picks, for the next time the program runs: where
    the sandbox keeps the program from, by where the program itself is. 'r'
@@ -64,6 +69,7 @@ extern char **environ;
 #define UI_FILES_NAME "limen-ui-files"   /* the helper's argv[0] */
 #define UI_FILES_MAX (1 << 20)           /* a request or an answer, in bytes */
 #define UI_RECENT_NAME "limen-ui-recent"
+#define UI_PRINT_MAX (1 << 29)           /* what is printed */
 static pthread_mutex_t uf_mu = PTHREAD_MUTEX_INITIALIZER;
 
 #ifndef UI_NO_HELPER
@@ -101,7 +107,7 @@ static int ui_files_get(int fd, void *p, size_t n, int *file) {
 
 /* ---------- the helper ---------- */
 
-typedef struct { char kind; const char *title, *name, *kinds; } UiAsk;
+typedef struct { char kind; const char *title, *name, *kinds, *data; size_t size; } UiAsk;
 /* The platform's: run the toolkit on this thread for good, and have it show
    one dialog, which ends in ui_files_picked. The second is called on
    another thread, once the first has been. */
@@ -366,11 +372,18 @@ static void *ui_files_serve(void *arg) {
     char *b = n >= 4 && n <= UI_FILES_MAX ? malloc(n + 1) : NULL;
     if (!b || ui_files_get(3, b, n, NULL) != 0) break;
     b[n] = 0;
-    UiAsk a = { b[0], b + 1, "", "" };
+    UiAsk a = { b[0], b + 1, "", "", NULL, 0 };
     a.name = a.title + strlen(a.title) + 1;
     if (a.name >= b + n) break;
     a.kinds = a.name + strlen(a.name) + 1;
     if (a.kinds >= b + n) break;
+    char *data = NULL;
+    if (a.kind == 'p') {
+      long long size = atoll(a.name);
+      if (size < 1 || size > UI_PRINT_MAX || !(data = malloc((size_t)size)) || ui_files_get(3, data, (size_t)size, NULL) != 0) break;
+      a.data = data;
+      a.size = (size_t)size;
+    }
     if (a.kind == 'x') { ui_recent_clear(); a.kind = 'r'; }
     if (a.kind == 'r') { char *all = ui_recent_read(); ui_files_answer(3, 't', all, -1); free(all); free(b); continue; }
     if (a.kind == 'a') { ui_recent_open(3, a.name); free(b); continue; }
@@ -394,11 +407,13 @@ static void *ui_files_serve(void *arg) {
       if (!path) free(ui_files_hold(""));
       ui_files_next(3);
     } else if (why) ui_files_answer(3, 'e', why, -1);
+    else if (path && a.kind == 'p') ui_files_answer(3, 't', "", -1);
     else if (path && a.kind == 'd') ui_files_folder(3, path);
     else if (path) ui_files_open(3, a.kind, path);
     else ui_files_answer(3, 'n', "", -1);
     free(path);
     free(why);
+    free(data);
     free(shown);
     free(b);
   }
@@ -486,7 +501,7 @@ static int ui_files_keep(char kind, int fd, char *text) {
 }
 #ifndef UI_NO_HELPER
 /* Show a dialog and wait for the user; the number of what they picked. */
-int64_t limen_ui_pick(const char *kind, const char *title, const char *name, const char *kinds) {
+static int64_t ui_files_ask(const char *kind, const char *title, const char *name, const char *kinds, const char *data, size_t size) {
   size_t a = strlen(title) + 1, b = strlen(name) + 1, c = strlen(kinds) + 1;
   uint32_t n = (uint32_t)(1 + a + b + c);
   if (a + b + c >= UI_FILES_MAX) return ui_files_keep('e', -1, strdup("the dialog's title and names are too long"));
@@ -501,7 +516,7 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
   int fd = -1;
   pthread_mutex_lock(&uf_turn);
   if (uf_to >= 0) {
-    if (ui_files_put(uf_to, q, sizeof n + n) == 0 && ui_files_get(uf_to, &n, sizeof n, &fd) == 0 && n >= 1 && n <= UI_FILES_MAX) {
+    if (ui_files_put(uf_to, q, sizeof n + n) == 0 && ui_files_put(uf_to, data, size) == 0 && ui_files_get(uf_to, &n, sizeof n, &fd) == 0 && n >= 1 && n <= UI_FILES_MAX) {
       text = malloc(n + 1);
       if (!text) abort();
       if (ui_files_get(uf_to, text, n, &fd) == 0) text[n] = 0; else { free(text); text = NULL; }
@@ -526,6 +541,13 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
   }
   if (k == 'f' && fd < 0) return ui_files_keep('e', -1, strdup("the file did not arrive"));
   return ui_files_keep(k, fd, text);
+}
+int64_t limen_ui_pick(const char *kind, const char *title, const char *name, const char *kinds) { return ui_files_ask(kind, title, name, kinds, NULL, 0); }
+int64_t limen_ui_print(const char *title, const char *data, int64_t n) {
+  if (n < 1 || n > UI_PRINT_MAX) return ui_files_keep('e', -1, strdup(n < 1 ? "there is nothing to print" : "this is too large to print"));
+  char size[24];
+  snprintf(size, sizeof size, "%lld", (long long)n);
+  return ui_files_ask("p", title, size, "", data, (size_t)n);
 }
 #endif /* !UI_NO_HELPER */
 /* 'f', 'd', 'n', 't' or 'e' as above; then the file's name, what was pointed at in

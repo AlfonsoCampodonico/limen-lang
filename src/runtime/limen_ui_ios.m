@@ -432,8 +432,11 @@ static NSHashTable<LimenCanvas *> *ui_canvases;   // those in a window, for a fi
 - (void)layoutSubviews {
   [super layoutSubviews];
   self.wheel.frame = self.bounds;
+  [self styled];
   ui_board_size(&board, self.bounds.size.width, self.bounds.size.height);
 }
+- (void)traitCollectionDidChange:(UITraitCollection *)was { [super traitCollectionDidChange:was]; [self styled]; }
+- (void)styled { if (self.window) ui_board_style(&board, self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark); }
 - (void)didMoveToWindow {
   [super didMoveToWindow];
   if (!self.window) { [ui_canvases removeObject:self]; [self stops]; [self.still invalidate]; self.still = nil; return; }
@@ -2434,6 +2437,40 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
     snprintf(text, sizeof text, "%s: %s", file, fd < 0 ? strerror(why) : "not a file");
     if (fd >= 0) close(fd);
     return ui_files_keep('e', -1, strdup(text));
+  }
+}
+int64_t limen_ui_print(const char *title, const char *data, int64_t n) {
+  @autoreleasepool {
+    NSData *d = n > 0 ? [NSData dataWithBytes:data length:(NSUInteger)n] : nil;
+    NSString *called = ui_string(title, strlen(title));
+    __block char kind = 'n';
+    __block char *why = NULL;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (!d || ![UIPrintInteractionController canPrintData:d]) {
+        kind = 'e';
+        why = strdup("this is not a PDF that can be printed");
+        dispatch_semaphore_signal(done);
+        return;
+      }
+      UIPrintInteractionController *p = UIPrintInteractionController.sharedPrintController;
+      UIPrintInfo *i = [UIPrintInfo printInfo];
+      i.jobName = called;
+      p.printInfo = i;
+      p.printingItem = d;
+      if (![p presentAnimated:YES completionHandler:^(UIPrintInteractionController *c, BOOL completed, NSError *e) {
+        c.printingItem = nil;
+        kind = completed ? 't' : e ? 'e' : 'n';
+        if (e) why = strdup(e.localizedDescription.UTF8String);
+        dispatch_semaphore_signal(done);
+      }]) {
+        kind = 'e';
+        why = strdup("there is another dialog");
+        dispatch_semaphore_signal(done);
+      }
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    return ui_files_keep(kind, -1, why ?: strdup(""));
   }
 }
 

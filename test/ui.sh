@@ -49,6 +49,18 @@ picked=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/examples/chart_app.lmn" "100
 cells=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/examples/grid_app.lmn" "1000 cv0 60 30;1200 nv0 é;1400 tv0 yz;1600 nv0 Enter;1800 nv0 S-Down;2000 nv0 Backspace;2200 uv0 0 100;2400 uv0 0 -100;2600 rv0 150 30;3000 iv0 0;3400 gv0 60 30 60 60;3600 nv0 Tab;3800 nv0 7;4000 nv0 Enter;4500 q") || { echo "ui: the grid failed"; exit 1; }
 want=$(printf 'A1 éyz\nB1 7\nB2 431.50\nB3 18')
 [ "$cells" = "$want" ] || { echo "ui: the cells are $cells"; exit 1; }
+# what a screen reader finds on a canvas, presses and goes to; where another
+# program has asked for it before, the first look finds all of it too
+if [ "$(uname -s)" = Darwin ]; then
+  said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/spoken.lmn" "1000 pv0;1500 pv0;2000 pv0 1;2200 pv0 2;2400 pv0 3 at;3000 q") || { echo "ui: the reader failed"; exit 1; }
+  said=$(printf '%s\n' "$said" | awk '!had[$0]++')
+  want=$(printf 'AXHeading A title= 10 10 80 20\nAXLink a link= 10 40 80 20\nAXCheckBox a box=0 10 70 80 20\nAXStaticText =some text 10 400 80 20\nlistened reached 2 reached 3 sought 4 true')
+  [ "$said" = "$want" ] || { echo "ui: the reader found $said"; exit 1; }
+fi
+# the pointer with no button down, once the board asks for it: over the drawing,
+# on a button of the board's, over it again and outside
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/hover.lmn" "1000 hv0 5 5;1200 cv0 10 10;1400 hv0 20 30;1600 hv0 130 10;1800 hv0 40 41;2000 hv0;2200 hv0;2500 q") || { echo "ui: the pointer failed"; exit 1; }
+[ "$said" = "20,30 gone 40,41 gone" ] || { echo "ui: the pointer said $said"; exit 1; }
 # an editor: what is typed, what the program changes in it, undone, and another
 # text, which has nothing to undo; and the bar beside what is selected
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/write.lmn" "1000 te0 é one;1500 cb0;2000 te0 two;2500 ze0;3000 cb1;3500 ze0;4000 te0 new;4500 cb1;5000 he0 0 3;5500 j0;6000 q") || { echo "ui: the editor failed"; exit 1; }
@@ -195,6 +207,15 @@ read only denied
 beside denied
 at once 40 true'
 [ "$said" = "$want" ] || { echo "ui: the work in a folder said $said"; exit 1; }
+# printed, given up, and something that is no PDF: macOS prints to a file here,
+# and Linux has no printer, so there it is given up too
+said=$(UI_PICK="$tmp/else/printed.pdf;" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/print.lmn" "1000 cb0;3000 cb0;5000 cb1;6500 q") || { echo "ui: the printing failed"; exit 1; }
+if [ "$(uname -s)" = Darwin ]; then
+  [ "$said" = "$(printf 'true\nfalse\nfailed')" ] || { echo "ui: the printing said $said"; exit 1; }
+  [ "$(head -c 5 "$tmp/else/printed.pdf")" = "%PDF-" ] || { echo "ui: nothing was printed"; exit 1; }
+else
+  [ "$(printf '%s\n' "$said" | head -n 2)" = "$(printf 'false\nfalse')" ] || { echo "ui: the printing said $said"; exit 1; }
+fi
 # views made at random, one after another
 [ -z "$weston" ] || sh "$root/test/ui_random.sh" "$limen"
 # screen readers and the desktop's style, each over a D-Bus session of its own
