@@ -66,14 +66,14 @@ pub fn has(what: Str, d: Option[(List[(Str, ast.Span)], ast.Span)]) -> Bool {
 pub struct Tables {
     pub structs: Map[Str, ast.StructDecl],
     pub enums: Map[Str, ast.EnumDecl],
-    // the refined types, each with its base
-    pub refined: Map[Str, ast.TyExpr],
+    // the refined types
+    pub refined: Map[Str, ast.AliasDecl],
 }
 
 pub fn tables(items: List[ast.Item]) -> Tables {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
-    let mut refined: Map[Str, ast.TyExpr] = map()
+    let mut refined: Map[Str, ast.AliasDecl] = map()
     for i in items {
         match i {
             IStruct(s) => {
@@ -83,7 +83,7 @@ pub fn tables(items: List[ast.Item]) -> Tables {
                 enums[e.name] = e
             },
             IType(a) if a.refine.is_some() && a.generics.is_empty() => {
-                refined[a.name] = a.body
+                refined[a.name] = a
             },
             _ => {},
         }
@@ -305,12 +305,12 @@ fn shape_in(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: 
             if ast.is_tuple_name(n) {
                 return Err(Hopeless(ty))
             }
-            // a refined type: its base's shape, checked as it is built by
+            // a refined type: its base's shape, its limits, checked as it is built by
             // the functions the loader wrote for it, `Port$from` and
             // `Port$to`
-            if let Some(b) = t.refined.get(n) && args.is_empty() {
-                let base = shape_in(t, q, params, seen, path, sp, b)?
-                return Ok(call(sp, "{q}.refined", [base, ex(sp, EVar(n + "$from")), ex(sp, EVar(n + "$to"))]))
+            if let Some(a) = t.refined.get(n) && args.is_empty() {
+                let base = shape_in(t, q, params, seen, path, sp, a.body)?
+                return Ok(call(sp, "{q}.limited", [ex(sp, EStr([SPLit(naming.without_module(n))])), limits(q, sp, a), base, ex(sp, EVar(n + "$from")), ex(sp, EVar(n + "$to"))]))
             }
             // a struct or an enum with `@derive(shape)`, and what its parts lack
             let lacks: Option[List[(Str, ast.TyExpr, Lack)]] = match (t.structs.get(n), t.enums.get(n)) {
@@ -364,6 +364,27 @@ fn shape_in(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: 
         },
         _ => Err(Hopeless(ty)),
     }
+}
+
+// A refined type's `where` as a `shape.Limits`.
+fn limits(q: Str, sp: ast.Span, a: ast.AliasDecl) -> ast.Expr {
+    let some = |v: Option[ast.ExprDesc]| match v {
+        Some(d) => call(sp, "Some", [ex(sp, d)]),
+        None => ex(sp, EVar("None")),
+    }
+    let r = a.refine ?? panic("a refined type")
+    let pattern = match r.pattern {
+        // an empty string has no parts
+        Some((p, _)) => Some(EStr(if p == "" { [] } else { [SPLit(p)] })),
+        None => None,
+    }
+    let one = |name: Str, value: ast.Expr| ast.FieldInit { name, span: sp, value }
+    ex(sp, EStruct("{q}.Limits", sp, [
+        one("len", ex(sp, EBool(r.len))),
+        one("low", some(r.lo.map(|n| EInt(n)))),
+        one("high", some(r.hi.map(|n| EInt(n)))),
+        one("pattern", some(pattern)),
+    ]))
 }
 
 fn shapes_of(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: Option[ast.Expr], sp: ast.Span, tys: List[ast.TyExpr]) -> Result[List[ast.Expr], Lack] {
@@ -446,7 +467,7 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
                 Some((tags, _)) => call(sp, "{q}.tagged", [str(fd.name), str(key(fd)), field(var(fd.name), "ty"), ex(sp, EList(tags.map(|g| str(g))))]),
                 None => call(sp, "{q}.field", [str(fd.name), str(key(fd)), field(var(fd.name), "ty")]),
             }
-            let built = ex(sp, EStruct(n, sp, locals.with_index().map(|p| ast.FieldInit { name: p.1, span: sp, value: try_(part("from", p.1, ex(sp, EIndex(var(f), int(p.0))))) })))
+            let built = ex(sp, EStruct(n, sp, locals.with_index().map(|p| ast.FieldInit { name: p.1, span: sp, value: try_(call(sp, "{q}.at", [str(key(d.fields[p.0])), part("from", p.1, ex(sp, EIndex(var(f), int(p.0))))])) })))
             (
                 d.fields.map(|fd| let_(fd.name, shape(fd.ty))),
                 made("Type", "Struct", [str(naming.without_module(n)), ex(sp, EList(d.fields.map(described)))]),
@@ -464,7 +485,7 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
                 body: made("Value", "Variant", [int(c.0), ex(sp, EList(c.1.payload.with_index().map(|a| part("to", local(c.0, a.0), var("a{a.0}")))))]),
             })
             let from_arms = vs.map(|c| {
-                let held = c.1.payload.with_index().map(|a| try_(part("from", local(c.0, a.0), ex(sp, EIndex(field(var(p), "1"), int(a.0))))))
+                let held = c.1.payload.with_index().map(|a| try_(call(sp, "{q}.at", [str(if c.1.payload.len() == 1 { c.1.name } else { "{c.1.name}[{a.0}]" }), part("from", local(c.0, a.0), ex(sp, EIndex(field(var(p), "1"), int(a.0))))])))
                 let value = if held.is_empty() { field(var(n), c.1.name) } else { ex(sp, EMethod(var(n), c.1.name, sp, held)) }
                 ast.Arm { pat: ast.Pat { desc: if c.0 == last { PWild } else { PInt(c.0) }, span: sp }, guard: None, body: call(sp, "Ok", [value]) }
             })

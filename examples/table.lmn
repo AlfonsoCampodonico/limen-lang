@@ -88,7 +88,7 @@ fn cell(v: shape.Value) -> Result[Str, Str] {
 
 // A cell read as a value of type `t`.
 fn value(t: shape.Type, text: Str) -> Result[shape.Value, Str] {
-    match t {
+    match shape.base(t) {
         shape.StrType => Ok(shape.Str(text)),
         shape.IntType | shape.Fixed(_) => match text.parse_int() {
             Some(n) => Ok(shape.Int(n)),

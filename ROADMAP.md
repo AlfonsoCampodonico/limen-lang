@@ -46,14 +46,12 @@ For web services and small APIs:
 - Sign-in with Google, GitHub and OpenID Connect.
 - Rate limits for an `http` server.
 - Sending mail.
-- Jobs on a schedule, run by one replica at a time.
 - Postgres `LISTEN`, `NOTIFY` and `COPY`.
 - API descriptions with the ranges of refined types, and errors that name
-  the field.
+  the field (done, after 0.9.30).
 - Compression for WebSockets, and Brotli or zstd for `http`.
-- A page to look at `workflow` runs.
-- A TypeScript client that updates while you type, with React and Vue
-  helpers.
+- A TypeScript client that updates each time the server is saved, with
+  React and Vue helpers (done, after 0.9.30).
 
 For Kubernetes:
 
@@ -687,8 +685,14 @@ of it breaks code, so it can land in a 1.x.
 - Durable workflows, done: the package `workflow` (`packages/workflow`) runs
   code of named steps that goes on where it stopped after a crash or a
   deploy, with sleeps of days, events, cancelling and steps side by side,
-  kept in the program's own Postgres or SQLite. Left for later: a page to
-  look at runs, and MySQL.
+  kept in the program's own Postgres or SQLite. `workflow/page` is a web
+  page to look at runs, cancel them and let stopped ones go on. Left for
+  later: MySQL.
+- Jobs on a schedule, done: the `schedule` module runs jobs at the times of
+  a crontab line in a time zone, or each so often, in one copy of the
+  program at a time, by a table in Postgres, MySQL or SQLite. When that copy
+  dies another runs the job again. Left for later: metrics, such as when a
+  job last went well.
 - Pictures, done: the package `image` (`packages/image`) reads and writes
   PNG and JPEG, resizes, crops and converts, in Limen alone, with limits for
   files that strangers send. Left for later: WebP, GIF, and writing

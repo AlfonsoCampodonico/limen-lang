@@ -1,0 +1,63 @@
+// The tables of the schedule module, on real servers: what a store must do,
+// and four copies of a program that share a job.
+use mysql
+use postgres
+use schedule
+use sql
+
+fn try_it(clock: Clock, store: schedule.Store) -> Str {
+    let made = group g {
+        for _ in 0..<4 {
+            g.go(|| (store.setup)())
+        }
+    }
+    let row = schedule.Row { name: "o'é", plan: "p", due: 1ms, until: 2ms, tries: 3, began: 4ms, ended: 5ms, why: "ñ \"x\"", epoch: 1 }
+    // of those who write at once, one does
+    let race = |r: schedule.Row| {
+        let all = group g {
+            for i in 0..<8 {
+                g.go(|| (store.write)({ r with tries: i }))
+            }
+        }
+        "{all.count(|x| x == Ok(true))} of {all.count(|x| x.is_ok())}"
+    }
+    let mut lines = ["{made} {race(row)} {race({ row with epoch: 2, due: 1798633800123ms, why: "" })} {race({ row with epoch: 2 })} {race({ row with epoch: 4 })} {race({ row with name: "other", epoch: 2 })}"]
+    let at = clock.now_ms()
+    let (now, rows) = match (store.read)() {
+        Ok(x) => x,
+        Err(e) => { return e.message() },
+    }
+    let near = now.map(|t| t > at - 5s && t < at + 5s)
+    lines.push("{near} {rows.map(|r| { r with tries: 0 })}")
+    let ran: Shared[List[(Int, Int[ms])]] = shared([])
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        for i in 0..<4 {
+            g.go(|| schedule.run(store, clock, [schedule.job("tick", schedule.every(1s), |t| {
+                let _ = ran.update(|r| r + [(i, t.due)])
+                clock.sleep(100ms)
+                Ok(())
+            })], stop, |e| if e.is_failure() {
+                let _ = ran.update(|r| r + [(-1, 0ms)])
+            }, poll: 100ms))
+        }
+        g.go(|| {
+            clock.sleep(5s + 500ms)
+            stop.close()
+        })
+    }
+    let all = ran.get()
+    let dues = all.map(|r| r.1)
+    lines.push("{all.len() >= 4 && all.len() <= 6} {dues == dues.distinct().sort()} {all.any(|r| r.0 < 0)}")
+    lines.join("\n")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let say = |name: Str, store: schedule.Store| root.stdout.print("{name}\n{try_it(root.clock, store)}")
+    say("memory", schedule.in_memory())
+    say("sqlite", sql.schedule(sql.memory()?))
+    say("postgres", postgres.schedule(postgres.pool(root.net, root.rand, "postgres://app:secret@127.0.0.1:PGPORT/app?sslmode=disable", 8)?))
+    say("mysql", mysql.schedule(mysql.pool(root.net, root.rand, "mysql://app:secret@127.0.0.1:MYSQLPORT/app?ssl-mode=disabled", 8, weak_login: true)?))
+    say("mariadb", mysql.schedule(mysql.pool(root.net, root.rand, "mysql://app:secret@127.0.0.1:MARIAPORT/app?ssl-mode=disabled", 8, weak_login: true)?))
+    Ok(())
+}

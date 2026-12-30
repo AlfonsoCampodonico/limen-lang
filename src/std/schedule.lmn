@@ -1,0 +1,596 @@
+// Jobs that run at their times, in one copy of the program at a time.
+//
+//   let store = postgres.schedule(pool)
+//   (store.setup)()?                                   // makes the table
+//   let madrid = time.zone(root.clock, "Europe/Madrid")?
+//   schedule.run(store, root.clock, [
+//       schedule.job("refresh rates", schedule.every(15min.to(ms)), |t| refresh(db)),
+//       schedule.job("nightly report", schedule.cron("0 3 * * MON-FRI", Some(madrid))?, |t| report(db, t.due)),
+//   ], root.signals.stop_requested(), |e| log.info(e.line()))
+//
+// Every copy of the program calls `run`, as the replicas of a Deployment do.
+// They share a table with a row for each job. The copy that takes a job says
+// every few seconds that it still has it; when it dies, its time runs out
+// and another copy runs the job again. So a job runs at least once for its
+// time, and one that must not do a thing twice has to see to it itself:
+// `t.due` is the same each time it is tried.
+//
+// A job never runs beside itself. When its time comes again while it runs, or
+// while no copy of the program is up, it runs once afterwards, however many
+// times went by. One that returns `Err` or panics has had its turn, and waits
+// for its next time.
+//
+// Stores are `postgres.schedule(pool)`, `mysql.schedule(pool)`,
+// `sql.schedule(db)` for a program on one machine, and `in_memory()` for
+// tests and jobs that may forget when they last ran.
+use time
+
+// ---------- when a job runs ----------
+
+// The times of a job: `every` and `cron` make one.
+pub struct Plan {
+    // as the table has it; a job whose text changes gets a new time
+    text: Str,
+    when: When,
+}
+
+enum When {
+    Every(Int[ms]),
+    Cron(Fields, time.Zone),
+}
+
+struct Fields {
+    minutes: List[Int],
+    hours: List[Int],
+    days: List[Int],
+    months: List[Int],
+    // 1 is Monday and 7 Sunday, as in `time.DateTime`
+    weekdays: List[Int],
+    // whether the field began with a `*`
+    any_hour: Bool,
+    any_day: Bool,
+    any_weekday: Bool,
+}
+
+// Each so often, a second or more, counted from midnight UTC of 1 January
+// 1970: `every(15min.to(ms))` is at :00, :15, :30 and :45.
+pub fn every(each: Int[ms]) -> Plan {
+    if each < 1s {
+        panic("schedule: every {each.value()} ms is more often than once a second")
+    }
+    Plan { text: "every {each.value()} ms", when: Every(each) }
+}
+
+// The times of a crontab line on the clocks of `zone`, UTC without one:
+// minute, hour, day of the month, month and day of the week, as
+// `"30 3 * * MON-FRI"`. A field is
+// `*`, a number, a range `1-5`, a list `1,15`, and with a step `*/10` or
+// `8-18/2`; months and weekdays also go by their names, and Sunday is 0 or
+// 7. As in cron, when both the day of the month and the day of the week are
+// given, either will do.
+//
+// When clocks go forward over a job's time, it runs the moment they do; when
+// they go back over it, it runs the first time only. A line whose hour is
+// `*` or `*/n` goes by the hours that pass instead: twice in the one that
+// comes twice.
+pub fn cron(line: Str, zone: Option[time.Zone] = None) -> Result[Plan, Str] {
+    let zone = zone ?? time.utc()
+    let parts = line.split(" ").filter(|p| p != "")
+    if parts.len() != 5 {
+        return Err("schedule: `{line}` has {parts.len()} fields, not the 5 of a crontab line: minute, hour, day, month, weekday")
+    }
+    let read = |i: Int, what: Str, low: Int, high: Int, names: List[Str]| {
+        field(parts[i], low, high, names).map_error(|why| "schedule: the {what} of `{line}`: {why}")
+    }
+    let f = Fields {
+        minutes: read(0, "minute", 0, 59, [])?,
+        hours: read(1, "hour", 0, 23, [])?,
+        days: read(2, "day", 1, 31, [])?,
+        months: read(3, "month", 1, 12, ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"])?,
+        weekdays: read(4, "weekday", 0, 7, ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]).map(|ds| ds.map(|d| if d == 0 { 7 } else { d }))?,
+        any_hour: parts[1].starts_with("*"),
+        any_day: parts[2].starts_with("*"),
+        any_weekday: parts[4].starts_with("*"),
+    }
+    // the only lines that never come name a day that none of their months has
+    if f.any_weekday && !f.months.any(|m| f.days.any(|d| d <= time.days_in_month(2000, m))) {
+        return Err("schedule: `{line}` names a day that never comes")
+    }
+    Ok(Plan { text: "{parts.join(" ")} {zone.name}", when: Cron(f, zone) })
+}
+
+// The numbers a field stands for.
+fn field(text: Str, low: Int, high: Int, names: List[Str]) -> Result[List[Int], Str] {
+    let number = |s: Str| {
+        let n = match names.with_index().find(|x| x.1 == s.to_upper()) {
+            Some((i, _)) => i + low,
+            None => if s != "" && s.to_bytes().to_list().all(|c| c >= 48 && c <= 57) { s.parse_int() ?? -1 } else { -1 },
+        }
+        if n < low || n > high { Err("`{s}` is not one of {low} to {high}") } else { Ok(n) }
+    }
+    let mut all: List[Int] = []
+    for part in text.split(",") {
+        let (range, step) = match part.split("/") {
+            [r] => (r, None),
+            [r, s] => match s.parse_int() {
+                Some(n) if n > 0 => (r, Some(n)),
+                _ => { return Err("`{s}` is not a step") },
+            },
+            _ => { return Err("`{part}` has more than one step") },
+        }
+        let (from, to) = if range == "*" {
+            (low, high)
+        } else {
+            match range.split("-") {
+                // `5/10` is from 5 on, as cron has it
+                [a] => {
+                    let n = number(a)?
+                    (n, if step.is_some() { high } else { n })
+                },
+                [a, b] => (number(a)?, number(b)?),
+                _ => { return Err("`{range}` is not a range") },
+            }
+        }
+        if from > to {
+            return Err("the range `{range}` goes backwards")
+        }
+        let mut n = from
+        while n <= to {
+            if !all.contains(n) {
+                all.push(n)
+            }
+            n = n + (step ?? 1)
+        }
+    }
+    Ok(all.sort())
+}
+
+// The plan's first time after `after`.
+pub fn next(self: Plan, after: Int[ms]) -> Int[ms] {
+    match self.when {
+        Every(each) => after - after % each + each,
+        Cron(f, zone) => {
+            let p = time.parts_in(after, zone)
+            // 29 February may be 8 years away, and one on a Sunday 40
+            for i in 0..<15000 {
+                let day = time.parts(time.date(p.year, p.month, p.day) + time.days(i))
+                if f.has_day(day) {
+                    if let Some(t) = f.first_in(day, after, zone) {
+                        return t
+                    }
+                }
+            }
+            panic("schedule: `{self.text}` never comes")
+        },
+    }
+}
+
+fn has_day(self: Fields, p: time.DateTime) -> Bool {
+    let day = self.days.contains(p.day)
+    let weekday = self.weekdays.contains(p.weekday)
+    self.months.contains(p.month) && if self.any_day || self.any_weekday { day && weekday } else { day || weekday }
+}
+
+// The first time after `after` on this day of the zone's calendar.
+fn first_in(self: Fields, day: time.DateTime, after: Int[ms], zone: time.Zone) -> Option[Int[ms]] {
+    let mut best: Option[Int[ms]] = None
+    for hour in self.hours {
+        for minute in self.minutes {
+            let at = match time.local_in({ day with hour, minute }, zone) {
+                Once(t) => [t],
+                Twice(a, b) => if self.any_hour { [a, b] } else { [a] },
+                Never(_, change) => if self.any_hour { [] } else { [change] },
+            }
+            for t in at {
+                if t > after && t < (best ?? t + 1ms) {
+                    best = Some(t)
+                }
+            }
+        }
+        // no change of the clocks is more than a day's worth of hours, and
+        // most are of one: the hours far behind the best can't beat it
+        if let Some(b) = best && (time.next_change_in(after, zone) ?? b + 2d) > b + 1d {
+            break
+        }
+    }
+    best
+}
+
+// ---------- jobs ----------
+
+pub struct Job {
+    pub name: Str,
+    pub plan: Plan,
+    body: fn(Turn) -> Result[(), dyn Error],
+}
+
+// One run of a job.
+pub struct Turn {
+    // the time it is for, the first one when several went by. The same when
+    // the job is tried again after a copy of the program died: a name for
+    // what must be done only once
+    pub due: Int[ms],
+    // 1, and more after copies that died while they had it
+    pub number: Int,
+    asked: fn() -> Bool,
+}
+
+// Whether the program is to stop: for a long job, to end early at a good
+// place. When it returns, even an `Err`, it has had its turn.
+pub fn stopping(self: Turn) -> Bool {
+    (self.asked)()
+}
+
+// The job `name`, which the table knows it by. One the table does not know
+// yet waits for its next time.
+pub fn job(name: Str, plan: Plan, body: fn(Turn) -> Result[(), dyn Error]) -> Job {
+    Job { name, plan, body }
+}
+
+// What became of a job: for a log.
+pub struct Event {
+    // "" for `NoStore`
+    pub job: Str,
+    pub what: What,
+}
+
+pub enum What {
+    Started,
+    // how long it took
+    Finished(Int[ms]),
+    // it returned `Err` or panicked, or the copies that had it died too often
+    Failed(Str),
+    // the program is stopping and the job did not end in time: another copy,
+    // or the next start, runs it again
+    PutBack,
+    // this copy was too slow to say that it still had the job, which was
+    // cancelled here; another copy may have it
+    Lost,
+    // the database: `run` goes on trying
+    NoStore(Str),
+    ..
+}
+
+pub fn line(self: Event) -> Str {
+    match self.what {
+        Started => "{self.job} started",
+        Finished(took) => "{self.job} finished in {took.value()} ms",
+        Failed(why) => "{self.job} failed: {why}",
+        PutBack => "{self.job} did not end in time and was put back",
+        Lost => "{self.job} was lost to another copy",
+        NoStore(why) => "schedule: {why}",
+    }
+}
+
+// Whether a person should look at it.
+pub fn is_failure(self: Event) -> Bool {
+    match self.what {
+        Failed(_) | NoStore(_) => true,
+        _ => false,
+    }
+}
+
+// ---------- where the times are kept ----------
+
+// A job as the table has it. Times are milliseconds since 1970, 0 for never.
+pub struct Row {
+    pub name: Str,
+    pub plan: Str,
+    // when it is to run next, or was to, while it runs
+    pub due: Int[ms],
+    // until when a copy of the program has it, 0 when none does
+    pub until: Int[ms],
+    // how many times it was begun for this time
+    pub tries: Int,
+    // when it last began, and when it last ended
+    pub began: Int[ms],
+    pub ended: Int[ms],
+    // why it failed the last time, "" when it did not
+    pub why: Str,
+    // grows with each change of the row
+    pub epoch: Int,
+}
+
+// For a store of your own.
+pub struct Store {
+    // makes what the store needs, such as its table, if it is not there
+    pub setup: fn() -> Result[(), IoError],
+    // all rows, and what time it is for the copies that share them: None for
+    // the program's own clock
+    pub read: fn() -> Result[(Option[Int[ms]], List[Row]), IoError],
+    // puts the row in the place of the one of its name whose epoch is one
+    // less, or adds it when its epoch is 1; false when there is no such row,
+    // or for 1 when there is one already
+    pub write: fn(Row) -> Result[Bool, IoError],
+}
+
+// Times kept in this program's memory: other copies do not know them, and
+// they are gone when it stops.
+pub fn in_memory() -> Store {
+    let all: Shared[Map[Str, Row]] = shared(map())
+    Store {
+        setup: || Ok(()),
+        read: || Ok((None, all.get().values())),
+        write: |row| {
+            let now = all.update(|m| {
+                if (m.get(row.name).map(|r| r.epoch) ?? 0) == row.epoch - 1 {
+                    m.merge(map([(row.name, row)]))
+                } else {
+                    m
+                }
+            })
+            Ok(now.get(row.name) == Some(row))
+        },
+    }
+}
+
+// ---------- running them ----------
+
+// How many copies in a row may die with a job before it waits for its next
+// time: it may well be the job that kills them.
+fn most_tries() -> Int {
+    5
+}
+
+// Runs the jobs at their times until `stop` closes; those under way then have
+// `grace` to end before they are cancelled and put back for another copy.
+// Any number of copies of the program may do this at once. Call the store's
+// `setup` before.
+//
+// A copy has a job for `lease` at a time and renews it, so `lease` is how
+// long a job rests when its copy dies. The table is read every `poll`. Jobs
+// run beside each other, so one that takes hours holds up none.
+//
+// A new version of the program may change a job's plan: the job gets its next
+// time by the new one, and copies of the older version leave it alone from
+// then on.
+pub fn run(store: Store, clock: Clock, jobs: List[Job], stop: Chan[()], report: fn(Event), lease: Int[ms] = 15s, poll: Int[ms] = 1s, grace: Int[ms] = 20s) {
+    for (i, j) in jobs.with_index() {
+        if jobs.take(i).any(|k| k.name == j.name) {
+            panic("schedule: two jobs are called `{j.name}`")
+        }
+    }
+    let here: Shared[List[Str]] = shared([])
+    let mut settled: List[Str] = []
+    let mut going = true
+    // what jobs print comes out at once, not job after job
+    let _ = group g interleaved {
+        while going {
+            let mut wait = poll
+            match look(store, clock) {
+                Err(e) => report(Event { job: "", what: NoStore(e.message()) }),
+                Ok((ahead, rows)) => {
+                    let now = clock.now_ms() + ahead
+                    for j in jobs {
+                        if here.get().contains(j.name) {
+                            continue
+                        }
+                        let row = rows.find(|r| r.name == j.name)
+                        match plan_for(j, row, now, settled.contains(j.name)) {
+                            Leave => (),
+                            Rest(due) => { wait = wait.min(due - now) },
+                            Settled(due) => {
+                                settled.push(j.name)
+                                wait = wait.min(due - now)
+                            },
+                            Put(new) => {
+                                match (store.write)(new) {
+                                    Ok(done) => {
+                                        if done && new.why != "" && new.ended == now {
+                                            report(Event { job: j.name, what: Failed(new.why) })
+                                        }
+                                        // whoever wrote first, the next look tells
+                                        wait = 0ms
+                                    },
+                                    Err(e) => report(Event { job: j.name, what: NoStore(e.message()) }),
+                                }
+                            },
+                            Take => {
+                                let old = row ?? panic("schedule: a job without a row was taken")
+                                let mine = { old with until: now + lease, tries: old.tries + 1, began: now, epoch: old.epoch + 1 }
+                                let end = clock.now_ms() + lease
+                                match (store.write)(mine) {
+                                    Ok(true) => {
+                                        let _ = here.update(|h| h + [j.name])
+                                        g.go(|| {
+                                            defer here.update(|h| h.filter(|n| n != j.name))
+                                            hold(store, clock, j, mine, end, stop, report, lease, grace)
+                                        })
+                                    },
+                                    Ok(false) => (),
+                                    Err(e) => report(Event { job: j.name, what: NoStore(e.message()) }),
+                                }
+                            },
+                        }
+                    }
+                },
+            }
+            select {
+                stop.recv() => { going = false },
+                clock.after(wait.max(10ms)) => (),
+            }
+        }
+    }
+}
+
+// The rows, and how far the store's clock is ahead of ours. Ours is read
+// before, so the store's is never thought to be earlier than it is.
+fn look(store: Store, clock: Clock) -> Result[(Int[ms], List[Row]), IoError] {
+    let at = clock.now_ms()
+    let (now, rows) = (store.read)()?
+    Ok((now.map(|t| t - at) ?? 0ms, rows))
+}
+
+enum Next {
+    // another copy has it, or a newer version of the program
+    Leave,
+    // it is due then
+    Rest(Int[ms]),
+    // likewise, and its plan is the table's
+    Settled(Int[ms]),
+    // its row is to be this
+    Put(Row),
+    Take,
+}
+
+// What there is to do for a job. `settled` is whether its plan was the
+// table's before: when it is not any more, a newer version changed it.
+fn plan_for(j: Job, row: Option[Row], now: Int[ms], settled: Bool) -> Next {
+    let Some(r) = row else {
+        return Put(Row { name: j.name, plan: j.plan.text, due: j.plan.next(now), until: 0ms, tries: 0, began: 0ms, ended: 0ms, why: "", epoch: 1 })
+    }
+    if r.until > now {
+        return Leave
+    }
+    if r.plan != j.plan.text {
+        return if settled { Leave } else { Put({ r with plan: j.plan.text, due: j.plan.next(now), until: 0ms, tries: 0, epoch: r.epoch + 1 }) }
+    }
+    if !settled {
+        return Settled(r.due.max(now))
+    }
+    if r.due > now {
+        return Rest(r.due)
+    }
+    if r.tries >= most_tries() {
+        let why = "{r.tries} copies of the program died or lost the database while they had it"
+        return Put({ r with due: j.plan.next(now), until: 0ms, tries: 0, ended: now, why, epoch: r.epoch + 1 })
+    }
+    Take
+}
+
+enum End {
+    Gave(Result[(), Str]),
+    TimeUp,
+    Taken,
+}
+
+// Runs a job that this copy has, until `end` unless it says so again.
+fn hold(store: Store, clock: Clock, j: Job, row: Row, end: Int[ms], stop: Chan[()], report: fn(Event), lease: Int[ms], grace: Int[ms]) {
+    let say = |what: What| report(Event { job: j.name, what })
+    say(Started)
+    let from = clock.now_ms()
+    let mine = shared(Mine { row, end })
+    let asked = || select {
+        stop.recv() => true,
+        _ => false,
+    }
+    let turn = Turn { due: row.due, number: row.tries, asked }
+    let body = j.body
+    let done: Chan[()] = channel(0)
+    let down: Chan[()] = channel(0)
+    let how = shared(Taken)
+    let _ = group g interleaved until down.recv() {
+        g.go(|| {
+            let r = match catch(|| body(turn)) {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e.message()),
+                Err(why) => Err("panic: {why}"),
+            }
+            how.set(Gave(r))
+            done.close()
+        })
+        g.go(|| {
+            let mut open = true
+            let mut ending = false
+            let mut last = 0ms
+            while open {
+                let mut beat = false
+                select {
+                    done.recv() => { open = false },
+                    stop.recv() if !ending => {
+                        ending = true
+                        last = clock.now_ms() + grace
+                    },
+                    clock.after(last - clock.now_ms()) if ending => {
+                        let _ = how.update(|h| if h == Taken { TimeUp } else { h })
+                        open = false
+                        down.close()
+                    },
+                    clock.after(lease / 3) => { beat = true },
+                }
+                if beat {
+                    // a database that does not answer must not keep the job
+                    // going past this copy's time
+                    let kept = group b until clock.after(mine.get().end - clock.now_ms()) {
+                        b.go(|| put(store, clock, mine, lease, |r, now| { r with until: now + lease }))
+                    }
+                    if kept != [Some(true)] {
+                        open = false
+                        down.close()
+                    }
+                }
+            }
+        })
+    }
+    // the row is written until it is kept, or this copy's time is up
+    let settle = |change: fn(Row, Int[ms]) -> Row, what: What| {
+        if put(store, clock, mine, 0ms, change) { say(what) } else { say(Lost) }
+    }
+    match how.get() {
+        Gave(r) => {
+            let why = match r {
+                Ok(()) => "",
+                Err(why) => kept(why),
+            }
+            let took = clock.now_ms() - from
+            // times that went by before it began are what it ran for; one that
+            // came since is run next, at once
+            settle(|r, now| { r with due: j.plan.next(r.began), until: 0ms, tries: 0, ended: now, why }, if why == "" { Finished(took) } else { Failed(why) })
+        },
+        // it is still due, and this try does not count
+        TimeUp => settle(|r, now| { r with until: 0ms, tries: r.tries - 1 }, PutBack),
+        Taken => say(Lost),
+    }
+}
+
+// Why a job failed, as text that every database takes: UTF-8 without a zero
+// byte, and not too long.
+fn kept(why: Str) -> Str {
+    let text = why.slice(0, why.len().min(2000)).chars().filter(|c| c != "\0" && (c.len() > 1 || c.to_bytes()[0] < 128)).join("")
+    if text == "" { "no reason given" } else { text }
+}
+
+// The row as this copy wrote it last, and until when it has the job, by its
+// own clock.
+struct Mine {
+    row: Row,
+    end: Int[ms],
+}
+
+// Writes the row this copy has, and has the job for `more` from now. Tries
+// again while the database is away; false when the job is another copy's, or
+// may be.
+fn put(store: Store, clock: Clock, mine: Shared[Mine], more: Int[ms], change: fn(Row, Int[ms]) -> Row) -> Bool {
+    let m = mine.get()
+    // a write that gave an error, which may have been done all the same
+    let mut tried: Option[Mine] = None
+    while clock.now_ms() < m.end {
+        let at = clock.now_ms()
+        if let Ok((ahead, rows)) = look(store, clock) {
+            let Some(there) = rows.find(|r| r.name == m.row.name) else { return false }
+            if there.epoch != m.row.epoch {
+                // Nobody else writes the row while this copy has it: it was
+                // that write. Once it gave the job up, others may have
+                // written after it.
+                let Some(t) = tried else { return false }
+                if there == t.row {
+                    mine.set(t)
+                    return true
+                }
+                return t.row.until == 0ms && there.epoch > t.row.epoch
+            }
+            let new = tried ?? Mine { row: { change(m.row, at + ahead) with epoch: m.row.epoch + 1 }, end: at + more }
+            match (store.write)(new.row) {
+                Ok(true) => {
+                    mine.set(new)
+                    return true
+                },
+                // the next look tells why
+                Ok(false) => (),
+                Err(_) => { tried = Some(new) },
+            }
+        }
+        clock.sleep(200ms)
+    }
+    false
+}

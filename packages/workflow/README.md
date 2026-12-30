@@ -95,6 +95,21 @@ renamed or moved without it stops the run, with the reason, before it does anyth
 `workflow.status(store, id)` and `workflow.list(store, name:, state:, limit:, skip:)` say where runs are, and why one is
 retrying, stopped or failed. `status.result(shape)` is what a done one gave. They are also plain rows: `SELECT id, state, why FROM limen_workflows`.
 
+`page.handler` is a web page that shows the same, with the steps of each run and what they gave:
+
+```limen
+use workflow/page
+
+let runs = page.handler(store, clock, "/admin/workflows", change: true)
+// in the program's own handler, behind its own sign-in
+if r.path.starts_with("/admin/workflows") {
+    return if is_admin(r) { runs(r) } else { http.redirect("/login") }
+}
+```
+
+It does not ask who is looking, and what it shows may be private, so ask before you call it. Without `change: true` it can only be
+read; with it people can cancel runs and let stopped ones go on.
+
 With `registry:`, `work` keeps the gauges `limen_workflows{workflow, state}` and `limen_workflow_overdue_seconds`, how
 long the first run that is due has waited: the number to alert on. Runs that ended are forgotten after 30
 days (`keep:`). Stopped ones stay until someone looks at them.
@@ -104,5 +119,5 @@ When a copy dies, its runs rest for `lease: 15s` before another copy takes them.
 ## Tests
 
 `sql.memory()`, a `virtual Clock` and `workflow.run_due(store, clock, app, kinds)` run ten days in a millisecond: `check.lmn` is
-full of them. `check_pg.lmn` holds the tests that need a Postgres. `test/integration/workflow/kill.sh` kills and
+full of them. `check_page.lmn` tests the page. `check_pg.lmn` holds the tests that need a Postgres. `test/integration/workflow/kill.sh` kills and
 freezes copies of a program while they work, and counts what was done.
