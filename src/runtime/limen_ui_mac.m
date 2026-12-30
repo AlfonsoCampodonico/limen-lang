@@ -2268,7 +2268,7 @@ static char ui_style, ui_made;   // of a control: its style, and when it came
     b.accessibilityLabel = text;
     b.enabled = !(flags & 2);
     b.identifier = flags & 1 ? @"on" : nil;
-    if (style == 'q') b.contentTintColor = flags & 1 ? nil : NSColor.secondaryLabelColor;
+    if (style == 'q') b.contentTintColor = flags & 1 ? nil : ui_soft();
     if (style == 'm') b.bezelColor = ui_ink(UI_ACCENT, NSColor.controlAccentColor);
     if (flags & 8) [self floats:b];
     b.state = flags & 1 ? NSControlStateValueOn : NSControlStateValueOff;
@@ -4113,7 +4113,8 @@ static void ui_foot(LimenWin *w) {
       b.lineBreakMode = NSLineBreakByTruncatingTail;
       b.imagePosition = NSImageLeading;
       b.imageHugsTitle = YES;
-      b.font = [NSFont systemFontOfSize:12];
+      b.controlSize = NSControlSizeSmall;
+      b.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
       b.contentTintColor = ui_soft();
       // the first gives way where there is no room for all
       [b setContentCompressionResistancePriority:k ? 499 : 200 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -4371,9 +4372,9 @@ static void ui_side(LimenWin *w, NSInteger at, NSArray<NSString *> *f) {
         [s.leadingAnchor constraintEqualToAnchor:all.leadingAnchor],
         [s.trailingAnchor constraintEqualToAnchor:all.trailingAnchor],
         // clear of the window's round corner
-        [foot.leadingAnchor constraintEqualToAnchor:all.leadingAnchor constant:12],
-        [foot.trailingAnchor constraintEqualToAnchor:all.trailingAnchor constant:-12],
-        [foot.bottomAnchor constraintEqualToAnchor:all.bottomAnchor constant:-7]]];
+        [foot.leadingAnchor constraintEqualToAnchor:all.leadingAnchor constant:8],
+        [foot.trailingAnchor constraintEqualToAnchor:all.trailingAnchor constant:-8],
+        [foot.bottomAnchor constraintEqualToAnchor:all.bottomAnchor constant:-2]]];
       BOOL wide = (f.count && !f[0].length) || w.searched.count > 1 || w.writing.count > 2;   // for lines of two, for steps under sections, and for a field
       for (NSUInteger i = 1; i < f.count; i += 3) wide = wide || ui_is_section(f[i]);
       all.frame = NSMakeRect(0, 0, wide ? 260 : 200, NSHeight(w.page.frame));
