@@ -1,0 +1,225 @@
+// Sending to an OpenTelemetry endpoint: the messages of OTLP, and what to
+// do when it does not take them.
+use compress
+use http
+use protobuf
+use time
+
+// ---------- opentelemetry-proto ----------
+//
+// The messages with the fields this program writes. The std `otlp` module
+// sends a program's own metrics and logs; here each container is a resource
+// of its own, and the times are those of its lines, to the nanosecond.
+
+pub struct Resource {
+    attributes: List[Attribute] @field(1),
+}
+
+pub struct Attribute {
+    key: Str @field(1),
+    value: Value @field(2),
+}
+
+struct Value {
+    value: Option[Any],
+}
+
+enum Any {
+    Text(Str) @field(1),
+    Whole(Int) @field(3),
+}
+
+pub fn text(key: Str, value: Str) -> Attribute {
+    Attribute { key, value: Value { value: Some(Text(value)) } }
+}
+
+pub fn whole(key: Str, value: Int) -> Attribute {
+    Attribute { key, value: Value { value: Some(Whole(value)) } }
+}
+
+struct Scope {
+    name: Str @field(1),
+}
+
+fn scope() -> Scope {
+    Scope { name: "limen.node-collector" }
+}
+
+struct Logs {
+    resource_logs: List[ResourceLogs] @field(1),
+}
+
+struct ResourceLogs {
+    resource: Resource @field(1),
+    scope_logs: List[ScopeLogs] @field(2),
+}
+
+struct ScopeLogs {
+    scope: Scope @field(1),
+    records: List[Record] @field(2),
+}
+
+struct Record {
+    time_ns: Int @field(1, sfixed),
+    body: Value @field(5),
+    attributes: List[Attribute] @field(6),
+    observed_ns: Int @field(11, sfixed),
+}
+
+pub fn record(time_ns: Int, observed_ns: Int[ns], body: Str, stderr: Bool) -> Record {
+    Record {
+        time_ns,
+        body: Value { value: Some(Text(body)) },
+        attributes: [text("log.iostream", if stderr { "stderr" } else { "stdout" })],
+        observed_ns: observed_ns.value(),
+    }
+}
+
+// The lines of one resource, as an export request. Requests written one
+// after another are one request with all of their resources.
+pub fn logs(attributes: List[Attribute], records: List[Record]) -> Bytes {
+    protobuf.encode(Logs {
+        resource_logs: [ResourceLogs { resource: Resource { attributes }, scope_logs: [ScopeLogs { scope: scope(), records }] }],
+    })
+}
+
+struct Metrics {
+    resource_metrics: List[ResourceMetrics] @field(1),
+}
+
+struct ResourceMetrics {
+    resource: Resource @field(1),
+    scope_metrics: List[ScopeMetrics] @field(2),
+}
+
+struct ScopeMetrics {
+    scope: Scope @field(1),
+    metrics: List[Metric] @field(2),
+}
+
+pub struct Metric {
+    name: Str @field(1),
+    unit: Str @field(3),
+    data: Option[Data],
+}
+
+enum Data {
+    Gauge(Points) @field(5),
+    Sum(Total) @field(7),
+}
+
+struct Points {
+    points: List[Point] @field(1),
+}
+
+struct Total {
+    points: List[Point] @field(1),
+    // 2: each number counts from the start, not from the last one
+    temporality: Int @field(2),
+    // whether it only goes up
+    monotonic: Bool @field(3),
+}
+
+pub struct Point {
+    time_ns: Int @field(3, sfixed),
+    number: Option[Number],
+    attributes: List[Attribute] @field(7),
+}
+
+enum Number {
+    Real(Float) @field(4),
+    Integer(Int) @field(6, sfixed),
+}
+
+pub fn integer(at: Int[ns], n: Int, attributes: List[Attribute] = []) -> Point {
+    Point { time_ns: at.value(), number: Some(Integer(n)), attributes }
+}
+
+pub fn real(at: Int[ns], x: Float, attributes: List[Attribute] = []) -> Point {
+    Point { time_ns: at.value(), number: Some(Real(x)), attributes }
+}
+
+// What only goes up.
+pub fn counter(name: Str, unit: Str, points: List[Point]) -> Metric {
+    Metric { name, unit, data: Some(Sum(Total { points, temporality: 2, monotonic: true })) }
+}
+
+// An amount that adds up over its series.
+pub fn amount(name: Str, unit: Str, points: List[Point]) -> Metric {
+    Metric { name, unit, data: Some(Sum(Total { points, temporality: 2, monotonic: false })) }
+}
+
+pub fn gauge(name: Str, unit: Str, points: List[Point]) -> Metric {
+    Metric { name, unit, data: Some(Gauge(Points { points })) }
+}
+
+// The metrics of one resource, as an export request: joined as `logs` are.
+pub fn metrics(attributes: List[Attribute], metrics: List[Metric]) -> Bytes {
+    protobuf.encode(Metrics {
+        resource_metrics: [ResourceMetrics { resource: Resource { attributes }, scope_metrics: [ScopeMetrics { scope: scope(), metrics }] }],
+    })
+}
+
+// ---------- sending ----------
+
+pub struct Endpoint {
+    pub url: Str,
+    pub headers: List[http.Header],
+    pub client: http.Client,
+    pub clock: Clock,
+}
+
+pub fn endpoint(net: Net, clock: Clock, url: Str, headers: List[http.Header]) -> Endpoint {
+    let base = if url.ends_with("/") { url.slice(0, url.len() - 1) } else { url }
+    let all = headers + [
+        http.Header { name: "Content-Type", value: "application/x-protobuf" },
+        http.Header { name: "Content-Encoding", value: "gzip" },
+    ]
+    Endpoint { url: base, headers: all, client: http.client(net), clock }
+}
+
+pub enum Outcome {
+    // how many it refused of what it took, and why
+    Taken(Int, Str),
+    // it will never take this
+    Refused(Str),
+    // try again, after so many seconds if it says so
+    Later(Str, Option[Int]),
+}
+
+// What a server answers to an export: `partial_success`.
+struct Answer {
+    partial: Option[Partial] @field(1),
+}
+
+struct Partial {
+    rejected: Int @field(1),
+    message: Str @field(2),
+}
+
+// Send a request for `signal`, `logs` or `metrics`, once.
+pub fn send(self: Endpoint, signal: Str, body: Bytes) -> Outcome {
+    let packed = compress.gzip(body, 1).to_str()
+    let r = match time.within(self.clock, 30s, || self.client.request("POST", "{self.url}/v1/{signal}", self.headers, packed)) {
+        Ok(r) => r,
+        Err(e) => { return Later(e.message(), None) },
+    }
+    if r.status >= 200 && r.status < 300 {
+        let answer: Result[Answer, Str] = protobuf.decode(r.body.to_bytes())
+        return match answer {
+            Ok(a) => match a.partial {
+                Some(p) => Taken(p.rejected, p.message),
+                None => Taken(0, ""),
+            },
+            Err(_) => Taken(0, ""),
+        }
+    }
+    let why = "{self.url}/v1/{signal} answered {r.status}"
+    // These are about what was sent, so sending it again is no use. Any
+    // other answer, a wrong password or address too, can be put right
+    // while the lines wait in their files.
+    if [400, 413, 415, 422].contains(r.status) {
+        return Refused(why)
+    }
+    Later(why, r.header("Retry-After").flat_map(|s| s.parse_int()))
+}

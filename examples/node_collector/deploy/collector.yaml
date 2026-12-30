@@ -1,0 +1,131 @@
+# The collector on every node, in its own namespace. Change ENDPOINT below
+# to the address of your OpenTelemetry endpoint, which takes OTLP over HTTP.
+#
+# It has no role and no token: it never talks to Kubernetes.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: limen-collector
+  labels:
+    # it mounts folders of the node, which the other levels refuse
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-collector
+  namespace: limen-collector
+  labels:
+    app.kubernetes.io/name: node-collector
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: node-collector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: node-collector
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+    spec:
+      automountServiceAccountToken: false
+      # every node, also those kept for other work
+      tolerations:
+        - operator: Exists
+      securityContext:
+        # the log files belong to root, and only root may read them. It has
+        # none of root's other powers: see `capabilities` below
+        runAsUser: 0
+        runAsGroup: 0
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: collector
+          image: limen-node-collector:dev
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: ENDPOINT
+              value: otel-collector.observability:4318
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://$(ENDPOINT)
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef: { fieldPath: spec.nodeName }
+            # memory in small pages, on systems that hand out 2 MB at a time
+            - name: MIMALLOC_ALLOW_THP
+              value: "0"
+            # optional:
+            #   CLUSTER_NAME                 on everything it sends
+            #   SKIP_NAMESPACES              "kube-system,monitoring"
+            #   METRICS_EVERY_SECONDS        30 unless given
+            #   OTEL_EXPORTER_OTLP_HEADERS   "api-key=...", from a Secret
+            #   ENDPOINT_CA                  a private authority's PEM
+          # everything the program can do: send to one address, answer on
+          # one port, read four folders and write another, and see these
+          # variables
+          args:
+            - --grant
+            - net=$(ENDPOINT)
+            - --grant
+            - listen=0.0.0.0:8080
+            - --grant
+            - fs=/state
+            - --grant
+            - folder=logs=/host/log:ro
+            - --grant
+            - folder=cgroup=/host/cgroup:ro
+            - --grant
+            - folder=sys=/host/sys:ro
+            - --grant
+            - folder=proc=/proc:ro
+            - --grant
+            - env=NODE_NAME
+            - --grant
+            - env=CLUSTER_NAME
+            - --grant
+            - env=SKIP_NAMESPACES
+            - --grant
+            - env=METRICS_EVERY_SECONDS
+            - --grant
+            - env=OTEL_EXPORTER_OTLP_ENDPOINT
+            - --grant
+            - env=OTEL_EXPORTER_OTLP_HEADERS
+            - --grant
+            - env=ENDPOINT_CA
+          ports:
+            - { name: metrics, containerPort: 8080 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: metrics }
+            periodSeconds: 20
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 24Mi }
+            limits: { memory: 64Mi }
+          volumeMounts:
+            - { name: state, mountPath: /state }
+            - { name: pods, mountPath: /host/log/pods, readOnly: true }
+            - { name: containers, mountPath: /host/log/containers, readOnly: true }
+            - { name: cgroup, mountPath: /host/cgroup, readOnly: true }
+            - { name: class, mountPath: /host/sys/class, readOnly: true }
+            - { name: devices, mountPath: /host/sys/devices, readOnly: true }
+      volumes:
+        # how far the logs are read
+        - name: state
+          hostPath: { path: /var/lib/limen-node-collector, type: DirectoryOrCreate }
+        - name: pods
+          hostPath: { path: /var/log/pods, type: Directory }
+        - name: containers
+          hostPath: { path: /var/log/containers, type: Directory }
+        - name: cgroup
+          hostPath: { path: /sys/fs/cgroup, type: Directory }
+        # for the bytes the node's network devices have carried: a folder of
+        # links, and what they lead to
+        - name: class
+          hostPath: { path: /sys/class, type: Directory }
+        - name: devices
+          hostPath: { path: /sys/devices, type: Directory }

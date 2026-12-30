@@ -1,0 +1,4 @@
+# Logs and metrics of a Kubernetes node: README.md says what it does and how
+# to run it.
+[package]
+name = "node-collector"

@@ -1,0 +1,216 @@
+// The lines of a container's log file, as containerd and CRI-O write it:
+//
+//     2026-01-01T10:00:00.123456789Z stdout F served /index.html
+//
+// the time, the stream, `F` for a full line or `P` for a part of one that
+// goes on in the stream's next line, and what the container wrote.
+use time
+use unicode
+
+pub struct Entry {
+    // nanoseconds since the Unix epoch
+    pub time_ns: Int,
+    pub stderr: Bool,
+    pub body: Str,
+}
+
+// The parts of a line whose end has not been read yet.
+pub struct Part {
+    pub time_ns: Int,
+    pub text: Str,
+    // where in the file the line begins
+    pub from: Int,
+}
+
+// What the two streams have begun.
+pub struct Open {
+    pub out: Option[Part],
+    pub err: Option[Part],
+}
+
+pub fn nothing_open() -> Open {
+    Open { out: None, err: None }
+}
+
+// Where reading has to begin again after a restart, for a file read up to
+// `offset`: at the first line that is not complete yet.
+pub fn safe_offset(self: Open, offset: Int) -> Int {
+    let mut at = offset
+    for p in [self.out, self.err] {
+        if let Some(p) = p { at = at.min(p.from) }
+    }
+    at
+}
+
+pub struct Parsed {
+    pub entries: List[Entry],
+    pub open: Open,
+    // how many bytes were taken: up to the last line break
+    pub used: Int,
+    // lines that are not in this format
+    pub bad: Int,
+}
+
+// A line is passed on in pieces of about this many bytes.
+fn longest() -> Int {
+    262_144
+}
+
+// The lines in `data`, read at `offset` of the file, after what was `open`
+// already.
+pub fn parse(data: Bytes, offset: Int, open: Open) -> Parsed {
+    let text = data.to_str()
+    let used = match text.last_index_of("\n") {
+        Some(i) => i + 1,
+        None => 0,
+    }
+    let ascii = is_ascii(data)
+    let mut r = Parsed { entries: [], open, used, bad: 0 }
+    // lines come many to a second, and only the first is taken apart
+    let mut second = ""
+    let mut second_ns = 0
+    let mut at = offset
+    for line in text.slice(0, used).split("\n") {
+        let from = at
+        at = at + line.len() + 1
+        if line == "" { continue }
+        let Some(h) = head_of(line) else {
+            r.bad = r.bad + 1
+            continue
+        }
+        if h.second != second {
+            let Ok(ms) = time.parse_iso(h.second) else {
+                r.bad = r.bad + 1
+                continue
+            }
+            second = h.second
+            second_ns = ms.value() * 1_000_000
+        }
+        let written = line.slice(h.body, line.len())
+        let body = if ascii { written } else { repaired(written) }
+        let begun = if h.stderr { r.open.err } else { r.open.out }
+        let whole = match begun {
+            Some(p) => Part { time_ns: p.time_ns, text: p.text + body, from: p.from },
+            None => Part { time_ns: second_ns + h.nanos, text: body, from },
+        }
+        let goes_on = h.partial && whole.text.len() < longest()
+        if !goes_on {
+            r.entries.push(Entry { time_ns: whole.time_ns, stderr: h.stderr, body: whole.text })
+        }
+        let left = if goes_on { Some(whole) } else { None }
+        if h.stderr { r.open.err = left } else { r.open.out = left }
+    }
+    r
+}
+
+struct Head {
+    // the time down to its second, with its zone
+    second: Str,
+    nanos: Int,
+    stderr: Bool,
+    partial: Bool,
+    // where the text begins
+    body: Int,
+}
+
+fn head_of(line: Str) -> Option[Head] {
+    let a = line.index_of(" ")?
+    let stream = line.slice(a + 1, a + 8)
+    if a < 20 || (stream != "stdout " && stream != "stderr ") {
+        return None
+    }
+    let rest = line.slice(a + 8, a + 40)
+    let b = rest.index_of(" ")?
+    // more tags may follow the first, after a `:`
+    let tag = rest.slice(0, 1)
+    if tag != "F" && tag != "P" {
+        return None
+    }
+    let (nanos, zone) = fraction(line.slice(19, a))
+    Some(Head { second: line.slice(0, 19) + zone, nanos, stderr: stream == "stderr ", partial: tag == "P", body: a + 8 + b + 1 })
+}
+
+// `.123456789Z` as nanoseconds and the zone.
+fn fraction(s: Str) -> (Int, Str) {
+    if !s.starts_with(".") {
+        return (0, s)
+    }
+    let bs = s.bytes()
+    let mut n = 0
+    let mut digits = 0
+    let mut i = 1
+    while i < bs.len() && bs[i] >= 48 && bs[i] <= 57 {
+        if digits < 9 {
+            n = n * 10 + bs[i] - 48
+            digits = digits + 1
+        }
+        i = i + 1
+    }
+    while digits < 9 {
+        n = n * 10
+        digits = digits + 1
+    }
+    (n, s.slice(i, s.len()))
+}
+
+fn is_ascii(b: Bytes) -> Bool {
+    let n = b.len()
+    let mut i = 0
+    while i + 8 <= n {
+        // the high bit of each of eight bytes
+        if (b.i64_le(i) & -9_187_201_950_435_737_472) != 0 { return false }
+        i = i + 8
+    }
+    while i < n {
+        if b[i] > 127 { return false }
+        i = i + 1
+    }
+    true
+}
+
+// OTLP's text is UTF-8, and a container writes what it likes: what is not
+// UTF-8 becomes U+FFFD, or a server would refuse everything sent with it.
+fn repaired(s: Str) -> Str {
+    let points = unicode.code_points(s)
+    if points.contains(0xfffd) { unicode.from_code_points(points) } else { s }
+}
+
+test "full lines of both streams, and one that is not finished" {
+    let text = "2026-01-01T10:00:00.000000001Z stdout F one\n2026-01-01T10:00:00.5Z stderr F two words\n2026-01-01T07:00:01-03:00 stdout F \n2026-01-01T10:00:02Z std"
+    let r = parse(text.to_bytes(), 100, nothing_open())
+    let ten = 1_767_261_600_000_000_000
+    assert_eq(r.entries.map(|e| (e.time_ns - ten, e.stderr, e.body)), [(1, false, "one"), (500_000_000, true, "two words"), (1_000_000_000, false, "")])
+    assert_eq(r.used, text.len() - 24)
+    assert_eq(r.open.safe_offset(100 + r.used), 100 + r.used)
+}
+
+test "a line in parts, with the other stream between them, over two reads" {
+    let first = "2026-01-01T10:00:00Z stdout P one \n2026-01-01T10:00:00Z stderr F err\n"
+    let a = parse(first.to_bytes(), 0, nothing_open())
+    assert_eq(a.entries.map(|e| e.body), ["err"])
+    // after a restart it is read again from its beginning
+    assert_eq(a.open.safe_offset(a.used), 0)
+    let b = parse("2026-01-01T10:00:01Z stdout F line\n".to_bytes(), a.used, a.open)
+    assert_eq(b.entries.map(|e| e.body), ["one line"])
+    assert_eq(b.open.safe_offset(500), 500)
+}
+
+test "a line without an end is passed on in pieces" {
+    let piece = bytes_of(120, 100_000).to_str()
+    let mut open = nothing_open()
+    let mut got: List[Int] = []
+    for _ in 0..<7 {
+        let r = parse("2026-01-01T10:00:00Z stdout P {piece}\n".to_bytes(), 0, open)
+        open = r.open
+        got = got + r.entries.map(|e| e.body.len())
+    }
+    assert_eq(got, [300_000, 300_000])
+}
+
+test "other text is counted, and bytes that are not UTF-8 are replaced" {
+    let bad = "caf".to_bytes() + bytes([0xe9]) + " é".to_bytes()
+    let data = "not a log line\n2026-01-01T10:00:00Z stdout F ".to_bytes() + bad + "\n{"nor-this-one-at-all."} stdout F x\n".to_bytes()
+    let r = parse(data, 0, nothing_open())
+    assert_eq(r.bad, 2)
+    assert_eq(r.entries.map(|e| e.body), ["caf\u{fffd} é"])
+}

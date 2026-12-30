@@ -1,0 +1,61 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../examples/node_collector/main.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "@TEST@/../examples/node_collector/cri.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "4 tests, 0 failed"
+      ]
+    },
+    {
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "@TEST@/../examples/node_collector/tail.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "5 tests, 0 failed"
+      ]
+    },
+    {
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "@TEST@/../examples/node_collector/usage.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "3 tests, 0 failed"
+      ]
+    },
+    {
+      "run": [
+        "limen",
+        "test",
+        "--native",
+        "@TEST@/../examples/node_collector/main.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed"
+      ]
+    }
+  ]
+}

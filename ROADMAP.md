@@ -365,6 +365,12 @@ kubeconfig.
   whole new database, from there. It moves the rows to more or fewer shards
   while they are written. Open in it: a chosen moment between two backups,
   TLS inside the cluster, and more than one cell.
+- A collector of logs and metrics, `examples/node_collector` (done): one
+  program on each node that reads the log files and the kernel's numbers and
+  sends them as OTLP, without any access to the API server. It takes about
+  10 MB. On nodes that hand out memory 2 MB at a time (transparent huge pages
+  set to `always`, as on Debian) it took 40 MB until it was told not to use
+  them (`MIMALLOC_ALLOW_THP=0`), and so may every small service in Limen.
 - A `net` grant for a Service in any namespace. Done: `net=*.svc:15999` is
   every name that ends in `.svc`, and `net=*:15001` one port of any host, for
   pods, which are reached by address. The Vitess operator has these in place of

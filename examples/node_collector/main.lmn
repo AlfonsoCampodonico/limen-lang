@@ -1,0 +1,436 @@
+// Sends the logs and the resource use of a Kubernetes node's containers to
+// an OpenTelemetry endpoint. README.md says how to run it.
+//
+//   main.lmn   settings, the loops, and what to keep on disk
+//   tail.lmn   the log files, through moved and compressed ones
+//   cri.lmn    the lines in them
+//   usage.lmn  CPU, memory, disk and network, from the kernel's files
+//   ship.lmn   OTLP over HTTP
+use compress
+use http
+use json
+use log
+use metrics
+use secret
+use ship
+use supervisor
+use tail
+use text
+use url
+use usage
+
+struct Collector {
+    log: log.Logger,
+    clock: Clock,
+    rand: Rand,
+    to: ship.Endpoint,
+    // /var/log, with `pods` and `containers`
+    logs: Fs,
+    cgroup: Fs,
+    proc: Fs,
+    // the node's /sys, with `class` and `devices`
+    sys: Fs,
+    // what it keeps: the places in the logs, and compressed logs unpacked
+    state: Fs,
+    // attributes of everything it sends
+    node: List[ship.Attribute],
+    skip: List[Str],
+    m: Measures,
+}
+
+struct Measures {
+    lines: metrics.Counter,
+    bytes: metrics.Counter,
+    refused: metrics.Counter,
+    not_lines: metrics.Counter,
+    lost: metrics.Counter,
+    sends: metrics.CounterVec,
+    unread: metrics.Gauge,
+}
+
+fn measures(reg: metrics.Registry) -> Measures {
+    Measures {
+        lines: reg.counter("node_collector_lines_total", "Log lines sent"),
+        bytes: reg.counter("node_collector_read_bytes_total", "Bytes of log files read and sent"),
+        refused: reg.counter("node_collector_refused_lines_total", "Log lines the endpoint refused for good"),
+        not_lines: reg.counter("node_collector_bad_lines_total", "Lines that are not in the format of container logs"),
+        lost: reg.counter("node_collector_lost_files_total", "Log files deleted before they were read to their end"),
+        sends: reg.counter_vec("node_collector_sends_total", "Requests to the endpoint, by what came of them", ["signal", "result"]),
+        unread: reg.gauge("node_collector_unread_bytes", "Bytes of the log files being read that are not sent yet"),
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let env = root.env
+    let l = log.to_stderr(root.stderr).with_clock(root.clock)
+    let need = |name: Str| match env.get(name) {
+        Some(v) if v != "" => Ok(v),
+        _ => Err(Failed("{name} is not set")),
+    }
+    let node = need("NODE_NAME")?
+    let address = need("OTEL_EXPORTER_OTLP_ENDPOINT")?
+    let headers = header_list(env.get("OTEL_EXPORTER_OTLP_HEADERS") ?? "").map_error(|e| Failed("OTEL_EXPORTER_OTLP_HEADERS: {e}"))?
+    // a server whose certificate a private authority signed
+    let net = match env.get("ENDPOINT_CA") {
+        Some(pem) if pem != "" => root.net.trusting(pem)?,
+        _ => root.net,
+    }
+    let mut attributes = [ship.text("k8s.node.name", node)]
+    if let Some(name) = env.get("CLUSTER_NAME") {
+        if name != "" { attributes.push(ship.text("k8s.cluster.name", name)) }
+    }
+    let reg = metrics.registry()
+    let c = Collector {
+        log: l,
+        clock: root.clock,
+        rand: root.rand,
+        to: ship.endpoint(net, root.clock, address, headers),
+        logs: root.folder("logs"),
+        cgroup: root.folder("cgroup"),
+        proc: root.folder("proc"),
+        sys: root.folder("sys"),
+        state: root.fs,
+        node: attributes,
+        skip: (env.get("SKIP_NAMESPACES") ?? "").split(",").map(|s| s.trim()).filter(|s| s != ""),
+        m: measures(reg),
+    }
+    reg.runtime()
+    // when the logs were last looked at, or tried to be sent
+    let beat = atomic(root.clock.now_ms().value())
+    let alive = |_: http.Request, _: http.Params| if root.clock.now_ms().value() - beat.get() < 300_000 { http.text(200, "ok\n") } else { http.text(503, "stuck\n") }
+    let routes = [reg.route(), http.on("GET /healthz", alive)]
+    let listener = root.listen.on("0.0.0.0:8080")?
+    let every = ((env.get("METRICS_EVERY_SECONDS") ?? "").parse_int() ?? 30).max(1).with_unit(s).to(ms)
+    let stop = root.signals.stop_requested()
+    l.info("reading the logs of {node}, sending to {address}")
+    let children = [
+        supervisor.child("logs", supervisor.Always, |stop| {
+            follow(c, stop, || beat.set(c.clock.now_ms().value()))?
+            Ok(())
+        }),
+        supervisor.child("usage", supervisor.Always, |stop| {
+            measure(c, stop, every)
+            Ok(())
+        }),
+        supervisor.child("http", supervisor.Always, |stop| {
+            http.server(c.clock).serve_until(listener, stop, |r| http.route(r, routes))?
+            Ok(())
+        }),
+    ]
+    let report = |e: supervisor.Event| if e.is_failure() { l.error(e.line()) }
+    supervisor.run(root.clock, stop, report, supervisor.OneForOne, children).map_error(|e| Failed(e.message()))?
+    l.info("stopped")
+    Ok(())
+}
+
+// `name=value,name=value`, percent-encoded, as OpenTelemetry has it.
+fn header_list(s: Str) -> Result[List[http.Header], Str] {
+    let mut all: List[http.Header] = []
+    for pair in s.split(",") {
+        if pair.trim() == "" { continue }
+        let Some(i) = pair.index_of("=") else { return Err("a header without `=`") }
+        all.push(http.Header { name: pair.slice(0, i).trim(), value: url.decode(pair.slice(i + 1, pair.len()).trim())? })
+    }
+    Ok(all)
+}
+
+// ---------- logs ----------
+
+type Book = Map[Str, tail.Reading]
+
+struct Batch {
+    body: Bytes,
+    lines: Int,
+    // of the files
+    bytes: Int,
+    // whether there is more to read at once
+    more: Bool,
+}
+
+// A request is about this large before it is compressed.
+fn batch_bytes() -> Int {
+    1_000_000
+}
+
+// Read what is new, send it, and only once it was taken remember that it
+// was read. So nothing waits in memory but one batch, and a line is sent
+// again rather than lost: at most those of the last second, after a crash.
+fn follow(c: Collector, stop: Chan[()], beat: fn()) -> Result[(), IoError] {
+    let mut book = load(c)?
+    let mut turn = 0
+    let mut saved = c.clock.now_ms()
+    let mut changed = false
+    while true {
+        beat()
+        let b = gather(c, mut book, mut turn)
+        if b.bytes > 0 {
+            if b.lines > 0 && !deliver(c, b, stop, beat) { return Ok(()) }
+            c.m.bytes.add(b.bytes)
+            c.m.unread.set(book.values().sum_by(|r| r.unread).to_float())
+            changed = true
+        }
+        let now = c.clock.now_ms()
+        if changed && now - saved >= 1s {
+            saved = now
+            // on a full disk it goes on: a restart would only read again
+            // what was sent
+            match save(c, book) {
+                Ok(()) => { changed = false },
+                Err(e) => c.log.warn("places.json: {e.message()}"),
+            }
+        }
+        let going = select {
+            stop.recv() => false,
+            c.clock.after(if b.more { 0ms } else { 1s }) => true,
+        }
+        if !going { break }
+    }
+    if changed { save(c, book)? }
+    Ok(())
+}
+
+// One batch of the containers' new lines, a piece of each in turn, so that
+// one that writes a lot does not keep the others waiting.
+fn gather(c: Collector, mut book: Book, mut turn: Int) -> Batch {
+    let mut b = Batch { body: bytes([]), lines: 0, bytes: 0, more: false }
+    let pods = c.logs.under("pods")
+    let all = match tail.sources(pods) {
+        Ok(all) => all.filter(|s| !c.skip.contains(s.namespace)),
+        Err(e) => {
+            c.log.error("the pods' logs: {e.message()}")
+            return b
+        },
+    }
+    let mut there: Map[Str, Bool] = map()
+    for s in all { there[s.dir] = true }
+    for dir in book.keys() {
+        if !there.contains(dir) { book.remove(dir) }
+    }
+    for i in 0..<all.len() {
+        let s = all[(turn + i) % all.len()]
+        let step = match tail.step(pods, c.state.under("unpacked"), s.dir, book.get(s.dir), 262_144) {
+            Ok(x) => x,
+            Err(e) => {
+                // its pod may just have gone
+                if pods.exists(s.dir) { c.log.warn("{s.dir}: {e.message()}") }
+                continue
+            },
+        }
+        book[s.dir] = step.reading
+        if step.bad > 0 { c.m.not_lines.add(step.bad) }
+        if step.lost > 0 {
+            c.m.lost.add(step.lost)
+            c.log.warn("{s.dir}: a log file was deleted before it was read to its end")
+        }
+        b.more = b.more || step.more
+        b.bytes = b.bytes + step.bytes
+        if step.entries.is_empty() { continue }
+        let now = c.clock.now_ns()
+        let who = attributes(c, s.namespace, s.pod, s.uid, s.container) + [ship.whole("k8s.container.restart_count", step.run)]
+        b.body.push_all(ship.logs(who, step.entries.map(|e| ship.record(e.time_ns, now, e.body, e.stderr))))
+        b.lines = b.lines + step.entries.len()
+        if b.body.len() >= batch_bytes() {
+            turn = (turn + i + 1) % all.len()
+            b.more = true
+            break
+        }
+    }
+    b
+}
+
+fn pod_attributes(namespace: Str, pod: Str, uid: Str) -> List[ship.Attribute] {
+    [ship.text("k8s.namespace.name", namespace), ship.text("k8s.pod.name", pod), ship.text("k8s.pod.uid", uid)]
+}
+
+fn attributes(c: Collector, namespace: Str, pod: Str, uid: Str, container: Str) -> List[ship.Attribute] {
+    c.node + pod_attributes(namespace, pod, uid) + [ship.text("service.name", container), ship.text("k8s.container.name", container)]
+}
+
+// Send a batch, for as long as it takes. False when told to stop before.
+fn deliver(c: Collector, b: Batch, stop: Chan[()], beat: fn()) -> Bool {
+    let mut wait = 1000ms
+    let mut failures = 0
+    while true {
+        beat()
+        match c.to.send("logs", b.body) {
+            ship.Taken(rejected, why) => {
+                c.m.sends.labels(["logs", "ok"]).inc()
+                c.m.lines.add(b.lines - rejected)
+                if rejected > 0 {
+                    c.m.refused.add(rejected)
+                    c.log.warn("the endpoint refused {rejected} of {b.lines} lines: {why}")
+                }
+                if failures > 0 { c.log.info("the endpoint takes logs again") }
+                return true
+            },
+            ship.Refused(why) => {
+                c.m.sends.labels(["logs", "refused"]).inc()
+                c.m.refused.add(b.lines)
+                c.log.error("{b.lines} lines dropped: {why}")
+                return true
+            },
+            ship.Later(why, after) => {
+                c.m.sends.labels(["logs", "failed"]).inc()
+                if failures % 20 == 0 { c.log.warn("logs wait in their files: {why}") }
+                failures = failures + 1
+                // not all nodes at the same moment
+                let pause = match after {
+                    Some(n) => n.max(1).min(300).with_unit(s).to(ms),
+                    None => wait + c.rand.int(0, 1000).with_unit(ms),
+                }
+                wait = (wait * 2).min(30s)
+                let going = select {
+                    stop.recv() => false,
+                    c.clock.after(pause) => true,
+                }
+                if !going { return false }
+            },
+        }
+    }
+    true
+}
+
+// ---------- the places on disk ----------
+
+fn load(c: Collector) -> Result[Book, IoError] {
+    // unpacked files are made again where they are needed
+    if !c.state.exists("unpacked") { c.state.make_dir("unpacked")? }
+    for name in c.state.list("unpacked")? { c.state.remove("unpacked/{name}")? }
+    let mut book: Book = map()
+    if !c.state.exists("places.json") { return Ok(book) }
+    let kept: Result[Map[Str, tail.Place], Str] = json.decode(c.state.read("places.json")?)
+    match kept {
+        Ok(places) => {
+            for (dir, p) in places.entries() { book[dir] = tail.from_place(p) }
+        },
+        Err(e) => c.log.error("places.json: {e}; reading all logs from their beginning"),
+    }
+    Ok(book)
+}
+
+fn save(c: Collector, book: Book) -> Result[(), IoError] {
+    c.state.write("places.json.new", json.encode(book.map_values(|r| r.kept())))?
+    c.state.rename("places.json.new", "places.json")
+}
+
+// ---------- resource use ----------
+
+fn measure(c: Collector, stop: Chan[()], every: Int[ms]) {
+    if !usage.is_v2(c.cgroup) { c.log.warn("the node has no version 2 control groups: only its own numbers are sent, and none of its containers") }
+    let mut failing = false
+    while true {
+        match c.to.send("metrics", snapshot(c)) {
+            ship.Taken(rejected, why) => {
+                c.m.sends.labels(["metrics", "ok"]).inc()
+                if rejected > 0 { c.log.warn("the endpoint refused {rejected} numbers: {why}") }
+                failing = false
+            },
+            // the next ones say more than these would later
+            ship.Refused(why) | ship.Later(why, _) => {
+                c.m.sends.labels(["metrics", "failed"]).inc()
+                if !failing { c.log.warn("metrics: {why}") }
+                failing = true
+            },
+        }
+        let going = select {
+            stop.recv() => false,
+            c.clock.after(every) => true,
+        }
+        if !going { return }
+    }
+}
+
+// All numbers as they are now, as one request.
+fn snapshot(c: Collector) -> Bytes {
+    let at = c.clock.now_ns()
+    let mut body = ship.metrics(c.node, usage.of_node(c.proc, c.sys, at))
+    let names = usage.names(c.logs.list("containers") ?? [])
+    let mut pods: Map[Str, (Str, Str)] = map()
+    for name in c.logs.list("pods") ?? [] {
+        let parts = name.split("_")
+        if parts.len() == 3 { pods[parts[2]] = (parts[0], parts[1]) }
+    }
+    for g in usage.groups(c.cgroup) {
+        let Some((namespace, pod)) = pods.get(g.pod_uid) else { continue }
+        if c.skip.contains(namespace) { continue }
+        if g.id == "" {
+            body.push_all(ship.metrics(c.node + pod_attributes(namespace, pod, g.pod_uid), usage.of_pod(c.cgroup, g, at)))
+        } else if let Some(container) = names.get(g.id) {
+            // one without a name is the pod's sandbox
+            let who = attributes(c, namespace, pod, g.pod_uid, container) + [ship.text("container.id", g.id)]
+            body.push_all(ship.metrics(who, usage.of_container(c.cgroup, g, at)))
+        }
+    }
+    body
+}
+
+// ---------- tests ----------
+
+// A server that says no `failures` times and keeps what it then takes.
+fn server(l: Listener, clock: Clock, failures: Int, stop: Chan[()], took: fn(Str)) {
+    let left = atomic(failures)
+    let _ = http.server(clock).serve_until(l, stop, |r| {
+        if left.add(-1) >= 0 { return http.text(503, "not now\n") }
+        let body = compress.gunzip(r.body.to_bytes(), 10_000_000) ?? panic("not gzip")
+        took(body.to_str())
+        http.text(200, "")
+    })
+}
+
+fn collector(net: Net, clock: Clock, rand: Rand, fs: Fs, reg: metrics.Registry) -> Collector {
+    Collector {
+        log: log.to(|_| ()),
+        clock,
+        rand,
+        to: ship.endpoint(net, clock, "http://otel:4318", []),
+        logs: fs.under("log"),
+        cgroup: fs.under("cgroup"),
+        proc: fs.under("proc"),
+        sys: fs.under("sys"),
+        state: fs.under("state"),
+        node: [ship.text("k8s.node.name", "n1")],
+        skip: ["kube-system"],
+        m: measures(reg),
+    }
+}
+
+test "lines wait in their files until they are taken, and are sent once" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, fs: virtual Fs, rand: Rand) {
+    for d in ["log", "log/pods", "state", "log/pods/shop_api_1", "log/pods/shop_api_1/app", "log/pods/kube-system_dns_2", "log/pods/kube-system_dns_2/dns"] {
+        fs.make_dir(d) ?? panic(d)
+    }
+    let say = |file: Str, text: Str| fs.append("log/pods/{file}/0.log", "2026-01-01T10:00:00Z stdout F {text}\n") ?? panic("append")
+    say("shop_api_1/app", "one")
+    say("kube-system_dns_2/dns", "not this")
+    let l = listen.on("otel:4318") ?? panic("cannot listen")
+    let c = collector(net, clock, rand, fs, metrics.registry())
+    let got: Shared[List[Str]] = shared([])
+    let ended: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| server(l, clock, 2, ended, |s| {
+            let _ = got.update(|all| all + [s])
+        }))
+        // it is stopped, and started again, twice; the first time before the
+        // server took anything
+        for (ms, line) in [(500ms, "two"), (20_000ms, "three"), (20_000ms, "four")] {
+            let stop: Chan[()] = channel(0)
+            let _ = group h {
+                h.go(|| follow(c, stop, || ()) ?? panic("it failed"))
+                clock.sleep(ms)
+                say("shop_api_1/app", line)
+                stop.close()
+            }
+        }
+        ended.close()
+    }
+    let all = got.get()
+    let times = |line: Str| all.map(|s| text.count(s, line)).sum()
+    assert_eq(["one", "two", "three", "four", "not this"].map(times), [1, 1, 1, 0, 0])
+    assert(all.all(|s| s.contains("shop") && s.contains("n1")))
+    assert_eq(c.m.lines.value(), 3)
+}
+
+test "headers as OpenTelemetry writes them" {
+    let all = header_list("api-key=a%20b, x=1") ?? panic("not read")
+    assert_eq(all.map(|h| (h.name, h.value)), [("api-key", "a b"), ("x", "1")])
+    assert(header_list("nonsense").is_err())
+}

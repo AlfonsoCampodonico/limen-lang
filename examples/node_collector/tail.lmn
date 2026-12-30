@@ -1,0 +1,333 @@
+// The log files of a node's containers, read on from where reading stopped:
+//
+//     pods/NAMESPACE_POD_UID/CONTAINER/0.log
+//
+// 0 being how often the container was started again before. The kubelet
+// moves a file that got large to `0.log.20260101-100000` and starts `0.log`
+// anew, later compresses all but the newest of the moved ones to `.gz`, and
+// keeps a few. So these files are a queue on disk: a reader that knows the
+// file and the offset in it can be away for as long as they are kept.
+use compress
+use cri
+use stream
+
+// A container that has log files.
+pub struct Source {
+    pub dir: Str,
+    pub namespace: Str,
+    pub pod: Str,
+    pub uid: Str,
+    pub container: Str,
+}
+
+// How far a container's log has been read.
+pub struct Place {
+    // the file: `RUN.log`, or `RUN.log.STAMP` when it was moved
+    pub run: Int,
+    pub stamp: Str,
+    // of the moved files of this run, the last one that is older
+    pub after: Str,
+    // the time of the file's first line, to know it again by
+    pub first: Str,
+    pub offset: Int,
+}
+
+pub struct Reading {
+    pub place: Place,
+    // lines whose end is not read yet; not kept over a restart
+    pub open: cri.Open,
+    // bytes of the file after it
+    pub unread: Int,
+}
+
+// The place to keep on disk.
+pub fn kept(self: Reading) -> Place {
+    { self.place with offset: self.open.safe_offset(self.place.offset) }
+}
+
+pub fn from_place(p: Place) -> Reading {
+    Reading { place: p, open: cri.nothing_open(), unread: 0 }
+}
+
+fn beginning() -> Reading {
+    from_place(Place { run: -1, stamp: "", after: "", first: "", offset: 0 })
+}
+
+// What one step read.
+pub struct Step {
+    pub reading: Reading,
+    pub entries: List[cri.Entry],
+    pub run: Int,
+    // of the files
+    pub bytes: Int,
+    pub bad: Int,
+    // files that were gone before they were read to their end
+    pub lost: Int,
+    // whether there may be more to read at once
+    pub more: Bool,
+}
+
+// The containers that have log files, by their directories.
+pub fn sources(pods: Fs) -> Result[List[Source], IoError] {
+    let mut all: List[Source] = []
+    for pod in pods.list("")? {
+        let parts = pod.split("_")
+        if parts.len() != 3 { continue }
+        // a pod that has just gone is no error
+        for container in pods.list(pod) ?? [] {
+            all.push(Source { dir: "{pod}/{container}", namespace: parts[0], pod: parts[1], uid: parts[2], container })
+        }
+    }
+    Ok(all)
+}
+
+// ---------- the files of one container ----------
+
+struct File {
+    run: Int,
+    // when it was moved, "" for the one being written
+    stamp: Str,
+    name: Str,
+    gz: Bool,
+}
+
+// In the order they were written.
+fn files(names: List[Str]) -> List[File] {
+    let mut all: List[File] = []
+    for name in names {
+        let Some(i) = name.index_of(".log") else { continue }
+        let Some(run) = name.slice(0, i).parse_int() else { continue }
+        let rest = name.slice(i + 4, name.len())
+        if rest == "" {
+            all.push(File { run, stamp: "", name, gz: false })
+            continue
+        }
+        // `.tmp` is one that is being compressed
+        if !rest.starts_with(".") || rest.ends_with(".tmp") { continue }
+        let gz = rest.ends_with(".gz")
+        let stamp = rest.slice(1, if gz { rest.len() - 3 } else { rest.len() })
+        // for a moment there are both
+        if gz && names.contains("{run}.log.{stamp}") { continue }
+        all.push(File { run, stamp, name, gz })
+    }
+    all.sort_by(|f| (f.run, f.stamp == "", f.stamp))
+}
+
+// The file to read for a place, as its position in `all`, and whether it is
+// the one the place is in or the first after it, because that one is gone.
+// `known` says whether a moved file is the one.
+fn locate(all: List[File], p: Place, known: fn(File) -> Bool) -> Option[(Int, Bool)] {
+    for (i, f) in all.with_index() {
+        if f.run < p.run { continue }
+        if f.run > p.run { return Some((i, false)) }
+        // the file being written may have been moved since: then it is the
+        // first that was
+        if f.stamp == p.stamp { return Some((i, true)) }
+        if p.stamp == "" && f.stamp > p.after { return Some((i, known(f))) }
+        if p.stamp != "" && (f.stamp == "" || f.stamp > p.stamp) { return Some((i, false)) }
+    }
+    None
+}
+
+// The newest of a run's moved files.
+fn newest_moved(all: List[File], run: Int) -> Str {
+    all.filter(|f| f.run == run).map(|f| f.stamp).max() ?? ""
+}
+
+// Read on in a container's log, up to `size` bytes. `pods` holds the log
+// files; compressed ones are unpacked into `spare`.
+pub fn step(pods: Fs, spare: Fs, dir: Str, last: Option[Reading], size: Int) -> Result[Step, IoError] {
+    let was = last ?? beginning()
+    let nothing = Step { reading: was, entries: [], run: was.place.run, bytes: 0, bad: 0, lost: 0, more: false }
+    let all = files(pods.list(dir)?)
+    let known = |f: File| {
+        if was.place.offset == 0 { return true }
+        match opened(pods, spare, dir, f) {
+            Ok((fs, path)) => first_time(fs.read_at(path, 0, 64) ?? bytes([])) == was.place.first,
+            Err(_) => false,
+        }
+    }
+    let Some((i, same)) = locate(all, was.place, known) else { return Ok(nothing) }
+    let f = all[i]
+    // asked before reading: once the next file has something in it, or the
+    // container was started again, nothing more is added to this one
+    let next = all.get(i + 1)
+    let done = match next {
+        Some(n) => n.run > f.run || (pods.info("{dir}/{n.name}")?).size > 0,
+        None => false,
+    }
+    let (fs, path) = opened(pods, spare, dir, f)?
+    let length = (fs.info(path)?).size
+    // shorter than what was read of it: emptied by hand
+    let mut r = if same && length >= was.place.offset { was } else { beginning() }
+    let offset = r.place.offset
+    let mut data = if length > offset { fs.read_at(path, offset, size)? } else { bytes([]) }
+    if data.len() == size && !data.to_str().contains("\n") {
+        data = fs.read_at(path, offset, longest_line())?
+    }
+    let newest = newest_moved(all, f.run)
+    if f.stamp == "" && !data.is_empty() && newest_moved(files(pods.list(dir)?), f.run) != newest {
+        // moved while it was read, so this may be from the file after it
+        return Ok({ nothing with more: true })
+    }
+    let parsed = cri.parse(data, offset, r.open)
+    // a line longer than can be is no log line
+    let (used, bad) = if parsed.used == 0 && data.len() >= longest_line() { (data.len(), parsed.bad + 1) } else { (parsed.used, parsed.bad) }
+    r.open = parsed.open
+    r.place = Place {
+        run: f.run,
+        stamp: f.stamp,
+        after: if f.stamp == "" { newest } else { "" },
+        first: if offset == 0 { first_time(data) } else { r.place.first },
+        offset: offset + used,
+    }
+    r.unread = length - offset - used
+    let lost = if same || was.place.run < 0 { 0 } else { 1 }
+    let mut more = used > 0 && (data.len() >= size || done)
+    if used == 0 && done {
+        if let Some(n) = next {
+            if f.gz {
+                let _ = spare.remove(unpacked(dir, f))
+            }
+            r = beginning()
+            r.place.run = n.run
+            r.place.stamp = n.stamp
+            r.place.after = if n.stamp == "" { newest_moved(all, n.run) } else { "" }
+            more = true
+        }
+    }
+    Ok(Step { reading: r, entries: parsed.entries, run: f.run, bytes: used, bad, lost, more })
+}
+
+fn longest_line() -> Int {
+    4_194_304
+}
+
+// The time a file begins with.
+fn first_time(data: Bytes) -> Str {
+    let s = data.slice(0, 64).to_str()
+    match s.index_of(" ") {
+        Some(i) => s.slice(0, i),
+        None => "",
+    }
+}
+
+fn unpacked(dir: Str, f: File) -> Str {
+    "{dir}/{f.name}".replace("/", "_")
+}
+
+// Where to read a file: itself, or for a compressed one its text in
+// `spare`, put there now if it is not yet.
+fn opened(pods: Fs, spare: Fs, dir: Str, f: File) -> Result[(Fs, Str), IoError] {
+    let path = "{dir}/{f.name}"
+    if !f.gz { return Ok((pods, path)) }
+    let to = unpacked(dir, f)
+    if !spare.exists(to) {
+        let part = to + ".part"
+        spare.write(part, "")?
+        let written: Result[(), IoError] = stream.fold_gzip_chunks(pods, path, Ok(()), |r: Result[(), IoError], piece: Bytes| match r {
+            Ok(()) => spare.append(part, piece.to_str()),
+            Err(e) => Err(e),
+        })?
+        written?
+        spare.rename(part, to)?
+    }
+    Ok((spare, to))
+}
+
+// ---------- tests ----------
+
+fn line(n: Int) -> Str {
+    "2026-01-01T10:00:{if n < 10 { "0" } else { "" }}{n}Z stdout F line {n}\n"
+}
+
+fn lines(from: Int, to: Int) -> Str {
+    let mut s = ""
+    for n in from..<to + 1 { s = s + line(n) }
+    s
+}
+
+// Read all there is, `size` bytes at a time.
+fn drain(fs: Fs, last: Option[Reading], size: Int = 60) -> (Reading, List[Str], Int) {
+    let mut at = last
+    let mut got: List[Str] = []
+    let mut lost = 0
+    for _ in 0..<200 {
+        let s = step(fs.under("pods"), fs.under("spare"), "p/c", at, size) ?? panic("cannot read")
+        at = Some(s.reading)
+        got = got + s.entries.map(|e| e.body)
+        lost = lost + s.lost
+        if !s.more { return (s.reading, got, lost) }
+    }
+    panic("it does not end")
+}
+
+fn folders(fs: Fs) {
+    for d in ["pods", "pods/p", "pods/p/c", "spare"] { fs.make_dir(d) ?? panic(d) }
+}
+
+fn want(from: Int, to: Int) -> List[Str] {
+    let mut all: List[Str] = []
+    for n in from..<to + 1 { all.push("line {n}") }
+    all
+}
+
+test "the sources are the folders of containers" (fs: virtual Fs) {
+    for d in ["web_api-0_12-34", "web_api-0_12-34/app", "web_api-0_12-34/proxy", "other"] { fs.make_dir(d) ?? panic(d) }
+    let all = sources(fs) ?? panic("cannot list")
+    assert_eq(all.map(|s| "{s.namespace} {s.pod} {s.uid} {s.container}"), ["web api-0 12-34 app", "web api-0 12-34 proxy"])
+}
+
+test "it reads on where it stopped, also after a restart" (fs: virtual Fs) {
+    folders(fs)
+    fs.write("pods/p/c/0.log", lines(1, 9)) ?? panic("write")
+    let (a, got, _) = drain(fs, None)
+    assert_eq(got, want(1, 9))
+    fs.append("pods/p/c/0.log", lines(10, 12)) ?? panic("append")
+    let (b, more, lost) = drain(fs, Some(from_place(a.kept())))
+    assert_eq((more, lost), (want(10, 12), 0))
+    assert_eq(drain(fs, Some(b)).1, [])
+}
+
+test "through moved files, compressed ones too, and a container started again" (fs: virtual Fs) {
+    folders(fs)
+    fs.write("pods/p/c/0.log", lines(1, 5)) ?? panic("write")
+    let (a, _, _) = drain(fs, None)
+    // away while the file is moved twice and the container starts again
+    let gz = |s: Str| compress.gzip(s.to_bytes(), 6).to_str()
+    fs.remove("pods/p/c/0.log") ?? panic("remove")
+    fs.write("pods/p/c/0.log.20260101-100010.gz", gz(lines(1, 10))) ?? panic("write")
+    fs.write("pods/p/c/0.log.20260101-100020", lines(11, 20)) ?? panic("write")
+    fs.write("pods/p/c/0.log", lines(21, 25)) ?? panic("write")
+    fs.write("pods/p/c/1.log", lines(26, 30)) ?? panic("write")
+    let (b, got, lost) = drain(fs, Some(from_place(a.kept())))
+    assert_eq((got, lost), (want(6, 30), 0))
+    assert_eq((b.place.run, b.place.stamp), (1, ""))
+    assert_eq(fs.list("spare"), Ok([]))
+}
+
+test "a file moved while it is read, and one that is not read to its end" (fs: virtual Fs) {
+    folders(fs)
+    fs.write("pods/p/c/0.log", lines(1, 9)) ?? panic("write")
+    let s = step(fs.under("pods"), fs.under("spare"), "p/c", None, 60) ?? panic("cannot read")
+    assert_eq(s.entries.map(|e| e.body), want(1, 1))
+    fs.rename("pods/p/c/0.log", "pods/p/c/0.log.20260101-100010") ?? panic("rename")
+    // a new file that is not written to yet: the old one may still grow
+    fs.write("pods/p/c/0.log", "") ?? panic("write")
+    let (a, got, _) = drain(fs, Some(s.reading))
+    assert_eq((got, a.place.stamp), (want(2, 9), "20260101-100010"))
+    fs.append("pods/p/c/0.log.20260101-100010", line(10)) ?? panic("append")
+    fs.append("pods/p/c/0.log", line(11)) ?? panic("append")
+    let (b, more, lost) = drain(fs, Some(a))
+    assert_eq((more, lost, b.place.stamp), (want(10, 11), 0, ""))
+}
+
+test "a file that is gone is counted, and reading goes on with the next" (fs: virtual Fs) {
+    folders(fs)
+    fs.write("pods/p/c/0.log", lines(1, 5)) ?? panic("write")
+    let (a, _, _) = drain(fs, None)
+    fs.write("pods/p/c/0.log.20260101-100030", lines(20, 22)) ?? panic("write")
+    fs.write("pods/p/c/0.log", lines(23, 24)) ?? panic("write")
+    let (_, got, lost) = drain(fs, Some(a))
+    assert_eq((got, lost), (want(20, 24), 1))
+}

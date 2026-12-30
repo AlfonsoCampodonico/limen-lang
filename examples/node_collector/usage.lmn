@@ -1,0 +1,244 @@
+// What the node and its containers use, from the files the kernel keeps
+// about them: control groups (version 2) and /proc. Nobody has to be asked,
+// so this needs no access to the kubelet or to the API server.
+//
+// The names are OpenTelemetry's, where it has one.
+use ship
+
+// The control group of a container, or of a pod when `id` is "".
+pub struct Group {
+    pub id: Str,
+    pub pod_uid: Str,
+    pub dir: Str,
+}
+
+// The containers' names by their ids, from the names of the links the kubelet
+// keeps in /var/log/containers: `POD_NAMESPACE_CONTAINER-ID.log`.
+pub fn names(links: List[Str]) -> Map[Str, Str] {
+    let mut m: Map[Str, Str] = map()
+    for link in links {
+        let parts = link.split("_")
+        let end = link.len() - 4
+        let id = link.slice(end - 64, end)
+        if parts.len() == 3 && link.ends_with(".log") && is_id(id) { m[id] = parts[2].slice(0, parts[2].len() - 69) }
+    }
+    m
+}
+
+fn is_id(s: Str) -> Bool {
+    s.len() == 64 && s.bytes().all(|b| (b >= 48 && b <= 57) || (b >= 97 && b <= 102))
+}
+
+// Whether the node has version 2 of control groups.
+pub fn is_v2(cgroup: Fs) -> Bool {
+    cgroup.exists("cgroup.controllers")
+}
+
+// The groups of the node's pods and their containers. The folders depend on the kubelet's
+// cgroup driver and on the runtime:
+//
+//     kubepods.slice/kubepods-burstable.slice/kubepods-burstable-podUID.slice/cri-containerd-ID.scope
+//     kubepods/burstable/podUID/ID
+pub fn groups(cgroup: Fs) -> List[Group] {
+    let mut all: List[Group] = []
+    walk(cgroup, "", 0, mut all)
+    all
+}
+
+fn walk(cgroup: Fs, dir: Str, depth: Int, mut all: List[Group]) {
+    let below = if dir == "" { "" } else { dir + "/" }
+    // a group that has just gone is no error
+    for name in cgroup.list(dir) ?? [] {
+        let plain = if name.ends_with(".scope") { name.slice(0, name.len() - 6) } else { name }
+        let id = plain.slice(plain.len() - 64, plain.len())
+        if is_id(id) && !name.contains("conmon") {
+            all.push(Group { id, pod_uid: pod_uid(dir), dir: below + name })
+        } else if depth < 6 && ["kube", "pod", "burstable", "besteffort"].any(|s| name.starts_with(s)) {
+            let uid = pod_uid(name)
+            if uid.len() >= 32 { all.push(Group { id: "", pod_uid: uid, dir: below + name }) }
+            walk(cgroup, below + name, depth + 1, mut all)
+        }
+    }
+}
+
+// The pod's uid in the name of its group, where systemd has `_` for `-`.
+fn pod_uid(dir: Str) -> Str {
+    let from = (dir.last_index_of("pod") ?? -3) + 3
+    dir.slice(from, dir.len()).replace(".slice", "").replace("_", "-")
+}
+
+// `name value` lines, as in cpu.stat.
+fn table(fs: Fs, path: Str) -> Map[Str, Int] {
+    let mut m: Map[Str, Int] = map()
+    for line in (fs.read(path) ?? "").lines() {
+        let Some(i) = line.index_of(" ") else { continue }
+        if let Some(n) = line.slice(i + 1, line.len()).parse_int() { m[line.slice(0, i)] = n }
+    }
+    m
+}
+
+fn number(fs: Fs, path: Str) -> Option[Int] {
+    match fs.read(path) {
+        Ok(s) => s.parse_int(),
+        Err(_) => None,
+    }
+}
+
+fn seconds(usec: Int) -> Float {
+    usec.to_float() / 1_000_000.0
+}
+
+// The metrics of one container; none once it is gone.
+pub fn of_container(cgroup: Fs, g: Group, at: Int[ns]) -> List[ship.Metric] {
+    let Some(used) = number(cgroup, g.dir + "/memory.current") else { return [] }
+    let cpu = table(cgroup, g.dir + "/cpu.stat")
+    let memory = table(cgroup, g.dir + "/memory.stat")
+    let mode = |name: Str, key: Str| ship.real(at, seconds(cpu.get(key) ?? 0), [ship.text("cpu.mode", name)])
+    // what the kernel could take back at once does not count, as in
+    // `kubectl top`
+    let working = (used - (memory.get("inactive_file") ?? 0)).max(0)
+    let mut all = [
+        ship.counter("container.cpu.time", "s", [mode("user", "user_usec"), mode("system", "system_usec")]),
+        ship.amount("container.memory.usage", "By", [ship.integer(at, used)]),
+        ship.amount("container.memory.working_set", "By", [ship.integer(at, working)]),
+        ship.amount("container.memory.rss", "By", [ship.integer(at, memory.get("anon") ?? 0)]),
+    ]
+    if let Some(limit) = number(cgroup, g.dir + "/memory.max") {
+        all.push(ship.amount("k8s.container.memory.limit.current", "By", [ship.integer(at, limit)]))
+    }
+    // `50000 100000`: so many microseconds in each period, or `max`
+    let quota = (cgroup.read(g.dir + "/cpu.max") ?? "").trim().split(" ").map(|s| s.parse_int() ?? 0)
+    if quota.len() == 2 && quota[0] > 0 && quota[1] > 0 {
+        all.push(ship.amount("k8s.container.cpu.limit.current", "\{cpu}", [ship.real(at, quota[0].to_float() / quota[1].to_float())]))
+        // how long it was held back by that limit
+        all.push(ship.counter("container.cpu.throttled.time", "s", [ship.real(at, seconds(cpu.get("throttled_usec") ?? 0))]))
+    }
+    let (read, written) = disk(cgroup.read(g.dir + "/io.stat") ?? "")
+    let way = |name: Str, n: Int| ship.integer(at, n, [ship.text("disk.io.direction", name)])
+    all.push(ship.counter("container.disk.io", "By", [way("read", read), way("write", written)]))
+    all
+}
+
+// The bytes read and written in io.stat, over all disks.
+fn disk(s: Str) -> (Int, Int) {
+    let mut read = 0
+    let mut written = 0
+    for word in s.replace("\n", " ").split(" ") {
+        if word.starts_with("rbytes=") { read = read + (word.slice(7, word.len()).parse_int() ?? 0) }
+        if word.starts_with("wbytes=") { written = written + (word.slice(7, word.len()).parse_int() ?? 0) }
+    }
+    (read, written)
+}
+
+// The metrics of a pod. A container's own group goes with it when the
+// kernel kills it for its memory, and the pod's stays: so the kills are
+// counted there.
+pub fn of_pod(cgroup: Fs, g: Group, at: Int[ns]) -> List[ship.Metric] {
+    match table(cgroup, g.dir + "/memory.events").get("oom_kill") {
+        Some(n) => [ship.counter("k8s.pod.memory.oom_kills", "\{kill}", [ship.integer(at, n)])],
+        None => [],
+    }
+}
+
+// The metrics of the node itself, from /proc, which shows a container the
+// whole node's processor and memory, and from /sys for its network.
+pub fn of_node(proc: Fs, sys: Fs, at: Int[ns]) -> List[ship.Metric] {
+    let mut all: List[ship.Metric] = []
+    let cpu = (proc.read("stat") ?? "").lines().find(|l| l.starts_with("cpu ")) ?? ""
+    // hundredths of a second
+    let ticks = cpu.split(" ").filter(|s| s != "").skip(1).map(|s| (s.parse_int() ?? 0).to_float() / 100.0)
+    let modes = ["user", "nice", "system", "idle", "iowait", "interrupt", "softirq", "steal"]
+    if ticks.len() >= modes.len() {
+        all.push(ship.counter("system.cpu.time", "s", modes.zip(ticks).map(|p| ship.real(at, p.1, [ship.text("cpu.mode", p.0)]))))
+    }
+    if let Some(load) = (proc.read("loadavg") ?? "").split(" ")[0].parse_float() {
+        all.push(ship.gauge("system.cpu.load_average.1m", "\{thread}", [ship.real(at, load)]))
+    }
+    let memory = meminfo(proc.read("meminfo") ?? "")
+    if let Some(total) = memory.get("MemTotal") {
+        let of = |key: Str| memory.get(key) ?? 0
+        let cached = of("Cached") + of("SReclaimable")
+        let state = |name: Str, n: Int| ship.integer(at, n, [ship.text("system.memory.state", name)])
+        all.push(ship.amount("system.memory.limit", "By", [ship.integer(at, total)]))
+        all.push(ship.amount("system.memory.usage", "By", [
+            state("used", total - of("MemFree") - of("Buffers") - cached),
+            state("free", of("MemFree")),
+            state("buffers", of("Buffers")),
+            state("cached", cached),
+        ]))
+        all.push(ship.amount("system.memory.linux.available", "By", [ship.integer(at, of("MemAvailable"))]))
+    }
+    let sent = network(sys)
+    if !sent.is_empty() {
+        let mut points: List[ship.Point] = []
+        for (name, received, transmitted) in sent {
+            for (way, n) in [("receive", received), ("transmit", transmitted)] {
+                points.push(ship.integer(at, n, [ship.text("network.interface.name", name), ship.text("network.io.direction", way)]))
+            }
+        }
+        all.push(ship.counter("k8s.node.network.io", "By", points))
+    }
+    all
+}
+
+// `MemTotal:  16384 kB` lines, in bytes.
+fn meminfo(s: Str) -> Map[Str, Int] {
+    let mut m: Map[Str, Int] = map()
+    for line in s.lines() {
+        let Some(i) = line.index_of(":") else { continue }
+        if let Some(n) = line.slice(i + 1, line.len()).replace("kB", "").parse_int() { m[line.slice(0, i)] = n * 1024 }
+    }
+    m
+}
+
+// Each network device with the bytes received and sent, without the virtual
+// ones: those lead to pods, or pass on what a real one carries.
+fn network(sys: Fs) -> List[(Str, Int, Int)] {
+    let mut all: List[(Str, Int, Int)] = []
+    for name in sys.list("class/net") ?? [] {
+        let dir = "class/net/{name}"
+        if (sys.read_link(dir) ?? "/virtual/").contains("/virtual/") { continue }
+        let received = number(sys, dir + "/statistics/rx_bytes") ?? { continue }
+        all.push((name, received, number(sys, dir + "/statistics/tx_bytes") ?? 0))
+    }
+    all
+}
+
+test "a container's name, from the name of its link" {
+    let id = text_of("0123456789abcdef", 4)
+    let m = names(["api-0_shop_web-server-{id}.log", "nonsense.log", "a_b_c-{id}.txt"])
+    assert_eq(m.entries(), [(id, "web-server")])
+}
+
+fn text_of(s: Str, n: Int) -> Str {
+    let mut all = ""
+    for _ in 0..<n { all = all + s }
+    all
+}
+
+test "the groups of both cgroup drivers" (fs: virtual Fs) {
+    let id = text_of("0123456789abcdef", 4)
+    let (one, two) = ("12345678-1234-1234-1234-123456789012", "0123456789abcdef0123456789abcdef")
+    let systemd = "kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod{one.replace("-", "_")}.slice"
+    let plain = "kubepods/besteffort/pod{two}"
+    for path in ["{systemd}/cri-containerd-{id}.scope", "{systemd}/crio-conmon-{id}.scope", "{plain}/{id}", "system.slice/docker-{id}.scope"] {
+        let mut dir = ""
+        for part in path.split("/") {
+            dir = if dir == "" { part } else { "{dir}/{part}" }
+            let _ = fs.make_dir(dir)
+        }
+    }
+    assert_eq(groups(fs).map(|g| (g.pod_uid, g.id != "", g.dir)), [
+        (two, false, plain),
+        (two, true, "{plain}/{id}"),
+        (one, false, systemd),
+        (one, true, "{systemd}/cri-containerd-{id}.scope"),
+    ])
+}
+
+test "numbers from the kernel's files" (fs: virtual Fs) {
+    assert_eq(meminfo("MemTotal:       16 kB\nHugePages_Total:       0\n").get("MemTotal"), Some(16384))
+    assert_eq(disk("8:0 rbytes=10 wbytes=1 rios=3\n8:16 rbytes=5 wbytes=0\n"), (15, 1))
+    fs.write("cpu.stat", "usage_usec 30\nuser_usec 20\n") ?? panic("write")
+    assert_eq(table(fs, "cpu.stat").get("user_usec"), Some(20))
+}
