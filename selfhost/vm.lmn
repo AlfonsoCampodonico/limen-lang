@@ -1,0 +1,23 @@
+// The virtual machine `limen run --target vm-x86_64` starts: QEMU's
+// `microvm`, a small one that boots at once.
+// QEMU's command line for the program `elf`. `dir` has the pipes of its
+// second serial port (src/runtime/vm.sh), `grants` are what it may do, and `args` follow
+// its name. A port that `listen` is granted is the same port of this computer.
+pub fn machine(elf: Str, dir: Str, grants: List[Str], args: List[Str]) -> List[Str] {
+    let ports = grants.filter(|g| g.starts_with("listen=")).flat_map(|g| g.slice(7, g.len()).split(",")).flat_map(|a| match a.split(":").last().flat_map(|p| p.parse_int()) {
+        Some(p) if p > 0 && p < 65536 => [p],
+        _ => [],
+    }).distinct()
+    let net = "user,id=net" + ports.map(|p| ",hostfwd=tcp:127.0.0.1:{p}-:{p}").join("")
+    let serial = |i: Int, port: Str, irq: Int, to: Str| ["-chardev", "{to},id=out{i}", "-device", "isa-serial,iobase={port},irq={irq},chardev=out{i}"]
+    // where a program says how it ended, and that what follows has %20 for a space
+    let line = "limen.exit=0xf4 limen.stderr=ttyS1 limen.stdin=ttyS1 limen.escapes -- " + args.map(|a| escaped(a)).join(" ")
+    ["qemu-system-x86_64", "-M", "microvm,acpi=off,pit=on,rtc=on,isa-serial=off", "-cpu", "max", "-m", "512", "-nodefaults", "-no-user-config", "-display", "none", "-no-reboot", "-global", "virtio-mmio.force-legacy=false"] + serial(0, "0x3f8", 4, "stdio") + serial(1, "0x2f8", 3, "pipe,path={dir}/err") + ["-device", "isa-debug-exit,iobase=0xf4,iosize=4", "-netdev", net, "-device", "virtio-net-device,netdev=net", "-kernel", elf, "-append", line]
+}
+
+fn escaped(word: Str) -> Str {
+    let hex = "0123456789abcdef"
+    word.to_bytes().to_list().map(|n| {
+        if n > 32 && n < 127 && n != 37 && n != 34 { n.to_char() } else { "%" + hex.slice(n / 16, n / 16 + 1) + hex.slice(n % 16, n % 16 + 1) }
+    }).join("")
+}

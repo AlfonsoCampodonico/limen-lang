@@ -1,0 +1,1768 @@
+// The network of a program that is its own operating system: what `limen
+// build --target vm-x86_64` puts beside it. No program uses this module by
+// name. Its `net.connect`, `root.listen` and all that is made of them ask for
+// sockets as on Linux, and src/runtime/limen_vm.c, the kernel in C, keeps each
+// one as two rings of bytes. What fills and empties those is here: the
+// driver of the virtual network card (virtio, the kind QEMU, Firecracker and
+// Cloud Hypervisor have), Ethernet, ARP, IPv4, ICMP, UDP, TCP and DHCP.
+//
+// `run` is one loop, on a thread of its own: take what the card received,
+// do what the program asked, look at the clock, sleep until there is more.
+//
+// Nothing here has a pointer. The card reads and writes one piece of memory,
+// and the functions below take places in it, counted from its start, and are
+// checked to stay inside.
+//
+// What it does not do: IPv6, joining the pieces of a split IP packet,
+// selective acknowledgements, and having the card work out checksums.
+
+foreign "limen" {
+    fn limen_vm(op: Int, a: Int, b: Int, c: Int, d: Int, e: Int) -> Int
+    fn limen_vm_start(run: fn())
+    fn limen_eprint(s: Str)
+}
+
+// ---------- what the kernel does for this module ----------
+
+// (the numbers are those of w_vm, in src/runtime/limen_rt.h)
+fn get8(at: Int) -> Int {
+    limen_vm(1, at, 0, 0, 0, 0)
+}
+
+fn put8(at: Int, v: Int) {
+    let _ = limen_vm(2, at, v, 0, 0, 0)
+}
+
+// Numbers of 2 and 4 bytes as the network writes them, highest byte first.
+fn get16(at: Int) -> Int {
+    limen_vm(3, at, 0, 0, 0, 0)
+}
+
+fn put16(at: Int, v: Int) {
+    let _ = limen_vm(4, at, v, 0, 0, 0)
+}
+
+fn get32(at: Int) -> Int {
+    limen_vm(5, at, 0, 0, 0, 0)
+}
+
+fn put32(at: Int, v: Int) {
+    let _ = limen_vm(6, at, v, 0, 0, 0)
+}
+
+// Numbers of `width` bytes as the processor and the card write them.
+fn get(at: Int, width: Int) -> Int {
+    limen_vm(7, at, width, 0, 0, 0)
+}
+
+fn put(at: Int, width: Int, v: Int) {
+    let _ = limen_vm(8, at, width, v, 0, 0)
+}
+
+// The sum of `n` bytes at `at` that Internet checksums are made of, added to
+// `sum`.
+fn sum(at: Int, n: Int, sum: Int) -> Int {
+    limen_vm(9, at, n, sum, 0, 0)
+}
+
+// Where that memory begins, as the card has to be told.
+fn memory() -> Int {
+    limen_vm(10, 0, 0, 0, 0, 0)
+}
+
+// Device `i` of the machine: whether there is one, its registers, and having
+// its interrupt end `wait`.
+fn has_device(i: Int) -> Bool {
+    limen_vm(11, i, 0, 0, 0, 0) >= 0
+}
+
+fn register(card: Int, at: Int) -> Int {
+    limen_vm(12, card, at, 0, 0, 0)
+}
+
+fn set_register(card: Int, at: Int, v: Int) {
+    let _ = limen_vm(13, card, at, v, 0, 0)
+}
+
+fn listen_to(card: Int) {
+    let _ = limen_vm(14, card, 0, 0, 0, 0)
+}
+
+// Nanoseconds since the start.
+fn now() -> Int {
+    limen_vm(15, 0, 0, 0, 0, 0)
+}
+
+// Sleeps until `until`, or an interrupt of the card, or the program does
+// something with a socket.
+fn wait(until: Int) {
+    let _ = limen_vm(16, until, 0, 0, 0, 0)
+}
+
+fn random() -> Int {
+    limen_vm(17, 0, 0, 0, 0, 0)
+}
+
+// The next socket the program did something with, as its number * 256 and
+// what it did, or -1.
+fn next_event() -> Int {
+    limen_vm(18, 0, 0, 0, 0, 0)
+}
+
+fn local_address(id: Int) -> Int {
+    limen_vm(19, id, 0, 0, 0, 0)
+}
+
+fn local_port(id: Int) -> Int {
+    limen_vm(19, id, 1, 0, 0, 0)
+}
+
+fn peer_address(id: Int) -> Int {
+    limen_vm(19, id, 2, 0, 0, 0)
+}
+
+fn peer_port(id: Int) -> Int {
+    limen_vm(19, id, 3, 0, 0, 0)
+}
+
+// How many more received bytes there is room for.
+fn room(id: Int) -> Int {
+    limen_vm(19, id, 4, 0, 0, 0)
+}
+
+// How many bytes the program sent that are not acknowledged.
+fn unsent(id: Int) -> Int {
+    limen_vm(19, id, 5, 0, 0, 0)
+}
+
+// Whether the program will send no more.
+fn ended(id: Int) -> Bool {
+    limen_vm(19, id, 6, 0, 0, 0) == 1
+}
+
+// Whether the program still has the socket.
+fn held(id: Int) -> Bool {
+    limen_vm(19, id, 7, 0, 0, 0) == 1
+}
+
+// A connection from `peer` begins: the number of its socket, -1 when nothing
+// listens there, or -2 when too many wait to be accepted.
+fn born(addr: Int, port: Int, peer: Int, peer_port: Int) -> Int {
+    limen_vm(20, addr, port, peer, peer_port, 0)
+}
+
+fn is_up(id: Int) {
+    let _ = limen_vm(21, id, 0, 0, 0, 0)
+}
+
+// Received bytes go to the socket, `ahead` bytes past those it has in order;
+// then `arrived` says how many more are in order now.
+fn received(id: Int, ahead: Int, at: Int, n: Int) {
+    let _ = limen_vm(22, id, ahead, at, n, 0)
+}
+
+fn arrived(id: Int, n: Int, more_ahead: Bool) {
+    let _ = limen_vm(23, id, n, if more_ahead { 1 } else { 0 }, 0, 0)
+}
+
+fn peer_ended(id: Int) {
+    let _ = limen_vm(24, id, 0, 0, 0, 0)
+}
+
+// Copies `n` of the bytes to send, from the `from`th that is not
+// acknowledged; then `acknowledged` lets go of the first `n`.
+fn copy_out(id: Int, from: Int, at: Int, n: Int) {
+    let _ = limen_vm(25, id, from, at, n, 0)
+}
+
+fn acknowledged(id: Int, n: Int) {
+    let _ = limen_vm(26, id, n, 0, 0, 0)
+}
+
+// The connection is no more, with an error of Linux's, or 0.
+fn gone(id: Int, error: Int) {
+    let _ = limen_vm(27, id, error, 0, 0, 0)
+}
+
+// A datagram that came, and the next that a socket sends: its address, port
+// and length (-1: none). `copy_datagram` with a place of -1 throws it away.
+// `deliver` says whether a socket is there for it.
+fn deliver(addr: Int, port: Int, peer: Int, peer_port: Int, at: Int, n: Int) -> Bool {
+    limen_vm(28, addr, port, peer, peer_port, at << 16 | n) == 1
+}
+
+// Tells the socket of `port` that nobody has the port it sends to.
+fn refused(port: Int, peer: Int, peer_port: Int) {
+    let _ = limen_vm(34, port, peer, peer_port, 0, 0)
+}
+
+fn datagram(id: Int, what: Int) -> Int {
+    limen_vm(29, id, what, 0, 0, 0)
+}
+
+fn copy_datagram(id: Int, at: Int) {
+    let _ = limen_vm(30, id, at, 0, 0, 0)
+}
+
+// The machine's address, and the name servers' (0: none).
+fn network_up(addr: Int, dns: Int, dns2: Int) {
+    let _ = limen_vm(31, addr, dns, dns2, 0, 0)
+}
+
+// The `i`th letter of what the kernel command line says after `ip=`, or -1.
+fn option_letter(i: Int) -> Int {
+    limen_vm(32, i, 0, 0, 0, 0)
+}
+
+// Makes the card see what was written before what is written after.
+fn fence() {
+    let _ = limen_vm(33, 0, 0, 0, 0, 0)
+}
+
+// ---------- the memory the card shares ----------
+
+// Two queues, one for each direction, with places for `queue()` frames of
+// 2048 bytes: `slot(i)`. The first half of them receive.
+fn queue() -> Int {
+    256
+}
+
+fn slot(i: Int) -> Int {
+    8 * 4096 + i * 2048
+}
+
+// A queue `q` is three tables: the places (its descriptors), what the driver
+// hands over, and what the card gives back.
+fn places(q: Int) -> Int {
+    q * 3 * 4096
+}
+
+fn handed(q: Int) -> Int {
+    places(q) + 4096
+}
+
+fn returned(q: Int) -> Int {
+    places(q) + 8192
+}
+
+// What virtio puts before each frame, all zeros here.
+fn before() -> Int {
+    12
+}
+
+// ---------- the state ----------
+
+fn never() -> Int {
+    0x7fff_ffff_ffff_ffff
+}
+
+fn ms(n: Int) -> Int {
+    n * 1_000_000
+}
+
+// A connection. Sequence numbers are those of TCP, modulo 2^32: compared with
+// `past`.
+struct Conn {
+    state: State,
+    key: Int,
+    laddr: Int,
+    lport: Int,
+    raddr: Int,
+    rport: Int,
+    // the most bytes in a segment to the peer, and how many bits its windows
+    // are shifted by
+    mss: Int,
+    scale: Int,
+    // sending: the first byte that is not acknowledged, the next to send, and
+    // the furthest that was
+    una: Int,
+    nxt: Int,
+    top: Int,
+    // what the peer has room for, and what the way there is thought to hold
+    window: Int,
+    congestion: Int,
+    slow: Int,
+    // acknowledgements that said nothing new, and where making up for a loss
+    // ends (-1: none was seen)
+    repeats: Int,
+    recover: Int,
+    // the time an answer takes, and how that is measured
+    trip: Int,
+    spread: Int,
+    rto: Int,
+    timed: Int,
+    timed_at: Int,
+    // when to send again, and how many times that was done
+    timer: Int,
+    tries: Int,
+    // where this side's end is (-1: not sent), and whether it is acknowledged
+    fin: Int,
+    fin_done: Bool,
+    first: Bool,
+    // receiving: the next byte, how far the peer was told it may send, the
+    // peer's end, if it is known, and what came after a gap
+    rcv: Int,
+    edge: Int,
+    peer_fin: Int,
+    over: Bool,
+    ahead: List[(Int, Int)],
+    // segments to acknowledge (2 or more: at once), and by when
+    owed: Int,
+    owed_by: Int,
+}
+
+enum State {
+    Free,
+    Calling,
+    Called,
+    Up,
+}
+
+fn no_conn() -> Conn {
+    Conn { state: State.Free, key: 0, laddr: 0, lport: 0, raddr: 0, rport: 0, mss: 536, scale: 0, una: 0, nxt: 0, top: 0, window: 0, congestion: 0, slow: 1 << 30, repeats: 0, recover: -1, trip: 0, spread: 0, rto: ms(1000), timed: -1, timed_at: 0, timer: never(), tries: 0, fin: -1, fin_done: false, first: false, rcv: 0, edge: 0, peer_fin: -1, over: false, ahead: [], owed: 0, owed_by: never() }
+}
+
+// A connection this side ended first, for a while after: its last words are
+// said again to a peer that did not hear them.
+struct Past {
+    nxt: Int,
+    rcv: Int,
+    laddr: Int,
+    until: Int,
+}
+
+// A frame that waits for the address of the machine it goes to.
+struct Held {
+    ip: Int,
+    slot: Int,
+    len: Int,
+    since: Int,
+}
+
+struct Net {
+    card: Int,
+    mac: Int,
+    // this machine: 0 until it is known
+    addr: Int,
+    mask: Int,
+    gateway: Int,
+    // how far the queues are read and written
+    rx_seen: Int,
+    rx_given: Int,
+    tx_seen: Int,
+    tx_given: Int,
+    tx_told: Int,
+    // slots nothing is in, and frames for this machine itself
+    free: List[Int],
+    looped: List[(Int, Int)],
+    // the connections, by the number of their socket
+    conns: List[Conn],
+    by_key: Map[Int, Int],
+    past: Map[Int, Past],
+    // connections that found no slot
+    stuck: List[Int],
+    // the Ethernet addresses of machines near here
+    near: Map[Int, Int],
+    asked: Map[Int, Int],
+    held: List[Held],
+    // the first time one of the timers rings, or sooner
+    due: Int,
+    time: Int,
+    lease: Lease,
+}
+
+// Where DHCP is.
+struct Lease {
+    step: Step,
+    id: Int,
+    at: Int,
+    tries: Int,
+    offered: Int,
+    server: Int,
+    renew: Int,
+    ends: Int,
+}
+
+enum Step {
+    Off,
+    Asking,
+    Taking,
+    Has,
+    Renewing,
+}
+
+// How far a is past b (less than 0: before it).
+fn past(a: Int, b: Int) -> Int {
+    let d = (a - b) & 0xffff_ffff
+    if d >= 0x8000_0000 { d - 0x1_0000_0000 } else { d }
+}
+
+fn plus(a: Int, n: Int) -> Int {
+    (a + n) & 0xffff_ffff
+}
+
+fn key_of(peer: Int, peer_port: Int, port: Int) -> Int {
+    peer << 32 | peer_port << 16 | port
+}
+
+fn is_loop(ip: Int) -> Bool {
+    ip >> 24 == 127
+}
+
+// ---------- the card ----------
+
+// Has the card named by its number work, if it can be made to: the steps of
+// "Device Initialization" in the virtio specification. Its Ethernet address,
+// or -1.
+fn begin(card: Int) -> Int {
+    set_register(card, 0x70, 0)
+    set_register(card, 0x70, 1)
+    set_register(card, 0x70, 3)
+    if register(card, 4) != 2 {
+        return -1
+    }
+    // of what it can do, its own address (5), and to be a modern one (32)
+    set_register(card, 0x14, 0)
+    let has = register(card, 0x10)
+    set_register(card, 0x24, 0)
+    set_register(card, 0x20, has & 32)
+    set_register(card, 0x24, 1)
+    set_register(card, 0x20, 1)
+    set_register(card, 0x70, 11)
+    if register(card, 0x70) & 8 == 0 {
+        return -1
+    }
+    let start = memory()
+    for q in 0..<2 {
+        set_register(card, 0x30, q)
+        if register(card, 0x34) < queue() {
+            return -1
+        }
+        set_register(card, 0x38, queue())
+        for (r, at) in [(0x80, places(q)), (0x90, handed(q)), (0xa0, returned(q))] {
+            set_register(card, r, (start + at) & 0xffff_ffff)
+            set_register(card, r + 4, (start + at) >> 32)
+        }
+        for i in 0..<queue() {
+            let d = places(q) + i * 16
+            put(d, 8, start + slot(q * queue() + i))
+            put(d + 8, 4, 2048)
+            put(d + 12, 2, if q == 0 { 2 } else { 0 })
+        }
+        set_register(card, 0x44, 1)
+    }
+    // no interrupt for what was sent: that is looked at when a slot is needed
+    put(handed(1), 2, 1)
+    listen_to(card)
+    set_register(card, 0x70, 15)
+    if has & 32 == 0 {
+        return 0x02_00_00_00_00_00 | random() & 0xff_ffff_ffff
+    }
+    let mut mac = 0
+    for i in 0..<6 {
+        mac = mac << 8 | register(card, 0x100 + (i / 4) * 4) >> (8 * (i % 4)) & 255
+    }
+    mac
+}
+
+// Hands slot `i` of queue `q` to the card, as the `given`th.
+fn hand(q: Int, given: Int, i: Int) {
+    put(handed(q) + 4 + (given % queue()) * 2, 2, i)
+    fence()
+    put(handed(q) + 2, 2, (given + 1) & 0xffff)
+}
+
+fn tell(card: Int, q: Int) {
+    fence()
+    if get(returned(q), 2) & 1 == 0 {
+        set_register(card, 0x50, q)
+    }
+}
+
+// A slot to send from: None when all of them are on their way.
+fn take_slot(mut n: Net) -> Option[Int] {
+    if n.free.is_empty() && n.card >= 0 {
+        let done = get(returned(1) + 2, 2)
+        while n.tx_seen != done {
+            n.free.push(get(returned(1) + 4 + (n.tx_seen % queue()) * 8, 4) + queue())
+            n.tx_seen = (n.tx_seen + 1) & 0xffff
+        }
+    }
+    n.free.pop()
+}
+
+fn frame(i: Int) -> Int {
+    slot(i) + before()
+}
+
+// Sends the `len` bytes of slot `i` to the card.
+fn send_frame(mut n: Net, i: Int, len: Int) {
+    if n.card < 0 {
+        n.free.push(i)
+        return
+    }
+    put(places(1) + (i - queue()) * 16 + 8, 4, before() + len)
+    hand(1, n.tx_given, i - queue())
+    n.tx_given = (n.tx_given + 1) & 0xffff
+}
+
+fn put_mac(at: Int, mac: Int) {
+    put16(at, mac >> 32)
+    put32(at + 2, mac & 0xffff_ffff)
+}
+
+fn get_mac(at: Int) -> Int {
+    get16(at) << 32 | get32(at + 2)
+}
+
+// ---------- ARP: whose address is this ----------
+
+fn everyone() -> Int {
+    0xffff_ffff_ffff
+}
+
+fn arp(mut n: Net, op: Int, to: Int, ip: Int) {
+    if let Some(i) = take_slot(mut n) {
+        let f = frame(i)
+        put_mac(f, to)
+        put_mac(f + 6, n.mac)
+        put16(f + 12, 0x0806)
+        put32(f + 14, 0x0001_0800)
+        put16(f + 18, 0x0604)
+        put16(f + 20, op)
+        put_mac(f + 22, n.mac)
+        put32(f + 28, n.addr)
+        put_mac(f + 32, if to == everyone() { 0 } else { to })
+        put32(f + 38, ip)
+        send_frame(mut n, i, 42)
+    }
+}
+
+fn arp_in(mut n: Net, f: Int, len: Int) {
+    if len < 42 || get32(f + 14) != 0x0001_0800 || n.addr == 0 {
+        return
+    }
+    let (mac, ip) = (get_mac(f + 22), get32(f + 28))
+    let mine = get32(f + 38) == n.addr
+    if ip != 0 && ip != n.addr && (mine || n.near.contains(ip)) {
+        learn(mut n, ip, mac)
+    }
+    if mine && get16(f + 20) == 1 {
+        arp(mut n, 2, mac, ip)
+    }
+}
+
+fn learn(mut n: Net, ip: Int, mac: Int) {
+    if n.near.len() > 1024 {
+        n.near = map()
+    }
+    n.near[ip] = mac
+    n.asked.remove(ip)
+    if n.held.is_empty() {
+        return
+    }
+    let held = n.held
+    n.held = held.filter(|h| h.ip != ip)
+    for h in held {
+        if h.ip == ip {
+            put_mac(frame(h.slot), mac)
+            send_frame(mut n, h.slot, h.len)
+        }
+    }
+}
+
+// ---------- IP ----------
+
+// Sends the `len` bytes that are in slot `i` past the headers of Ethernet and
+// IP (`body(i)`) to `to`.
+fn send_ip(mut n: Net, i: Int, from: Int, to: Int, protocol: Int, len: Int) {
+    let f = frame(i)
+    put_mac(f + 6, n.mac)
+    put16(f + 12, 0x0800)
+    let ip = f + 14
+    put16(ip, 0x4500)
+    put16(ip + 2, 20 + len)
+    put32(ip + 4, 0x4000)
+    put16(ip + 8, 64 << 8 | protocol)
+    put16(ip + 10, 0)
+    put32(ip + 12, from)
+    put32(ip + 16, to)
+    put16(ip + 10, ~sum(ip, 20, 0) & 0xffff)
+    let all = 34 + len
+    if is_loop(to) || to == n.addr {
+        n.looped.push((i, all))
+        return
+    }
+    if to == 0xffff_ffff || n.mask != 0 && to == n.addr | ~n.mask & 0xffff_ffff {
+        put_mac(f, everyone())
+        send_frame(mut n, i, all)
+        return
+    }
+    let hop = if to & n.mask == n.addr & n.mask { to } else { n.gateway }
+    if let Some(mac) = n.near.get(hop) {
+        put_mac(f, mac)
+        send_frame(mut n, i, all)
+        return
+    }
+    if n.held.len() >= 32 {
+        n.free.push(n.held[0].slot)
+        n.held = n.held.skip(1)
+    }
+    n.held.push(Held { ip: hop, slot: i, len: all, since: n.time })
+    if n.time - (n.asked.get(hop) ?? -ms(1000)) >= ms(1000) {
+        n.asked[hop] = n.time
+        arp(mut n, 1, everyone(), hop)
+    }
+}
+
+fn body(i: Int) -> Int {
+    frame(i) + 34
+}
+
+// The checksum of UDP and TCP covers the addresses too.
+fn ends_sum(from: Int, to: Int, protocol: Int, len: Int) -> Int {
+    (from >> 16) + (from & 0xffff) + (to >> 16) + (to & 0xffff) + protocol + len
+}
+
+// A frame came, at `f`. `inside`: this machine sent it to itself.
+fn frame_in(mut n: Net, f: Int, len: Int, inside: Bool) {
+    if len < 34 {
+        return
+    }
+    let kind = get16(f + 12)
+    if kind == 0x0806 {
+        arp_in(mut n, f, len)
+        return
+    }
+    let ip = f + 14
+    if kind != 0x0800 || get8(ip) >> 4 != 4 {
+        return
+    }
+    let head = (get8(ip) & 15) * 4
+    let all = get16(ip + 2)
+    // (a piece of a split packet is not put together)
+    if head < 20 || all < head || all > len - 14 || get16(ip + 6) & 0x3fff != 0 {
+        return
+    }
+    let (from, to) = (get32(ip + 12), get32(ip + 16))
+    if !inside && (sum(ip, head, 0) != 0xffff || is_loop(from) || is_loop(to)) {
+        return
+    }
+    let mine = to == n.addr && to != 0 || inside
+    if !mine && to != 0xffff_ffff && (n.addr != 0 && to != n.addr | ~n.mask & 0xffff_ffff) {
+        return
+    }
+    let (at, size) = (ip + head, all - head)
+    match get8(ip + 9) {
+        6 if mine => tcp_in(mut n, at, size, from, to, inside),
+        17 => udp_in(mut n, at, size, from, to, inside),
+        1 if mine => icmp_in(mut n, at, size, from, to),
+        _ => {},
+    }
+}
+
+fn icmp_in(mut n: Net, at: Int, len: Int, from: Int, to: Int) {
+    if len < 8 || sum(at, len, 0) != 0xffff {
+        return
+    }
+    let kind = get16(at)
+    if kind == 0x0800 && len <= 1480 {
+        if let Some(i) = take_slot(mut n) {
+            let b = body(i)
+            for k in 0..<len / 4 {
+                put32(b + k * 4, get32(at + k * 4))
+            }
+            for k in len / 4 * 4..<len {
+                put8(b + k, get8(at + k))
+            }
+            put32(b, 0)
+            put16(b + 2, ~sum(b, len, 0) & 0xffff)
+            send_ip(mut n, i, to, from, 1, len)
+        }
+    } else if kind == 0x0303 && len >= 36 && get8(at + 17) == 17 && get8(at + 8) == 0x45 {
+        refused(get16(at + 28), get32(at + 24), get16(at + 30))
+    } else if kind == 0x0304 && len >= 36 && get8(at + 17) == 6 {
+        // a packet was too large for a link on its way
+        let inner = at + 8 + (get8(at + 8) & 15) * 4
+        if inner + 8 <= at + len {
+            let key = key_of(get32(at + 24), get16(inner + 2), get16(inner))
+            if let Some(id) = n.by_key.get(key) {
+                let most = get16(at + 6) - 40
+                if most >= 256 && most < n.conns[id].mss && past(get32(inner + 4), n.conns[id].una) >= 0 {
+                    n.conns[id].mss = most
+                    n.conns[id].nxt = n.conns[id].una
+                    output(mut n, id)
+                }
+            }
+        }
+    }
+}
+
+// ---------- UDP ----------
+
+fn udp_in(mut n: Net, at: Int, size: Int, from: Int, to: Int, inside: Bool) {
+    let len = if size < 8 { 0 } else { get16(at + 4) }
+    if len < 8 || len > size {
+        return
+    }
+    if !inside && get16(at + 6) != 0 && sum(at, len, ends_sum(from, to, 17, len)) != 0xffff {
+        return
+    }
+    let port = get16(at + 2)
+    if port == 68 && n.lease.step != Step.Off && !inside {
+        lease_in(mut n, at + 8, len - 8)
+        return
+    }
+    if (n.addr != 0 || inside) && !deliver(to, port, from, get16(at), at + 8, len - 8) && (to == n.addr || inside) && get8(at - 20) == 0x45 {
+        // nobody has that port: the sender is told, with the start of what it sent
+        if let Some(i) = take_slot(mut n) {
+            let b = body(i)
+            put32(b, 0x0303_0000)
+            put32(b + 4, 0)
+            for k in 0..<7 {
+                put32(b + 8 + k * 4, get32(at - 20 + k * 4))
+            }
+            put16(b + 2, ~sum(b, 36, 0) & 0xffff)
+            send_ip(mut n, i, to, from, 1, 36)
+        }
+    }
+}
+
+fn send_udp(mut n: Net, i: Int, from: Int, port: Int, to: Int, peer_port: Int, len: Int) {
+    let b = body(i)
+    put16(b, port)
+    put16(b + 2, peer_port)
+    put16(b + 4, 8 + len)
+    put16(b + 6, 0)
+    let s = ~sum(b, 8 + len, ends_sum(from, to, 17, 8 + len)) & 0xffff
+    put16(b + 6, if s == 0 { 0xffff } else { s })
+    send_ip(mut n, i, from, to, 17, 8 + len)
+}
+
+fn datagrams_out(mut n: Net, id: Int) {
+    while true {
+        let len = datagram(id, 2)
+        if len < 0 {
+            return
+        }
+        let to = datagram(id, 0)
+        let slot = if n.addr == 0 && !is_loop(to) { None } else { take_slot(mut n) }
+        match slot {
+            Some(i) => {
+                let peer = datagram(id, 1)
+                let own = local_address(id)
+                let port = local_port(id)
+                copy_datagram(id, body(i) + 8)
+                send_udp(mut n, i, if own > 0 { own } else if is_loop(to) { to } else { n.addr }, port, to, peer, len)
+            },
+            // lost, as a datagram may be
+            None => copy_datagram(id, -1),
+        }
+    }
+}
+
+// ---------- TCP ----------
+
+fn is_free(c: Conn) -> Bool {
+    c.state == State.Free
+}
+
+fn fin_bit() -> Int {
+    1
+}
+
+fn syn_bit() -> Int {
+    2
+}
+
+fn rst_bit() -> Int {
+    4
+}
+
+fn ack_bit() -> Int {
+    16
+}
+
+fn far_mss() -> Int {
+    1460
+}
+
+fn timer(mut n: Net, id: Int, at: Int) {
+    n.conns[id].timer = at
+    n.due = n.due.min(at)
+}
+
+// Sends one segment with no connection to speak of.
+fn send_bare(mut n: Net, from: Int, port: Int, to: Int, peer_port: Int, seq: Int, ack: Int, flags: Int) {
+    if let Some(i) = take_slot(mut n) {
+        let b = body(i)
+        put16(b, port)
+        put16(b + 2, peer_port)
+        put32(b + 4, seq)
+        put32(b + 8, ack)
+        put16(b + 12, 5 << 12 | flags)
+        put16(b + 14, 0)
+        put32(b + 16, 0)
+        put16(b + 16, ~sum(b, 20, ends_sum(from, to, 6, 20)) & 0xffff)
+        send_ip(mut n, i, from, to, 6, 20)
+    }
+}
+
+// Sends a segment of connection `id`: `len` of its bytes from `seq` on. False
+// when there is no slot for it now.
+fn segment(mut n: Net, id: Int, seq: Int, len: Int, flags: Int) -> Bool {
+    let i = match take_slot(mut n) {
+        Some(i) => i,
+        None => {
+            if !n.stuck.contains(id) {
+                n.stuck.push(id)
+            }
+            return false
+        },
+    }
+    let b = body(i)
+    let syn = flags & syn_bit() != 0
+    let head = if syn { 28 } else { 20 }
+    let (from, to) = (n.conns[id].laddr, n.conns[id].raddr)
+    let window = room(id).min(0xffff)
+    let rcv = n.conns[id].rcv
+    put16(b, n.conns[id].lport)
+    put16(b + 2, n.conns[id].rport)
+    put32(b + 4, seq)
+    put32(b + 8, if flags & ack_bit() != 0 { rcv } else { 0 })
+    put16(b + 12, head / 4 << 12 | flags)
+    put16(b + 14, window)
+    put32(b + 16, 0)
+    if syn {
+        // the most a segment to here holds, and that this side's windows are
+        // not shifted, so that the peer's may be
+        put32(b + 20, 0x0204_0000 | far_mss())
+        put32(b + 24, 0x0103_0300)
+    }
+    if len > 0 {
+        copy_out(id, past(seq, n.conns[id].una), b + head, len)
+    }
+    put16(b + 16, ~sum(b, head + len, ends_sum(from, to, 6, head + len)) & 0xffff)
+    send_ip(mut n, i, from, to, 6, head + len)
+    n.conns[id].edge = plus(rcv, window)
+    n.conns[id].owed = 0
+    n.conns[id].owed_by = never()
+    true
+}
+
+fn add_conn(mut n: Net, id: Int, c: Conn) {
+    while n.conns.len() <= id {
+        n.conns.push(no_conn())
+    }
+    n.conns[id] = c
+    n.by_key[c.key] = id
+}
+
+// Connection `id` is over, with an error of Linux's, or 0.
+fn drop_conn(mut n: Net, id: Int, error: Int) {
+    let key = n.conns[id].key
+    if n.by_key.get(key) == Some(id) {
+        n.by_key.remove(key)
+    }
+    n.conns[id] = no_conn()
+    gone(id, error)
+}
+
+fn reset(mut n: Net, id: Int, error: Int) {
+    let c = n.conns[id]
+    send_bare(mut n, c.laddr, c.lport, c.raddr, c.rport, c.nxt, c.rcv, rst_bit() | ack_bit())
+    drop_conn(mut n, id, error)
+}
+
+// What the options of a SYN say: the largest segment, and the shift of the
+// peer's windows.
+fn syn_options(at: Int, end: Int) -> (Int, Int) {
+    let mut mss = 536
+    let mut scale = 0
+    let mut i = at
+    while i < end {
+        let kind = get8(i)
+        if kind == 0 {
+            break
+        }
+        if kind == 1 {
+            i = i + 1
+            continue
+        }
+        if i + 1 >= end || get8(i + 1) < 2 || i + get8(i + 1) > end {
+            break
+        }
+        if kind == 2 && get8(i + 1) == 4 {
+            mss = get16(i + 2)
+        }
+        if kind == 3 && get8(i + 1) == 3 {
+            scale = get8(i + 2).min(14)
+        }
+        i = i + get8(i + 1)
+    }
+    (mss.max(64).min(far_mss()), scale)
+}
+
+fn tcp_in(mut n: Net, at: Int, size: Int, from: Int, to: Int, inside: Bool) {
+    if size < 20 || !inside && sum(at, size, ends_sum(from, to, 6, size)) != 0xffff {
+        return
+    }
+    let (peer, port, seq, ack) = (get16(at), get16(at + 2), get32(at + 4), get32(at + 8))
+    let head = (get8(at + 12) >> 4) * 4
+    let flags = get8(at + 13)
+    if head < 20 || head > size {
+        return
+    }
+    let key = key_of(from, peer, port)
+    let (syn, rst, acks) = (flags & syn_bit() != 0, flags & rst_bit() != 0, flags & ack_bit() != 0)
+    if let Some(id) = n.by_key.get(key) {
+        if n.conns[id].state == State.Calling {
+            answered(mut n, id, at, head, seq, ack, syn, rst, acks)
+        } else {
+            segment_in(mut n, id, at, head, size, seq, ack, flags)
+        }
+        return
+    }
+    if rst {
+        return
+    }
+    if let Some(p) = n.past.get(key) {
+        if !syn || past(seq, p.rcv) <= 0 {
+            send_bare(mut n, to, port, from, peer, p.nxt, p.rcv, ack_bit())
+            return
+        }
+        n.past.remove(key)
+    }
+    if syn && !acks {
+        let id = born(to, port, from, peer)
+        if id >= 0 {
+            let (mss, scale) = syn_options(at + 20, at + head)
+            let start = random() & 0xffff_ffff
+            let c = { no_conn() with state: State.Called, key, laddr: to, lport: port, raddr: from, rport: peer, mss, scale, una: start, nxt: plus(start, 1), top: plus(start, 1), window: get16(at + 14), congestion: 10 * mss, rcv: plus(seq, 1), edge: plus(seq, 1) }
+            add_conn(mut n, id, c)
+            let _ = segment(mut n, id, start, 0, syn_bit() | ack_bit())
+            timer(mut n, id, n.time + ms(1000))
+            return
+        }
+        if id == -2 {
+            return
+        }
+    }
+    // nobody is there
+    if acks {
+        send_bare(mut n, to, port, from, peer, ack, 0, rst_bit())
+    } else {
+        send_bare(mut n, to, port, from, peer, 0, plus(seq, size - head + (if syn { 1 } else { 0 })), rst_bit() | ack_bit())
+    }
+}
+
+// The first answer to a connection the program began.
+fn answered(mut n: Net, id: Int, at: Int, head: Int, seq: Int, ack: Int, syn: Bool, rst: Bool, acks: Bool) {
+    if acks && ack != n.conns[id].nxt {
+        if !rst {
+            let c = n.conns[id]
+            send_bare(mut n, c.laddr, c.lport, c.raddr, c.rport, ack, 0, rst_bit())
+        }
+        return
+    }
+    if rst {
+        if acks {
+            drop_conn(mut n, id, 111)
+        }
+        return
+    }
+    if !syn {
+        return
+    }
+    let (mss, scale) = syn_options(at + 20, at + head)
+    n.conns[id].mss = mss
+    n.conns[id].scale = scale
+    n.conns[id].congestion = 10 * mss
+    n.conns[id].rcv = plus(seq, 1)
+    n.conns[id].edge = plus(seq, 1)
+    n.conns[id].window = get16(at + 14)
+    if !acks {
+        // both sides began at once
+        n.conns[id].state = State.Called
+        let _ = segment(mut n, id, n.conns[id].una, 0, syn_bit() | ack_bit())
+        return
+    }
+    up(mut n, id, ack)
+    n.conns[id].owed = 2
+    output(mut n, id)
+}
+
+fn up(mut n: Net, id: Int, ack: Int) {
+    n.conns[id].state = State.Up
+    n.conns[id].una = ack
+    n.conns[id].nxt = ack
+    n.conns[id].top = ack
+    n.conns[id].timer = never()
+    n.conns[id].tries = 0
+    n.conns[id].rto = ms(1000)
+    is_up(id)
+}
+
+// A segment of a connection that is known to both sides.
+fn segment_in(mut n: Net, id: Int, at: Int, head: Int, size: Int, seq0: Int, ack: Int, flags: Int) {
+    let rcv = n.conns[id].rcv
+    let open = past(n.conns[id].edge, rcv).max(0)
+    let mut d = past(seq0, rcv)
+    if flags & rst_bit() != 0 {
+        if d == 0 {
+            drop_conn(mut n, id, 104)
+        } else if d > 0 && d < open {
+            n.conns[id].owed = 2
+            output(mut n, id)
+        }
+        return
+    }
+    if flags & syn_bit() != 0 {
+        if n.conns[id].state == State.Called && d == -1 {
+            let _ = segment(mut n, id, n.conns[id].una, 0, syn_bit() | ack_bit())
+        } else {
+            n.conns[id].owed = 2
+            output(mut n, id)
+        }
+        return
+    }
+    if flags & ack_bit() == 0 {
+        return
+    }
+    let mut data = at + head
+    let mut len = size - head
+    let mut fin = flags & fin_bit() != 0
+    let empty = len == 0 && !fin
+    if d < 0 {
+        // some of it, or all, came before
+        if !empty && d + len + (if fin { 1 } else { 0 }) <= 0 {
+            fin = false
+            n.conns[id].owed = 2
+        }
+        let known = (-d).min(len)
+        data = data + known
+        len = len - known
+        d = 0
+    } else if d > open || d == open && len > 0 && open == 0 {
+        // where there is no room: the peer is told so
+        n.conns[id].owed = 2
+        if d > open {
+            output(mut n, id)
+            return
+        }
+        len = 0
+        fin = false
+    }
+    if d + len > open {
+        len = (open - d).max(0)
+        fin = false
+        n.conns[id].owed = 2
+    }
+
+    // what it acknowledges
+    let news = past(ack, n.conns[id].una)
+    if news > past(n.conns[id].top, n.conns[id].una) {
+        n.conns[id].owed = 2
+        output(mut n, id)
+        return
+    }
+    let window = get16(at + 14) << n.conns[id].scale
+    if n.conns[id].state == State.Called {
+        if news < 1 {
+            return
+        }
+        up(mut n, id, ack)
+    } else if news > 0 {
+        acks_in(mut n, id, ack, news)
+    } else if news == 0 && empty && window == n.conns[id].window && past(n.conns[id].top, n.conns[id].una) > 0 {
+        repeat_in(mut n, id)
+    }
+    if news >= 0 {
+        n.conns[id].window = window
+        if window == 0 {
+            n.conns[id].tries = 0
+        }
+    }
+
+    // what it brings
+    if len > 0 && !n.conns[id].over {
+        if !held(id) {
+            // to a program that closed the connection
+            reset(mut n, id, 0)
+            return
+        }
+        received(id, d, data, len)
+        if d == 0 {
+            let mut to = plus(rcv, len)
+            let gaps = !n.conns[id].ahead.is_empty()
+            if gaps {
+                let mut left: List[(Int, Int)] = []
+                for (a, b) in n.conns[id].ahead {
+                    if past(a, to) <= 0 {
+                        if past(b, to) > 0 {
+                            to = b
+                        }
+                    } else {
+                        left.push((a, b))
+                    }
+                }
+                n.conns[id].ahead = left
+            }
+            n.conns[id].rcv = to
+            arrived(id, past(to, rcv), !n.conns[id].ahead.is_empty())
+            n.conns[id].owed = if gaps { 2 } else { n.conns[id].owed + 1 }
+            if n.conns[id].owed_by == never() {
+                n.conns[id].owed_by = n.time + ms(40)
+                n.due = n.due.min(n.time + ms(40))
+            }
+        } else {
+            let (a, b) = (plus(rcv, d), plus(rcv, d + len))
+            n.conns[id].ahead = with_range(n.conns[id].ahead, a, b)
+            n.conns[id].owed = 2
+        }
+    }
+    if fin {
+        n.conns[id].peer_fin = plus(rcv, d + len)
+    }
+    if n.conns[id].peer_fin == n.conns[id].rcv && !n.conns[id].over {
+        n.conns[id].rcv = plus(n.conns[id].rcv, 1)
+        n.conns[id].over = true
+        n.conns[id].owed = 2
+        peer_ended(id)
+    }
+    output(mut n, id)
+}
+
+// The ranges of `xs`, which are in order and apart, with a..b.
+fn with_range(xs: List[(Int, Int)], a: Int, b: Int) -> List[(Int, Int)] {
+    let mut a = a
+    let mut b = b
+    let mut out: List[(Int, Int)] = []
+    let mut put_in = false
+    for (x, y) in xs {
+        if past(y, a) < 0 {
+            out.push((x, y))
+        } else if past(x, b) > 0 {
+            if !put_in {
+                out.push((a, b))
+                put_in = true
+            }
+            out.push((x, y))
+        } else {
+            if past(x, a) < 0 {
+                a = x
+            }
+            if past(y, b) > 0 {
+                b = y
+            }
+        }
+    }
+    if !put_in {
+        out.push((a, b))
+    }
+    out
+}
+
+// The peer has `news` more bytes.
+fn acks_in(mut n: Net, id: Int, ack: Int, news: Int) {
+    let c = n.conns[id]
+    let mut bytes = news
+    if c.fin >= 0 && ack == plus(c.fin, 1) && !c.fin_done {
+        bytes = bytes - 1
+        n.conns[id].fin_done = true
+    }
+    acknowledged(id, bytes)
+    n.conns[id].una = ack
+    if past(c.nxt, ack) < 0 {
+        n.conns[id].nxt = ack
+    }
+    if c.timed >= 0 && past(ack, c.timed) > 0 {
+        measured(mut n, id, n.time - c.timed_at)
+    }
+    if c.recover >= 0 {
+        if past(ack, c.recover) >= 0 {
+            n.conns[id].recover = -1
+            n.conns[id].repeats = 0
+            n.conns[id].congestion = c.slow
+        } else {
+            // the next one was lost too
+            n.conns[id].congestion = (c.congestion - bytes + c.mss).max(c.mss)
+            again(mut n, id)
+        }
+    } else {
+        n.conns[id].repeats = 0
+        let more = if c.congestion < c.slow { bytes.min(2 * c.mss) } else { (c.mss * c.mss / c.congestion).max(1) }
+        n.conns[id].congestion = (c.congestion + more).min(1 << 24)
+    }
+    n.conns[id].tries = 0
+    if c.trip > 0 {
+        n.conns[id].rto = (c.trip + (4 * c.spread).max(ms(1))).max(ms(200))
+    }
+    if past(c.top, ack) > 0 {
+        timer(mut n, id, n.time + n.conns[id].rto)
+    } else {
+        n.conns[id].timer = never()
+    }
+}
+
+// How long to wait for an answer (RFC 6298).
+fn measured(mut n: Net, id: Int, t: Int) {
+    let c = n.conns[id]
+    n.conns[id].timed = -1
+    if c.trip == 0 {
+        n.conns[id].trip = t.max(1)
+        n.conns[id].spread = t / 2
+    } else {
+        n.conns[id].spread = (3 * c.spread + (c.trip - t).abs()) / 4
+        n.conns[id].trip = ((7 * c.trip + t) / 8).max(1)
+    }
+}
+
+// An acknowledgement of what was acknowledged before. The third means that a
+// segment was lost (RFC 6582).
+fn repeat_in(mut n: Net, id: Int) {
+    let c = n.conns[id]
+    n.conns[id].repeats = c.repeats + 1
+    if c.recover >= 0 {
+        n.conns[id].congestion = c.congestion + c.mss
+    } else if c.repeats == 2 {
+        let slow = (past(c.top, c.una) / 2).max(2 * c.mss)
+        n.conns[id].slow = slow
+        n.conns[id].congestion = slow + 3 * c.mss
+        n.conns[id].recover = c.top
+        n.conns[id].timed = -1
+        again(mut n, id)
+    }
+}
+
+// Sends the first segment that is not acknowledged once more.
+fn again(mut n: Net, id: Int) {
+    let len = unsent(id).min(n.conns[id].mss)
+    let fin = n.conns[id].fin == plus(n.conns[id].una, len)
+    if len > 0 || fin {
+        let _ = segment(mut n, id, n.conns[id].una, len, ack_bit() | (if fin { fin_bit() } else { 0 }))
+    }
+}
+
+// Sends all of connection `id` that may go, and what it owes the peer.
+fn output(mut n: Net, id: Int) {
+    output_until(mut n, id, ended(id))
+}
+
+// The same, with the end after it if this side `ends`.
+fn output_until(mut n: Net, id: Int, ends: Bool) {
+    if n.conns[id].state != State.Up {
+        return
+    }
+    let all = unsent(id)
+    while true {
+        let (una, nxt, mss, fin) = (n.conns[id].una, n.conns[id].nxt, n.conns[id].mss, n.conns[id].fin)
+        let sent = past(nxt, una)
+        if fin >= 0 && nxt == plus(fin, 1) {
+            break
+        }
+        let left = all - sent
+        let len = left.min(mss).min(n.conns[id].window.min(n.conns[id].congestion) - sent).max(0)
+        if len == 0 && (left > 0 || !ends) {
+            // no room there: the timer asks again
+            if left > 0 && sent == 0 && n.conns[id].timer == never() {
+                timer(mut n, id, n.time + n.conns[id].rto)
+            }
+            break
+        }
+        // a piece only to end what there is, or when nothing else moves
+        if len < left && len < mss && sent > 0 {
+            break
+        }
+        let last = len == left
+        let end = last && ends
+        if !segment(mut n, id, nxt, len, ack_bit() | (if last { 8 } else { 0 }) | (if end { fin_bit() } else { 0 })) {
+            break
+        }
+        if end && fin < 0 {
+            n.conns[id].fin = plus(nxt, len)
+            n.conns[id].first = !n.conns[id].over
+        }
+        let to = plus(nxt, len + (if end { 1 } else { 0 }))
+        n.conns[id].nxt = to
+        if past(to, n.conns[id].top) > 0 {
+            if n.conns[id].timed < 0 && nxt == n.conns[id].top {
+                n.conns[id].timed = nxt
+                n.conns[id].timed_at = n.time
+            }
+            n.conns[id].top = to
+        }
+        if n.conns[id].timer == never() {
+            timer(mut n, id, n.time + n.conns[id].rto)
+        }
+    }
+    if n.conns[id].owed >= 2 {
+        let _ = segment(mut n, id, n.conns[id].nxt, 0, ack_bit())
+    }
+    if n.conns[id].fin_done {
+        if n.conns[id].over && n.conns[id].owed == 0 {
+            let c = n.conns[id]
+            if c.first && n.past.len() < 8192 {
+                n.past[c.key] = Past { nxt: c.nxt, rcv: c.rcv, laddr: c.laddr, until: n.time + ms(30_000) }
+                n.due = n.due.min(n.time + ms(30_000))
+            }
+            drop_conn(mut n, id, 0)
+        } else if n.conns[id].timer == never() && !held(id) {
+            // nobody here waits for the peer's end
+            timer(mut n, id, n.time + ms(60_000))
+        }
+    }
+}
+
+// The timer of connection `id` rang.
+fn rang(mut n: Net, id: Int) {
+    let c = n.conns[id]
+    n.conns[id].timer = never()
+    n.conns[id].tries = c.tries + 1
+    n.conns[id].timed = -1
+    n.conns[id].rto = (c.rto * 2).min(ms(60_000))
+    match c.state {
+        Free => {},
+        Calling if c.tries >= 6 => drop_conn(mut n, id, 110),
+        Called if c.tries >= 5 => drop_conn(mut n, id, 110),
+        Calling => {
+            let _ = segment(mut n, id, c.una, 0, syn_bit())
+            timer(mut n, id, n.time + n.conns[id].rto)
+        },
+        Called => {
+            let _ = segment(mut n, id, c.una, 0, syn_bit() | ack_bit())
+            timer(mut n, id, n.time + n.conns[id].rto)
+        },
+        Up => {
+            if c.fin_done {
+                drop_conn(mut n, id, 0)
+                return
+            }
+            if c.tries >= (if held(id) { 15 } else { 8 }) {
+                reset(mut n, id, 110)
+                return
+            }
+            timer(mut n, id, n.time + n.conns[id].rto)
+            if c.window == 0 && unsent(id) > 0 {
+                // is there room yet?
+                let _ = segment(mut n, id, c.una, 1, ack_bit())
+                if past(plus(c.una, 1), n.conns[id].top) > 0 {
+                    n.conns[id].nxt = plus(c.una, 1)
+                    n.conns[id].top = plus(c.una, 1)
+                }
+                return
+            }
+            n.conns[id].slow = (past(c.top, c.una) / 2).max(2 * c.mss)
+            n.conns[id].congestion = c.mss
+            n.conns[id].recover = -1
+            n.conns[id].repeats = 0
+            n.conns[id].nxt = c.una
+            output(mut n, id)
+        },
+    }
+}
+
+// The program did `what` with socket `id`.
+fn event(mut n: Net, id: Int, what: Int) {
+    if what & 32 != 0 {
+        datagrams_out(mut n, id)
+    }
+    if what & 1 != 0 {
+        let to = peer_address(id)
+        let inside = is_loop(to) || to == n.addr
+        if n.addr == 0 && !inside {
+            gone(id, 101)
+            return
+        }
+        let from = if is_loop(to) { 0x7f00_0001 } else { n.addr }
+        let start = random() & 0xffff_ffff
+        let c = { no_conn() with state: State.Calling, key: key_of(to, peer_port(id), local_port(id)), laddr: from, lport: local_port(id), raddr: to, rport: peer_port(id), una: start, nxt: plus(start, 1), top: plus(start, 1) }
+        if n.by_key.contains(c.key) {
+            gone(id, 99)
+            return
+        }
+        n.past.remove(c.key)
+        add_conn(mut n, id, c)
+        let _ = segment(mut n, id, start, 0, syn_bit())
+        timer(mut n, id, n.time + ms(1000))
+    }
+    if id >= n.conns.len() || is_free(n.conns[id]) {
+        return
+    }
+    if what & 16 != 0 {
+        // what the program wrote before it closed goes out first
+        if what & 2 != 0 {
+            output_until(mut n, id, false)
+        }
+        reset(mut n, id, 0)
+        return
+    }
+    if what & 8 != 0 && n.conns[id].state != State.Up {
+        reset(mut n, id, 0)
+        return
+    }
+    if what & 4 != 0 {
+        let more = room(id).min(0xffff) - past(n.conns[id].edge, n.conns[id].rcv)
+        if more >= 2 * n.conns[id].mss {
+            n.conns[id].owed = 2
+        }
+    }
+    if what & 14 != 0 {
+        output(mut n, id)
+    }
+}
+
+// ---------- DHCP: which address is mine ----------
+
+fn lease_out(mut n: Net, kind: Int) {
+    let i = match take_slot(mut n) {
+        Some(i) => i,
+        None => {
+            return
+        },
+    }
+    let b = body(i) + 8
+    for k in 0..<75 {
+        put32(b + k * 4, 0)
+    }
+    let renews = n.lease.step == Step.Renewing
+    put32(b, 0x0101_0600)
+    put32(b + 4, n.lease.id)
+    if renews {
+        put32(b + 12, n.addr)
+    } else {
+        // to everyone: there is no address to answer to yet
+        put16(b + 10, 0x8000)
+    }
+    put_mac(b + 28, n.mac)
+    put32(b + 236, 0x6382_5363)
+    let mut o = b + 240
+    put8(o, 53)
+    put8(o + 1, 1)
+    put8(o + 2, kind)
+    o = o + 3
+    if kind == 3 && !renews {
+        for (code, v) in [(50, n.lease.offered), (54, n.lease.server)] {
+            put8(o, code)
+            put8(o + 1, 4)
+            put32(o + 2, v)
+            o = o + 6
+        }
+    }
+    // the mask, a router and name servers
+    put8(o, 55)
+    put8(o + 1, 3)
+    put8(o + 2, 1)
+    put8(o + 3, 3)
+    put8(o + 4, 6)
+    put8(o + 5, 255)
+    let (from, to) = if renews { (n.addr, n.lease.server) } else { (0, 0xffff_ffff) }
+    send_udp(mut n, i, from, 68, to, 67, 300)
+}
+
+fn lease_in(mut n: Net, at: Int, len: Int) {
+    if len < 240 || get8(at) != 2 || get32(at + 4) != n.lease.id || get_mac(at + 28) != n.mac || get32(at + 236) != 0x6382_5363 {
+        return
+    }
+    let mut kind = 0
+    let mut mask = 0xffff_ff00
+    let mut router = 0
+    let mut dns = 0
+    let mut dns2 = 0
+    let mut server = 0
+    let mut secs = 86400
+    let mut o = at + 240
+    while o < at + len {
+        let code = get8(o)
+        if code == 0 {
+            o = o + 1
+            continue
+        }
+        if code == 255 || o + 1 >= at + len || o + 2 + get8(o + 1) > at + len {
+            break
+        }
+        let size = get8(o + 1)
+        if code == 53 && size >= 1 {
+            kind = get8(o + 2)
+        }
+        if size >= 4 {
+            let v = get32(o + 2)
+            match code {
+                1 => {
+                    mask = v
+                },
+                3 => {
+                    router = v
+                },
+                6 => {
+                    dns = v
+                    if size >= 8 {
+                        dns2 = get32(o + 6)
+                    }
+                },
+                51 => {
+                    secs = v
+                },
+                54 => {
+                    server = v
+                },
+                _ => {},
+            }
+        }
+        o = o + 2 + size
+    }
+    let addr = get32(at + 16)
+    if kind == 2 && n.lease.step == Step.Asking && addr != 0 {
+        n.lease.step = Step.Taking
+        n.lease.offered = addr
+        n.lease.server = server
+        n.lease.tries = 0
+        n.lease.at = n.time + ms(1000)
+        n.due = n.due.min(n.lease.at)
+        lease_out(mut n, 3)
+    } else if kind == 5 && (n.lease.step == Step.Taking || n.lease.step == Step.Renewing) && addr != 0 {
+        let first = n.addr != addr
+        n.lease.step = Step.Has
+        n.lease.renew = n.time + ms(secs.min(1 << 30) * 500)
+        n.lease.ends = n.time + ms(secs.min(1 << 30) * 1000)
+        n.lease.at = n.lease.renew
+        n.due = n.due.min(n.lease.at)
+        if first {
+            set_address(mut n, addr, mask, router, dns, dns2)
+        }
+    } else if kind == 6 && n.lease.step != Step.Asking {
+        ask(mut n)
+    }
+}
+
+fn ask(mut n: Net) {
+    n.lease = Lease { step: Step.Asking, id: random() & 0xffff_ffff, at: n.time + ms(500), tries: 0, offered: 0, server: 0, renew: 0, ends: 0 }
+    n.due = n.due.min(n.lease.at)
+    lease_out(mut n, 1)
+}
+
+fn lease_rang(mut n: Net) {
+    match n.lease.step {
+        Off => {
+            n.lease.at = never()
+        },
+        Asking | Taking => {
+            n.lease.tries = n.lease.tries + 1
+            if n.lease.step == Step.Taking && n.lease.tries > 4 {
+                ask(mut n)
+                return
+            }
+            n.lease.at = n.time + ms(500 << n.lease.tries.min(6))
+            lease_out(mut n, if n.lease.step == Step.Asking { 1 } else { 3 })
+        },
+        Has | Renewing => {
+            if n.time >= n.lease.ends {
+                ask(mut n)
+                return
+            }
+            n.lease.step = Step.Renewing
+            n.lease.at = n.time + ((n.lease.ends - n.time) / 2).max(ms(1000))
+            lease_out(mut n, 3)
+        },
+    }
+}
+
+fn shown(ip: Int) -> Str {
+    "{ip >> 24}.{ip >> 16 & 255}.{ip >> 8 & 255}.{ip & 255}"
+}
+
+fn set_address(mut n: Net, addr: Int, mask: Int, router: Int, dns: Int, dns2: Int) {
+    n.addr = addr
+    n.mask = mask
+    n.gateway = router
+    n.near = map()
+    // this is here, for those who knew another by the address
+    arp(mut n, 1, everyone(), addr)
+    network_up(addr, dns, dns2)
+}
+
+// `ip=` on the kernel command line, as Linux has it:
+// ADDRESS:SERVER:ROUTER:MASK:NAME:CARD:HOW:DNS:DNS. Without one, or with
+// `ip=dhcp`, the network says.
+fn configured(mut n: Net) {
+    let mut words: List[Str] = [""]
+    let mut i = 0
+    while true {
+        let c = option_letter(i)
+        if c < 0 {
+            break
+        }
+        if c == 58 {
+            words.push("")
+        } else {
+            words[words.len() - 1] = words[words.len() - 1] + c.to_char()
+        }
+        i = i + 1
+    }
+    let field = |k: Int| address(words.get(k) ?? "") ?? 0
+    if field(0) != 0 {
+        let mask = field(3)
+        set_address(mut n, field(0), if mask == 0 { 0xffff_ff00 } else { mask }, field(2), field(7), field(8))
+    } else if words[0] != "off" && words[0] != "none" {
+        ask(mut n)
+    }
+}
+
+fn address(s: Str) -> Option[Int] {
+    let parts = s.split(".")
+    if parts.len() != 4 {
+        return None
+    }
+    let mut ip = 0
+    for p in parts {
+        let v = p.parse_int()?
+        if v < 0 || v > 255 {
+            return None
+        }
+        ip = ip << 8 | v
+    }
+    Some(ip)
+}
+
+// ---------- the loop ----------
+
+fn receive(mut n: Net) -> Bool {
+    let done = get(returned(0) + 2, 2)
+    let mut left = 64
+    while n.rx_seen != done && left > 0 {
+        let e = returned(0) + 4 + (n.rx_seen % queue()) * 8
+        let (i, len) = (get(e, 4), get(e + 4, 4))
+        if i < queue() && len > before() && len <= 2048 {
+            frame_in(mut n, frame(i), len - before(), false)
+        }
+        hand(0, n.rx_given, i % queue())
+        n.rx_given = (n.rx_given + 1) & 0xffff
+        n.rx_seen = (n.rx_seen + 1) & 0xffff
+        left = left - 1
+    }
+    if left < 64 {
+        tell(n.card, 0)
+    }
+    n.rx_seen != done
+}
+
+fn timers(mut n: Net) {
+    let t = n.time
+    let mut due = never()
+    n.due = never()
+    for id in 0..<n.conns.len() {
+        if n.conns[id].timer <= t {
+            rang(mut n, id)
+        }
+        if n.conns[id].owed_by <= t {
+            n.conns[id].owed = 2
+            output(mut n, id)
+        }
+        due = due.min(n.conns[id].timer).min(n.conns[id].owed_by)
+    }
+    if !n.past.is_empty() {
+        for (k, p) in n.past.entries() {
+            if p.until <= t {
+                n.past.remove(k)
+            } else {
+                due = due.min(p.until)
+            }
+        }
+    }
+    if !n.held.is_empty() {
+        let held = n.held
+        n.held = held.filter(|h| t - h.since < ms(3000))
+        for h in held {
+            if t - h.since >= ms(3000) {
+                n.free.push(h.slot)
+            } else if t - (n.asked.get(h.ip) ?? 0) >= ms(1000) {
+                n.asked[h.ip] = t
+                arp(mut n, 1, everyone(), h.ip)
+            }
+        }
+        due = due.min(t + ms(1000))
+    }
+    if n.lease.at <= t {
+        lease_rang(mut n)
+    }
+    n.due = n.due.min(due).min(n.lease.at)
+}
+
+pub fn run() {
+    let mut card = 0
+    let mut mac = -1
+    while has_device(card) {
+        if register(card, 8) == 1 {
+            mac = begin(card)
+            break
+        }
+        card = card + 1
+    }
+    if mac < 0 {
+        card = -1
+    }
+    let off = Lease { step: Step.Off, id: 0, at: never(), tries: 0, offered: 0, server: 0, renew: 0, ends: 0 }
+    let mut n = Net { card, mac: mac.max(0), addr: 0, mask: 0, gateway: 0, rx_seen: 0, rx_given: 0, tx_seen: 0, tx_given: 0, tx_told: 0, free: queue()..<2 * queue(), looped: [], conns: [], by_key: map(), past: map(), stuck: [], near: map(), asked: map(), held: [], due: never(), time: now(), lease: off }
+    let _ = memory()
+    if card >= 0 {
+        for i in 0..<queue() {
+            hand(0, i, i)
+        }
+        n.rx_given = queue()
+        tell(card, 0)
+        configured(mut n)
+    } else {
+        network_up(0, 0, 0)
+    }
+    while true {
+        n.time = now()
+        let mut more = false
+        if card >= 0 {
+            let why = register(card, 0x60)
+            if why != 0 {
+                set_register(card, 0x64, why)
+            }
+            more = receive(mut n)
+        }
+        let mut e = next_event()
+        while e >= 0 {
+            event(mut n, e >> 8, e & 255)
+            e = next_event()
+        }
+        if !n.looped.is_empty() {
+            let looped = n.looped
+            n.looped = []
+            for (i, len) in looped {
+                frame_in(mut n, frame(i), len, true)
+                n.free.push(i)
+            }
+            more = true
+        }
+        if n.due <= n.time {
+            timers(mut n)
+        }
+        if n.tx_told != n.tx_given {
+            n.tx_told = n.tx_given
+            tell(card, 1)
+        }
+        if !n.stuck.is_empty() {
+            let stuck = n.stuck
+            n.stuck = []
+            for id in stuck {
+                output(mut n, id)
+            }
+            if !n.stuck.is_empty() && !more {
+                wait(now() + 50_000)
+                continue
+            }
+        }
+        if !more && n.looped.is_empty() && n.tx_told == n.tx_given {
+            wait(n.due)
+        }
+    }
+}
+
+// What a program for a virtual machine does first, before its `main`.
+pub fn start() {
+    limen_vm_start(run)
+}

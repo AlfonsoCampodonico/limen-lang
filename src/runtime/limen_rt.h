@@ -2538,6 +2538,53 @@ W_RT WStr *w_mmio_writes(uint32_t at, const char *where);
    ones by the address of a region of their own. */
 W_RT void w_irq_wait(uint32_t at, const char *where);
 W_RT void w_irq_handle(uint32_t at, WClo *run, const char *where);
+/* src/std/vmnet.lmn's calls to limen_vm.c, by number. */
+W_RT void w_vm_start(void (*run)(void));
+#ifdef LIMEN_VM
+int64_t vm_device(int64_t i), vm_reg_get(int64_t i, int64_t at), vm_dma(void), vm_dma_get(int64_t at, int64_t width), vm_dma_sum(int64_t at, int64_t n, int64_t sum), vm_now(void), vm_random(void), vm_net_event(void), vm_sock(int64_t id, int64_t what), vm_born(int64_t addr, int64_t port, int64_t peer, int64_t peer_port), vm_gram(int64_t id, int64_t what), vm_ip_option(int64_t i), vm_gram_in(int64_t addr, int64_t port, int64_t peer, int64_t peer_port, int64_t at, int64_t n);
+void vm_reg_put(int64_t i, int64_t at, int64_t v), vm_irq_on(int64_t i), vm_dma_put(int64_t at, int64_t width, int64_t v), vm_net_wait(int64_t until), vm_up(int64_t id), vm_in(int64_t id, int64_t ahead, int64_t at, int64_t n), vm_in_add(int64_t id, int64_t n, int64_t more_ahead), vm_in_over(int64_t id), vm_out(int64_t id, int64_t from, int64_t at, int64_t n), vm_out_done(int64_t id, int64_t n), vm_gone(int64_t id, int64_t error), vm_gram_refused(int64_t port, int64_t peer, int64_t peer_port), vm_gram_out(int64_t id, int64_t at), vm_net_up(int64_t addr, int64_t dns, int64_t dns2), vm_net_ready(void);
+__attribute__((always_inline)) static inline int64_t w_vm(int64_t op, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e) {
+  switch (op) {
+  case 1: return vm_dma_get(a, 1);
+  case 2: vm_dma_put(a, 1, b); return 0;
+  case 3: return __builtin_bswap16((uint16_t)vm_dma_get(a, 2));
+  case 4: vm_dma_put(a, 2, __builtin_bswap16((uint16_t)b)); return 0;
+  case 5: return __builtin_bswap32((uint32_t)vm_dma_get(a, 4));
+  case 6: vm_dma_put(a, 4, __builtin_bswap32((uint32_t)b)); return 0;
+  case 7: return vm_dma_get(a, b);
+  case 8: vm_dma_put(a, b, c); return 0;
+  case 9: return vm_dma_sum(a, b, c);
+  case 10: return vm_dma();
+  case 11: return vm_device(a);
+  case 12: return vm_reg_get(a, b);
+  case 13: vm_reg_put(a, b, c); return 0;
+  case 14: vm_irq_on(a); return 0;
+  case 15: return vm_now();
+  case 16: vm_net_wait(a); return 0;
+  case 17: return vm_random();
+  case 18: return vm_net_event();
+  case 19: return vm_sock(a, b);
+  case 20: return vm_born(a, b, c, d);
+  case 21: vm_up(a); return 0;
+  case 22: vm_in(a, b, c, d); return 0;
+  case 23: vm_in_add(a, b, c); return 0;
+  case 24: vm_in_over(a); return 0;
+  case 25: vm_out(a, b, c, d); return 0;
+  case 26: vm_out_done(a, b); return 0;
+  case 27: vm_gone(a, b); return 0;
+  case 28: return vm_gram_in(a, b, c, d, e >> 16, e & 0xffff);
+  case 29: return vm_gram(a, b);
+  case 30: vm_gram_out(a, b); return 0;
+  case 31: vm_net_up(a, b, c); return 0;
+  case 32: return vm_ip_option(a);
+  case 34: vm_gram_refused(a, b, c); return 0;
+  case 33: __atomic_thread_fence(__ATOMIC_SEQ_CST); return 0;
+  }
+  return -1;
+}
+#else
+static inline int64_t w_vm(int64_t op, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e) { (void)op; (void)a; (void)b; (void)c; (void)d; (void)e; return -1; }
+#endif
 W_RT void w_irq_off(uint32_t at, const char *where);
 W_RT void w_irq_raise(uint32_t at, const char *where);
 W_RT int64_t w_float_bits(double x);

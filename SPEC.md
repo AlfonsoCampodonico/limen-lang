@@ -2779,7 +2779,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0166 | a `bits` type that is not one: a base other than `UInt8` to `UInt64`, no fields, two that share a bit, one past the end, or one of a type that bits cannot be (section 4, Bits types) |
 | E0167 | a number written for a field of a `bits` type that has more bits than the field |
 | E0168 | an error set, `A \| B`, with a member that is not an error known by name, two types of one name, or more than 16 members (section 4) |
-| E0169 | something a microcontroller has not, in a program for one (section 17, Microcontrollers), or `root.chip` in a program for a computer |
+| E0169 | something a microcontroller or a virtual machine has not, in a program for one (section 17, Microcontrollers, Virtual machines), or `root.chip` in a program for a computer |
 | E0170 | a `device` or `chip` that is not one: a register that overlaps another, is not at a multiple of its size or is of a type a register cannot hold; or a device used as a struct; or an interrupt whose number is taken or that the board has not (section 4, Devices, Interrupts) |
 | E0171 | a function that runs in an interrupt and takes memory, waits, or calls what is not known where it is given (section 4, Interrupts) |
 | E0201 | type mismatch |
@@ -2969,6 +2969,7 @@ upat       = "_" | IDENT | tuplepat ;
   | `macos-app` | an app for a Mac, `NAME.app` or a disk image with it, on a Mac (Apps for macOS, below) |
   | `ios-simulator` | an app for the iPhone and iPad simulators, on a Mac with Xcode (Apps for iOS, below) |
   | `wasi-wasm32` | a WebAssembly module: a library for JavaScript when the program has `@export` functions, or else a command (WebAssembly, below) |
+  | `vm-x86_64` | a program that is its own operating system, for a virtual machine (Virtual machines, below) |
   | `rp2350` | a program for the RP2350, the chip of the Raspberry Pi Pico 2, with no operating system (Microcontrollers, below) |
   | `rp2350-riscv` | the same for the RISC-V processors that chip has besides its Arm ones |
   | `rp2040` | the same for the RP2040, the chip of the first Raspberry Pi Pico |
@@ -3104,6 +3105,18 @@ upat       = "_" | IDENT | tuplepat ;
   `cpu`, `clock`, `interrupts`, `flash` and `ram` are needed. An address that is not a multiple of 4 is that of a register of one byte. In QEMU the console is the terminal, and `setup` is left out, since the chip there is ready as it is. A stack that is too deep stops the program on these chips as well, by their memory protection unit, which takes up to 512 bytes of each stack; the few made without one do not notice. A mistake in the table is E0321, and only the program's own limen.toml counts.
 
   `limen build --target qemu-m33 app.lmn` gives `app.elf` for `qemu-system-arm -M mps2-an505 -nographic -monitor none -serial none -semihosting-config enable=on,target=native -kernel app.elf`: its console is the terminal, its exit status QEMU's, and its memory as large as a Pico 2's. Arguments follow the program's name in `arg=`: `...,target=native,arg="app one two"`.
+- **Virtual machines.** `limen build --target vm-x86_64 api.lmn` makes a program that starts with no operating system under it: `api.elf`, one file of about 1 MB, which is the kernel of a virtual machine. It needs Zig, as other targets do. This is experimental, and outside the promise of section 20.
+
+  The program is what `linux-x86_64` makes, `@os("linux")` code and all, with tasks, TCP, UDP, HTTP, TLS and what is made of them (`postgres`, `redis`, `grpc`). What differs:
+
+  - **Running it here.** `limen run --target vm-x86_64 --grant listen=0.0.0.0:8080 api.lmn -- ARGS` builds a program and starts it in [QEMU](https://www.qemu.org) (`brew install qemu`, `apt install qemu-system-x86`), with 512 MB of memory. The terminal is its stdin, stdout and stderr, its exit status is the command's, and each TCP port that a `listen` grant names is that port of `127.0.0.1` here. The program finds this computer at `10.0.2.2`. It does not get this shell's environment.
+  - **Starting it elsewhere.** The file is what `qemu-system-x86_64 -M microvm -cpu max -kernel api.elf` takes, and the `kernel_image_path` of [Firecracker](https://firecracker-microvm.github.io) (tried with 1.11). The machine needs a processor with `rdrand`, and may have a `virtio-net` card on the MMIO bus (`-global virtio-mmio.force-legacy=false`). The first serial port is the console. The program ends the machine when it ends.
+  - **The kernel command line** (`-append`) has what a program is started with: `NAME=value` is a variable of its environment, and what follows ` -- ` is its command line, so `-append "LOG_LEVEL=info -- --grant listen=0.0.0.0:8080"`. With `limen build --grant` the grants are in the program, and what follows is all its own.
+  - **The network.** The machine asks for its address with DHCP, and `main` starts when it has one, or after 5 seconds. `ip=ADDRESS::GATEWAY:MASK::eth0:off:DNS` on the command line gives it one, as Linux takes it, and `ip=off` none. It is IPv4 only, and a UDP datagram holds at most 1,472 bytes.
+  - **Root.** `root.fs`, `exec` and `ui` are E0169: there are no files and no other programs. What a program needs of a file is put in it with `embed`; the certificates it trusts too, with `net.trusting`, since there is no list of a system's. `root.signals` is there, and none comes.
+  - **One processor.** Tasks take turns on one, whatever the machine has.
+  - `limen test` does not take it.
+
 - **Apps for macOS.** `limen build --target macos-app todo.lmn` makes an app of a program that uses `ui`: `todo.app`, which the Finder opens and which goes in Applications as any other does. It is built on a Mac with Apple's command line tools, for Apple silicon, and runs on macOS 14 and later. This is experimental, as `ui` is.
 
   The `[app]` table of limen.toml says what the app is called, and has these lines, none of which it must have:
@@ -6112,6 +6125,7 @@ Only the latest minor release gets patch releases, security fixes included. A fi
 - What is marked experimental: the `ui` module and its capability `Ui`, and the `quic` module (section 19).
 - `limen build --quick` (section 17), experimental too: which programs it takes, and whether the flag stays.
 - Microcontrollers, which have run in emulators and not on a real board: `device`, `chip`, `Addr` and `root.chip` (section 4, Devices), the `mmio` module (section 19), and in sections 17 and 18 the `--target` names of chips, boards and QEMU, `[board.NAME]`, `limen flash` and `limen gen` from an SVD file.
+- Programs that are a virtual machine's kernel (section 17, Virtual machines): the `--target` name `vm-x86_64`, and what the kernel command line takes.
 
 ### Exceptions
 

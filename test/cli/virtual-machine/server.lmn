@@ -1,0 +1,13 @@
+use http
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("0.0.0.0:{root.args()[0]}")?
+    root.stdout.print("listening")
+    let stop: Chan[()] = channel(1)
+    http.server(root.clock).serve_until(l, stop, |r| {
+        if r.path == "/end" {
+            stop.close()
+        }
+        http.text(200, "{r.method} {r.path} {r.body.len()}\n")
+    })
+}

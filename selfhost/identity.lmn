@@ -129,6 +129,7 @@ fn own() -> List[(Str, Bytes)] {
         ("types.lmn", embed_bytes("types.lmn")),
         ("units.lmn", embed_bytes("units.lmn")),
         ("versions.lmn", embed_bytes("versions.lmn")),
+        ("vm.lmn", embed_bytes("vm.lmn")),
         ("walk.lmn", embed_bytes("walk.lmn")),
         ("watch.lmn", embed_bytes("watch.lmn")),
         ("wrapping.lmn", embed_bytes("wrapping.lmn")),
@@ -148,7 +149,7 @@ pub fn digest() -> Str {
     for name in std.keys().sort() {
         h = mix(mix(h, name.to_bytes()), (std.get(name) ?? "").to_bytes())
     }
-    for text in [sources.runtime(), sources.runtime_header(), sources.tls()] {
+    for text in [sources.runtime(), sources.runtime_header(), sources.tls(), sources.board(), sources.vm()] {
         h = mix(h, text.to_bytes())
     }
     hex64(h)
