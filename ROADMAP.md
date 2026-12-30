@@ -27,8 +27,8 @@ Before 1.0:
 - No memory leak in programs built with `--dev --target linux-x86_64` that
   decode JSON or YAML, and CI builds with the two flags together.
 - What the promise of 1.0 leaves out: `quic`, `--quick` and microcontrollers,
-  decided on 2026-12-30 (SPEC.md section 20). `ui` is out too, unless it
-  leaves its experimental state first.
+  decided on 2026-12-30 (SPEC.md section 20). `ui` is in it on macOS and
+  Linux, and out on iOS.
 - One commit with every test passing on Linux x86-64, Linux arm64 and macOS.
 
 Getting Limen to people:
@@ -53,10 +53,6 @@ For web services and small APIs:
 For Kubernetes:
 
 - Operators and `limen deploy` run on a real EKS or GKE cluster.
-
-The rest:
-
-- `ui` out of its experimental state.
 
 ### Later, the larger pieces
 
@@ -1186,13 +1182,13 @@ frames can hang or crash the program, and the debug backend does better.
   visits, in memory while the page is open or, from a worker, left on the
   disk for databases larger than memory (SPEC 17).
 - Desktop windows: the std `ui` module (AppKit on macOS, GTK 4 on Linux
-  under Wayland) is in, experimental, with menus, toolbars, sidebars,
+  under Wayland) is in, and under the promise of 1.0, with menus, toolbars, sidebars,
   images, drawings, canvases that hear the keys and the pointer, several windows, a search field in the
   toolbar, menus on any widget and line, buttons beside a line that is drawn
   aside, dialogs that grant the file or folder picked, the clipboard behind a grant, screen readers, the desktop's
   own style, and one set of measures for every platform. `limen build --target macos-app`
   makes a program an app, `NAME.app`, or a disk image to hand it out in.
-  Next for it: a release out of its experimental state. Left of the apps:
+  Left of the apps:
   the Mac App Store, whose sandbox takes the place of ours, and documents
   that the Finder opens with an app.
 - Whole iPhone and iPad apps in Limen: the std `ui` module on UIKit

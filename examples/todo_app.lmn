@@ -1,5 +1,5 @@
-// A to-do list in a window of its own, kept in todo.json. The `ui` module
-// is experimental: on macOS the widgets are AppKit's, on Linux GTK's.
+// A to-do list in a window of its own, kept in todo.json. On macOS the
+// widgets are AppKit's, on Linux GTK's.
 //
 //   limen run examples/todo_app.lmn --grant ui=window --grant ui=files --grant ui=clipboard --grant fs=.
 //

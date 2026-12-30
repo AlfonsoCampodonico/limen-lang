@@ -1,6 +1,6 @@
 // A cluster's pods in a window of its own, kept up to date by watches: pick
-// one to read its containers, events and logs. The `ui` module is experimental:
-// on macOS the widgets are AppKit's, on Linux GTK's.
+// one to read its containers, events and logs. On macOS the widgets are
+// AppKit's, on Linux GTK's.
 //
 // With a kubeconfig, whose directory and API server are the grants:
 //

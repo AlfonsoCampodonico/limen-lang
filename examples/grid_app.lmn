@@ -1,8 +1,7 @@
 // A grid of cells in a window, drawn by the program: it scrolls with the
-// wheel and the keys, drags out a selection, and edits a cell in place. The
-// `ui` module is experimental, and Canvas is at its best on macOS. On iOS a
-// finger scrolls, two taps edit a cell, and what is selected is drawn out from
-// where it is.
+// wheel and the keys, drags out a selection, and edits a cell in place. On
+// iOS a finger scrolls, two taps edit a cell, and what is selected is drawn
+// out from where it is.
 //
 //   limen run examples/grid_app.lmn --grant ui=window
 use ui
