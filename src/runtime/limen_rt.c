@@ -2491,12 +2491,12 @@ W_RT void Cap_revoke(WCap *k) {
 char **g_hosts;
 int g_nhosts;
 char *g_fs_root;
-bool g_ui, g_ui_files, g_ui_clip;
+bool g_ui, g_ui_files, g_ui_clip, g_ui_recent;
 const WUiHooks *w_ui_hooks;
 W_RT bool Cap_ui_allows(WCap *c, WStr *what) {
   (void)c;
   return (g_ui && what->len == 6 && memcmp(what->data, "window", 6) == 0) || (g_ui_files && what->len == 5 && memcmp(what->data, "files", 5) == 0)
-         || (g_ui_clip && what->len == 9 && memcmp(what->data, "clipboard", 9) == 0);
+         || (g_ui_clip && what->len == 9 && memcmp(what->data, "clipboard", 9) == 0) || (g_ui_recent && what->len == 6 && memcmp(what->data, "recent", 6) == 0);
 }
 bool g_fs_ro;
 static bool g_fs_named;   /* `fs=args` */
@@ -2753,8 +2753,10 @@ static void w_grant(const char *g) {
     g_ui_files = true;
   } else if (strcmp(g, "ui=clipboard") == 0) {
     g_ui_clip = true;
+  } else if (strcmp(g, "ui=recent") == 0) {
+    g_ui_files = g_ui_recent = true;
   } else if (strncmp(g, "ui=", 3) == 0) {
-    w_usage("ui grant: write ui=window, ui=files or ui=clipboard");
+    w_usage("ui grant: write ui=window, ui=files, ui=recent or ui=clipboard");
   } else w_usage("unknown grant");
 }
 #ifndef LIMEN_ONE
@@ -2927,7 +2929,7 @@ W_RT void w_init(int argc, char **argv) {
   free(within);
   if (g_ui_files && w_ui_hooks) {
     int far = g_no_sandbox || g_nexec > 0 ? -1 : w_fs_far_open();
-    w_ui_hooks->files(w_folder_picked, far);
+    w_ui_hooks->files(w_folder_picked, far, g_ui_recent);
     if (far >= 0) close(far);
   }
   if (g_ui && w_ui_hooks) w_ui_hooks->connect(!g_no_sandbox);   /* the display, which the sandbox puts out of reach */

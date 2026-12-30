@@ -30,7 +30,8 @@
 // Windows need a grant, `--grant ui=window`; without it `run` gives
 // Err(Denied(...)). `open_file`, `edit_file` and `save_file` ask the user for
 // a file, under `--grant ui=files`, and give the program that file alone;
-// `open_folder` asks for a folder.
+// `open_folder` asks for a folder. Under `--grant ui=recent`, `open_recent`
+// opens one of those again in a later run.
 // `copy` and `paste` reach the clipboard, under `--grant ui=clipboard`.
 // `start` runs the same three without a window, for tests.
 use list
@@ -2694,6 +2695,29 @@ pub fn open_folder(ui: Ui, title: Str, kinds: List[Str]) -> Result[Option[Folder
         Err(Failed("ui: " + text))
     }
 }
+
+// The folders the user picked here before, by where they are, the last one
+// first and ten at most. They are kept for the program, by where it is, from
+// one run to the next, and it can't add to them. None on iOS.
+pub fn recent_folders(ui: Ui) -> Result[List[Str], IoError] {
+    if !ui.allows("recent") { return Err(no_recent()) }
+    let id = limen_ui_pick("r", "", "", "")
+    let (kind, text) = (limen_ui_file_kind(id), limen_ui_file_text(id))
+    if kind == "e" { Err(Failed("ui: " + text)) } else { Ok(text.lines()) }
+}
+
+// One of them again, without a dialog. One that is gone by now is an error,
+// and is not among them any more.
+pub fn open_recent(ui: Ui, path: Str) -> Result[Folder, IoError] {
+    if !ui.allows("recent") { return Err(no_recent()) }
+    let id = limen_ui_pick("a", "", path, "")
+    let (kind, text) = (limen_ui_file_kind(id), limen_ui_file_text(id))
+    if kind != "d" { return Err(Failed("ui: " + text)) }
+    let path = text.split("\u{1f}").skip(1).join("\u{1f}")
+    Ok(Folder { fs: ui.folder(path), path: path, file: None })
+}
+
+fn no_recent() -> IoError { Denied("ui: folders that were picked before are not granted (--grant ui=recent)") }
 
 fn pick(ui: Ui, kind: Str, title: Str, name: Str, kinds: List[Str]) -> Result[Option[File], IoError] {
     if !ui.allows("files") {

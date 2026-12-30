@@ -229,11 +229,11 @@ static NSColor *ui_own_ink(NSString *icon);
   [self hovered];
 }
 // The title of a section, a line of two, and the chosen one stand out; where
-// the row marks that one, a section's is as large as the others and only faint.
+// the row marks that one, a section's is as large as the others, and faint.
 - (void)weigh {
   BOOL over = (self.is & UI_SECTION) != 0, two = self.imageView.hidden && self.note.stringValue.length && !self.brief[1].active;
   BOOL faint = over && !self.textField;
-  self.title.font = [NSFont systemFontOfSize:over && !faint ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:!faint && (over || two || self.chosen) ? NSFontWeightSemibold : NSFontWeightRegular];
+  self.title.font = [NSFont systemFontOfSize:over && !faint ? NSFont.smallSystemFontSize : NSFont.systemFontSize weight:over || (!faint && (two || self.chosen)) ? NSFontWeightSemibold : NSFontWeightRegular];
 }
 // Whether the pointer is over it, which a list that came anew, or was scrolled
 // under it, does not say by itself.
@@ -4964,6 +4964,6 @@ static char **ui_args(int *argc, char **argv) {
     return ui_app_args(grants, home, argc, argv);
   }
 }
-static void ui_help(const char *name, void (*allow)(const char *dir)) { (void)name; ui_files_help(allow); }
+static void ui_help(const char *name, void (*allow)(const char *dir)) { ui_files_help(name, allow); }
 static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done, ui_args };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

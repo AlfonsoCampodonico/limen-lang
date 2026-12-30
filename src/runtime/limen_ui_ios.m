@@ -2379,6 +2379,7 @@ int64_t limen_ui_pick(const char *kind, const char *title, const char *name, con
   static pthread_mutex_t turn = PTHREAD_MUTEX_INITIALIZER;   // one dialog at a time
   @autoreleasepool {
     char k = kind[0];
+    if (k == 'r' || k == 'a') return ui_files_keep(k == 'r' ? 't' : 'e', -1, strdup(k == 'r' ? "" : "iOS keeps no folders that were picked before"));
     NSMutableArray<UTType *> *types = [NSMutableArray array];
     for (NSString *s in [ui_string(kinds, strlen(kinds)) componentsSeparatedByString:@"\n"]) {
       UTType *t = s.length ? [UTType typeWithFilenameExtension:s] : nil;

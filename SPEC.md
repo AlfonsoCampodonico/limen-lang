@@ -1376,7 +1376,7 @@ Memory is managed by reference counting, natively, with no garbage collector (`a
 | `root.listen` | `Listen` | only with `--grant listen=HOST[:PORT]` (repeatable), a range of addresses, or `*` for any address; with `/udp` after it, for UDP (section 10) |
 | `root.exec` | `Exec` | only with `--grant exec=PROGRAM` (repeatable), `--grant 'exec=PROGRAM ARGS\|ARGS...'` (that program with arguments starting with one of those, below) or `--grant exec=*` |
 | `root.foreign` | `Foreign` | only with `--grant foreign=LIB` (repeatable, or several at once: `foreign=z,sqlite3`) or `--grant foreign=*`: calls into C libraries |
-| `root.ui` | `Ui` | windows on the desktop, only with `--grant ui=window`, files and folders its user picks in a dialog, only with `--grant ui=files`, and the clipboard, only with `--grant ui=clipboard`: the `ui` module (section 19), experimental |
+| `root.ui` | `Ui` | windows on the desktop, only with `--grant ui=window`, files and folders its user picks in a dialog, only with `--grant ui=files`, those folders again in a later run, only with `--grant ui=recent`, and the clipboard, only with `--grant ui=clipboard`: the `ui` module (section 19), experimental |
 | `root.chip` | the program's `chip` | on a microcontroller, always: its devices (section 4, Devices); elsewhere E0169 |
 
 `root.args()` is the `List[Str]` of command-line arguments after `--`: `limen run app.lmn -- a b`. A program with grants built in (section 17) has its whole command line there.
@@ -5801,6 +5801,8 @@ Looks that depend on where the caret is, as signs that show while it is in them,
 | `f.close()` | gives it back; using it is an error from then on |
 
 | `open_folder(ui, title, kinds) -> Result[Option[Folder], IoError]` | the dialog to pick a folder: `folder.fs` is an `Fs` of all that is in it, for reading and writing, and `folder.path` says where it is. With `kinds`, as for `open_file`, the user can also pick such a file, which gives the folder it is in, and `folder.file` its name |
+
+**Folders again.** `--grant ui=recent` is `ui=files` and more: a folder the user picks is the program's in later runs too. `ui.recent_folders(ui) -> Result[List[Str], IoError]` says where the last ten are, the last one first, and `ui.open_recent(ui, path) -> Result[Folder, IoError]` opens one without a dialog. The helper keeps them, in the user's `Application Support/Limen/recent` on macOS and `$XDG_STATE_HOME/limen/recent` on Linux, for the program that is at that place on the disk, so another one or a copy elsewhere has its own. A path that is not among them is `Err(Failed)`, as is a folder that is gone or has become a link, which is then forgotten. A program that `fs` lets write to that place could add to them, as it could be given the folder. iOS keeps none.
 
 A picked folder is the program's until it ends, also while its sandbox is on: the helper that shows the dialog, which is outside, hands over the leave for that folder, and the program can give itself none. `ui.folder(path)`, a method of `Ui`, is the `Fs` of a folder that was picked before, and refuses everything for any other path. It does not go together with an `exec` grant, as `folder` grants do not.
 

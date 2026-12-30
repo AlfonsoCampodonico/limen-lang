@@ -480,7 +480,7 @@ static void unseen(void) {
   }
 }
 __attribute__((constructor)) static void drive(int argc, char **argv) {
-  if (argc > 0 && strcmp(argv[0], UI_FILES_NAME) == 0) {
+  if (argc > 0 && (strcmp(argv[0], UI_FILES_NAME) == 0 || strcmp(argv[0], UI_RECENT_NAME) == 0)) {
     picks = strdup(getenv("UI_PICK") ?: "");
     allows();
     if (getenv("UI_BEHIND")) { unseen(); return; }

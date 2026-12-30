@@ -3211,7 +3211,7 @@ static void ui_files_show(const UiAsk *a) { g_idle_add(ui_files_dialog, (gpointe
 static void ui_help(const char *name, void (*allow)(const char *dir)) {
   if (strcmp(name, UI_READER_NAME) == 0) ui_reader_help();
   if (strcmp(name, UI_STYLE_NAME) == 0) ui_style_help();
-  ui_files_help(allow);
+  ui_files_help(name, allow);
 }
 static const WUiHooks ui_hooks = { ui_help, ui_files_start, ui_connect, ui_run, ui_done, NULL };
 __attribute__((constructor)) static void ui_register(void) { w_ui_hooks = &ui_hooks; }

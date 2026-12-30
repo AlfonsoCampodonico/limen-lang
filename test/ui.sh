@@ -126,6 +126,18 @@ if [ -n "$one" ]; then want=$(printf -- '- true written false\na.md true written
 else want=$(printf 'a.md true written false\nnothing\nnothing'); fi
 [ "$said" = "$want" ] || { echo "ui: the folders said $said"; exit 1; }
 [ "$(cat "$tmp/pick/two/new.md")" = written ] || { echo "ui: nothing in the picked folder"; exit 1; }
+# and in a later run, for a program that may: the last one first, none that is
+# gone, and nothing for another program or without the grant
+kept() { HOME="$tmp/home" XDG_STATE_HOME="$tmp/home/state" UI_PICK="$1" sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/recent.lmn" "$2" --grant ui=recent; }
+mkdir -p "$tmp/home" "$tmp/pick/gone"
+echo a > "$tmp/pick/one/a.md"
+said=$(kept "$tmp/pick/one;$tmp/pick/gone;" "1000 cb0;2500 cb0;4000 q") || { echo "ui: the folders to keep failed"; exit 1; }
+[ "$said" = "$(printf '[]\nfalse\npicked one\npicked gone')" ] || { echo "ui: the folders to keep said $said"; exit 1; }
+rmdir "$tmp/pick/gone"
+said=$(kept "" "1000 cb2;2000 cb1;3000 q") || { echo "ui: the kept folders failed"; exit 1; }
+[ "$said" = "$(printf '["gone", "one"]\nfalse\none a\n\nno gone')" ] || { echo "ui: the kept folders said $said"; exit 1; }
+said=$(kept "" "1000 q") || { echo "ui: the folders still kept failed"; exit 1; }
+[ "$said" = "$(printf '["one"]\nfalse')" ] || { echo "ui: the folders still kept said $said"; exit 1; }
 # all that can be done in one, which on Linux the helper does
 mkdir "$tmp/pick/three"
 echo no > "$tmp/pick/secret.txt"
