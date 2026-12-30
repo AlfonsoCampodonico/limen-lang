@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "protobuf-of.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "All\nmessage All\n  1 a: One int64 \n  2 b: One sfixed32 \n  3 c: One uint32 \n  4 d: One float \n  5 e: One bytes \n  6 color: Optional enum Color\n  7 items: Repeated message Item\n  8 far: One message Item2\n  9 by_id: MapOf(\"int64\") message Item\n  10 page: One message Page_Item\n  11 tag: One string \n  20 email: OneOf(\"contact\") string \n  21 phone_number: OneOf(\"contact\") sint64 \n  22 home: OneOf(\"contact\") message Item\nenum Color [(\"Red\", 0), (\"DarkBlue\", 7)]\nmessage Item\n  1 name: One string \n  2 parts: Repeated message Item\nmessage Item2\n  1 far: One bool \nmessage Page_Item\n  1 rows: Repeated message Item\n  2 next: Optional string \nOk(Item { name: \"a\", parts: [Item { name: \"b\", parts: [] }] })\nOk(Page { rows: [Item { name: \"z\", parts: [] }], next: None })\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,12 @@
+{
+  "kind": "tsan",
+  "file": "grpc-services.lmn",
+  "grants": [
+    "net=127.0.0.1",
+    "listen=127.0.0.1:0"
+  ],
+  "args": [],
+  "stdout": "health: Ok(true) Ok(false) true\nthen: Ok(true)\nplain: Ok((true, Some(\"1\")))\n  Ok(Some(8000)) answered as Some(\"gzip\")\n  Ok(None)\ngzip: Ok((true, Some(\"1\")))\n  Ok(Some(8000)) answered as Some(\"gzip\")\n  Ok(None)\nno encoding: Some(\"13\") Some(\"a message is compressed, and no `grpc-encoding` says how\") None\nanother: Some(\"12\") Some(\"a message is compressed with `zstd`, and only gzip is known here\") Some(\"gzip\")\nnot gzip: Some(\"13\") Some(\"a compressed message does not read: compress: not gzip data\") None\nbig: Err(grpc.Status { code: ResourceExhausted, message: \"a compressed message is larger than the 4194304 bytes allowed\", details: bytes([]) })\nraw: Ok(8000)\nraw: Ok(8000)\nservices: [\"grpc.health.v1.Health\", \"grpc.reflection.v1.ServerReflection\", \"grpc.reflection.v1alpha.ServerReflection\", \"h.Own\", \"t.Orders\"]\nfile t.proto package t proto3\n  Order: [\"lines\", \"note\", \"prices\"] [\"PricesEntry\"]\n  Line: [\"text\", \"phase\"] []\n  Phase: [\"PHASE_UNSPECIFIED\", \"PHASE_OPEN\", \"PHASE_PARTLY_PAID\"] []\n  Orders: [\"Double\"] []\nfile t.proto package t proto3\n  Order: [\"lines\", \"note\", \"prices\"] [\"PricesEntry\"]\n  Line: [\"text\", \"phase\"] []\n  Phase: [\"PHASE_UNSPECIFIED\", \"PHASE_OPEN\", \"PHASE_PARTLY_PAID\"] []\n  Orders: [\"Double\"] []\nfile t.proto package t proto3\n  Order: [\"lines\", \"note\", \"prices\"] [\"PricesEntry\"]\n  Line: [\"text\", \"phase\"] []\n  Phase: [\"PHASE_UNSPECIFIED\", \"PHASE_OPEN\", \"PHASE_PARTLY_PAID\"] []\n  Orders: [\"Double\"] []\nfile t.proto package t proto3\n  Order: [\"lines\", \"note\", \"prices\"] [\"PricesEntry\"]\n  Line: [\"text\", \"phase\"] []\n  Phase: [\"PHASE_UNSPECIFIED\", \"PHASE_OPEN\", \"PHASE_PARTLY_PAID\"] []\n  Orders: [\"Double\"] []\nfile h/own.proto package h proto3\n  Own: [\"Do\"] []\nfile h/dep.proto package h proto3\n  Dep: [] []\nfile h/dep.proto package h proto3\n  Dep: [] []\nerror: 5 `t.Nope` is not known here\nerror: 5 the extension 0 of `t.Line` is not known here\nerror: 3 the request asks for nothing\nservices: [\"grpc.health.v1.Health\", \"grpc.reflection.v1.ServerReflection\", \"grpc.reflection.v1alpha.ServerReflection\", \"h.Own\", \"t.Orders\"]\nwatch: Some(3)\nwatch: Some(1)\nwatch: Some(2)\nwatch: grpc: UNAVAILABLE: the server is stopping\nstopped: 3\n",
+  "stderr": "",
+  "exit": 0
+}

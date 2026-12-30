@@ -1,0 +1,13 @@
+pub interface Has {
+    fn has(self, name: Str) -> Bool
+}
+
+pub fn each(xs: List[Int], f: fn(Int)) {
+    for x in xs {
+        f(x)
+    }
+}
+
+pub fn ask[T: Has](t: T) -> Bool {
+    t.has("nothing")
+}

@@ -1,0 +1,7 @@
+pub fn run[T](t: T) -> Int {
+    twice(1)
+}
+
+pub fn twice(n: Int) -> Int {
+    n * 2
+}

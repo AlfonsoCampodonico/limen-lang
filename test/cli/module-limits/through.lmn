@@ -1,0 +1,7 @@
+// The capability goes through a generic function of a module without a
+// limit, and to a method the interface has by default.
+use pass
+
+fn main(root: Root) {
+    pass.on(root.fs)
+}

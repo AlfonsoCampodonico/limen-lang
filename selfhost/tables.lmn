@@ -292,7 +292,8 @@ pub fn read(file: Int, src: Str) -> Result[List[Table], diag.Diag] {
             r = r.end_line()?
         } else {
             let lo = r.pos
-            let (name, next) = r.key()?
+            // (`"util/*" = []`: quotes for what a plain key cannot say)
+            let (name, next) = if r.at("\"") { r.string()? } else { r.key()? }
             r = next.skip_spaces()
             if !r.at("=") {
                 return Err(r.fail(r.pos, "expected `=`"))

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-compress-zstd.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true\nempty: 0 true true\none: 1 true true\nzeros: 5000 true true\nrows: 2544 true true\nnoise: 3000 true true\nmixed: 8088 true true\nOk(\"one two\")\ntrue Err(\"compress: the data is larger than the maximum of 100000 bytes\")\nErr(\"compress: not zstd data\")\nErr(\"compress: the zstd data's checksum does not match\")\n0 damaged ones taken\n",
+  "stderr": "",
+  "exit": 0
+}

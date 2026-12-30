@@ -1,0 +1,110 @@
+// A client over several servers: turns, health, a server that goes away and
+// comes back, one that never was, deadlines.
+use grpc
+use http2
+use protobuf
+
+fn count(c: grpc.Client, n: Int, clock: Clock) -> List[(Str, Int)] {
+    let mut seen: Map[Str, Int] = map()
+    for _ in 0..<n {
+        let k = match c.call_bytes_within(clock, 5s, "/t.S/Who", bytes([])) {
+            Ok(b) => b.to_str(),
+            Err(e) => e.code.name(),
+        }
+        seen[k] = (seen.get(k) ?? 0) + 1
+    }
+    seen.entries().sort_by(|x| x.0)
+}
+
+// Until `f` holds, for what takes a moment.
+fn until(clock: Clock, f: fn() -> Bool) -> Bool {
+    for _ in 0..<400 {
+        if f() {
+            return true
+        }
+        clock.sleep(25ms)
+    }
+    false
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let (clock, net) = (root.clock, root.net)
+    let listen = root.listen
+    let Ok(a) = listen.on("127.0.0.1:0") else { panic("listen") }
+    let Ok(b) = listen.on("127.0.0.1:0") else { panic("listen") }
+    let Ok(gone) = listen.on("127.0.0.1:0") else { panic("listen") }
+    let nowhere = gone.port()
+    gone.close()
+    let (pa, pb) = (a.port(), b.port())
+    let ha = grpc.health()
+    let who = |name: Str| grpc.unary("/t.S/Who", |_b, _md| Ok(name.to_bytes()))
+    let slow = grpc.unary("/t.S/Slow", |_b, _md| {
+        clock.sleep(1s)
+        Ok(bytes([]))
+    })
+    let stop: Chan[()] = channel(1)
+    let done: Chan[()] = channel(1)
+    let _ = group g until done.recv() {
+        g.go(|| {
+            let _ = grpc.serve_until(http2.server(clock), a, stop, [who("a"), slow] + ha.methods())
+            // and it is back, under the same address
+            clock.sleep(300ms)
+            let mut l = listen.on("127.0.0.1:{pa}")
+            while l.is_err() {
+                clock.sleep(50ms)
+                l = listen.on("127.0.0.1:{pa}")
+            }
+            if let Ok(l) = l {
+                let _ = grpc.serve_forever(http2.server(clock), l, [who("a2")])
+            }
+        })
+        g.go(|| {
+            // no health checks: it counts as healthy
+            let _ = grpc.serve_forever(http2.server(clock), b, [who("b")])
+        })
+        let targets = ["127.0.0.1:{pa}", "127.0.0.1:{pb}", "127.0.0.1:{nowhere}"]
+        let c = grpc.balance(net, clock, targets, tls: false, health: Some(""))
+        out.print("turns: {count(c, 10, clock)}")
+        out.print("stream: {c.open("/t.S/Who").map(|s| {
+            let mut s = s
+            let _ = s.send(bytes([]))
+            let _ = s.close_send()
+            s.recv().map(|m| m.is_some())
+        })}")
+
+        ha.set("", false)
+        out.print("only b: {until(clock, || count(c, 4, clock) == [("b", 4)])}")
+        ha.set("", true)
+        out.print("both: {until(clock, || count(c, 4, clock) == [("a", 2), ("b", 2)])}")
+
+        let slow_one = grpc.balance(net, clock, ["127.0.0.1:{pa}"], tls: false)
+        out.print("slow: {slow_one.call_bytes_within(clock, 200ms, "/t.S/Slow", bytes([]))}")
+        slow_one.close()
+
+        // stopping: no call fails, whichever server it was for
+        stop.send(())
+        ha.stop()
+        let during = count(c, 200, clock)
+        out.print("none failed: {during.all(|x| x.0 == "a" || x.0 == "b" || x.0 == "a2")}")
+        out.print("back: {until(clock, || count(c, 4, clock) == [("a2", 2), ("b", 2)])}")
+
+        // the upkeep in a task of its own, and a list from somewhere else
+        let which = shared(["127.0.0.1:{nowhere}"])
+        let found = grpc.balance_by(net, clock, || Ok(which.get()), tls: false)
+        out.print("nowhere: {count(found, 2, clock)}")
+        out.print("why: {found.call_bytes("/t.S/Who", bytes([])).map_error(|e| e.message().contains("no server can be reached: 127.0.0.1:{nowhere} at 127.0.0.1: "))}")
+        which.set(["127.0.0.1:{pb}"])
+        let over: Chan[()] = channel(1)
+        let _ = group t {
+            t.go(|| found.tend(over))
+            out.print("found: {until(clock, || count(found, 1, clock) == [("b", 1)])}")
+            over.send(())
+        }
+        let none = grpc.balance_by(net, clock, || Err(Failed("not today")), tls: false)
+        out.print("{none.call_bytes("/t.S/Who", bytes([]))}")
+        found.close()
+        out.print("closed: {count(found, 1, clock)}")
+        done.send(())
+    }
+}
