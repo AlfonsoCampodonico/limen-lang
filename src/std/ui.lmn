@@ -1866,7 +1866,7 @@ fn input(what: Int, text: Str) -> Option[Input] {
         9 => Some(Clicked(whole(0))),
         10 => Some(Closed(whole(0))),
         11 => Some(WheelAt(at(0), at(1))),
-        13 => Some(Input.Dark(whole(0) == 1)),
+        14 => Some(Input.Dark(whole(0) == 1)),
         _ => None,
     }
 }

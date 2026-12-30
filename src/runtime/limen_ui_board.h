@@ -11,12 +11,12 @@
      8 FROM TO TEXT      the field's text, and what is selected in bytes
      9 ID   a control was pressed           10 ID   a tab is to close
      11 X Y where the pointer is, before a 6 when that is another place
-     13 1   the platform's style is dark, or 13 0, light again
+     14 1   the platform's style is dark, or 14 0, light again
    The pointer and the wheel say more than a program can draw. So of 1, 3 and
    6 there is one on its way at a time, with its number as the event's change;
    what comes meanwhile is kept, the last place and the sum of the wheel's,
    until the program has drawn what came of that one (the operation Y). */
-enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED, UI_OVER, UI_DARK = 13 };
+enum { UI_SIZED = 1, UI_DOWN, UI_MOVED, UI_UP, UI_ASIDE, UI_WHEEL, UI_PRESSED, UI_EDITED, UI_CLICKED, UI_CLOSED, UI_OVER, UI_DARK = 14 };
 enum { UI_SHIFT = 1, UI_ALT = 2, UI_COMMAND = 4 };
 typedef struct { int id; int64_t sent, heard; int sized, moved, over, dark; double width, height, x, y, dx, dy, ox, oy; } UiBoard;
 
