@@ -9,7 +9,7 @@ name = "std"
 json = { path = ".", caps = [] }
 list = { path = ".", caps = [] }
 text = { path = ".", caps = [] }
-http = { path = ".", caps = ["net", "listen", "clock"] }
+http = { path = ".", caps = ["net", "listen", "clock", "fs"] }
 format = { path = ".", caps = [] }
 time = { path = ".", caps = ["clock", "fs"] }
 regex = { path = ".", caps = [] }

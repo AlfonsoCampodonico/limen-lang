@@ -1,0 +1,11 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "http-files",
+      "run": ["limen", "test", "files_test.lmn"],
+      "exit": 0,
+      "stdout_has": ["7 tests, 0 failed"]
+    }
+  ]
+}

@@ -1,0 +1,106 @@
+use compress
+use http
+use websocket
+
+fn upgrade(net: Net, port: Int, offer: Str, then: Bytes) -> Result[Str, IoError] {
+    let c = net.connect("127.0.0.1:{port}")?
+    c.write("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{offer}\r\n")?
+    let mut got = ""
+    while !got.contains("\r\n\r\n") {
+        got = got + c.read()?
+    }
+    c.write(then.to_str())?
+    while true {
+        let piece = c.read()?
+        if piece == "" { break }
+        got = got + piece
+    }
+    c.close()
+    Ok(got)
+}
+
+// a frame as a client sends it, with a mask of zeros
+fn frame(first: Int, payload: Bytes) -> Bytes {
+    bytes([first, 128 | 126, payload.len() >> 8, payload.len() & 255, 0, 0, 0, 0]) + payload
+}
+
+fn small(text: Str) -> Bytes {
+    let b = compress.deflate_piece(text.to_bytes(), 6)
+    b.slice(0, b.len() - 4)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let net = root.net
+    let rand = root.rand
+    let rows = (0..<2000).map(|i| "row {i % 40} of many").join("\n")
+    let texts = ["short", rows, "", "x"]
+    let results: List[Result[List[Str], IoError]] = group g {
+        g.go(|| {
+            for _ in 0..<12 {
+                let c = l.accept()?
+                let _ = http.serve_stream(c, |r, conn| {
+                    let ws = websocket.accept(r, conn, compress: true)?
+                    websocket.answer_messages(ws, |m, mut out: websocket.Replies| match m {
+                        Text(t) => out.send(t),
+                        Binary(b) => out.send_bytes(b),
+                        Close(_, _) => {},
+                    }, max: 100_000)
+                })
+            }
+            Ok([])
+        })
+        g.go(|| {
+            let mut said: List[Str] = []
+            for wanted in [true, false] {
+                let ws = websocket.connect(net, rand, "ws://127.0.0.1:{port}/", compress: wanted)?
+                ws.send(texts[0])?
+                let n = websocket.fold_messages(ws, 0, |n, m| match m {
+                    Text(t) if t == texts[n] => {
+                        let _ = if n + 1 < texts.len() { ws.send(texts[n + 1]) } else { ws.close() }
+                        n + 1
+                    },
+                    _ => n,
+                })?
+                said.push("{wanted}: {n} came back")
+            }
+            let deflate = "Sec-WebSocket-Extensions: permessage-deflate"
+            let close = bytes([136, 130, 0, 0, 0, 0, 3, 232])
+            for (offer, then) in [
+                ("", close),
+                ("{deflate}; client_max_window_bits\r\n", close),
+                ("{deflate}; server_max_window_bits=10\r\n", close),
+                ("{deflate}; server_max_window_bits=10, permessage-deflate; server_max_window_bits=15\r\n", close),
+                ("{deflate}; something_new\r\n", close),
+            ] {
+                let got = upgrade(net, port, offer, then)?
+                said.push(got.split("\r\n").filter(|h| h.starts_with("Sec-WebSocket-Ext")).join("") + ".")
+            }
+            // the code each connection is closed with
+            for (offer, then) in [
+                ("", frame(193, small("not agreed"))),
+                ("{deflate}\r\n", frame(193, bytes([255, 255, 255]))),
+                ("{deflate}\r\n", frame(65, small("a part")) + frame(192, small("another"))),
+                ("{deflate}\r\n", frame(193, small((0..<200_000).map(|_| "0").join("")))),
+                ("{deflate}\r\n", frame(65, small(rows).slice(0, 50)) + frame(128, small(rows).slice(50, small(rows).len())) + close),
+            ] {
+                let got = (upgrade(net, port, offer, then)?).to_bytes()
+                let at = (got.to_str().index_of("\r\n\r\n") ?? 0) + 4
+                let first = got[at]
+                said.push("{first} {if first == 136 { "closed with {got[at + 2] << 8 | got[at + 3]}" } else { "{got.len() - at < rows.len() / 4}" }}")
+            }
+            Ok(said)
+        })
+    }
+    for r in results {
+        match r {
+            Ok(said) => {
+                for s in said { out.print(s) }
+            },
+            Err(e) => out.print("{e}"),
+        }
+    }
+    Ok(())
+}

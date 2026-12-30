@@ -3541,7 +3541,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `arena` | nothing; trusted with the runtime's own helpers that open and close an arena, which change where values are kept and nothing a program can see |
 | `mmio` | a device's registers, and `foreign` to write an address to one; trusted with the runtime's own helpers that read and write registers |
 | `supervisor` | `clock`; trusted with the runtime's own helper that says where a caught panic happened |
-| `http` | `net` (Net, Conn) and `listen` (Listener, Conn); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked or a request body that is too large |
+| `http` | `net` (Net, Conn), `listen` (Listener, Conn), `clock` (time limits, rate limits) and `fs` (`files`); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked or a request body that is too large |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
 | `log` | `stdout`, `stderr`, `clock` and `fs`: a Logger holds where it writes (`to_file` an `Fs`) and, for timestamps, a clock |
@@ -3784,9 +3784,9 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | Item | Meaning |
 | --- | --- |
 | `struct Header { name, value }`, `req.header(name)`, `resp.header(name)`, `find_header(headers, name)` | headers; lookup ignores case |
-| `struct Request { method, path, version, headers, body, .. }`, `new_request(method, path, headers = [], body = "")` | `version` is `"HTTP/1.1"` or `"HTTP/1.0"`. It may gain fields, so `new_request` makes one to call a handler with, in a test say |
+| `struct Request { method, path, version, headers, body, client, .. }`, `new_request(method, path, headers = [], body = "", client = "")` | `version` is `"HTTP/1.1"` or `"HTTP/1.0"`. `client` is the address and port it came from (`"10.0.0.7:51514"`). It may gain fields, so `new_request` makes one to call a handler with, in a test say |
 | `struct Response { status: Int, headers, body, .. }`, `respond(status, headers, body)`, `text(status, body)`, `json(status, body)`, `html(status, body)`, `reason(status)` | a response; `text`, `json` and `html` set its Content-Type |
-| `get(net, url)`, `post(net, url, content_type, body)`, `request(net, method, url, headers = [], body = "")` | `Result[Response, IoError]`; `http://` and `https://` URLs, read with the `url` module: the request names the path and query (`/` when there is no path), never the `#fragment`, which stays with the client; an IPv6 host is written in brackets (`http://[::1]:8080/`); a URL `url.parse` rejects is an error with its message. Chunked responses decoded, one connection per request. Unless `headers` has an Accept-Encoding, the request says `Accept-Encoding: gzip`, and a body sent with `Content-Encoding: gzip` or `deflate` is decompressed with the `compress` module (up to 64 MiB; damaged data is an error), the response then leaving out Content-Encoding and Content-Length, which describe the bytes sent |
+| `get(net, url)`, `post(net, url, content_type, body)`, `request(net, method, url, headers = [], body = "")` | `Result[Response, IoError]`; `http://` and `https://` URLs, read with the `url` module: the request names the path and query (`/` when there is no path), never the `#fragment`, which stays with the client; an IPv6 host is written in brackets (`http://[::1]:8080/`); a URL `url.parse` rejects is an error with its message. Chunked responses decoded, one connection per request. Unless `headers` has an Accept-Encoding, the request says `Accept-Encoding: gzip`, and a body sent with `Content-Encoding: gzip`, `deflate` or `zstd` is decompressed with the `compress` module (up to 64 MiB; damaged data is an error), the response then leaving out Content-Encoding and Content-Length, which describe the bytes sent |
 | `client(net) -> Client`, `c.request(method, url, headers = [], body = "")`, `c.get(url)`, `c.post(url, content_type, body)` | the same requests, from a client that keeps its connections open for the next request to the same server, which then waits for no TCP or TLS handshake. Copies of a `Client` share the connections (at most 16 idle ones are kept), and tasks may use it at once: each connection carries one request at a time. A connection the server closed in the meantime is replaced. When it closes one just as a request leaves, the request is sent again on a new connection, except a POST or a PATCH, which the server may have acted on: that is `Err(Failed("http: connection closed before the response"))` |
 | `request_fold(net, method, url, headers, body, init, f)` | `Result[(Response, T), IoError]`: the body is passed to `f: fn(T, Str) -> T` piece by piece as it arrives instead of being held in memory, as it was sent (not decompressed: it asks for no encoding unless `headers` does); the response comes back with an empty body |
 | `request_lines(net, method, url, headers, body, f)` | `Result[Response, IoError]`: for a stream that may never end (a Kubernetes watch, server-sent events, a log follow), each line of a 2xx body is passed to `f: fn(Str) -> Bool` as soon as it has arrived, without its `\n` or `\r\n`; `f` returns `false` to stop, and the connection is closed. Any other status is returned with its whole body, and `f` is not called |
@@ -3802,7 +3802,13 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `redirect(to, status = 303) -> Response` | sends the browser to `to`. After a 303 it gets the page whatever the request was, so reloading does not send a form again |
 | `from_other_site(r, trusted: List[Str] = []) -> Bool` | true when a page of another site made the browser send this POST, PUT, PATCH or DELETE (below) |
 | `cors(handler, allowed: List[Str], credentials: Bool = false, expose: List[Str] = []) -> fn(Request) -> Response` | the handler, for pages of the `allowed` origins too (below) |
-| `gzipped(handler, min: Int = 1024) -> fn(Request) -> Response` | the handler, its answers compressed for clients that take gzip (below) |
+| `compressed(handler, min: Int = 1024) -> fn(Request) -> Response` | the handler, its answers compressed with zstd or gzip, whichever the client takes (below) |
+| `gzipped(handler, min: Int = 1024) -> fn(Request) -> Response` | the same with gzip only |
+| `files(fs) -> Files`, `site.answer(r) -> Response`, `site.send(mut call) -> Result[(), IoError]` | the files of a folder, with ETags and ranges (below) |
+| `file_type(name) -> Str` | the Content-Type of a file, by the end of its name; `application/octet-stream` for one it does not know |
+| `rate_limit(clock, requests, per = 1s, burst = 0, clients = 16384) -> fn(Str) -> Option[Int[ms]]` | counts what each client asks for (below) |
+| `limited(handler, limit, proxies = 0)`, `limited_by(handler, limit, by) -> fn(Request) -> Response` | the handler, for as many requests as `limit` lets through; the others get 429 (below) |
+| `client_address(r, proxies = 0) -> Str`, `client_network(r, proxies = 0) -> Str` | the IP address `r` came from, without a port; `client_network` gives the first 64 bits of an IPv6 one |
 | `on(pattern, handler) -> Route`, `type Route = (Str, fn(Request, Params) -> Response)` | a route, its pattern checked now (a malformed one panics) |
 | `struct Params`, `p.get(name) -> Option[Str]`, `p.int(name) -> Option[Int]`, `p.all(name) -> List[Str]`, `p.pairs() -> List[(Str, Str)]` | what a pattern captured, a query's fields or a form's, percent-decoded; `int` is `None` unless the value is a whole number; `all` gives every value of a repeated field, and `pairs` every name and value in order |
 | `serve(listener, count, handler) -> Int` | the same for `count` connections; returns how many requests were answered |
@@ -3966,7 +3972,7 @@ let files = http.upstream(root.net, "http://files:8080")?
 http.server(root.clock).serve_calls_until(l, stop, |mut c: http.Call| pass(files, mut c))?
 ```
 
-- A `Call` has the `request`, with an empty `body`; `client`, the address of who asks; and `body`, an `http.Body` as above. `c.send_head(status, headers, length)` starts the answer, `c.send(data)` sends a piece and `c.finish()` ends it; without a `length` the answer is chunked. The head leaves with the first piece, or by `c.flush()`. `c.respond(response)` answers with a whole response. The server writes Connection, Date and the length itself, and refuses headers that would say the length another way.
+- A `Call` has the `request`, with an empty `body`; `client`, the address of who asks; and `body`, an `http.Body` as above. `c.whole()` reads the body and gives the request with it, for a handler that takes one (`c.respond(app(c.whole()?))`); one that is too large it answers itself. `c.send_head(status, headers, length)` starts the answer, `c.send(data)` sends a piece and `c.finish()` ends it; without a `length` the answer is chunked. The head leaves with the first piece, or by `c.flush()`. `c.respond(response)` answers with a whole response. The server writes Connection, Date and the length itself, and refuses headers that would say the length another way.
 - A handler that panics or returns an error before its answer began has 500 sent for it. After that the connection is cut, which tells the client that the answer is not whole. `body_ms` and `write_ms` limit each wait, `conn_ms` the whole connection.
 - `c.take() -> Result[(Conn, Str), IoError]` gives the connection, and what the client sent after its request, for a protocol that goes on in place of HTTP, such as after a 101. The server closes the connection when the handler returns.
 - An `Upstream` is one server, with up to `idle` connections kept open for the next requests. `up.open` sends a request; one with a body gives its `length` or `chunked: true`, and then `x.send(data)` and `x.finish()`. `x.head()` waits for the status and headers, `x.read()` gives the next piece of the answer and `""` at its end, `x.arrived()` says whether that would come without a wait, and `x.end()` is called when done: it keeps the connection if the exchange was complete, and closes it otherwise. After a 101, `x.take()` is as for a `Call`.
@@ -3987,7 +3993,44 @@ let handler = http.cors(|r| http.route(r, routes), ["https://app.example.com", "
 - `credentials` lets those pages send the visitor's cookies too. With `"*"` it panics, since any site could then read what the visitor may. `expose` names headers of the answer that a page may read beyond the usual few, `["ETag"]`.
 - It keeps nothing out: a client that is no browser never asks, and the request of an origin that is not allowed still runs, without the page seeing the answer. `from_other_site` is for that.
 
-`gzipped` compresses answers of `min` bytes or more that are text, JSON, a script, XML, SVG or WebAssembly, when the request's Accept-Encoding takes gzip. It leaves alone one that has a Content-Encoding, a 206, and one whose Cache-Control says `no-transform`. A strong `ETag` becomes a weak one (`W/"..."`), so compare `If-None-Match` without the `W/`. Leave out pages that show a secret beside something the sender chose: how well they compress tells the two apart (BREACH). Around both, `http.cors(http.gzipped(handler), origins)`.
+`compressed` compresses answers of `min` bytes or more that are text, JSON, a script, XML, SVG or WebAssembly, with what the request's Accept-Encoding takes: zstd, which makes them smaller in less time and which most browsers take, or gzip. `gzipped` only makes gzip. They leave alone an answer that has a Content-Encoding, a 206, and one whose Cache-Control says `no-transform`. A strong `ETag` becomes a weak one (`W/"..."`), so compare `If-None-Match` without the `W/`, as `files` does. Leave out pages that show a secret beside something the sender chose: how well they compress tells the two apart (BREACH). Around both, `http.cors(http.compressed(handler), origins)`.
+
+#### Files
+
+`files` gives out what is in a folder:
+
+```
+let site = http.files(root.fs.under("public").read_only())
+let app = http.compressed(|r| site.answer(r))
+http.server(root.clock).serve_until(l, root.signals.stop_requested(), app)?
+```
+
+- A GET or HEAD of `/docs/a%20b.css` is answered with `docs/a b.css`, and one of a folder with its `index.html`; when the address of a folder does not end in `/`, a 301 adds it, so that the links in the page work. Everything else is 404, or 405 for another method. Nothing outside the `Fs` is reached, by `..` or by a link, and names that start with `.` are 404, except `.well-known`.
+- Answers have an `ETag` (made of the file's time and size), `Last-Modified`, `Content-Type` by the name's end (`file_type`), `X-Content-Type-Options: nosniff` and `Cache-Control: no-cache`: a browser keeps the file and asks each time whether it is still the same, which is answered with a 304 and no body. `If-None-Match`, `If-Modified-Since`, `If-Match`, `If-Unmodified-Since` and `If-Range` are followed as RFC 9110 says.
+- One `Range` of bytes is answered with that part and a 206, so a download goes on where it stopped and a video can be jumped in; one past the end is 416. Several ranges at once are answered with the whole file.
+- `site.answer(r)` holds what it sends in memory and panics for more than `max`. For larger files, `site.send(mut c)` answers a `Call` (`serve_calls_until`, below) by reading and sending 256 KB at a time. When a file changes while it is sent, the connection is cut, so that nobody keeps a mix of two.
+- `site.answer_file(r, path)` and `site.send_file(mut c, path)` answer with the file at `path`, whatever the request's own path is: from a route (`"GET /assets/*path"`), or once it is known that the visitor may have it. `site.find(r, path)` gives the status, the headers and the body in pieces (`found.read()`), for a server of another kind, such as `http2`.
+- The fields to change, as in `{ http.files(fs) with cache: "public, max-age=3600" }`:
+
+| Field | Default | |
+| --- | --- | --- |
+| `cache` | `"no-cache"` | the Cache-Control; `""` for none. For files whose names change when they do, `"public, max-age=31536000, immutable"` |
+| `index` | `"index.html"` | the file a folder answers with; `""` for none |
+| `hidden` | `false` | whether names that start with `.` are given out |
+| `compressed` | `false` | whether `app.js.zst`, `app.js.br` or `app.js.gz` is sent for `app.js` when it is there and the client takes it |
+| `max` | `64MiB` | the most that `answer` holds in memory |
+
+#### Rate limits
+
+```
+let limit = http.rate_limit(root.clock, 100, per: 1min)
+let app = http.limited(|r| http.route(r, routes), limit)
+```
+
+- `rate_limit` gives a function that counts one request of the client named: `None` lets it through, and `Some(wait)` is how long until the next one would be. A client may make `requests` in each `per`, spread out, and up to `burst` at once (as many as `requests` when it is 0). One that is refused is not counted. It may be used without `http`: to count sign-ins by user name, say.
+- `limited` answers what is refused with 429 and a `Retry-After` in seconds. It counts by IP address, and an IPv6 client by the first 64 bits, any address of which one visitor can take. `limited_by(handler, limit, by)` counts by what `by: fn(Request) -> Str` gives, such as who signed in. A name that anyone can make up, such as an API key that is not checked, limits nobody.
+- Behind a balancer or an ingress all requests come from its address. `proxies` says how many of them are in front, each of which adds the address it was asked from to `X-Forwarded-For`. A number that is too high lets a client choose its address, and one that is too low counts everyone as one.
+- Up to `clients` are remembered, in memory taken at the start; past that, those who are nearest to having their whole allowance back are forgotten. Each program counts by itself: with three replicas, a client may get three times as much.
 
 Server-sent events, which a page reads with `new EventSource("/changes")`, are for a handler of `serve_stream`:
 
@@ -4779,11 +4822,12 @@ c.close()
 
 WebSockets (RFC 6455), written in Limen over a `Conn`.
 
-- A server upgrades a request: `websocket.accept(r, conn, protocols = [])` takes the request and connection `http.serve_stream` gives a handler, answers 101 with the `Sec-WebSocket-Accept` the protocol asks for, and returns the server's `Socket`. A request that is not an upgrade (see `websocket.is_upgrade(r)`) gets 400 and is an `Err`. An upgraded connection runs as long as both ends like, so serve it with `http.serve_stream`, not a `Server`, whose time limits would close it. `protocols` are those the server speaks (`Sec-WebSocket-Protocol`): the first that the client offers is the one used.
-- A client connects: `websocket.connect(net, rand, "ws://host:port/path", headers = [], protocols = [])`, or `wss://` over TLS with the certificate checked. It checks the server's `Sec-WebSocket-Accept`, and masks every frame with a random key from `rand`, as the protocol requires of clients. `headers` go with the request, such as an `Authorization`, and `protocols` are offered to the server, the best first; one it did not get offered is an `Err`. `ws.protocol()` is the one in use at either end, `""` for none.
+- A server upgrades a request: `websocket.accept(r, conn, protocols = [], compress = false)` takes the request and connection `http.serve_stream` gives a handler, answers 101 with the `Sec-WebSocket-Accept` the protocol asks for, and returns the server's `Socket`. A request that is not an upgrade (see `websocket.is_upgrade(r)`) gets 400 and is an `Err`. An upgraded connection runs as long as both ends like, so serve it with `http.serve_stream`, not a `Server`, whose time limits would close it. `protocols` are those the server speaks (`Sec-WebSocket-Protocol`): the first that the client offers is the one used.
+- A client connects: `websocket.connect(net, rand, "ws://host:port/path", headers = [], protocols = [], compress = false)`, or `wss://` over TLS with the certificate checked. It checks the server's `Sec-WebSocket-Accept`, and masks every frame with a random key from `rand`, as the protocol requires of clients. `headers` go with the request, such as an `Authorization`, and `protocols` are offered to the server, the best first; one it did not get offered is an `Err`. `ws.protocol()` is the one in use at either end, `""` for none.
 - `websocket.open`, with the arguments of `connect`, is for a client to which it matters why a server refused: it gives `Result[websocket.Answer, IoError]`, `Opened(ws)` or `Refused(response)`, an `http.Response` with the first 64 KB of its body.
+- With `compress: true` messages are compressed (permessage-deflate, RFC 7692) when the other end does it too, as browsers do; otherwise they go as they are, and nothing else changes. One of less than 128 bytes, or that gets no smaller, is sent as it is. Each message is compressed by itself (`server_no_context_takeover; client_no_context_takeover`), so an open connection takes no memory for it. `max` counts what a message decompresses to. It takes processor time, some 30 µs for 1 KB of JSON that becomes a quarter as large, so it is for slow networks and large messages; leave it off where a message shows a secret beside what somebody else chose, as for `http.compressed`.
 - `ws.send(text)`, `ws.send_bytes(data)`, `ws.ping(data = "")` and `ws.close(code = 1000, reason = "")` send; each is `Result[(), IoError]`. Tasks may send on one socket at once, and while another receives: each message goes out whole, and the others wait. `ws.cut()` ends the connection at once, without the closing handshake.
-- Receiving is a fold: `websocket.fold_messages(ws, init, f, max = 16_777_216)` hands every message, a `websocket.Message` (`Text(Str)`, `Binary(Bytes)` or `Close(code, reason)`), to `f` with what `f` returned before, until the connection closes, and returns what `f` returned last. On the way it joins fragmented messages, answers pings, ignores pongs, and answers a close (handing it to `f` as `Close`). `f` may send: an echo server sends from inside it. A message larger than `max` bytes is refused as soon as its length is known: the connection closes with 1009 and the fold is an `Err`. So it is when the other end breaks the protocol, which closes the connection with 1002 (reserved bits, an unknown kind of frame, a control frame longer than 125 bytes or in parts, a fragment out of place, a close with a code no peer may send, a client's frame without a mask or a server's with one) or 1007 (text that is not UTF-8).
+- Receiving is a fold: `websocket.fold_messages(ws, init, f, max = 16_777_216)` hands every message, a `websocket.Message` (`Text(Str)`, `Binary(Bytes)` or `Close(code, reason)`), to `f` with what `f` returned before, until the connection closes, and returns what `f` returned last. On the way it joins fragmented messages, answers pings, ignores pongs, and answers a close (handing it to `f` as `Close`). `f` may send: an echo server sends from inside it. A message larger than `max` bytes is refused as soon as its length is known: the connection closes with 1009 and the fold is an `Err`. So it is when the other end breaks the protocol, which closes the connection with 1002 (reserved bits, an unknown kind of frame, a control frame longer than 125 bytes or in parts, a fragment out of place, a close with a code no peer may send, a client's frame without a mask or a server's with one) or 1007 (text that is not UTF-8, or a message that does not decompress).
 - `websocket.messages(ws, max = 16_777_216)` gives them one at a time instead: `let mut m = websocket.messages(ws)`, and `m.next()` waits for the next, `Result[Option[Message], IoError]`, with a `Close` as the last and then `None`. Use this or a fold, not both.
 - `websocket.fold_messages_until(ws, stop, init, f, max = 16_777_216)` is `fold_messages` for a server that stops cleanly: when `stop: Chan[()]` closes or gives a value, it sends a close with 1001 and the reason `going away`, and goes on until the other end answers (its answer reaches `f` as `Close`) or closes the connection. Served with `http.server(clock).serve_stream_until(listener, stop, handler)`, the same `stop` closes the listener and ends each socket this way; one whose client never answers is cut off after `stop_ms`.
 - `websocket.answer_messages(ws, f: fn(Message, mut Replies), max = 16_777_216)` is `fold_messages` for a function that only answers, without waiting: it sends with `out.send(text)` and `out.send_bytes(data)`, any number of times, and the answers to all the messages one read brought go out in one write. For a client that sends many messages before it looks at the answers this is many times faster than a `ws.send` for each. It returns `Ok(())` once the connection closes. `websocket.answer_messages_until(ws, stop, f, max = 16_777_216)` stops cleanly, as `fold_messages_until` does.
@@ -5088,13 +5132,15 @@ fn main(root: Root) -> Result[(), Str] {
 
 ### compress
 
-Compression with DEFLATE (RFC 1951), raw or in its two wrappers: zlib (RFC 1950), as HTTP's `deflate` and PNG use it, and gzip (RFC 1952), the `.gz` files and HTTP's `gzip`. Pure functions over `Bytes`, written in Limen, so they need no C library and behave the same everywhere.
+Compression with DEFLATE (RFC 1951), raw or in its two wrappers: zlib (RFC 1950), as HTTP's `deflate` and PNG use it, and gzip (RFC 1952), the `.gz` files and HTTP's `gzip`; and with Zstandard (RFC 8878), the `.zst` files and HTTP's `zstd`, which makes the same data smaller in less time. Pure functions over `Bytes`, written in Limen, so they need no C library and behave the same everywhere.
 
 | Item | Meaning |
 | --- | --- |
 | `gzip(data, level) -> Bytes`, `gunzip(data, max) -> Result[Bytes, Str]` | the gzip format, as `gzip -c` writes it (no file name or time in the header); `gunzip` reads every member of a file made by joining several, and skips a header's name, comment and extra field, checking its CRC if it has one |
 | `zlib(data, level) -> Bytes`, `unzlib(data, max) -> Result[Bytes, Str]` | the zlib format: a two-byte header, the stream and an Adler-32. A preset dictionary is not supported (an error) |
 | `deflate(data, level) -> Bytes`, `inflate(data, max) -> Result[Bytes, Str]` | a raw deflate stream, without header or checksum |
+| `zstd(data, level) -> Bytes`, `unzstd(data, max) -> Result[Bytes, Str]` | the zstd format, as `zstd -c` reads and writes it, with a checksum; `unzstd` reads what any encoder at any level made, frames one after the other too, but not with a dictionary (an error) |
+| `deflate_piece(data, level) -> Bytes`, `inflate_piece(data, max) -> Result[Bytes, Str]` | a piece of a deflate stream, for a protocol that sends one message at a time: it ends on a whole byte, with `00 00 ff ff`, and the stream may go on after it. `inflate_piece` reads such a piece, and does not ask for an end |
 | `fold_gunzip(more, init, f) -> Result[T, Str]` | a gzip stream that arrives in pieces, decompressed as it comes: `more(offset)` gives the stream's bytes from `offset` on (empty at the end), and each piece of what it holds goes to `f: fn(T, Bytes) -> T` with what `f` returned before, from `init`. Memory stays at about 100 KB however large the data is; every member's CRC-32 and length are checked, as in `gunzip` |
 | `crc32_more(crc, data) -> Int` | the CRC-32 of what came before and then `data`, from the CRC-32 `crc` of what came before (0 at the start): `crc32_more(crc32(a), b) == crc32(a + b)` |
 | `crc32(data) -> Int`, `adler32(data) -> Int` | the checksums gzip and zlib use: `crc32("abc".to_bytes())` is `891568578` (`0x352441c2`) |
@@ -5116,7 +5162,7 @@ fn main(root: Root) -> Result[(), Str] {
 }
 ```
 
-`http.request` (and `get` and `post`) ask for gzip and decompress a body sent with `Content-Encoding: gzip` or `deflate` (section 19, http).
+`http.request` (and `get` and `post`) ask for gzip and decompress a body sent with `Content-Encoding: gzip`, `deflate` or `zstd` (section 19, http).
 
 ### flags
 

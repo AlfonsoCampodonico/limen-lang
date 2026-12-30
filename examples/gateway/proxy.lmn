@@ -5,7 +5,6 @@ use api
 use build
 use http
 use json
-use limit
 use list
 use table
 use time
@@ -340,7 +339,7 @@ fn run(p: Proxy, plan: Plan, matched: table.PathTest, path: table.Path, host: St
                     "Header" => c.request.header(name) ?? "",
                     "Claim" => claim_text(claims, name),
                     "Everyone" => "",
-                    _ => limit.address(c.client),
+                    _ => http.client_network(c.request),
                 }
                 if let Some(t) = wait(who) {
                     return refuse(mut c, mut seen, also(plain(429, "too many requests"), "Retry-After", "{(t.value() + 999) / 1000}"))
