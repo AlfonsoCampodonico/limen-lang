@@ -1,0 +1,232 @@
+// http.Call and http.Exchange: requests and responses that are read and
+// written as they come, and a proxy made of the two.
+use http
+
+fn header(name: Str, value: Str) -> http.Header {
+    http.Header { name, value }
+}
+
+// The server behind the proxy.
+fn origin(mut c: http.Call) -> Result[(), IoError] {
+    let r = c.request
+    match r.path {
+        // each piece back as it comes, before the body has ended
+        "/echo" => {
+            c.send_head(200, [header("Content-Type", "text/plain")])?
+            while true {
+                let piece = c.body.read()?
+                if piece == "" {
+                    return c.finish()
+                }
+                c.send(piece.to_upper())?
+            }
+            Ok(())
+        },
+        "/sized" => {
+            c.send_head(200, [], Some(6))?
+            c.send("abc")?
+            c.send("def")?
+            c.finish()
+        },
+        "/seen" => c.respond(http.text(200, r.headers.map(|h| "{h.name}: {h.value}").join("|"))),
+        // who asks, but for the port, which differs each time
+        "/who" => c.respond(http.text(200, "{c.client.starts_with("127.0.0.1:") && !c.client.ends_with(":0")}")),
+        "/none" => {
+            c.send_head(204)?
+            c.finish()
+        },
+        "/early" => c.respond(http.text(413, "no\n")),
+        "/fails" => Err(Failed("before the answer")),
+        "/panics" => panic("on purpose"),
+        "/short" => {
+            c.send_head(200, [], Some(100))?
+            c.send("only this")?
+            Err(Failed("cut"))
+        },
+        "/closing" => {
+            c.send_head(200, [header("Connection", "close")], Some(2))?
+            c.send("ok")?
+            c.finish()
+        },
+        "/switch" => {
+            c.send_head(101, [header("Connection", "Upgrade"), header("Upgrade", "shout")])?
+            let (conn, rest) = c.take()?
+            let mut said = rest
+            while said != "" {
+                conn.write(said.to_upper())?
+                said = conn.read()?
+            }
+            Ok(())
+        },
+        _ => c.respond(http.text(404, "nothing at {r.path}")),
+    }
+}
+
+// Passes everything on, both ways at once.
+fn proxy(up: http.Upstream, mut c: http.Call) -> Result[(), IoError] {
+    let r = c.request
+    let framed = ["content-length", "transfer-encoding", "connection", "expect"]
+    let headers = r.headers.filter(|h| !framed.contains(h.name.to_lower()))
+    let chunked = c.body.length().is_none()
+    let length = match c.body.length() {
+        Some(0) => None,
+        n => n,
+    }
+    let mut x = up.open(r.method, r.path, headers, length: length, chunked: chunked)?
+    defer x.end()
+    if length.is_none() && !chunked {
+        return answer(mut c, mut x)
+    }
+    let body = c.body
+    let sending = x
+    let done: Chan[()] = channel(0)
+    let mut result = Ok(())
+    let read = group g until done.recv() {
+        g.go(|| {
+            let mut b = body
+            let mut out = sending
+            while let Ok(piece) = b.read() {
+                if piece == "" {
+                    let _ = out.finish()
+                    break
+                }
+                if out.send(piece).is_err() { break }
+            }
+            b
+        })
+        result = answer(mut c, mut x)
+        // an answer that did not wait for the whole request
+        if !x.sent() { done.close() }
+    }
+    if let Some(b) = read[0] { c.body = b }
+    result
+}
+
+fn answer(mut c: http.Call, mut x: http.Exchange) -> Result[(), IoError] {
+    let r = x.head()?
+    let length = r.header("Content-Length").flat_map(|n| n.parse_int())
+    let headers = r.headers.filter(|h| !["content-length", "transfer-encoding", "connection"].contains(h.name.to_lower()))
+    c.send_head(r.status, headers, length)?
+    while true {
+        let piece = x.read()?
+        if piece == "" {
+            return c.finish()
+        }
+        c.send(piece)?
+    }
+    Ok(())
+}
+
+// Sends `text`, in the pieces between its "~"s, and gives all that came back.
+fn say(net: Net, clock: Clock, addr: Str, text: Str) -> Str {
+    let c = net.connect(addr) ?? { return "no connection" }
+    let mut got = ""
+    for part in text.split("~") {
+        if c.write(part).is_err() { break }
+        clock.sleep(30ms)
+    }
+    while let Ok(s) = c.read_within(clock, 400ms) && s != "" {
+        got = got + s
+    }
+    c.close()
+    let dates = got.split("\r\n").filter(|l| !l.starts_with("Date: "))
+    dates.join("/")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let back = root.listen.on("127.0.0.1:0")?
+    let front = root.listen.on("127.0.0.1:0")?
+    let up = http.upstream(root.net, "http://127.0.0.1:{back.port()}")?
+    let s = { http.server(clock) with stop_ms: 1s }
+    let stop: Chan[()] = channel(0)
+    let answered = atomic(0)
+    let connections = atomic(0)
+    group g interleaved {
+        g.go(|| {
+            let _ = http.accept_until(back, stop, clock, 1s, |c, _| {
+                let _ = connections.add(1)
+                let n = s.serve_calls(c, origin)
+                let _ = answered.add(n)
+                n
+            })
+        })
+        g.go(|| {
+            let _ = s.serve_calls_until(front, stop, |mut c: http.Call| proxy(up, mut c))
+        })
+        g.go(|| {
+            let addr = "127.0.0.1:{front.port()}"
+            let direct = "127.0.0.1:{back.port()}"
+            let ask = |name: Str, text: Str| {
+                out.print("{name}")
+                out.print("  direct {say(root.net, clock, direct, text)}")
+                out.print("  proxy  {say(root.net, clock, addr, text)}")
+            }
+            let get = |path: Str| "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n"
+            let post = |path: Str, rest: Str| "POST {path} HTTP/1.1\r\nHost: x\r\n{rest}"
+            ask("a length", get("/sized"))
+            ask("two at once", get("/sized") + get("/none"))
+            ask("what the server sees", get("/seen"))
+            ask("a HEAD", "HEAD /sized HTTP/1.1\r\nHost: x\r\n\r\n" + get("/none"))
+            ask("HTTP/1.0", "GET /seen HTTP/1.0\r\nHost: x\r\n\r\n")
+            ask("who asks", get("/who"))
+            ask("a body, whole", post("/echo", "Content-Length: 5\r\n\r\nhello") + get("/none"))
+            ask("a body in pieces", post("/echo", "Content-Length: 6\r\n\r\nabc~def") + get("/none"))
+            ask("a body in chunks", post("/echo", "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n~3\r\ndef\r\n0\r\n\r\n") + get("/none"))
+            ask("a body of nothing", post("/echo", "Content-Length: 0\r\n\r\n") + get("/none"))
+            ask("an answer before the body", post("/early", "Content-Length: 6\r\n\r\nabc"))
+            ask("an error", get("/fails") + get("/none"))
+            ask("a panic", get("/panics") + get("/none"))
+            ask("a body cut short", get("/short") + get("/none"))
+            ask("a connection closed", get("/closing") + get("/none"))
+            ask("a bad request", "GET / HTTP/1.1\r\n\r\n")
+            out.print("another protocol")
+            out.print("  direct {say(root.net, clock, direct, "GET /switch HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: shout\r\n\r\nhey~you")}")
+            // many at once through few connections, each its own answer
+            let wrong = atomic(0)
+            let before = connections.get()
+            group many {
+                for i in 0..<8 {
+                    many.go(|| {
+                        for j in 0..<50 {
+                            let text = (0..<1 + j * 400).map(|_| "n{i}-{j}").join("")
+                            let mut x = up.open("POST", "/echo", length: Some(text.len())) ?? panic("no exchange")
+                            let _ = x.send(text)
+                            let _ = x.finish()
+                            let mut got = ""
+                            while let Ok(p) = x.read() && p != "" { got = got + p }
+                            x.end()
+                            if got != text.to_upper() {
+                                let _ = wrong.add(1)
+                            }
+                        }
+                    })
+                }
+            }
+            out.print("many: {wrong.get()} wrong, {if connections.get() - before <= 8 { "connections kept" } else { "{connections.get() - before} connections" }}")
+            // what cannot go out
+            let fails = |r: Result[http.Exchange, IoError]| match r {
+                Ok(_) => "went out",
+                Err(e) => e.message(),
+            }
+            out.print(fails(up.open("GET", "/a b")))
+            out.print(fails(up.open("GET", "/", [header("Content-Length", "1")])))
+            out.print(fails(up.open("GET", "/", [header("X", "1\r\nY: 2")])))
+            let mut x = up.open("PUT", "/echo", length: Some(3))?
+            out.print("{x.send("four")}")
+            out.print("{x.finish()}")
+            x.end()
+            // a server that does not answer in time
+            let silent = root.listen.on("127.0.0.1:0")?
+            let slow = http.upstream(root.net, "http://127.0.0.1:{silent.port()}")?
+            let mut y = slow.open("GET", "/", until: Some((clock, clock.now_ms() + 100ms)))?
+            out.print("{(y.head().err() ?? Failed("")).message().starts_with("timed out after")}")
+            y.end()
+            silent.close()
+            stop.close()
+            Ok(())
+        })
+    }
+    Ok(())
+}

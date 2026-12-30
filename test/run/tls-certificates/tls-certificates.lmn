@@ -1,0 +1,84 @@
+// Listener.replace_certificates: each client gets the certificate for the
+// name it asks for, and the first one when there is none for it.
+fn answer(l: Listener) {
+    let _ = group g {
+        while let Ok(c) = l.accept() {
+            g.go(|| {
+                while let Ok(s) = c.read() && s != "" {
+                    let _ = c.write("{c.protocol()} {s}")
+                }
+                c.close()
+            })
+        }
+    }
+}
+
+// Asks for `name`, whatever the address: a certificate for another is refused.
+fn once(net: Net, addr: Str, name: Str) -> Result[Str, IoError] {
+    let c = net.connect(addr)?
+    defer c.close()
+    c.start_tls(name)?
+    c.write("hello")?
+    c.read()
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs
+    let pair = |cert: Str, key: Str| Ok(fs.read(cert)? + fs.read(key)?)
+    let here = pair("server.pem", "server-key.pem")?
+    let other = pair("other.pem", "other-key.pem")?
+    let kube = pair("kube/server.pem", "kube/server-key.pem")?
+    let net = root.net.offering(["h2"])?
+    let out = root.stdout
+    let l = (root.listen.offering(["h2"])?).on_tls("127.0.0.1:0", here, here)?
+    let addr = "127.0.0.1:{l.port()}"
+    let ask = |name: Str| match once(net, addr, name) {
+        Ok(s) => s,
+        Err(e) => e.message(),
+    }
+    group g {
+        g.go(|| answer(l))
+        g.go(|| {
+            out.print("one: localhost {ask("localhost")}, other.test {ask("other.test")}")
+            out.print("{l.replace_certificates([here, other])}")
+            out.print("two: localhost {ask("localhost")}, other.test {ask("other.test")}")
+            // the first is for a name that none is for
+            out.print("unknown.test: {ask("unknown.test")}")
+            // the first of two for the same name
+            out.print("{l.replace_certificates([other, here, kube])}")
+            out.print("three: localhost {ask("localhost")}, other.test {ask("other.test")}")
+            // what cannot be used changes nothing
+            out.print("{l.replace_certificates([])}")
+            out.print("{l.replace_certificates([kube, fs.read("server.pem") ?? ""])}")
+            out.print("three: localhost {ask("localhost")}, other.test {ask("other.test")}")
+            // replaced while others connect
+            let bad = atomic(0)
+            group h {
+                for _ in 0..<4 {
+                    h.go(|| {
+                        for i in 0..<20 {
+                            if once(net, addr, if i % 2 == 0 { "localhost" } else { "other.test" }).is_err() {
+                                let _ = bad.add(1)
+                            }
+                        }
+                    })
+                }
+                h.go(|| {
+                    for i in 0..<100 {
+                        if l.replace_certificates(if i % 2 == 0 { [here, other] } else { [other, here] }).is_err() {
+                            let _ = bad.add(1000)
+                        }
+                    }
+                })
+            }
+            out.print("failed: {bad.get()}")
+            // one certificate again
+            out.print("{l.replace_certificate(other, other)}")
+            out.print("one: localhost {ask("localhost")}, other.test {ask("other.test")}")
+            l.close()
+        })
+    }
+    let plain = root.listen.on("127.0.0.1:0")?
+    out.print("{plain.replace_certificates([here])}")
+    Ok(())
+}
