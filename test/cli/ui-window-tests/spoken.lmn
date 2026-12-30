@@ -1,0 +1,49 @@
+// What a canvas says to a screen reader, once there is one, and hears from it.
+// What was heard is printed at the end.
+use ui
+
+struct App {
+    reads: Bool,
+    ticked: Bool,
+    said: List[Str],
+}
+
+fn view(a: App) -> ui.Node[ui.Input] {
+    let parts = [
+        ui.spoken(1, ui.Titling, 10.0, 10.0, 80.0, 20.0, "A title"),
+        ui.spoken(2, ui.Linking, 10.0, 40.0, 80.0, 20.0, "a link"),
+        ui.spoken(3, ui.Ticking(a.ticked), 10.0, 70.0, 80.0, 20.0, "a box"),
+        ui.spoken(4, ui.Prose, 10.0, 400.0, 80.0, 20.0, "some text"),
+    ]
+    ui.Canvas({ ui.board([ui.Box(0.0, 0.0, 90.0, 90.0, ui.Blue)]) with spoken: if a.reads { parts } else { [] } }, "a canvas", [], |i| i)
+}
+
+fn step(mut a: App, i: ui.Input) {
+    match i {
+        ui.Listened => {
+            a.reads = true
+            a.said.push("listened")
+        },
+        ui.Reached(id) => {
+            if id == 3 { a.ticked = !a.ticked }
+            a.said.push("reached {id}")
+        },
+        ui.Sought(id) => { a.said.push("sought {id}") },
+        _ => {},
+    }
+}
+
+test "a canvas that is read out" {
+    let mut t = ui.start(App { reads: false, ticked: false, said: [] }, view, step)
+    assert(t.hear("a canvas", ui.Listened))
+    assert(t.hear("a canvas", ui.Reached(3)))
+    assert(t.hear("a canvas", ui.Sought(4)))
+    assert(t.state.ticked)
+    assert_eq(t.state.said, ["listened", "reached 3", "sought 4"])
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Read out", App { reads: false, ticked: false, said: [] }, channel(0), view, step)?
+    root.stdout.print("{end.said.join(" ")} {end.ticked}")
+    Ok(())
+}

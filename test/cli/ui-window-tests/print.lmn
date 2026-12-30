@@ -1,0 +1,38 @@
+// A PDF that is printed with the platform's dialog, by a program that reaches
+// no printer itself, in a window (test/ui.sh).
+use ui
+
+enum Msg {
+    Prints(Str),
+    Said(Str),
+}
+
+// Two empty pages.
+fn pages() -> Str { "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R 3 0 R]/Count 2>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 300]/Resources<<>>>>endobj\ntrailer<</Root 1 0 R/Size 4>>\n%%EOF\n" }
+
+fn view(a: List[Str]) -> ui.Node[Msg] { ui.Column([ui.Button("Print", Prints(pages())), ui.Button("Print what is no PDF", Prints("words")), ui.Label("{a.len()} said")]) }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let inbox: Chan[Msg] = channel(0)
+    let asks: Chan[Str] = channel(4)
+    let closed: Chan[()] = channel(0)
+    let _ = group g until closed.recv() {
+        g.go(|| {
+            while let Some(s) = asks.recv() {
+                inbox.send(Said(match ui.print(root.ui, "Two pages", s.to_bytes()) {
+                    Ok(done) => "{done}",
+                    Err(_) => "failed",
+                }))
+            }
+        })
+        let _ = ui.run(root.ui, "Print", [], inbox, view, |mut a: List[Str], m: Msg| match m {
+            Prints(s) => { asks.send(s) },
+            Said(line) => {
+                a.push(line)
+                root.stdout.print(line)
+            },
+        })
+        closed.close()
+    }
+    Ok(())
+}

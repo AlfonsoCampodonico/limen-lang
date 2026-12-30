@@ -98,6 +98,21 @@ static void on_canvas(LimenCanvas *v, char step, const char *text) {
     case 'r': mouse(v, NSEventTypeRightMouseDown, at[0], at[1]); break;
     case 'u': ui_board_wheel(&v->board, at[0], at[1]); break;
     case 'n': key(v.window, text); break;
+    case 'p': {   // as a screen reader: "pvN" asks what is there, "pvN I" presses it I, "pvN I at" goes to it
+      NSMutableArray<LimenSpoken *> *all = [NSMutableArray array];
+      for (id c in v.accessibilityChildren) if ([c isKindOfClass:LimenSpoken.class]) [all addObject:c];
+      NSUInteger i = (NSUInteger)atoi(text);
+      if (!*text) {
+        for (LimenSpoken *s in all) {
+          NSRect r = [v convertRect:[v.window convertRectFromScreen:s.accessibilityFrame] fromView:nil];
+          printf("%s %s=%s %g %g %g %g\n", s.accessibilityRole.UTF8String, s.accessibilityLabel.UTF8String ?: "", [[s.accessibilityValue description] UTF8String] ?: "", NSMinX(r), NSMinY(r), NSWidth(r), NSHeight(r));
+        }
+        fflush(stdout);
+      } else if (i >= all.count) fprintf(stderr, "ui drive: nothing is read out as %s\n", text);
+      else if (strstr(text, "at")) all[i].accessibilityFocused = YES;
+      else if (![all[i] accessibilityPerformPress]) fprintf(stderr, "ui drive: %s cannot be pressed\n", text);
+      break;
+    }
     case 't': [(NSTextView *)v.edit.currentEditor insertText:@(text) replacementRange:NSMakeRange(NSNotFound, 0)]; break;
     case 'i': {
       NSMenu *m = ui_popped;
@@ -464,6 +479,22 @@ static void allows(void) {
     return yes ? NSAlertFirstButtonReturn : NSAlertSecondButtonReturn;
   });
 }
+// What is printed goes to the next of UI_PICK, as a PDF, or nowhere with "".
+static void prints(void) {
+  static BOOL (*was)(id, SEL);
+  was = (BOOL (*)(id, SEL))class_getMethodImplementation(NSPrintOperation.class, @selector(runOperation));
+  stead(NSPrintOperation.class, @selector(runOperation), ^BOOL(NSPrintOperation *o) {
+    char *end = strchr(picks, ';');
+    if (end) *end = 0;
+    NSString *to = @(picks);
+    picks = end ? end + 1 : picks + strlen(picks);
+    if (!to.length) return NO;
+    o.showsPrintPanel = o.showsProgressPanel = NO;
+    o.printInfo.jobDisposition = NSPrintSaveJob;
+    o.printInfo.dictionary[NSPrintJobSavingURL] = [NSURL fileURLWithPath:to];
+    return was(o, @selector(runOperation));
+  });
+}
 // The helper's dialogs too: none is shown, and each is answered as if it had been.
 static void unseen(void) {
   stead(NSApplication.class, @selector(setActivationPolicy:), ^BOOL(NSApplication *a, NSInteger p) { return YES; });
@@ -483,6 +514,7 @@ __attribute__((constructor)) static void drive(int argc, char **argv) {
   if (argc > 0 && (strcmp(argv[0], UI_FILES_NAME) == 0 || strcmp(argv[0], UI_RECENT_NAME) == 0)) {
     picks = strdup(getenv("UI_PICK") ?: "");
     allows();
+    prints();
     if (getenv("UI_BEHIND")) { unseen(); return; }
     answers(NSOpenPanel.class);   // before the class it is one of
     answers(NSSavePanel.class);
