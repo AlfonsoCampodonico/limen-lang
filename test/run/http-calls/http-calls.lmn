@@ -63,7 +63,7 @@ fn origin(mut c: http.Call) -> Result[(), IoError] {
 }
 
 // Passes everything on, both ways at once.
-fn proxy(up: http.Upstream, mut c: http.Call) -> Result[(), IoError] {
+fn proxy(up: http.Upstream, clock: Clock, mut c: http.Call) -> Result[(), IoError] {
     let r = c.request
     let framed = ["content-length", "transfer-encoding", "connection", "expect"]
     let headers = r.headers.filter(|h| !framed.contains(h.name.to_lower()))
@@ -80,9 +80,11 @@ fn proxy(up: http.Upstream, mut c: http.Call) -> Result[(), IoError] {
     let body = c.body
     let sending = x
     let done: Chan[()] = channel(0)
+    let sent: Chan[()] = channel(0)
     let mut result = Ok(())
     let read = group g until done.recv() {
         g.go(|| {
+            defer sent.close()
             let mut b = body
             let mut out = sending
             while let Ok(piece) = b.read() {
@@ -95,8 +97,14 @@ fn proxy(up: http.Upstream, mut c: http.Call) -> Result[(), IoError] {
             b
         })
         result = answer(mut c, mut x)
-        // an answer that did not wait for the whole request
-        if !x.sent() { done.close() }
+        // The answer may be here before the sender knows that its last piece
+        // has left, so it gets a moment to end by itself. Cut off, it leaves the
+        // body half read, and the connection cannot be used again. One that
+        // still sends then has an answer that did not wait for the request.
+        select {
+            sent.recv() => (),
+            clock.after(1s) => done.close(),
+        }
     }
     if let Some(b) = read[0] { c.body = b }
     result
@@ -153,7 +161,7 @@ fn main(root: Root) -> Result[(), IoError] {
             })
         })
         g.go(|| {
-            let _ = s.serve_calls_until(front, stop, |mut c: http.Call| proxy(up, mut c))
+            let _ = s.serve_calls_until(front, stop, |mut c: http.Call| proxy(up, clock, mut c))
         })
         g.go(|| {
             let addr = "127.0.0.1:{front.port()}"

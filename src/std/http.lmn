@@ -2016,11 +2016,6 @@ pub fn finish(mut self: Exchange) -> Result[(), IoError] {
     Ok(())
 }
 
-// Whether the whole request has gone out, by this copy or another.
-pub fn sent(self: Exchange) -> Bool {
-    (self.all_sent)(false)
-}
-
 // Waits for the response's status and headers. Its `body` is empty: `read`
 // gives it. A 100 or another response that comes before the real one is
 // passed over, but not a 101, after which the connection speaks another

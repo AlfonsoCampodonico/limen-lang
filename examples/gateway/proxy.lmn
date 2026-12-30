@@ -416,9 +416,11 @@ fn run(p: Proxy, plan: Plan, matched: table.PathTest, path: table.Path, host: St
     let body = c.body
     let sending = x
     let done: Chan[()] = channel(0)
+    let sent: Chan[()] = channel(0)
     let mut result = Ok(())
     let read = group g until done.recv() {
         g.go(|| {
+            defer sent.close()
             let mut b = body
             let mut out = sending
             let mut piece = first
@@ -430,8 +432,15 @@ fn run(p: Proxy, plan: Plan, matched: table.PathTest, path: table.Path, host: St
             b
         })
         result = pass_back(p, back, mut c, mut x, mut seen)
-        // an answer that did not wait for all of the request
-        if !x.sent() { done.close() }
+        // The answer may be here before the sender knows that its last piece
+        // has left, so it gets a moment to end by itself. Cut off, it leaves the
+        // body half read, and the connection cannot be used again. One that
+        // still sends then has an answer that did not wait for the request.
+        select {
+            sent.recv() => (),
+            // with no answer there is nothing to wait for
+            p.clock.after(if result.is_ok() { 1s } else { 0s }) => done.close(),
+        }
     }
     if let Some(b) = read[0] { c.body = b }
     match result {

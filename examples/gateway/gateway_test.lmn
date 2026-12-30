@@ -259,3 +259,20 @@ spec: \{ports: [\{port: 80\}]\}
         assert_eq(ask(net, "/elsewhere").status, 404)
     })
 }
+
+test "a connection goes on after an upload" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let objects = [gateway(), backend("a", "10.0.0.1"), route("all", "  - backendRefs: [\{name: a, port: 80\}]\n")].join("---")
+    proxied(net, listen, clock, rand, objects, |_| {
+        for framing in ["Content-Length: 6\r\n\r\nabc~def", "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n~3\r\ndef\r\n0\r\n\r\n"] {
+            let c = net.connect("localhost:61080") ?? panic("no connection")
+            for part in "POST /one HTTP/1.1\r\nHost: x\r\n{framing}~GET /two HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n".split("~") {
+                let _ = c.write(part)
+                clock.sleep(100ms)
+            }
+            let mut got = ""
+            while let Ok(s) = c.read() && s != "" { got = got + s }
+            c.close()
+            assert_eq((got.contains("POST /one"), got.contains("abcdef"), got.contains("GET /two")), (true, true, true))
+        }
+    })
+}
