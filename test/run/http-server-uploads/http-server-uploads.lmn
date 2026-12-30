@@ -49,8 +49,16 @@ fn exchange(net: Net, port: Int, pieces: List[Str]) -> Str {
 fn talk(net: Net, port: Int, pieces: List[Str]) -> Result[Str, IoError] {
     let c = net.connect("127.0.0.1:{port}")?
     defer c.close()
-    for p in pieces { c.write(p)? }
     let mut got = ""
+    for p in pieces {
+        c.write(p)?
+        // a client that asks to be told to go on waits until it is
+        while p.contains("100-continue") && p.ends_with("\r\n\r\n") && !got.contains("\r\n\r\n") {
+            let s = c.read()?
+            if s == "" { break }
+            got = got + s
+        }
+    }
     while true {
         let s = c.read()?
         if s == "" { break }
@@ -83,6 +91,7 @@ fn main(root: Root) -> Result[(), IoError] {
         ("no body", ["POST /count HTTP/1.1\r\n{host}\r\n{last}"]),
         ("two at once", ["POST /count HTTP/1.1\r\n{host}Content-Length: 4\r\n\r\nabcdPOST /count HTTP/1.1\r\n{host}Content-Length: 2\r\n\r\nab{last}"]),
         ("told to go on", ["POST /count HTTP/1.1\r\n{host}Expect: 100-continue\r\nContent-Length: 2\r\n\r\n", "ab{last}"]),
+        ("not told, for it goes on", ["POST /count HTTP/1.1\r\n{host}Expect: 100-continue\r\nContent-Length: 2\r\n\r\nab{last}"]),
         ("refused, not told to go on", ["POST /refuse HTTP/1.1\r\n{host}Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"]),
         ("refused, sent all the same", ["POST /refuse HTTP/1.1\r\n{host}Content-Length: 3000000\r\n\r\n", big, last]),
         ("the rest is no request", ["POST /first HTTP/1.1\r\n{host}{chunked}3\r\nabc\r\n", "0\r\n\r\n{last}"]),
