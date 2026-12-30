@@ -2,6 +2,11 @@ Run options
   --watch        Build and run again when a source file is saved.
   --seed N       Make Rand repeatable.
   --no-sandbox   Disable the operating-system sandbox for debugging.
+  --limit KIND=VALUE
+                 Stop the program when it uses more: memory=256MB, time=10s,
+                 tasks=1000, output=1MB or disk=10MB.
+  --without WHAT Stop it if it asks for stdout, stderr, stdin, clock, rand
+                 or signals.
   -- ARGS...     Pass arguments to root.args().
 
 Capability grants

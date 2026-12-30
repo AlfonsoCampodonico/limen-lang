@@ -108,6 +108,7 @@ typedef struct {
   const WFolder *folders; /* more directories */
   int nfolders;
   int picks;           /* the user may add folders while it runs (w_sandbox_widen); never with exec */
+  const char *becomes; /* without exec: the one program that may take this process's place, or NULL */
 } WSandboxSpec;
 
 /* The programs Exec may start, as files: each granted name resolved as
@@ -648,6 +649,7 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
       free(real);
     }
   }
+  if (s->becomes) { char *p = w_sb_real(s->becomes); w_sb_subpath(&b, p); free(p); }
   w_sb_put(&b, ")))\n");
   /* no reaching other applications, which have their own authority */
   w_sb_put(&b, "(deny appleevent-send)\n(deny lsopen)\n");
@@ -666,8 +668,12 @@ static int w_sandbox_enter(const WSandboxSpec *s, char *err, size_t en) {
     w_sb_ports(&b, "network-bind", "local", "tcp", &s->tcp_in);
     w_sb_ports(&b, "network-inbound", "local", "tcp", &s->tcp_in);
   }
-  if (!s->exec) w_sb_put(&b, "(deny process-exec*)\n(deny process-fork)\n");
-  else {
+  if (!s->exec) {
+    w_sb_put(&b, "(deny process-exec*)\n(deny process-fork)\n");
+    char *p = w_sb_real(s->becomes);
+    if (p) { w_sb_put(&b, "(allow process-exec* (literal "); w_sb_str(&b, p); w_sb_put(&b, "))\n"); }
+    free(p);
+  } else {
     /* starting programs: the granted ones, and those in system locations
        (which the granted ones start in turn); nothing the program could
        have written, unless it is granted by name */
@@ -860,7 +866,8 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
     for (int i = 0; i < s->udp_out.n; i++) bad |= w_ll_port(rs, s->udp_out.ports[i], W_LL_NET_SEND_UDP, net);
     for (int i = 0; i < s->udp_in.n; i++) bad |= w_ll_port(rs, s->udp_in.ports[i], W_LL_NET_BIND_UDP, net);
   }
-  uint64_t rd = W_LL_READ_FILE | W_LL_READ_DIR | (s->exec ? W_LL_EXECUTE : 0);
+  /* (starting a program is starting the dynamic linker too) */
+  uint64_t rd = W_LL_READ_FILE | W_LL_READ_DIR | (s->exec || s->becomes ? W_LL_EXECUTE : 0);
   /* starting programs: from system locations and the granted programs'
      files, not from what the program could have written, unless Exec is
      granted `*` */
@@ -906,8 +913,10 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
   bad |= w_ll_allow(rs, "/dev/tty", W_LL_READ_FILE | W_LL_WRITE_FILE, handled);
   /* the graphics card, which windows are drawn with */
   if (s->ui) bad |= w_ll_allow(rs, "/dev/dri", W_LL_READ_FILE | W_LL_READ_DIR | W_LL_WRITE_FILE, handled);
-  if (s->fs_root) bad |= w_ll_allow(rs, s->fs_root, s->fs_ro ? (W_LL_READ_FILE | W_LL_READ_DIR) : (handled & ~no_exec), handled);
-  for (int i = 0; i < s->nfolders; i++) bad |= w_ll_allow(rs, s->folders[i].dir, s->folders[i].ro ? (W_LL_READ_FILE | W_LL_READ_DIR) : (handled & ~no_exec), handled);
+  uint64_t ro = W_LL_READ_FILE | W_LL_READ_DIR | (exec_any ? W_LL_EXECUTE : 0);
+  if (s->fs_root) bad |= w_ll_allow(rs, s->fs_root, s->fs_ro ? ro : (handled & ~no_exec), handled);
+  for (int i = 0; i < s->nfolders; i++) bad |= w_ll_allow(rs, s->folders[i].dir, s->folders[i].ro ? ro : (handled & ~no_exec), handled);
+  if (s->becomes) bad |= w_ll_allow(rs, s->becomes, W_LL_READ_FILE | W_LL_EXECUTE, handled);
   if (progs) for (char **p = progs; *p; p++) bad |= w_ll_allow(rs, *p, W_LL_READ_FILE | W_LL_EXECUTE, handled);
   w_sb_free_progs(progs);
   /* OpenSSL's trust store may be named by the environment: for a program
@@ -957,8 +966,10 @@ static int w_seccomp(const WSandboxSpec *s, char *err, size_t en) {
   W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM, 0, 0);
 #endif
   if (!s->exec) {
-    W_SB(BPF_JMP | BPF_JEQ | BPF_K, __NR_execve, 0, 1);
-    W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM, 0, 0);
+    if (!s->becomes) {
+      W_SB(BPF_JMP | BPF_JEQ | BPF_K, __NR_execve, 0, 1);
+      W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM, 0, 0);
+    }
 #ifdef __NR_execveat
     W_SB(BPF_JMP | BPF_JEQ | BPF_K, __NR_execveat, 0, 1);
     W_SB(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM, 0, 0);
@@ -1570,11 +1581,17 @@ static void w_fs_sys(WFsErr *e, const char *rel, size_t len, int err) {
   snprintf(e->msg, sizeof e->msg, "fs: `%.*s`: %s", (int)len, rel, strerror(err));
 }
 
+/* Told of every write to a file, and of every name made (as a block), before
+   it happens, when what is written has a limit. */
+static void (*w_fs_charge)(int64_t n);
+static void w_fs_charge_name(void) { if (w_fs_charge) w_fs_charge(4096); }
+
 /* Open a file for reading (W_FS_READ), writing from the start or appending;
    the descriptor, or -1 with e set. A directory is not read. */
 enum { W_FS_READ, W_FS_WRITE, W_FS_APPEND };
 static int w_fs_open_st(const char *top, const char *root, const char *rel, size_t len, int mode, struct stat *st, WFsErr *e) {
   int far;
+  if (mode != W_FS_READ) w_fs_charge_name();
   if (w_fs_far(W_FAR_OPEN, root, rel, len, NULL, 0, mode, e, &far)) {
     if (far >= 0 && mode == W_FS_READ && fstat(far, st) != 0) st->st_mode = 0;
     return far;
@@ -1648,6 +1665,7 @@ static int w_fs_open_read(const char *top, const char *root, const char *rel, si
 }
 /* write all of data; 0, or an errno */
 static int w_fs_write_all(int fd, const char *data, size_t n) {
+  if (w_fs_charge) w_fs_charge((int64_t)n);
   while (n > 0) {
     ssize_t w = write(fd, data, n);
     if (w < 0 && errno == EINTR) continue;
@@ -1776,6 +1794,7 @@ static int w_fs_remove(const char *top, const char *root, const char *rel, size_
 
 static int w_fs_mkdir(const char *top, const char *root, const char *rel, size_t len, WFsErr *e) {
   int far;
+  w_fs_charge_name();
   if (w_fs_far(W_FAR_MKDIR, root, rel, len, NULL, 0, 0, e, &far)) return far;
   WFsAt at;
   if (w_fs_entry(top, root, rel, len, W_FS_FOLLOW | W_FS_CREATE, &at, e) != 0) return -1;
@@ -1796,6 +1815,7 @@ static int w_fs_open_new(const char *top, const char *root, const char *rel, siz
 }
 static int w_fs_write_new(const char *top, const char *root, const char *rel, size_t len, const char *data, size_t n, WFsErr *e) {
   WFsAt at = { -1, NULL, NULL, NULL, 0, 0 };
+  w_fs_charge_name();
   int fd, there = w_fs_far(W_FAR_NEW, root, rel, len, NULL, 0, 0, e, &fd);
   if (!there) fd = w_fs_open_new(top, root, rel, len, &at, e);
   if (fd < 0) return -1;
@@ -1814,6 +1834,7 @@ static int w_fs_write_new(const char *top, const char *root, const char *rel, si
 /* A symbolic link with this text, where nothing was. */
 static int w_fs_make_link(const char *top, const char *root, const char *rel, size_t len, const char *to, WFsErr *e) {
   int far;
+  w_fs_charge_name();
   if (w_fs_far(W_FAR_LINK, root, rel, len, to, strlen(to), 0, e, &far)) return far;
   WFsAt at;
   if (w_fs_entry(top, root, rel, len, W_FS_CREATE, &at, e) != 0) return -1;
@@ -1862,6 +1883,7 @@ static int w_fs_copy(const char *top, const char *root, const char *from, size_t
     e->kind = 1; snprintf(e->msg, sizeof e->msg, "fs: cannot copy over the granted directory itself");
     return -1;
   }
+  w_fs_charge_name();
   char tmp[64];
   int out = -1, err = 0;
   for (int i = 0; i < 100; i++) {
@@ -1894,6 +1916,7 @@ static int w_fs_copy(const char *top, const char *root, const char *from, size_t
    made when nothing is there. -1 with e set. */
 static int w_fs_open_entry(const char *top, const char *root, const char *rel, size_t len, int create, WFsErr *e) {
   int far;
+  if (create) w_fs_charge_name();
   if (w_fs_far(W_FAR_ENTRY, root, rel, len, NULL, 0, create, e, &far)) return far;
   for (int tries = 0;; tries++) {
     WFsAt at;

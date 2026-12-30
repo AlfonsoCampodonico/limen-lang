@@ -34,7 +34,7 @@
         "--json"
       ],
       "exit": 0,
-      "stdout": "{\"built_in\":[\"fs=args:ro\"],\"takes_grants\":false}\n"
+      "stdout": "{\"built_in\":[\"fs=args:ro\"],\"limits\":[],\"takes_grants\":false}\n"
     },
     {
       "name": "build-grants-read",

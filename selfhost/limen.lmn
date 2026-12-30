@@ -317,18 +317,38 @@ fn main(root: Root) -> Int {
             },
             None => die_usage(err, "unknown error code " + code),
         },
-        ["mcp"] => mcp.serve(mcp.Server { out: root.stdout, err, stdin: root.stdin, fs: root.fs, place, exec: root.exec, env: root.env, rand: root.rand }),
+        ["mcp", ..rest] => mcp_cmd(cx, root, rest),
+        // becomes PROGRAM, from the session and the sandbox `limen mcp` put it in
+        ["mcp-tool", "start", program, ..rest] => match root.exec.replace(program, rest) {
+            Ok(_) => 0,
+            Err(e) => {
+                err.print("limen: cannot run {program}: {e}")
+                2
+            },
+        },
+        ["mcp-tool", name, args] => mcp.one(mcp_server(cx, root, [], []), name, args),
         ["eval", file, "--", ..xs] => eval_cmd(cx, root, file, xs),
         ["build", ..rest] => {
             let mut file: Option[Str] = None
             let mut m = Mode { target: None, on: None, dev: false, quick: false, emit_c: false, tests: false, profile: false, coverage: false, for_run: false, for_test: false, to_board: false, bench: false, fuzz: false, pattern: None, json: false, granted: false, sign: None }
             let mut grants: List[Str] = []
+            let mut limits: List[Str] = []
             let mut on: Option[Str] = None
             let mut i = 0
             while i < rest.len() {
                 let a = rest[i]
                 if a == "--grant" && i + 1 < rest.len() {
                     grants.push(rest[i + 1])
+                    i = i + 2
+                    continue
+                }
+                if (a == "--limit" || a == "--without") && i + 1 < rest.len() {
+                    match limit_of(a, rest[i + 1]) {
+                        Ok(l) => limits.push(l),
+                        Err(why) => {
+                            return die_usage(err, why)
+                        },
+                    }
                     i = i + 2
                     continue
                 }
@@ -414,13 +434,19 @@ fn main(root: Root) -> Int {
             }
             // what a program for this machine or another gets in it; an app
             // has them in its Info.plist
+            if !limits.is_empty() && grants.is_empty() {
+                return die_usage(err, "build takes --limit and --without with --grant, for a program that has its grants in it: --grant none for one with none")
+            }
+            if !limits.is_empty() && m.app() {
+                return die_usage(err, "an app takes neither --limit nor --without")
+            }
             let built_in = !grants.is_empty() && !m.app()
             if built_in && (m.tests || m.emit_c || m.for_run || m.one_file()) {
                 return die_usage(err, "build takes --grant for a program, which then has the grants in it: not with --tests, --coverage, --emit-c or a --target for WebAssembly or a board")
             }
             match file {
                 Some(f) if m.app() => build_app(cx, root.exec, root.env, root.rand, f, m, grants),
-                Some(f) if built_in => build_granted(cx, root.exec, root.env, root.rand, f, m, grants),
+                Some(f) if built_in => build_granted(cx, root.exec, root.env, root.rand, f, m, grants, limits),
                 Some(f) => build(cx, root.exec, root.env, root.rand, f, m),
                 None => die_usage(err, "build needs a FILE"),
             }
@@ -1011,12 +1037,12 @@ fn caps_program(cx: Ctx, file: Str, got: Result[Option[List[Str]], Str], json: B
     match got {
         Ok(Some(gs)) => {
             if json {
-                cx.out.print("\{\"built_in\":[" + gs.filter(|g| g != "none").map(diag.jstr).join(",") + "],\"takes_grants\":{gs.is_empty()}\}")
+                cx.out.print("\{\"built_in\":[" + gs.filter(|g| g != "none" && !g.starts_with("limit:")).map(diag.jstr).join(",") + "],\"limits\":[" + gs.filter(|g| g.starts_with("limit:")).map(|g| diag.jstr(g.slice(6, g.len()))).join(",") + "],\"takes_grants\":{gs.is_empty()}\}")
             } else if gs.is_empty() {
                 cx.out.print("no grants built in: it is given its own when it starts, {file} --grant KIND=VALUE -- ARGS")
             } else {
                 for g in gs {
-                    cx.out.print("built in " + g)
+                    cx.out.print("built in " + if g.starts_with("limit:") { limit_words(g.slice(6, g.len())) } else { g })
                 }
             }
             0
@@ -1448,9 +1474,10 @@ fn build(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode) -> Int {
 // Build `file` as a program with `grants` in it (selfhost/builtin.lmn), whose
 // command line is then all its own. Only the command line's count: what
 // limen.toml grants is for `limen run`.
-fn build_granted(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, grants: List[Str]) -> Int {
+fn build_granted(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, grants: List[Str], limits: List[Str]) -> Int {
     let (err, fs) = (cx.err, cx.fs)
-    match built_in_error(cx, grants) {
+    let why = built_in_error(cx, grants)
+    match if why.is_some() { why } else { unlimited(grants, limits) } {
         Some(why) => {
             return die_usage(err, why)
         },
@@ -1472,7 +1499,7 @@ fn build_granted(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, 
         },
     }
     let made = match fs.read(here) {
-        Ok(data) => match builtin.put(data, grants) {
+        Ok(data) => match builtin.put(data, grants + limits.map(|l| "limit:" + l)) {
             Ok(b) => {
                 // a new file, not the one the build wrote over: macOS remembers
                 // the signature of a file it has seen
@@ -1497,7 +1524,7 @@ fn build_granted(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, 
     }
     match made {
         Ok(_) => {
-            cx.out.print("built in: " + grants.join(", "))
+            cx.out.print("built in: " + (grants + limits.map(limit_words)).join(", "))
             0
         },
         Err(why) => {
@@ -1505,6 +1532,11 @@ fn build_granted(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, 
             2
         },
     }
+}
+
+// A limit in a program, as `limen caps` names it.
+fn limit_words(l: Str) -> Str {
+    if l.starts_with("without=") { "without " + l.slice(8, l.len()) } else { "limit " + l }
 }
 
 // What is wrong with grants to put in a program. Its directories are those
@@ -5052,6 +5084,98 @@ fn watch_cmd(cx: Ctx, root: Root, file: Str, args: List[Str], profile: Bool) -> 
 // `run FILE [grants] [--watch] [-- ARGS]`: build the program for development (kept
 // in the cache) and become it, with the grants and ARGS. With no C
 // compiler, the program is interpreted as `eval` does.
+// `--limit KIND=VALUE` and `--without WHAT` (as `without=WHAT`) apart from
+// the other arguments.
+fn split_limits(args: List[Str]) -> Result[(List[Str], List[Str]), Str] {
+    let mut limits: List[Str] = []
+    let mut others: List[Str] = []
+    let mut i = 0
+    while i < args.len() {
+        if args[i] == "--limit" || args[i] == "--without" {
+            if i + 1 >= args.len() {
+                return Err(args[i] + " needs a value")
+            }
+            limits.push(limit_of(args[i], args[i + 1])?)
+            i = i + 2
+        } else {
+            others.push(args[i])
+            i = i + 1
+        }
+    }
+    Ok((limits, others))
+}
+
+// One such flag's value, checked.
+fn limit_of(flag: Str, v: Str) -> Result[Str, Str] {
+    if flag == "--limit" {
+        return if limit_ok(v) { Ok(v) } else { Err("limit: write memory=256MB, time=10s, tasks=1000, output=1MB or disk=10MB") }
+    }
+    let known = ["stdout", "stderr", "stdin", "clock", "rand", "signals"]
+    if v.split(",").all(|w| known.contains(w)) { Ok("without=" + v) } else { Err("without: name some of stdout, stderr, stdin, clock, rand and signals") }
+}
+
+// The flags a program takes for them.
+fn limit_flags(limits: List[Str]) -> List[Str] {
+    limits.flat_map(|l| if l.starts_with("without=") { ["--without", l.slice(8, l.len())] } else { ["--limit", l] })
+}
+
+// Why a program with these limits cannot have these grants: what C code and
+// other programs use is not counted.
+fn unlimited(gs: List[Str], limits: List[Str]) -> Option[Str] {
+    if limits.is_empty() {
+        return None
+    }
+    gs.find(|g| g.starts_with("exec=") || g.starts_with("foreign=") || g.starts_with("ui=")).map(|g| "--limit and --without do not go with the grant {g}: nothing would hold what it runs to them")
+}
+
+fn limit_ok(l: Str) -> Bool {
+    let at = l.index_of("=") ?? l.len()
+    let v = l.slice((at + 1).min(l.len()), l.len())
+    let ends = match l.slice(0, at) {
+        "memory" | "output" | "disk" => ["KB", "MB", "GB"],
+        "time" => ["ms", "s", "m"],
+        "tasks" => [""],
+        _ => [],
+    }
+    ends.any(|e| {
+        let n = if v.ends_with(e) { v.slice(0, v.len() - e.len()) } else { "" }
+        n != "" && n.len() < 10 && n.chars().all(|c| "0123456789".contains(c))
+    })
+}
+
+// `limen mcp`, with the most that a program it runs may be granted and use.
+fn mcp_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
+    let (limits, rest) = match split_limits(args) {
+        Ok(x) => x,
+        Err(m) => {
+            return die_usage(cx.err, m)
+        },
+    }
+    let (gs, rest) = match split_grants(rest) {
+        Ok(x) => x,
+        Err(m) => {
+            return die_usage(cx.err, m)
+        },
+    }
+    if let Some(a) = rest.get(0) {
+        return die_usage(cx.err, "unknown mcp option " + a)
+    }
+    for g in gs {
+        let kind = g.slice(0, g.index_of("=") ?? g.len())
+        if !["fs", "folder", "env", "net", "listen"].contains(kind) || g.starts_with("fs=args") {
+            return die_usage(cx.err, "mcp takes no grant {g}: a program an agent wrote can be granted fs=DIR, folder, env, net and listen")
+        }
+    }
+    if let Err(m) = check_grants(cx.fs, cx.place, gs) {
+        return die_usage(cx.err, m)
+    }
+    mcp.serve(mcp_server(cx, root, gs, limits))
+}
+
+fn mcp_server(cx: Ctx, root: Root, grants: List[Str], limits: List[Str]) -> mcp.Server {
+    mcp.Server { out: root.stdout, err: cx.err, stdin: root.stdin, fs: root.fs, place: cx.place, exec: root.exec, env: root.env, rand: root.rand, grants, limits, mac: (cx.platform)(None).0 == "macos" }
+}
+
 fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let err = cx.err
     // arguments after `--` go to the program, as `root.args()`
@@ -5072,6 +5196,15 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
         Err(m) => {
             return die_usage(err, m)
         },
+    }
+    let (limits, rest) = match split_limits(rest) {
+        Ok(x) => x,
+        Err(m) => {
+            return die_usage(err, m)
+        },
+    }
+    if !limits.is_empty() && rest.contains("--target") {
+        return die_usage(err, "run --target takes neither --limit nor --without")
     }
     if rest.contains("--interp") {
         return interp_gone(err)
@@ -5128,6 +5261,9 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
             return die_usage(err, m)
         },
     }
+    if let Some(why) = unlimited(gs, limits) {
+        return die_usage(err, why)
+    }
     // one fs grant: a --grant fs=... flag replaces limen.toml's
     let fs_grants = gs.filter(|g| g.starts_with("fs="))
     let gs = gs.filter(|g| !g.starts_with("fs=")) + fs_grants.take(1).map(|_| fs_grants[fs_grants.len() - 1])
@@ -5138,6 +5274,9 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let m = run_mode(Some(dir + "/program"), profile)
     let b = match built(cx, root.exec, root.env, root.rand, file, m, true) {
         Ok(b) => b,
+        Err(code) if code == no_compiler() && !limits.is_empty() => {
+            return die_usage(err, "no C compiler (`{n.cc()}`), which this program needs, and the interpreter keeps no --limit")
+        },
         Err(code) if code == no_compiler() => {
             err.print("limen: no C compiler (`{n.cc()}`), which this program needs, so it is interpreted, as `limen eval` does")
             return eval_cmd(cx, root, file, prog_args)
@@ -5146,7 +5285,7 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
             return code
         },
     }
-    let flags = gs.flat_map(|g| if g == "no-sandbox" { ["--no-sandbox"] } else if g.starts_with("seed=") { ["--seed", g.slice(5, g.len())] } else { ["--grant", g] })
+    let flags = gs.flat_map(|g| if g == "no-sandbox" { ["--no-sandbox"] } else if g.starts_with("seed=") { ["--seed", g.slice(5, g.len())] } else { ["--grant", g] }) + limit_flags(limits)
     // (empty, and gone, unless there was no cache to build in)
     let _ = cx.fs.remove(cx.place.locate(dir))
     match root.exec.replace(b.path, flags + ["--"] + prog_args) {
@@ -5356,6 +5495,8 @@ struct TestOpts {
     // what `--grant` gave the tests that ask for a real Net or Env, as
     // `net=HOST`; `run_listed` puts what [test] in limen.toml gives before it
     grants: List[Str],
+    // what else each test's process is given: its limits, `--no-sandbox`
+    flags: List[Str],
 }
 
 // `--bench-time` and `--fuzz-time` (`flag`): `1s`, `500ms`, `2m`, or
@@ -5387,7 +5528,7 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let err = cx.err
     let mut file: Option[Str] = None
     let mut on: Option[Str] = None
-    let mut o = TestOpts { on: None, bench: None, fuzz: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false, grants: [] }
+    let mut o = TestOpts { on: None, bench: None, fuzz: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false, grants: [], flags: [] }
     let mut i = 0
     while i < args.len() {
         let a = args[i]
@@ -5425,6 +5566,18 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
             i = i + 1
         } else if a == "--coverage" {
             o.coverage = true
+        } else if a == "--no-sandbox" {
+            o.flags.push(a)
+        } else if a == "--limit" && more {
+            match split_limits([a, args[i + 1]]) {
+                Ok(l) => {
+                    o.flags = o.flags + limit_flags(l.0)
+                },
+                Err(m) => {
+                    return die_usage(err, m)
+                },
+            }
+            i = i + 1
         } else if a == "--seed" && more {
             o.seeded = true
             o.seed = match args[i + 1].parse_int() {
@@ -5446,8 +5599,8 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
                 },
             }
             i = i + 1
-        } else if a == "--bench-time" || a == "--fuzz-time" || a == "--run" || a == "--seed" || a == "--grant" || a == "--target" {
-            return die_usage(err, "--bench-time, --fuzz-time, --run, --seed, --grant and --target need a value")
+        } else if a == "--bench-time" || a == "--fuzz-time" || a == "--run" || a == "--seed" || a == "--grant" || a == "--limit" || a == "--target" {
+            return die_usage(err, "--bench-time, --fuzz-time, --run, --seed, --grant, --limit and --target need a value")
         } else if a.len() > 1 && a.starts_with("-") {
             return die_usage(err, "unknown test option " + a)
         } else if file.is_none() {
@@ -5469,6 +5622,9 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
         }
     }
     if let Some(t) = o.on {
+        if !o.flags.is_empty() {
+            return die_usage(err, "test --target takes neither --limit nor --no-sandbox")
+        }
         if o.bench.is_some() || o.fuzz.is_some() {
             return die_usage(err, "--target runs tests only: how long something takes in an emulator says nothing of the board, and fuzzing needs files")
         }
@@ -6129,7 +6285,7 @@ fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, o:
     let grant = ["--seed", "{o.seed}"] + match dir {
         Some(d) => ["--grant", "fs=" + d],
         None => [],
-    } + o.grants.flat_map(|g| ["--grant", g])
+    } + o.grants.flat_map(|g| ["--grant", g]) + o.flags
     let argv = match o.on.flat_map(|t| t.board).flat_map(|b| b.emulated(exe, args + ["--seed", "{o.seed}"])) {
         Some(a) => a,
         None => [exe] + args + grant,

@@ -1,8 +1,9 @@
 // `limen mcp`: a Model Context Protocol server on stdin/stdout (one
 // JSON-RPC message per line). It gives a coding agent the compiler's tools
-// and the spec. Programs it runs (`limen_run`, `limen_test`) get no grants:
-// they run under `limen run` and `limen test` (the `limen` that LIMEN_BIN
-// names), so code an agent just wrote cannot touch files or the network.
+// and the spec. Programs it runs (`limen_run`, `limen_test`) get only the
+// grants whoever started the server allows, within limits. The compiler
+// reads what an agent wrote too, so it runs in the operating system's
+// sandbox as well (LIMEN_SHUT, limen_rt.c), in processes of its own.
 use ast
 use caps
 use consts
@@ -16,6 +17,8 @@ use handlers
 use hover
 use lint
 use loader
+use native
+use package
 use paths
 use prelude
 use refs
@@ -296,6 +299,17 @@ fn prop(kind: Str, desc: Str) -> J {
     JObj([("type", JStr(kind)), ("description", JStr(desc))])
 }
 
+fn texts(desc: Str) -> J {
+    JObj([("type", JStr("array")), ("items", JObj([("type", JStr("string"))])), ("description", JStr(desc))])
+}
+
+fn strings(j: J) -> List[Str] {
+    match j {
+        JList(l) => l.map(to_str),
+        _ => [],
+    }
+}
+
 fn tool(name: Str, desc: Str, props: List[(Str, J)], required: List[Str]) -> J {
     JObj([
         ("name", JStr(name)),
@@ -304,7 +318,7 @@ fn tool(name: Str, desc: Str, props: List[(Str, J)], required: List[Str]) -> J {
     ])
 }
 
-fn tools() -> List[J] {
+fn tools(sv: Server) -> List[J] {
     let source = ("source", prop("string", "Complete Limen program text"))
     let timeout = ("timeout_seconds", prop("integer", "Time limit, 1 to 60"))
     let line = ("line", prop("integer", "0-based line"))
@@ -315,7 +329,15 @@ fn tools() -> List[J] {
         tool(
             "limen_run",
             "Run a Limen program and return its exit status, stdout and stderr. The program gets no grants: only root.stdout, root.clock and root.rand work, and stdin is empty; file and network access are denied. Stops after timeout_seconds (default 10).",
-            [source, ("native", prop("boolean", "Ignored: programs always run as native code now")), timeout],
+            [
+                source,
+                ("native", prop("boolean", "Ignored: programs always run as native code now")),
+                ("grants", texts("What the program needs, each exactly one of: " + (if sv.grants.is_empty() { "(nothing can be granted here)" } else { sv.grants.join(", ") }) + ". Ask only for what it uses.")),
+                ("without", texts("Stop the program if it asks for any of these: {withouts().join(", ")}. Without clock and rand it can depend only on its input, its arguments and what it was granted.")),
+                ("args", texts("The program's arguments, root.args()")),
+                ("stdin", prop("string", "The program's standard input (empty without it)")),
+                timeout,
+            ],
             ["source"],
         ),
         tool(
@@ -363,6 +385,28 @@ pub struct Server {
     pub exec: Exec,
     pub env: Env,
     pub rand: Rand,
+    // what a program may be granted when a call asks for it, as `--grant`
+    // values, and the limits every program has
+    pub grants: List[Str],
+    pub limits: List[Str],
+    // whether this is macOS, where a sandbox cannot be entered inside another
+    pub mac: Bool,
+}
+
+// The limits of a program, those given to `limen mcp` in place of the usual.
+fn limits(sv: Server) -> List[Str] {
+    let usual = ["memory=512MB", "tasks=10000", "output=1MB", "disk=100MB"]
+    let kind = |l: Str| l.slice(0, l.index_of("=") ?? 0)
+    usual.filter(|u| !sv.limits.any(|l| kind(l) == kind(u))) + sv.limits
+}
+
+fn flags(sv: Server) -> List[Str] {
+    limits(sv).flat_map(|l| if l.starts_with("without=") { ["--without", l.slice(8, l.len())] } else { ["--limit", l] })
+}
+
+// What a program can be left without.
+fn withouts() -> List[Str] {
+    ["stdin", "clock", "rand", "signals"]
 }
 
 // The program's file, as an agent's tools name it.
@@ -408,53 +452,156 @@ fn truncate(s: Str) -> Str {
     if s.len() > 65536 { s.slice(0, 65536) + "\n[output truncated]" } else { s }
 }
 
-// `limen ARGS` on the source, in a fresh directory, with a time limit: its
-// exit status (None when it ran out of time), stdout and stderr. A shell
+// ---------- the compiler in the sandbox ----------
+
+fn var(sv: Server, name: Str) -> Str {
+    sv.env.get(name) ?? ""
+}
+
+fn limen(sv: Server) -> Str {
+    sv.env.get("LIMEN_BIN") ?? "limen"
+}
+
+// `w` as one word of a shell's command.
+fn quoted(w: Str) -> Str {
+    "'" + w.replace("'", "'\\''") + "'"
+}
+
+// The start of a command that runs `limen` for text an agent wrote: with
+// only the variables a build reads, in the sandbox that `shut` describes,
+// and within `limit`.
+fn shut_in(sv: Server, shut: List[Str], limit: Str, vars: List[(Str, Str)]) -> List[Str] {
+    let own = native.variables().filter(|n| n != "LIMEN_BIN" && !vars.any(|v| v.0 == n)) + ["LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR"]
+    let kept = own.flat_map(|n| match sv.env.get(n) {
+        Some(v) => [n + "=" + v],
+        None => [],
+    })
+    ["/usr/bin/env", "-i"] + kept + vars.map(|v| v.0 + "=" + v.1) + ["LIMEN_LIMIT=" + limit, "LIMEN_SHUT=" + (["read=" + limen(sv)] + shut).join("\n"), limen(sv)]
+}
+
+// The cache of the builds an agent's text went through, beside the usual
+// one: whatever that text did to the compiler, no other build sees it.
+fn cache(sv: Server) -> Str {
+    let n = native.setting(sv.env, sv.place)
+    match n.cache_dir(sv.fs) {
+        Some(d) => {
+            let dir = d + "-agent"
+            gitdeps.make_dirs(sv.fs, sv.place.locate(dir))
+            if sv.fs.is_dir(sv.place.locate(dir)) { dir } else { "off" }
+        },
+        None => "off",
+    }
+}
+
+// Where a build may read besides the system's own directories: a C
+// compiler or a library installed somewhere else, which the variables name.
+fn toolchain(sv: Server) -> List[Str] {
+    let exists = |p: Str| sv.fs.exists(sv.place.locate(p))
+    let cc = if var(sv, "CC") == "" { "cc" } else { var(sv, "CC") }
+    let found = if cc.contains("/") { Some(cc) } else { var(sv, "PATH").split(":").filter(|d| d != "").map(|d| paths.concat(d, cc)).find(exists) }
+    // `/opt/llvm/lib` and the like for `/opt/llvm/bin/clang`
+    let beside = match found {
+        Some(c) => [c] + ["bin", "lib", "lib64", "libexec", "include"].map(|d| paths.concat(paths.dirname(paths.dirname(c)), d)),
+        None => [],
+    }
+    let named = ["LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "DEVELOPER_DIR"].flat_map(|n| var(sv, n).split(":")).filter(|d| d != "")
+    ["/nix/store", "/home/linuxbrew/.linuxbrew"] + beside + named
+}
+
+// What the tools that read a program may read: the directory of the
+// limen.toml it is under, or this one, and the packages it uses.
+fn project(sv: Server) -> List[Str] {
+    let git = gitdeps.Git { exec: sv.exec, rand: sv.rand, limen_cache: var(sv, "LIMEN_CACHE"), xdg_cache_home: var(sv, "XDG_CACHE_HOME"), home: var(sv, "HOME"), write_lock: false, offline: true }
+    let mut dirs: List[Str] = [paths.concat(git.cache_dir(), "git")]
+    let Some(toml) = loader.find_manifest(sv.fs, sv.place, file()) else {
+        // a server started at / or in a home directory is in no project
+        let here = sv.place.absolute(sv.place.cwd)
+        return if here == "/" || here == var(sv, "HOME") { dirs } else { dirs + [here] }
+    }
+    dirs.push(paths.dirname(toml))
+    let read = |p: Str| sv.fs.read(sv.place.locate(p)) ?? ""
+    let mut todo = match package.parse(0, toml, read(toml)) {
+        Ok(m) => {
+            dirs = dirs + m.embed_roots.map(|r| r.1)
+            m.deps
+        },
+        Err(_) => [],
+    }
+    while !todo.is_empty() {
+        let mut next: List[package.Dep] = []
+        for d in todo {
+            if d.dir == "" || dirs.contains(d.dir) {
+                continue
+            }
+            dirs.push(d.dir)
+            let own = paths.concat(d.dir, "limen.toml")
+            if let Ok(p) = package.parse_package(d.name, 0, own, read(own)) { next = next + p.deps }
+        }
+        todo = next
+    }
+    dirs
+}
+
+// A new directory for one call, in the temporary one.
+fn fresh(sv: Server) -> Str {
+    paths.concat(sv.env.get("TMPDIR") ?? "/tmp", "limen-mcp-{sv.rand.int(1, 100000)}-{sv.rand.int(0, 1073741824)}")
+}
+
+// `run` or `test` on the source, in a fresh directory, with a time limit:
+// the exit status (None when it ran out of time), stdout and stderr. A shell
 // keeps the time: it starts the program, and a timer that kills it (and that
 // takes its own `sleep` with it when the program ends first).
-// LIMEN_NEW_SESSION has that limen start a session of its own, so the whole
+// LIMEN_NEW_SESSION has a limen start a session of its own, so the whole
 // process group stops with it: the compiler and the program it runs too (the
 // process alone if it has not started its session yet). A signal that ends
 // the shell, from the terminal say, does not reach another session, so the
 // shell stops the group first. (`kill -9 -PGID`, without `--`, which dash's
 // kill takes for a process and refuses.)
-fn run_cli(sv: Server, args: List[Str], src: Str, timeout: Int) -> (Option[Int], Str, Str) {
-    let tmp = sv.env.get("TMPDIR") ?? "/tmp"
-    let dir = paths.concat(tmp, "limen-mcp-{sv.rand.int(1, 100000)}-{sv.rand.int(0, 1073741824)}")
-    let at = |p: Str| sv.place.locate(p)
-    let path = paths.concat(dir, "main.lmn")
-    let out = paths.concat(dir, "out")
-    let err = paths.concat(dir, "err")
-    let marker = paths.concat(dir, "timed-out")
-    let made = sv.fs.make_dir(at(dir)).is_ok() && sv.fs.write(at(path), src).is_ok()
+// The files for input, output and the timer are opened before anything of
+// the agent's runs: a compiler that its text took over could write in the
+// directory, and put a link where one of them was.
+fn run_cli(sv: Server, before: List[Str], src: Str, input: Str, timeout: Int, then: fn(Str) -> List[Str]) -> (Option[Int], Str, Str) {
+    let dir = fresh(sv)
+    let at = |p: Str| sv.place.locate(paths.concat(dir, p))
+    let work = paths.concat(dir, "work")
+    // a limen.toml of its own: one in a directory above, which anybody may
+    // have written, would grant the program things
+    let made = sv.fs.make_dir(sv.place.locate(dir)).is_ok() && sv.fs.make_dir(at("work")).is_ok() && sv.fs.write(at("work/main.lmn"), src).is_ok() && sv.fs.write(at("work/limen.toml"), "").is_ok() && sv.fs.write(at("in"), input).is_ok()
     if !made {
-        return (Some(1), "", "limen mcp: cannot write {path}\n")
+        return (Some(1), "", "limen mcp: cannot write in {dir}\n")
     }
-    let limen = sv.env.get("LIMEN_BIN") ?? "limen"
-    let script = "t=$1 m=$2 o=$3 e=$4; shift 4
+    let cached = cache(sv)
+    // the compiler starts programs, the C compiler for one, which are in the
+    // sandbox with it, and writes its cache and this directory
+    let build = shut_in(sv, ["exec", "write=" + work, "write=" + cached] + toolchain(sv).map(|d| "read=" + d), "memory=2GB,output=1MB", [("LIMEN_CACHE", cached), ("TMPDIR", work)])
+    let next = then(paths.concat(work, "program"))
+    let first = (build + before + [paths.concat(work, "main.lmn")] + if next.is_empty() { [] } else { ["-o", paths.concat(work, "program")] }).map(quoted).join(" ")
+    let all = if next.is_empty() { "exec " + first } else { first + " </dev/null || exit\nexec " + next.map(quoted).join(" ") }
+    let script = "t=$1 d=$2; shift 2
+exec 3<\"$d/in\" 4>\"$d/out\" 5<\"$d/out\" 6>\"$d/err\" 7<\"$d/err\" 8>\"$d/late\" 9<\"$d/late\" || exit
 stop() \{ kill -9 \"-$p\" 2>/dev/null || kill -9 \"$p\" 2>/dev/null; }
-LIMEN_NEW_SESSION=1 \"$@\" </dev/null >\"$o\" 2>\"$e\" &
+LIMEN_NEW_SESSION=1 \"$@\" <&3 >&4 2>&6 3<&- 4>&- 5<&- 6>&- 7<&- 8>&- 9<&- &
 p=$!
 (z=; trap '[ -z \"$z\" ] || kill \"$z\"; exit' TERM
-sleep \"$t\" & z=$!; wait \"$z\"; stop && : >\"$m\") </dev/null >/dev/null 2>&1 &
+sleep \"$t\" & z=$!; wait \"$z\"; stop && echo late >&8) </dev/null >/dev/null 2>&1 &
 k=$!
 trap 'stop; kill \"$k\" 2>/dev/null; exit 130' HUP INT TERM
 wait \"$p\"
 s=$?
 kill \"$k\" 2>/dev/null
-exit \"$s\""
-    let code = match sv.exec.run("/bin/sh", ["-c", script, "sh", "{timeout}", marker, out, err, limen] + args + [path]) {
-        Ok(r) => r.code,
-        Err(_) => 1,
+read -r l <&9 && s=$l
+echo \"$s\"
+head -c 65537 <&5
+head -c 65537 <&7 >&2"
+    let r = sv.exec.run("/bin/sh", ["-c", script, "sh", "{timeout}", dir, limen(sv), "mcp-tool", "start", "/bin/sh", "-c", all])
+    gitdeps.remove_all(sv.fs, sv.place.locate(dir))
+    match r {
+        Ok(r) => {
+            let i = r.stdout.index_of("\n") ?? r.stdout.len()
+            (r.stdout.slice(0, i).parse_int(), truncate(r.stdout.slice((i + 1).min(r.stdout.len()), r.stdout.len())), truncate(r.stderr))
+        },
+        Err(e) => (Some(1), "", "limen mcp: {e}\n"),
     }
-    let status = if sv.fs.exists(at(marker)) { None } else { Some(code) }
-    let o = truncate(sv.fs.read(at(out)) ?? "")
-    let e = truncate(sv.fs.read(at(err)) ?? "")
-    for f in [path, out, err, marker, paths.concat(dir, "main"), paths.concat(dir, "main.c")] {
-        let _ = sv.fs.remove(at(f))
-    }
-    let _ = sv.fs.remove(at(dir))
-    (status, o, e)
 }
 
 fn run_tool(sv: Server, name: Str, args: J, src: Str) -> J {
@@ -463,7 +610,7 @@ fn run_tool(sv: Server, name: Str, args: J, src: Str) -> J {
         _ => 10,
     }
     let base = if name == "limen_run" {
-        ["run"]
+        ["build", "--dev"]
     } else {
         let run = match member("run", args) {
             JStr(p) => ["--run", p],
@@ -472,9 +619,27 @@ fn run_tool(sv: Server, name: Str, args: J, src: Str) -> J {
         let bench = if is_true(member("bench", args)) { ["--bench-time", "200ms"] } else { [] }
         let fuzz = if is_true(member("fuzz", args)) { ["--fuzz-time", "2s"] } else { [] }
         let json = if is_true(member("json", args)) { ["--json"] } else { [] }
-        ["test"] + run + bench + fuzz + json
+        // (a test's process enters a sandbox of its own inside the compiler's,
+        // which macOS has no way to)
+        ["test"] + (if sv.mac { ["--no-sandbox"] } else { [] }) + flags({ sv with limits: sv.limits.filter(|l| !l.starts_with("without=")) }) + run + bench + fuzz + json
     }
-    let (status, o, e) = run_cli(sv, base, src, timeout)
+    let run = name == "limen_run"
+    let asked = if run { strings(member("grants", args)) } else { [] }
+    if let Some(g) = asked.find(|g| !sv.grants.contains(g)) {
+        return error_text("not granted: {g}. " + (if sv.grants.is_empty() { "Nothing can be granted here" } else { "What can be: " + sv.grants.join(", ") }) + ". The person who runs `limen mcp` decides, with its --grant.")
+    }
+    let left = if run { strings(member("without", args)) } else { [] }
+    if let Some(w) = left.find(|w| !withouts().contains(w)) {
+        return error_text("without takes some of {withouts().join(", ")}, not {w}")
+    }
+    // the program takes the place of a limen already held to the grants, so
+    // they hold whatever the compiler made
+    let then = |program: Str| if run {
+        ["/usr/bin/env", "LIMEN_SHUT=" + (["become=" + program] + asked).join("\n"), limen(sv), "mcp-tool", "start", program] + (if sv.mac { ["--no-sandbox"] } else { [] }) + asked.flat_map(|g| ["--grant", g]) + flags(sv) + left.flat_map(|w| ["--without", w]) + ["--"] + strings(member("args", args))
+    } else {
+        []
+    }
+    let (status, o, e) = run_cli(sv, base, src, to_str(member("stdin", args)), timeout, then)
     let head = match status {
         Some(n) => "exit {n}",
         None => "timed out after {timeout} s",
@@ -488,6 +653,41 @@ fn run_tool(sv: Server, name: Str, args: J, src: Str) -> J {
 
 fn diags_json(a: Analysis) -> Str {
     diag.list_to_json(a.diags, a.files)
+}
+
+// A tool's answer. Those that read the program run in a process of their
+// own, which stops when a hostile one has it work without end.
+fn answer(sv: Server, name: Str, args: J) -> J {
+    if !["limen_check", "limen_format", "limen_lint", "limen_caps", "limen_type_at", "limen_references", "limen_rename"].contains(name) {
+        return call(sv, name, args)
+    }
+    let dir = fresh(sv)
+    let given = paths.concat(dir, "args.json")
+    if sv.fs.make_dir(sv.place.locate(dir)).is_err() || sv.fs.write(sv.place.locate(given), to_string(args)).is_err() {
+        return error_text("limen mcp: cannot write {given}")
+    }
+    let argv = shut_in(sv, (project(sv) + [given]).map(|d| "read=" + d), "memory=2GB,time=30s", []) + ["mcp-tool", name, given]
+    let ran = sv.exec.run(argv[0], argv.skip(1))
+    gitdeps.remove_all(sv.fs, sv.place.locate(dir))
+    match ran {
+        Ok(r) if r.code == 0 => parse(r.stdout) ?? error_text("limen mcp: no answer"),
+        Ok(r) => error_text(r.stderr),
+        Err(e) => error_text("{e}"),
+    }
+}
+
+// `limen mcp-tool NAME FILE`: one such answer, for the arguments in FILE.
+pub fn one(sv: Server, name: Str, file: Str) -> Int {
+    match parse(sv.fs.read(sv.place.locate(file)) ?? "") {
+        Ok(args) => {
+            sv.out.write(to_string(call(sv, name, args)))
+            0
+        },
+        Err(m) => {
+            sv.err.print("limen mcp: " + m)
+            1
+        },
+    }
 }
 
 fn call(sv: Server, name: Str, args: J) -> J {
@@ -614,8 +814,8 @@ fn handle(sv: Server, msg: J) -> Option[J] {
             ]))
         },
         "ping" => reply(JObj([])),
-        "tools/list" => reply(JObj([("tools", JList(tools()))])),
-        "tools/call" => reply(call(sv, to_str(member("name", params)), member("arguments", params))),
+        "tools/list" => reply(JObj([("tools", JList(tools(sv)))])),
+        "tools/call" => reply(answer(sv, to_str(member("name", params)), member("arguments", params))),
         "resources/list" => reply(JObj([("resources", JList([spec_resource()]))])),
         "resources/read" => if to_str(member("uri", params)) == "limen://spec" {
             reply(JObj([("contents", JList([JObj([("uri", JStr("limen://spec")), ("mimeType", JStr("text/markdown")), ("text", JStr(sources.spec()))])]))]))

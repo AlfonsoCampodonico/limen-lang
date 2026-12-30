@@ -190,6 +190,7 @@ jobs:
         timeout-minutes: 10
         run: |
           python3 test/sandbox.py _build/limen
+          python3 test/limits.py _build/limen
           python3 test/packages.py _build/limen
 
       - name: Permission changes on a pull request

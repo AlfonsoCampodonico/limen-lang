@@ -51,10 +51,14 @@ pub struct Setting {
     pub target: Option[target.Target],
 }
 
+// The variables a build reads.
+pub fn variables() -> List[Str] {
+    ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS", "LIMEN_UNITS", "LIMEN_BACKEND", "LIMEN_LINK", "LIMEN_MIRROR", "LIMEN_BIN"]
+}
+
 pub fn setting(env: Env, place: disk.Place) -> Setting {
-    let names = ["CC", "PATH", "LIMEN_CACHE", "XDG_CACHE_HOME", "HOME", "DEVELOPER_DIR", "LIMEN_OPENSSL", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIMEN_STAMP", "LIMEN_JOBS", "LIMEN_UNITS", "LIMEN_BACKEND", "LIMEN_LINK", "LIMEN_MIRROR", "LIMEN_BIN"]
     let mut vars: Map[Str, Str] = map()
-    for n in names {
+    for n in variables() {
         vars[n] = env.get(n) ?? ""
     }
     Setting { vars, place, target: None }

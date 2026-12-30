@@ -2624,6 +2624,7 @@ W_RT void w_usage(const char *m) {
   exit(2);
 }
 #ifdef LIMEN_TOOL
+static void w_limits_of(const char *var);
 /* Built with -DLIMEN_TOOL (dev/compiler-c.sh bin), the program is `limen`
    itself, the compiler written in Limen: it reads every argument as its
    own (root.args()), holds every file, variable, program and host (fs=/,
@@ -2635,18 +2636,34 @@ W_RT void w_usage(const char *m) {
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
+static void w_tool_shut(void);
 static void w_tool_init(int argc, char **argv) {
   const char *session = getenv("LIMEN_NEW_SESSION");
   if (session && strcmp(session, "1") == 0) {
     unsetenv("LIMEN_NEW_SESSION");
     setsid();
   }
+  /* what the compiler itself may use, for text somebody else wrote; not
+     for what it starts */
+  w_limits_of("LIMEN_LIMIT");
+  unsetenv("LIMEN_LIMIT");
   g_args = argv + 1;
   g_nargs = argc - 1;
   /* The CLI may style explicit help written to stdout, and `limen repl`
      edits lines typed at a terminal. */
   setenv("LIMEN_STDOUT_TTY", isatty(STDOUT_FILENO) ? "1" : "0", 1);
   setenv("LIMEN_STDIN_TTY", isatty(STDIN_FILENO) ? "1" : "0", 1);
+  char *self = NULL;
+#ifdef __APPLE__
+  char path[PATH_MAX];
+  uint32_t n = sizeof path;
+  if (_NSGetExecutablePath(path, &n) == 0) self = realpath(path, NULL);
+#else
+  self = realpath("/proc/self/exe", NULL);
+#endif
+  if (!self && argc > 0) self = realpath(argv[0], NULL);
+  if (self) { setenv("LIMEN_BIN", self, 1); free(self); }
+  w_tool_shut();
   g_no_sandbox = true;
   g_fs_root = w_strdup("/");
   g_env = (char **)w_realloc(g_env, sizeof(char *));
@@ -2658,16 +2675,6 @@ static void w_tool_init(int argc, char **argv) {
   char cwd[PATH_MAX];
   if (getcwd(cwd, sizeof cwd)) setenv("PWD", cwd, 1);
   setenv("GIT_TERMINAL_PROMPT", "0", 1);
-  char *self = NULL;
-#ifdef __APPLE__
-  char path[PATH_MAX];
-  uint32_t n = sizeof path;
-  if (_NSGetExecutablePath(path, &n) == 0) self = realpath(path, NULL);
-#else
-  self = realpath("/proc/self/exe", NULL);
-#endif
-  if (!self && argc > 0) self = realpath(argv[0], NULL);
-  if (self) { setenv("LIMEN_BIN", self, 1); free(self); }
 }
 #endif
 
@@ -2760,13 +2767,174 @@ static void w_grant(const char *g) {
   } else w_usage("unknown grant");
 }
 #ifndef LIMEN_ONE
+/* ---------- limits ----------
+   `--limit KIND=VALUE` stops the program when it uses more than it was given.
+   Tasks, output and what is written to disk are counted here, before each
+   takes effect, so they are exact. Time and memory are looked at every few
+   milliseconds by a thread of its own, which nothing in Limen can reach. */
+enum { W_LIM_TASKS, W_LIM_OUTPUT, W_LIM_DISK, W_LIM_COUNTED, W_LIM_MEMORY = W_LIM_COUNTED, W_LIM_TIME, W_LIM_N };
+static const char *const w_lim_name[W_LIM_N] = { "tasks", "output", "disk", "memory", "time" };
+static const char *const w_lim_text[W_LIM_N] = { "had more tasks at a time than %s", "wrote more than %s of output", "wrote more than %s to files", "used more than %s of memory", "ran for more than %s" };
+static int64_t w_lim_max[W_LIM_N] = { -1, -1, -1, -1, -1 }, w_lim_used[W_LIM_COUNTED];
+static char *w_lim_said[W_LIM_N];
+/* The fields of root that `--without` takes from the program */
+static const char *const w_without_name[] = { "stdout", "stderr", "stdin", "clock", "rand", "signals" };
+static unsigned w_without;
+#define W_LIM_STATUS 124   /* as timeout(1) ends */
+/* The program has used up limit k. What it printed so far is written, unless
+   whoever reads it takes more than a second. */
+__attribute__((noreturn, cold, noinline)) static void w_lim_end(const char *m) {
+  static int once;
+  if (__atomic_exchange_n(&once, 1, __ATOMIC_SEQ_CST)) for (;;) pause();
+  signal(SIGALRM, SIG_DFL);
+  sigset_t set; sigemptyset(&set); sigaddset(&set, SIGALRM);
+  pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+  alarm(1);
+  if (ftrylockfile(stdout) == 0) fflush_unlocked(stdout);
+  ssize_t w = write(2, m, strlen(m)); (void)w;
+  _exit(W_LIM_STATUS);
+}
+__attribute__((noreturn, cold, noinline)) static void w_lim_stop(int k) {
+  char m[256], why[120];
+  snprintf(why, sizeof why, w_lim_text[k], w_lim_said[k]);
+  snprintf(m, sizeof m, "limen: stopped: the program %s (--limit %s=%s)\n", why, w_lim_name[k], w_lim_said[k]);
+  w_lim_end(m);
+}
+/* root.FIELD, asked for: the program ends when it was to be without it */
+static void w_lim_field(const char *f) {
+  for (int i = 0; i < 6; i++) if ((w_without >> i & 1) && strcmp(f, w_without_name[i]) == 0) {
+    char m[160];
+    snprintf(m, sizeof m, "limen: stopped: the program asked for root.%s (--without %s)\n", f, f);
+    w_lim_end(m);
+  }
+}
+static void w_leave_out(const char *l) {
+  char *t = w_strdup(l), *save = NULL;
+  int any = 0;
+  for (char *e = strtok_r(t, ",", &save); e; e = strtok_r(NULL, ",", &save)) {
+    int i = 0;
+    while (i < 6 && strcmp(e, w_without_name[i]) != 0) i++;
+    if (i == 6) w_usage("without: name some of stdout, stderr, stdin, clock, rand and signals");
+    w_without |= 1u << i; any = 1;
+  }
+  free(t);
+  if (!any) w_usage("without: name some of stdout, stderr, stdin, clock, rand and signals");
+}
+/* n more of counted limit k; negative gives back */
+static inline void w_lim_use(int k, int64_t n) {
+  if (__builtin_expect(w_lim_max[k] < 0, 1)) return;
+  if (__atomic_add_fetch(&w_lim_used[k], n, __ATOMIC_RELAXED) > w_lim_max[k]) w_lim_stop(k);
+}
+static void w_lim_disk(int64_t n) { w_lim_use(W_LIM_DISK, n); }
+static void w_limit(const char *l) {
+  static const struct { const char *s; int64_t n; } size[] = { { "KB", 1024 }, { "MB", 1024 * 1024 }, { "GB", 1024 * 1024 * 1024 } }, span[] = { { "ms", 1 }, { "s", 1000 }, { "m", 60000 } };
+  const char *eq = strchr(l, '=');
+  if (strncmp(l, "without=", 8) == 0) { w_leave_out(l + 8); return; }
+  for (int k = 0; eq && k < W_LIM_N; k++) {
+    if (strlen(w_lim_name[k]) != (size_t)(eq - l) || strncmp(l, w_lim_name[k], (size_t)(eq - l)) != 0) continue;
+    char *end;
+    errno = 0;
+    long long v = eq[1] >= '0' && eq[1] <= '9' ? strtoll(eq + 1, &end, 10) : -1;
+    int64_t by = 0;
+    if (v >= 0 && errno == 0) {
+      if (k == W_LIM_TASKS) by = *end ? 0 : 1;
+      else for (int i = 0; i < 3; i++) if (strcmp(end, k == W_LIM_TIME ? span[i].s : size[i].s) == 0) by = k == W_LIM_TIME ? span[i].n : size[i].n;
+    }
+    if (by == 0 || v > INT64_MAX / 4 / by) break;
+    /* the lowest of several holds */
+    if (w_lim_max[k] < 0 || v * by < w_lim_max[k]) { w_lim_max[k] = v * by; w_lim_said[k] = w_strdup(eq + 1); }
+    return;
+  }
+  w_usage("limit: write memory=256MB, time=10s, tasks=1000, output=1MB or disk=10MB");
+}
+/* The limits in a variable, with commas between. */
+static void w_limits_of(const char *var) {
+  const char *own = getenv(var);
+  if (!own) return;
+  char *l = w_strdup(own), *save = NULL;
+  for (char *e = strtok_r(l, ",", &save); e; e = strtok_r(NULL, ",", &save)) w_limit(e);
+  free(l);
+}
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+/* What the process holds in memory, swapped or compressed parts and page
+   tables too. fd: /proc/self/status, opened before the sandbox. */
+static int64_t w_lim_memory(int fd) {
+#ifdef __APPLE__
+  (void)fd;
+  task_vm_info_data_t info;
+  mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+  return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &n) == KERN_SUCCESS ? (int64_t)info.phys_footprint : -1;
+#else
+  char b[4096];
+  ssize_t n = pread(fd, b, sizeof b - 1, 0);
+  if (n <= 0) return -1;
+  b[n] = 0;
+  int64_t kb = 0;
+  static const char *const parts[] = { "\nVmRSS:", "\nVmPTE:", "\nVmSwap:" };
+  for (int i = 0; i < 3; i++) { char *at = strstr(b, parts[i]); if (at) kb += strtoll(at + strlen(parts[i]), NULL, 10); else if (i == 0) return -1; }
+  return kb * 1024;
+#endif
+}
+static int w_lim_fd = -1;
+static struct timespec w_lim_t0;
+static void *w_lim_watch(void *arg) {
+  (void)arg;
+  for (;;) {
+    int64_t wait = 2;
+    if (w_lim_max[W_LIM_TIME] >= 0) {
+      struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+      int64_t left = w_lim_max[W_LIM_TIME] - ((int64_t)(t.tv_sec - w_lim_t0.tv_sec) * 1000 + (t.tv_nsec - w_lim_t0.tv_nsec) / 1000000);
+      if (left <= 0) w_lim_stop(W_LIM_TIME);
+      if (w_lim_max[W_LIM_MEMORY] < 0 || left < wait) wait = left;
+    }
+    if (w_lim_max[W_LIM_MEMORY] >= 0) {
+      int64_t m = w_lim_memory(w_lim_fd);
+      if (m < 0 || m > w_lim_max[W_LIM_MEMORY]) w_lim_stop(W_LIM_MEMORY);
+    }
+    struct timespec s = { (time_t)(wait / 1000), (long)(wait % 1000) * 1000000 };
+    nanosleep(&s, NULL);
+  }
+  return NULL;
+}
+/* before the sandbox shuts */
+static void w_lim_ready(void) {
+  clock_gettime(CLOCK_MONOTONIC, &w_lim_t0);
+  bool any = false;
+  for (int k = 0; k < W_LIM_N; k++) any = any || w_lim_max[k] >= 0;
+  if (!any) return;
+  if (w_lim_max[W_LIM_DISK] >= 0) w_fs_charge = w_lim_disk;
+#ifdef __linux__
+  if (w_lim_max[W_LIM_MEMORY] >= 0) {
+    if ((w_lim_fd = open("/proc/self/status", O_RDONLY | O_CLOEXEC)) < 0 || w_lim_memory(w_lim_fd) < 0) w_usage("limit: memory cannot be measured here (/proc is not there)");
+    /* should the machine run out all the same, this is what the system stops */
+    int fd = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) { ssize_t k = write(fd, "1000", 4); (void)k; close(fd); }
+  }
+#endif
+  struct rlimit none = { 0, 0 };
+  setrlimit(RLIMIT_CORE, &none);
+}
+static void w_lim_start(void) {
+  if (w_lim_max[W_LIM_TIME] < 0 && w_lim_max[W_LIM_MEMORY] < 0) return;
+  pthread_t th;
+  sigset_t all, old;
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, &old);
+  if (pthread_create(&th, NULL, w_lim_watch, NULL) != 0) { fputs("limen: cannot start a thread\n", stderr); exit(1); }
+  pthread_sigmask(SIG_SETMASK, &old, NULL);
+  pthread_detach(th);
+}
+#endif
+#ifndef LIMEN_ONE
 /* ---------- the grants in the binary ----------
    `limen build --grant KIND=VALUE` writes the grants here, one a line, into
    the program it has linked (selfhost/builtin.lmn finds the place by its
    first 16 bytes, and `limen caps PROGRAM` reads it). Such a program has
    those, and its whole command line is its own: `--grant` in it is an
    argument like any other. LIMEN_GRANTS, for whoever runs it, takes grants
-   away and never adds one. Empty in every other program. */
+   away and never adds one, and LIMEN_LIMIT makes limits lower. Empty in every other program. */
 #define W_BUILT_IN_MAX 2032
 __attribute__((used, aligned(16))) static const volatile char w_built_in[16 + W_BUILT_IN_MAX] = "\177LIMEN\177GRANTS\177\n";
 static bool w_host_covers(const char *g, const char *host);
@@ -2837,6 +3005,7 @@ static bool w_built_grants(char **within) {
   char *lines = NULL;
   for (char *g = strtok_r(text, "\n", &lines); g; g = strtok_r(NULL, "\n", &lines)) {
     if (strcmp(g, "none") == 0) continue;
+    if (strncmp(g, "limit:", 6) == 0) { w_limit(g + 6); continue; }
     if (!only) { w_grant(g); continue; }
     bool whole = false, args = strcmp(g, "fs=args") == 0 || strcmp(g, "fs=args:ro") == 0;
     for (int i = 0; i < nk; i++) whole = whole || w_grant_covers(kept[i], g);
@@ -2869,6 +3038,7 @@ static bool w_built_grants(char **within) {
     }
   }
   free(keep);
+  w_limits_of("LIMEN_LIMIT");
   return true;
 }
 #endif
@@ -2880,6 +3050,74 @@ static bool w_built_grants(char **within) {
 static void w_uring_init(void);
 #endif
 #endif
+#endif
+#ifndef LIMEN_ONE
+/* Restrict the process to the grants (limen_sandbox.h). `becomes`: the one
+   program it then replaces itself with, or NULL */
+static void w_shut_in(const char *becomes) {
+  int *ports = (int *)w_raw(sizeof(int) * (size_t)(2 * (g_nhosts + g_nlisten) + 1));
+  WPorts tcp_out = w_grant_ports(g_hosts, g_nhosts, false, ports), udp_out = w_grant_ports(g_hosts, g_nhosts, true, ports + g_nhosts);
+  WPorts tcp_in = w_grant_ports(g_listen, g_nlisten, false, ports + 2 * g_nhosts), udp_in = w_grant_ports(g_listen, g_nlisten, true, ports + 2 * g_nhosts + g_nlisten);
+  /* a program that Exec starts is in the same sandbox, and reaches hosts
+     of its own (`aws eks get-token`) */
+  if (g_nexec > 0) tcp_out.any = tcp_in.any = 1;
+  /* a listener answers whoever it heard from */
+  if (udp_in.any || udp_in.n > 0) udp_out.any = 1;
+  /* the programs Exec may start, for the sandbox: each entry's name */
+  WBuf pb; buf_init(&pb);
+  for (int i = 0; i < g_nexec; i++) {
+    const char *nl = strchr(g_exec[i], '\n');
+    if (i > 0) buf_puts(&pb, "\n");
+    buf_putn(&pb, g_exec[i], nl ? (int64_t)(nl - g_exec[i]) : (int64_t)strlen(g_exec[i]));
+  }
+  buf_putn(&pb, "", 1);
+  WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, tcp_out, tcp_in, udp_out, udp_in, g_ui && w_ui_hooks, g_folders, g_nfolders, g_ui_files && w_ui_hooks && g_nexec == 0, becomes };
+  char err[512];
+  if (w_sandbox_enter(&sb, err, sizeof err) < 0) {
+    fprintf(stderr, g_built_in ? "limen: %s\n" : "limen: %s (run with --no-sandbox to go without it)\n", err);
+    exit(1);
+  }
+#if defined(__linux__) && !defined(LIMEN_TOOL)
+  /* only C code can reach what the kernel leaves open: Limen's own checks
+     hold on every kernel */
+  if (g_nforeign > 0 && w_sandbox_gaps(&sb, err, sizeof err)) fprintf(stderr, "limen: warning: this kernel does not hold C code to every grant: it can %s\n", err);
+#endif
+  free(pb.p);
+  free(ports);
+}
+#endif
+#ifdef LIMEN_TOOL
+/* LIMEN_SHUT has the compiler itself in the sandbox, for text somebody else
+   wrote (`limen mcp`): one a line, `read=PATH` and `write=PATH`, `exec` for
+   starting programs, `become=PROGRAM` for the one it replaces itself with,
+   and grants as `--grant` takes them. Only the kernel holds it to them, and
+   what it starts: Limen's own checks come after, with all of it granted. */
+static void w_tool_shut(void) {
+  const char *given = getenv("LIMEN_SHUT");
+  if (!given) return;
+  char *text = w_strdup(given), *save = NULL, *becomes = NULL;
+  unsetenv("LIMEN_SHUT");
+  WFolder *dirs = NULL; int n = 0;
+  for (char *l = strtok_r(text, "\n", &save); l; l = strtok_r(NULL, "\n", &save)) {
+    bool ro = strncmp(l, "read=", 5) == 0;
+    if (ro || strncmp(l, "write=", 6) == 0) {
+      char *dir = realpath(strchr(l, '=') + 1, NULL);
+      if (!dir) continue;   /* what is not there cannot be read either */
+      dirs = (WFolder *)w_realloc(dirs, sizeof(WFolder) * (size_t)(n + 1));
+      dirs[n++] = (WFolder){ NULL, dir, ro };
+    } else if (strcmp(l, "exec") == 0) w_grant("exec=*");
+    else if (strncmp(l, "become=", 7) == 0) becomes = w_strdup(l + 7);
+    else w_grant(l);
+  }
+  g_folders = (WFolder *)w_realloc(g_folders, sizeof(WFolder) * (size_t)(g_nfolders + n + 1));
+  if (n) memcpy(g_folders + g_nfolders, dirs, sizeof(WFolder) * (size_t)n);
+  g_nfolders += n;
+  w_shut_in(becomes);
+  for (int i = 0; i < n; i++) free(dirs[i].dir);
+  free(dirs); free(becomes); free(text);
+  g_nfolders = g_nexec = g_nhosts = g_nlisten = g_nenv = 0;
+  g_fs_ro = false;
+}
 #endif
 W_RT void w_init(int argc, char **argv) {
 #if LIMEN_IOS
@@ -2919,6 +3157,10 @@ W_RT void w_init(int argc, char **argv) {
     if (strcmp(argv[i], "--") == 0) { g_args = argv + i + 1; g_nargs = argc - i - 1; break; }
     if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) { g_rand_state = (uint64_t)strtoll(argv[++i], NULL, 10); g_rand_seeded = true; continue; }
     if (strcmp(argv[i], "--no-sandbox") == 0) { g_no_sandbox = true; continue; }
+#ifndef LIMEN_ONE
+    if (strcmp(argv[i], "--limit") == 0 && i + 1 < argc) { w_limit(argv[++i]); continue; }
+    if (strcmp(argv[i], "--without") == 0 && i + 1 < argc) { w_leave_out(argv[++i]); continue; }
+#endif
     if (strcmp(argv[i], "--grant") != 0 || i + 1 >= argc) w_usage("unknown argument");
     w_grant(argv[++i]);
   }
@@ -2927,6 +3169,7 @@ W_RT void w_init(int argc, char **argv) {
 #ifndef LIMEN_ONE
   if (g_fs_named) w_named_open(g_fs_ro, within);
   free(within);
+  w_lim_ready();
   if (g_ui_files && w_ui_hooks) {
     int far = g_no_sandbox || g_nexec > 0 ? -1 : w_fs_far_open();
     w_ui_hooks->files(w_folder_picked, far, g_ui_recent);
@@ -2936,43 +3179,17 @@ W_RT void w_init(int argc, char **argv) {
 #ifdef W_UR
   w_uring_init();   /* before the sandbox, which refuses new rings */
 #endif
-  if (!g_no_sandbox) {
-    int *ports = (int *)w_raw(sizeof(int) * (size_t)(2 * (g_nhosts + g_nlisten) + 1));
-    WPorts tcp_out = w_grant_ports(g_hosts, g_nhosts, false, ports), udp_out = w_grant_ports(g_hosts, g_nhosts, true, ports + g_nhosts);
-    WPorts tcp_in = w_grant_ports(g_listen, g_nlisten, false, ports + 2 * g_nhosts), udp_in = w_grant_ports(g_listen, g_nlisten, true, ports + 2 * g_nhosts + g_nlisten);
-    /* a program that Exec starts is in the same sandbox, and reaches hosts
-       of its own (`aws eks get-token`) */
-    if (g_nexec > 0) tcp_out.any = tcp_in.any = 1;
-    /* a listener answers whoever it heard from */
-    if (udp_in.any || udp_in.n > 0) udp_out.any = 1;
-    /* the programs Exec may start, for the sandbox: each entry's name */
-    WBuf pb; buf_init(&pb);
-    for (int i = 0; i < g_nexec; i++) {
-      const char *nl = strchr(g_exec[i], '\n');
-      if (i > 0) buf_puts(&pb, "\n");
-      buf_putn(&pb, g_exec[i], nl ? (int64_t)(nl - g_exec[i]) : (int64_t)strlen(g_exec[i]));
-    }
-    buf_putn(&pb, "", 1);
-    WSandboxSpec sb = { g_fs_root, g_fs_root ? (int)g_fs_ro : 0, g_nhosts > 0 || g_nlisten > 0, g_nexec > 0, pb.p, tcp_out, tcp_in, udp_out, udp_in, g_ui && w_ui_hooks, g_folders, g_nfolders, g_ui_files && w_ui_hooks && g_nexec == 0 };
-    char err[512];
-    if (w_sandbox_enter(&sb, err, sizeof err) < 0) {
-      fprintf(stderr, g_built_in ? "limen: %s\n" : "limen: %s (run with --no-sandbox to go without it)\n", err);
-      exit(1);
-    }
-#if defined(__linux__) && !defined(LIMEN_TOOL)
-    /* only C code can reach what the kernel leaves open: Limen's own checks
-       hold on every kernel */
-    if (g_nforeign > 0 && w_sandbox_gaps(&sb, err, sizeof err)) fprintf(stderr, "limen: warning: this kernel does not hold C code to every grant: it can %s\n", err);
-#endif
-    free(pb.p);
-    free(ports);
-  }
+  if (!g_no_sandbox) w_shut_in(NULL);
+  w_lim_start();
 #endif
 }
 W_RT WCap *w_root(void) { return cap_new(CAP_ROOT); }
 static void w_vfs_start(void);
 W_RT WCap *Cap_root_field(WCap *root, const char *f) {
   (void)root;
+#ifndef LIMEN_ONE
+  if (__builtin_expect(w_without != 0, 0)) w_lim_field(f);
+#endif
   /* a test's `virtual Fs`: files in memory (w_vfs_on) */
   if (strcmp(f, "virtual fs") == 0) {
     WCap *c = cap_new(CAP_FS);
@@ -4061,6 +4278,9 @@ static WIo w_named_write(WStr *rel, WStr *data, int mode) {
   int flags = fcntl(a->fd, F_GETFL);
   if (flags < 0 || (flags & O_ACCMODE) == O_RDONLY) return w_named_sys(rel, EACCES);
   int err = 0;
+#ifndef LIMEN_ONE
+  if (a->plain) w_lim_use(W_LIM_DISK, data->len);
+#endif
   if (!a->plain) err = w_fs_write_all(a->fd, data->data, (size_t)data->len);
   else {
     struct stat st = { 0 };
@@ -6251,6 +6471,9 @@ W_TLS_FN void w_out_release_all(void) {
    is read, and at exit: a long-running program's output reaches a file or
    pipe as soon as it has printed and gone back to waiting. */
 W_RT void Cap_print(WStr *s, bool nl) {
+#ifndef LIMEN_ONE
+  w_lim_use(W_LIM_OUTPUT, s->len + nl);
+#endif
   WOut *o = w_cur_out();
   w_out_lock();
   while (o && w_out_through(o)) o = o->g->parent;
@@ -6265,6 +6488,9 @@ W_RT void Cap_print(WStr *s, bool nl) {
    stdout has buffered goes first, so where both reach the same place a
    message follows the output printed before it. */
 W_RT void Cap_eprint(WStr *s, bool nl) {
+#ifndef LIMEN_ONE
+  w_lim_use(W_LIM_OUTPUT, s->len + nl);
+#endif
   w_out_lock();
   fflush(stdout);
   fwrite(s->data, 1, (size_t)s->len, stderr);
@@ -6494,6 +6720,9 @@ W_RT void w_task_entry(void *p) {
   bool keep = t->keep;
   __atomic_store_n(&t->out.done, 1, __ATOMIC_SEQ_CST);
   w_count_task(0);
+#ifndef LIMEN_ONE
+  w_lim_use(W_LIM_TASKS, -1);
+#endif
   w_task_let_go(t);
   WFiber *wake = NULL;
   WTask *dead = NULL;
@@ -6551,6 +6780,9 @@ static void w_spawn_task(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot,
 #endif
   Clo_share(fn);
   w_count_task(1);
+#ifndef LIMEN_ONE
+  w_lim_use(W_LIM_TASKS, 1);
+#endif
   WTask *t = (WTask *)w_alloc(sizeof(WTask) + slot);
   t->next = NULL; t->start = w_task_start;
   t->fn = fn; t->run = run; t->g = g; t->pmsg = NULL; t->pwhere = NULL; t->f = NULL; t->done = 0; t->cancelled = 0; t->keep = keep; t->linked = 0; t->call = call; t->of = of;

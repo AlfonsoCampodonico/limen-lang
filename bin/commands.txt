@@ -1,14 +1,14 @@
 Build and run
 new	Create a project: a program, a website, an API, an API with a TypeScript page or a Kubernetes operator.	DIR [--web | --api | --app | --operator]
 run	Build and run a program.	FILE [OPTIONS] [-- ARGS...]
-build	Compile a program to an executable or C.	FILE [-o OUT] [--dev | --quick] [--target PLATFORM] [--emit-c]\       [--grant KIND=VALUE]... [--sign IDENTITY]
+build	Compile a program to an executable or C.	FILE [-o OUT] [--dev | --quick] [--target PLATFORM] [--emit-c]\       [--grant KIND=VALUE]... [--limit KIND=VALUE]... [--without WHAT]...\       [--sign IDENTITY]
 flash	Put a program on a microcontroller that is plugged in.	FILE --target BOARD [--drive DIR]
 deploy	Make a container image and the Kubernetes YAML that runs a program.	[FILE] [--push] [--apply [--context NAME [--yes]]]\       limen deploy [FILE] --check
 eval	Run a program in the interpreter.	FILE [-- ARGS...]
 repl	Run code as you type it, keeping its variables.	[--grant KIND=VALUE]... [-- ARGS...]
 Check and test
 check	Check a file or the current project.	[FILE] [--strict] [--json]
-test	Run tests, benchmarks or fuzz tests.	[FILE] [--run TEXT] [--bench] [--bench-time 1s|100x]\       [--fuzz] [--fuzz-time 10s|1000x] [--coverage] [--seed N]\       [--grant net=HOST] [--grant env=NAME] [--target BOARD] [--json]
+test	Run tests, benchmarks or fuzz tests.	[FILE] [--run TEXT] [--bench] [--bench-time 1s|100x]\       [--fuzz] [--fuzz-time 10s|1000x] [--coverage] [--seed N]\       [--grant net=HOST] [--grant env=NAME] [--limit KIND=VALUE]...\       [--target BOARD] [--json]
 fmt	Format source files.	FILE... [--write | --check]
 lint	Find or fix lint issues.	FILE... [--fix] [--all] [--json]
 caps	Inspect the capabilities a program uses, or the grants built into one.	FILE|PROGRAM [--all] [--json]\       limen caps [FILE] --diff COMMIT [--strict] [--json | --markdown]
@@ -26,4 +26,4 @@ explain	Explain a compiler diagnostic.	CODE
 gen	Generate code from OpenAPI, a Kubernetes CRD, a C header or a chip's SVD file.	SCHEMA [-o OUT] [--version V] [--client]\       limen gen HEADER.h --lib NAME [-o OUT] [-I DIR]... [-D NAME[=VALUE]]...\       [--as FUNCTION.PARAMETER=KIND]... [--blocking FUNCTION,...]\       limen gen CHIP.svd [-o OUT] [--only PERIPHERAL,...] [--addr REGISTER,...]
 spec	Print the language specification.	-
 lsp	Start the language server over stdio.	-
-mcp	Start the MCP server over stdio.	-
+mcp	Start the MCP server over stdio. The grants are what the programs it runs can be given.	[--grant KIND=VALUE]... [--limit KIND=VALUE]... [--without WHAT]...
