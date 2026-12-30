@@ -1,0 +1,26 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "solid-package-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/solid/check.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "11 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "solid-package-example-checks",
+      "run": [
+        "limen",
+        "check",
+        "@TEST@/../packages/solid/example.lmn"
+      ],
+      "exit": 0
+    }
+  ]
+}

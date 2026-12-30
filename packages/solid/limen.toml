@@ -1,0 +1,4 @@
+[package]
+name = "solid"
+description = "3D models from code: shapes, joined and cut, as STL files to print and GLB files for the web"
+limen = "0.9.29"

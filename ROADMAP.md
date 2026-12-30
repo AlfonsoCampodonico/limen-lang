@@ -33,8 +33,9 @@ Before 1.0:
 
 Getting Limen to people:
 
-- `image`, `pdf`, `mcp`, `workflow` and `edit` through `limen add`: built,
-  and their index entries go out with 0.9.31 (`dev/release/index.sh`).
+- `image`, `pdf`, `mcp`, `workflow`, `edit` and `solid` through `limen add`:
+  built, and their index entries go out with 0.9.31
+  (`dev/release/index.sh`).
 - `limen-lang` on npm, with its Vite plugin.
 - The VS Code extension on the Marketplace, with debugging set up.
 - A GitHub action that installs Limen.
@@ -67,7 +68,6 @@ The rest:
   for dependencies.
 - Faster builds after an edit to a type.
 - `ui` out of its experimental state.
-- 3D models from code, as STL and glTF.
 
 ### Later, the larger pieces
 
@@ -498,8 +498,8 @@ kubeconfig.
   there with what `limen index entry` prints.
 - Packages that are one directory of their repository. Done: `dir` after
   `git` in limen.toml, limen.lock and the index, so this repository's own
-  (`packages/image`, `pdf`, `mcp`, `workflow` and `edit`) install with
-  `limen add` from the first release that has it, 0.9.31.
+  (`packages/image`, `pdf`, `mcp`, `workflow`, `edit` and `solid`) install
+  with `limen add` from the first release that has it, 0.9.31.
 - Packages with dependencies of their own. Done: a program lists what it
   uses, and what its packages need comes with them, each package at one
   version, the latest anyone asks for (E0325 when that does not fit).
@@ -703,6 +703,11 @@ of it breaks code, so it can land in a 1.x.
   font, Arabic and Hebrew, pictures, links, and tags for screen readers. Left
   for later: the scripts of India, Burmese and Khmer, and PDF/A with an
   electronic invoice inside.
+- 3D models from code, done: the package `solid` (`packages/solid`)
+  describes parts to print or show on a page, in pure Limen: shapes,
+  outlines pulled up or turned, `+` and `-` between solids, and STL and GLB
+  files. Its solids have the volume that Manifold's have on 120,000 random
+  models. Left for later: text, rounding any edge, and 3MF.
 - `bits` types, done: an integer whose bits have names, for registers,
   packet headers and flags (SPEC.md section 4). Fields say where they are,
   so there is no layout to guess, and bits without a name survive a change.
