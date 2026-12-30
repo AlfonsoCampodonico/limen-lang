@@ -33,6 +33,11 @@
 // behind a PgBouncer older than 1.24 that shares connections between
 // transactions, `?statement_cache_capacity=0` in the address turns it off.
 //
+// Many rows go in and out fastest as one COPY: `db.copy_rows` and
+// `db.copy_in` send one, `db.copy_out` reads one. `db.notify` tells who
+// listens on a channel, and `postgres.listen` is a connection that waits for
+// those messages.
+//
 // Nothing here knows the time, so a server that stops answering is waited
 // for: `time.within(clock, 5s, || postgres.using(pool, |db| ...))` gives up.
 use base64
@@ -670,11 +675,23 @@ struct Answer {
     // the statement
     text: Str,
     sent: Sent,
+    // the COPY it is for: one of the numbers below
+    copy: Int,
     // whether the server told the shape in this answer
     told: Bool,
     changed: Int,
     failed: Option[IoError],
 }
+
+// What an answer has to do with COPY: nothing; it is to be one from the
+// client or to it, by the type of the message that starts it; it started.
+fn no_copy() -> Int { 0 }
+
+fn wants_in() -> Int { 71 }
+
+fn wants_out() -> Int { 72 }
+
+fn copying() -> Int { 1 }
 
 // Where a row's values are among the bytes that hold it.
 struct Cells {
@@ -697,20 +714,33 @@ fn answer(db: Db, shape: Shape, fields: List[Str], text: Str, sent: Sent) -> Ans
         cells: Cells { ends: [], columns: shape.columns, types: shape.types, places: places(fields, shape.columns) },
         text,
         sent,
+        copy: no_copy(),
         told: false,
         changed: 0,
         failed: None,
     }
 }
 
-// Read on to the next row: true when there is one, false when the answer is
-// all read.
+// Why the statement failed, unless that is known already.
+fn fail(mut self: Answer, why: IoError) {
+    if self.failed.is_none() {
+        self.failed = Some(why)
+    }
+}
+
+// Read on to the next row, or in a COPY to the point where the client sends
+// its data or to the next piece of the server's, which is in `r.buf`: true
+// when there is one, false when the answer is all read.
 fn step(mut self: Answer) -> Result[Bool, IoError] {
     while true {
         let kind = self.r.advance()?
         match kind {
             // 'D': a row
             68 => {
+                if self.copy != no_copy() {
+                    self.fail(not_copy())
+                    continue
+                }
                 find_values(self.r.buf, self.r.from, mut self.cells.ends)
                 return Ok(true)
             },
@@ -731,9 +761,33 @@ fn step(mut self: Answer) -> Result[Bool, IoError] {
                 self.changed = tag.split(" ").last().map(|n| n.parse_int() ?? 0) ?? 0
             },
             // 'E': an error; the server still sends 'Z' after it
-            69 => {
-                if self.failed.is_none() {
-                    self.failed = Some(refused(self.r.message(kind)))
+            69 => self.fail(refused(self.r.message(kind))),
+            // 'G': a COPY waits for the client's data
+            71 => {
+                if self.copy == wants_in() {
+                    self.copy = copying()
+                    return Ok(true)
+                }
+                self.fail(Failed("postgres: the data of a COPY ... FROM STDIN goes in through `db.copy_in`, one COPY at a time"))
+                // it waits until it is told there is none. In a statement
+                // that did not go as text it then waits for a Sync, too
+                let mut none = message(102, cstr("no data"))
+                if self.text != "" {
+                    none.push_all(message(83, bytes([])))
+                }
+                self.db.send(none)?
+            },
+            // 'H': the data of a COPY follows, in 'd' messages
+            72 => {
+                if self.copy == wants_out() {
+                    self.copy = copying()
+                } else {
+                    self.fail(Failed("postgres: the data of a COPY ... TO STDOUT comes out through `db.copy_out`, one COPY at a time"))
+                }
+            },
+            100 => {
+                if self.copy == copying() && self.failed.is_none() {
+                    return Ok(true)
                 }
             },
             // 'Z': ready again, with 'I' outside a transaction
@@ -845,14 +899,216 @@ fn rows_as[T](db: Db, q: Query, fields: List[Str], read: fn(Bytes, Cells) -> Res
     Ok([])
 }
 
+// ---------- COPY ----------
+
+fn not_copy() -> IoError {
+    Failed("postgres: `db.copy_in` runs a COPY ... FROM STDIN, and `db.copy_out` a COPY ... TO STDOUT")
+}
+
+// Send a COPY, as text.
+fn start_copy(self: Db, q: Query, way: Int) -> Result[Answer, IoError] {
+    if !q.params.is_empty() {
+        return Err(Failed("postgres: a COPY takes no parameters: put a value in with `postgres.literal`"))
+    }
+    let mut a = self.ask(q.text, [], false)?
+    a.copy = way
+    Ok(a)
+}
+
+// Run a `COPY ... FROM STDIN` with the bytes of `data`, in the format the
+// statement says, and return the number of rows the server took:
+//
+//   db.copy_in(postgres"COPY todos FROM STDIN (FORMAT csv, HEADER)", stream.chunks(root.fs, "todos.csv"))?
+//
+// All of them go in, or none: an `Err` in `data` ends the COPY and is the
+// result, and so is what the server refuses. The pieces may be of any size.
+pub fn copy_in(self: Db, q: Query, data: Iter[Result[Bytes, IoError]]) -> Result[Int, IoError] {
+    let mut a = self.start_copy(q, wants_in())?
+    if !a.step()? {
+        a.end()?
+        return Err(not_copy())
+    }
+    // The answer is read while the data is sent, so that sending ends when
+    // the server refuses a row, and notices it sends can't fill the
+    // connection.
+    let over = atomic(0)
+    let mut sent = Ok(Ok(()))
+    let answers = group g {
+        g.go(|| {
+            defer over.set(1)
+            let mut a = a
+            a.rest()
+        })
+        sent = catch(|| self.send_data(data, || over.get() == 1))
+        // CopyDone, or CopyFail; when the connection was lost, the answer says so
+        let _ = self.send(match sent {
+            Ok(Ok(_)) => message(99, bytes([])),
+            Ok(Err(e)) => message(102, cstr(e.message().replace("\0", ""))),
+            Err(_) => message(102, cstr("the program making the data panicked")),
+        })
+    }
+    match sent {
+        Ok(Ok(_)) => answers[0],
+        Ok(Err(e)) => Err(e),
+        Err(why) => panic(why),
+    }
+}
+
+// Read an answer to its end: the rows it changed.
+fn rest(mut self: Answer) -> Result[Int, IoError] {
+    while self.step()? {}
+    Ok(self.end()? ?? 0)
+}
+
+// Send the bytes of `data` until it ends or `over` says the server has
+// answered; an Err is one of `data`.
+fn send_data(self: Db, data: Iter[Result[Bytes, IoError]], over: fn() -> Bool) -> Result[(), IoError] {
+    let mut out = bytes([])
+    let mut at = out.begin(100)
+    for piece in data {
+        let piece = piece?
+        // the server takes no message of more than 1 GB
+        let mut from = 0
+        while from < piece.len() {
+            let to = piece.len().min(from + 1048576)
+            if from == 0 && to == piece.len() { out.push_all(piece) } else { out.push_all(piece.slice(from, to)) }
+            from = to
+            if out.len() >= 65536 {
+                out.finish(at)
+                if over() || self.send(out).is_err() {
+                    return Ok(())
+                }
+                out = bytes([])
+                at = out.begin(100)
+            }
+        }
+    }
+    out.finish(at)
+    let _ = self.send(out)
+    Ok(())
+}
+
+// Put many rows into a table with one COPY, many times faster than an INSERT
+// for each, and return how many. `target` is the table and its columns:
+//
+//   db.copy_rows(postgres"todos (title, done)", todos.iter().map(|t| Ok([postgres.Text(t.title), postgres.Text("{t.done}")])))?
+//
+// Each row has a value for each column, in their order; `postgres.values(x)`
+// is those of a struct's fields. All rows go in, or none: an `Err` among
+// `rows` ends the COPY and is the result.
+pub fn copy_rows(self: Db, target: Query, rows: Iter[Result[List[Value], IoError]]) -> Result[Int, IoError] {
+    self.copy_in(Query { text: "COPY {target.text} FROM STDIN", params: target.params }, copy_text(rows))
+}
+
+// Rows in COPY's text format: a line for each, its values between tabs.
+fn copy_text(rows: Iter[Result[List[Value], IoError]]) -> Iter[Result[Bytes, IoError]] {
+    let mut out = bytes([])
+    for row in rows {
+        match row {
+            Ok(values) => out.copy_line(values),
+            Err(e) => {
+                yield Err(e)
+                return
+            },
+        }
+        if out.len() >= 65536 {
+            yield Ok(out)
+            out = bytes([])
+        }
+    }
+    yield Ok(out)
+}
+
+fn copy_line(mut self: Bytes, values: List[Value]) {
+    for (i, v) in values.with_index() {
+        if i > 0 {
+            self.push(9)
+        }
+        match v {
+            Null => self.push_all("\\N".to_bytes()),
+            Text(s) => self.copy_escaped(s.to_bytes()),
+            Blob(b) => {
+                self.push_all("\\\\x".to_bytes())
+                for i in 0..<b.len() {
+                    let x = b[i]
+                    self.push(hex_digit(x >> 4))
+                    self.push(hex_digit(x & 15))
+                }
+            },
+            _ => self.push_all((param_text(v) ?? "").to_bytes()),
+        }
+    }
+    self.push(10)
+}
+
+fn hex_digit(n: Int) -> Int {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+// `b` with a backslash before each one, and `\t`, `\n` and `\r` for the
+// bytes that end a value or a line.
+fn copy_escaped(mut self: Bytes, b: Bytes) {
+    let mut from = 0
+    for i in 0..<b.len() {
+        let c = b[i]
+        if c == 92 || c == 9 || c == 10 || c == 13 {
+            self.push_all(b.slice(from, i))
+            self.push(92)
+            self.push(if c == 92 { 92 } else if c == 9 { 116 } else if c == 10 { 110 } else { 114 })
+            from = i + 1
+        }
+    }
+    if from == 0 { self.push_all(b) } else { self.push_all(b.slice(from, b.len())) }
+}
+
+// Run a `COPY ... TO STDOUT` and give `write` its bytes, a piece at a time,
+// in the format the statement says; the number of rows:
+//
+//   db.copy_out(postgres"COPY (SELECT * FROM todos) TO STDOUT (FORMAT csv, HEADER)", |piece| root.fs.append("todos.csv", piece.to_str()))?
+//
+// An `Err` of `write` is the result, and ends the connection, since the
+// server would go on sending: a pool replaces it. When the server fails on
+// the way, `write` has had the rows before that.
+pub fn copy_out(self: Db, q: Query, write: fn(Bytes) -> Result[(), IoError]) -> Result[Int, IoError] {
+    let mut a = self.start_copy(q, wants_out())?
+    let mut whole = false
+    defer if !whole {
+        self.conn.close()
+    }
+    let mut out = bytes([])
+    while a.step()? {
+        out.push_all(a.r.buf.slice(a.r.from, a.r.at))
+        if out.len() >= 65536 {
+            write(out)?
+            out = bytes([])
+        }
+    }
+    whole = true
+    let rows = a.end()? ?? 0
+    if a.copy != copying() {
+        return Err(not_copy())
+    }
+    if !out.is_empty() {
+        write(out)?
+    }
+    Ok(rows)
+}
+
 fn param_text(v: Value) -> Option[Str] {
     match v {
         Null => None,
         Int(n) => Some(n.to_str()),
-        Float(x) => Some(x.to_str()),
+        Float(x) => Some(float_text(x)),
         Text(s) => Some(s),
         Blob(b) => Some("\\x" + hex_of(b)),
     }
+}
+
+// `x` as short as `to_str` has it, or with the 17 digits it takes to be read
+// back as the same number.
+fn float_text(x: Float) -> Str {
+    let short = x.to_str()
+    if short.parse_float() == Some(x) { short } else { "{x:.16e}" }
 }
 
 fn hex_of(b: Bytes) -> Str {
@@ -903,6 +1159,7 @@ fn refused(m: Msg) -> IoError {
     let mut code = ""
     let mut detail = ""
     let mut constraint = ""
+    let mut place = ""
     let mut i = 0
     let d = m.data
     while i < d.len() && d[i] != 0 {
@@ -920,11 +1177,14 @@ fn refused(m: Msg) -> IoError {
             detail = value
         } else if field == 110 {
             constraint = ", " + value
+        } else if field == 87 && value.starts_with("COPY ") {
+            // the line of the data and the column it is about
+            place = ", in " + value.split("\n")[0]
         }
         i = j + 1
     }
     let more = if detail == "" { "" } else { ": {detail}" }
-    Failed("postgres: {text}{more} ({code}{constraint})")
+    Failed("postgres: {text}{more}{place} ({code}{constraint})")
 }
 
 fn send(self: Db, data: Bytes) -> Result[(), IoError] {
@@ -1115,20 +1375,31 @@ fn advance(mut self: Reader) -> Result[Int, IoError] {
         if more == "" {
             return Err(Closed("postgres: the server closed the connection"))
         }
-        if have == 0 {
-            self.buf = more.to_bytes()
-            self.at = 0
-            continue
-        }
-        // what has been taken goes once; a long message then arrives in
-        // many reads, each added to the end
-        if self.at > 0 {
-            self.buf = self.buf.slice(self.at, self.buf.len())
-            self.at = 0
-        }
-        self.buf.push_all(more.to_bytes())
+        self.add(more)
     }
     Err(Failed("postgres: unreachable"))
+}
+
+// Add what was read from the connection.
+fn add(mut self: Reader, more: Str) {
+    if self.buf.len() == self.at {
+        self.buf = more.to_bytes()
+        self.at = 0
+        return
+    }
+    // what has been taken goes once; a long message then arrives in many
+    // reads, each added to the end
+    if self.at > 0 {
+        self.buf = self.buf.slice(self.at, self.buf.len())
+        self.at = 0
+    }
+    self.buf.push_all(more.to_bytes())
+}
+
+// Whether the next message has all arrived.
+fn has_message(self: Reader) -> Bool {
+    let have = self.buf.len() - self.at
+    have >= 5 && have >= be32(self.buf, self.at + 1) + 1
 }
 
 // The message at hand, of type `kind`.
@@ -1400,6 +1671,129 @@ pub fn using[T](pool: Chan[Db], body: fn(Db) -> Result[T, IoError]) -> Result[T,
         db = (db.again)()?
     }
     body(db)
+}
+
+// ---------- notifications ----------
+
+// A message on a channel, from `db.notify` or SQL's NOTIFY.
+pub struct Notification {
+    pub channel: Str,
+    // what the sender put in, or ""
+    pub payload: Str,
+    // the server's process for the connection that sent it, which
+    // `pg_backend_pid()` is there
+    pub pid: Int,
+    ..
+}
+
+// Tell everyone who listens on `channel`: in a transaction, when it commits.
+// The server refuses a payload of 8000 bytes or more, so for something large
+// send its id.
+pub fn notify(self: Db, channel: Str, payload: Str = "") -> Result[(), IoError] {
+    self.query_one(raw("SELECT pg_notify($1, $2)", [Text(channel), Text(payload)])).map(|_| ())
+}
+
+// A connection that only waits for notifications.
+pub struct Listener {
+    db: Db,
+    // what arrived and has not been given yet, in a `Shared` that every copy
+    // of the `Listener` shares
+    heard: fn() -> Reader,
+    hear: fn(Reader) -> (),
+}
+
+// Connect and listen on `channels`, whose names are as they are written,
+// where SQL's NOTIFY lowers one without quotes. `next` then waits for a
+// message:
+//
+//   let l = postgres.listen(root.net, root.rand, address, ["jobs"])?
+//   while true {
+//       let n = l.next()?
+//       run_job(n.payload)
+//   }
+//
+// The server keeps no message for who is not connected. So a program that
+// must miss none keeps its work in a table and reads that after `listen`
+// returns, and again each time it has to listen anew, after an `Err`.
+pub fn listen(net: Net, rand: Rand, address: Str, channels: List[Str], weak_login: Bool = false) -> Result[Listener, IoError] {
+    if channels.is_empty() {
+        return Err(Failed("postgres: listen needs a channel"))
+    }
+    for c in channels {
+        // the server would cut a longer one short, and nothing would arrive
+        if c == "" || c.len() > 63 {
+            return Err(Failed("postgres: a channel's name has 1 to 63 bytes, which `{c}` has not"))
+        }
+    }
+    let db = connect(net, rand, address, weak_login)?
+    errdefer db.close()
+    let _ = (db.move_to)(busy())
+    db.send(message(81, cstr(channels.map(|c| "LISTEN {ident(c).text}").join("; "))))?
+    // notifications may come before the server is done, or right after
+    let mut r = Reader { conn: db.conn, buf: bytes([]), from: 0, at: 0 }
+    let mut early = bytes([])
+    while true {
+        let kind = r.advance()?
+        if kind == 69 {
+            return Err(refused(r.message(kind)))
+        } else if kind == 90 {
+            break
+        } else if kind == 65 {
+            early.push_all(message(kind, r.buf.slice(r.from, r.at)))
+        }
+    }
+    early.push_all(r.buf.slice(r.at, r.buf.len()))
+    let heard = shared(Reader { conn: db.conn, buf: early, from: 0, at: 0 })
+    Ok(Listener { db, heard: || heard.get(), hear: |r| heard.set(r) })
+}
+
+// Wait for the next notification; one task at a time does. It may be given
+// up, `time.within(clock, 30s, || l.next())`, and called again: none is lost.
+// After an `Err` of its own (the server stopped, the connection was lost) the
+// listener hears nothing more.
+pub fn next(self: Listener) -> Result[Notification, IoError] {
+    while true {
+        let mut r = (self.heard)()
+        while r.has_message() {
+            let kind = r.advance()?
+            if kind == 69 {
+                return Err(refused(r.message(kind)))
+            }
+            if kind == 65 {
+                let n = notification(r.message(kind).data)
+                (self.hear)(r)
+                return Ok(n)
+            }
+        }
+        (self.hear)(r)
+        // kept also when the task is stopped right after it was read, or the
+        // next message would start in the middle of one
+        let mut more = ""
+        defer if more != "" {
+            let mut r = (self.heard)()
+            r.add(more)
+            (self.hear)(r)
+        }
+        more = self.db.conn.read()?
+        if more == "" {
+            return Err(Closed("postgres: the server closed the connection"))
+        }
+    }
+    Err(Failed("postgres: unreachable"))
+}
+
+// Stop listening.
+pub fn close(self: Listener) {
+    let _ = self.db.send(message(88, bytes([])))
+    self.db.conn.close()
+}
+
+fn notification(d: Bytes) -> Notification {
+    let mut end = 4
+    while d[end] != 0 {
+        end = end + 1
+    }
+    Notification { channel: d.slice(4, end).to_str(), payload: d.slice(end + 1, d.len() - 1).to_str(), pid: be32(d, 0) }
 }
 
 // For tests: a new, empty database on the server at `address`, whose own
