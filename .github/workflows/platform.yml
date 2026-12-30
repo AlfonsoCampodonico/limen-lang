@@ -199,6 +199,12 @@ jobs:
         timeout-minutes: 5
         run: sh test/caps_action.sh _build/limen
 
+      - name: The VS Code extension's highlighting
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        working-directory: editors/vscode
+        run: npm ci --ignore-scripts --no-audit --no-fund && npm test
+
       # before GTK's packages, which a slow mirror can hold up
       - name: Grammar suite
         timeout-minutes: 15
