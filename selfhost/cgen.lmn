@@ -4096,7 +4096,7 @@ pub fn stands_alone(r: ir.Rhs) -> Bool {
 fn straight(fns: List[ir.Fn]) -> Map[Str, Str] {
     let mut out: Map[Str, Str] = map()
     for f in fns {
-        if f.params.any(|p| p.ty == types.Ty.TStr && !p.by_ref && !f.borrowed.contains(p.id)) {
+        if f.params.any(|p| p.ty == TStr && !p.by_ref && !f.borrowed.contains(p.id)) {
             continue
         }
         for (name, sym) in [("_json_put_8", "limen_json_8"), ("_json_put_int_at", "limen_json_int"), ("_json_put_str_at", "limen_json_str")] {
