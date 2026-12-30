@@ -92,7 +92,9 @@ fn main(root: Root) -> Result[(), IoError] {
         first.sources = files.map(|file| editor.Source { file: file, is: Some(playback.probe(f, "{dir}/{file}")) })
         let mut media: Map[Str, edit.Media] = map()
         for s in first.sources {
-            if let Some(m) = s.is { media[s.file] = edit.Media { seconds: m.seconds, width: m.width, height: m.height, still: false, sound: m.sound } }
+            if let Some(m) = s.is {
+                media[s.file] = edit.Media { seconds: m.seconds, width: m.width, height: m.height, still: false, channels: if m.sound { 2 } else { 0 } }
+            }
         }
         match load(fs, media) {
             Ok(Some(film)) => {
