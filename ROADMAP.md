@@ -50,11 +50,11 @@ For web services and small APIs:
 - Jobs on a schedule, run by one replica at a time.
 - Postgres `LISTEN`, `NOTIFY` and `COPY`.
 - API descriptions with the ranges of refined types, and errors that name
-  the field.
+  the field (done, after 0.9.30).
 - Compression for WebSockets, and Brotli or zstd for `http`.
 - A page to look at `workflow` runs.
-- A TypeScript client that updates while you type, with React and Vue
-  helpers.
+- A TypeScript client that updates each time the server is saved, with
+  React and Vue helpers (done, after 0.9.30).
 
 For Kubernetes:
 
