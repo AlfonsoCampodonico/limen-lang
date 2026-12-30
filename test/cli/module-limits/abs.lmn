@@ -1,0 +1,7 @@
+foreign "c" {
+    fn labs(n: Int) -> Int
+}
+
+pub fn of(f: Foreign, n: Int) -> Int {
+    labs(f, n)
+}

@@ -24,7 +24,8 @@
 // where the program keeps its network and its clock, is lent only to the
 // closures of steps.
 //
-// `workflow/pg` keeps workflows in Postgres and `workflow/lite` in SQLite.
+// `workflow/pg` keeps workflows in Postgres and `workflow/lite` in SQLite;
+// `workflow/page` is a web page to look at them.
 use codec
 use metrics
 use shape
@@ -126,7 +127,7 @@ pub enum State {
     ..
 }
 
-fn states() -> List[State] {
+pub fn states() -> List[State] {
     [Ready, Running, Retrying, Sleeping, Waiting, Stopped, Failed, State.Cancelled, Done]
 }
 
@@ -166,6 +167,11 @@ pub fn result[T](self: Status, s: shape.Of[T]) -> Option[T] {
 pub fn status[D](store: Store[D], id: Str) -> Result[Option[Status], IoError] {
     let rows = (store.look)(Some(id), None, None, 1, 0)?
     Ok(rows.first().map(shown))
+}
+
+// What is kept of a run: for people to look at, as `page.lmn` does.
+pub fn details[D](store: Store[D], id: Str) -> Result[Option[Details], IoError] {
+    (store.details)(id)
 }
 
 // The runs, the newest first, of one kind and in one state or all.
@@ -280,6 +286,19 @@ pub struct Row {
     pub ended: Option[Int],
 }
 
+// What a run was given, came to and was sent, as JSON text.
+pub struct Details {
+    pub version: Int,
+    pub input: Str,
+    // what it gave, "" when it is not `Done`
+    pub result: Str,
+    // whether it is to be cancelled and has not learnt it yet
+    pub cancel: Bool,
+    // in the order they were first kept
+    pub steps: List[Saved],
+    pub events: List[(Str, Str)],
+}
+
 // Times are milliseconds. Every write of a run names the epoch it was
 // claimed at, and one of an older epoch changes nothing.
 pub struct Store[D] {
@@ -307,6 +326,7 @@ pub struct Store[D] {
     // the run of this id, or those of a name and in a state; how many, after
     // how many
     pub look: fn(Option[Str], Option[Str], Option[Str], Int, Int) -> Result[List[Row], IoError],
+    pub details: fn(Str) -> Result[Option[Details], IoError],
     // name, state, how many; and for how long the first one due has waited
     pub count: fn() -> Result[(List[(Str, Str, Int)], Int), IoError],
     // forgets runs that ended this long ago, some at a time; how many

@@ -213,6 +213,15 @@ fn value_of(mut src: Source, t: shape.Type, size: Int) -> shape.Value {
             shape.Items(items)
         },
         shape.Tuple(ts) => shape.Fields(values_of(mut src, ts, size)),
+        shape.Refined(_, [a], l) => match (shape.base(a), l.pattern) {
+            (shape.StrType, None) => shape.Str(str_within(mut src, l, size)),
+            // no text is made for a pattern: one that does not match is refused
+            (shape.StrType, _) => value_of(mut src, a, size),
+            _ => {
+                let made = value_of(mut src, a, size)
+                shape.Int(int_within(mut src, l, made))
+            },
+        },
         shape.Struct(_, fields) => shape.Fields(values_of(mut src, opened(t, fields.map(|f| f.ty)), inner)),
         shape.Enum(_, cases) => {
             if cases.is_empty() {
@@ -226,6 +235,52 @@ fn value_of(mut src: Source, t: shape.Type, size: Int) -> shape.Value {
         },
         _ => shape.Null,
     }
+}
+
+// An integer from `l.low` to `l.high`: `made`, one of its base, where it is
+// in range, and else one near an end.
+fn int_within(mut src: Source, l: shape.Limits, made: shape.Value) -> Int {
+    let shape.Int(n) = made else { return 0 }
+    if n >= (l.low ?? n) && n <= (l.high ?? n) {
+        return n
+    }
+    let k = draw(mut src, 1000)
+    match (l.low, l.high) {
+        (Some(a), Some(b)) => {
+            // ends too far apart for an Int make this negative
+            let span = b -% a
+            let k = if span >= 0 && span < k { k % (span + 1) } else { k }
+            if n < a { a + k } else { b - k }
+        },
+        (Some(a), None) => a + k.min(9223372036854775807 - a.max(0)),
+        (None, Some(b)) => b - k.min((b.min(0) + 9223372036854775807).max(0)),
+        _ => n,
+    }
+}
+
+// A string of `l.low` to `l.high` bytes, not much longer than `size` unless
+// it has to be.
+fn str_within(mut src: Source, l: shape.Limits, size: Int) -> Str {
+    let low = (l.low ?? 0).max(0)
+    let mut s = str_of(mut src, size)
+    while s.len() < low {
+        s = s + "a"
+    }
+    if let Some(b) = l.high && s.len() > b {
+        // whole characters, as many as fit
+        let mut out = ""
+        for c in s.split("") {
+            if out.len() + c.len() > b {
+                break
+            }
+            out = out + c
+        }
+        while out.len() < low {
+            out = out + "a"
+        }
+        return out
+    }
+    s
 }
 
 // Whether `t` says `Again`: it is part of a type that holds itself.
@@ -583,7 +638,7 @@ fn each(mut r: Reader, ts: List[shape.Type]) -> Option[List[shape.Value]] {
 }
 
 fn value(mut r: Reader, t: shape.Type) -> Option[shape.Value] {
-    match t {
+    match shape.base(t) {
         shape.IntType | shape.Fixed(_) => Some(shape.Int(number(mut r).parse_int()?)),
         shape.FloatType | shape.Float32Type => {
             let x = float(mut r)?
@@ -703,7 +758,7 @@ fn lines_of(names: List[Str], t: shape.Type, v: shape.Value) -> Str {
 }
 
 fn unpacked(names: List[Str], t: shape.Type, b: Bytes) -> Option[shape.Value] {
-    match t {
+    match shape.base(t) {
         shape.StrType => Some(shape.Str(b.to_str())),
         shape.BytesType => Some(shape.Bytes(b)),
         _ => {
@@ -1077,7 +1132,7 @@ fn changed_part(mut src: Source, ts: List[shape.Type], xs: List[shape.Value], ot
 // another input's value of the type, to take pieces from.
 fn changed(mut src: Source, t: shape.Type, v: shape.Value, other: shape.Value) -> shape.Value {
     // (an Option's None is a Null, whatever it may hold)
-    match (t, v, other) {
+    match (shape.base(t), v, other) {
         (shape.Fixed(name), shape.Int(n), _) => shape.Int(wrapped(name, changed_int(mut src, n))),
         (_, shape.Int(n), _) => shape.Int(changed_int(mut src, n)),
         (_, shape.Float(x), _) => shape.Float(changed_float(mut src, x)),

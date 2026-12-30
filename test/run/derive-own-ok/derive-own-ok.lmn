@@ -1,0 +1,52 @@
+// The conversions the compiler writes into a module whose own enum has
+// variants named as `Result`'s and `Option`'s.
+use json
+use protobuf
+use shape
+use toml
+use yaml
+
+enum Code {
+    Ok,
+    Err,
+    Some,
+    None,
+    Failed,
+}
+
+enum Size {
+    Small,
+    Of(Int),
+}
+
+@derive(shape)
+struct Item {
+    id: Int @field(1),
+    note: Option[Str] @field(2),
+    tags: List[Str] @field(3),
+}
+
+struct Box {
+    size: Size,
+    pair: (Int, Option[Str]),
+    item: Item,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let item = Item { id: 1, note: Option.Some("n"), tags: ["a"] }
+    let b = Box { size: Of(2), pair: (3, Option.None), item }
+    let text = json.encode(b)
+    let back: Result[Box, Str] = json.decode(text)
+    out.print("{text}\n{back}")
+    let bad: Result[Box, Str] = json.decode("\{\"size\": \"Big\"}")
+    out.print("{bad}")
+    let y: Result[Box, Str] = yaml.decode(yaml.encode(b))
+    out.print("{y}")
+    let t: Result[Item, Str] = toml.decode("id = 1\ntags = []")
+    out.print("{t}")
+    let p: Result[Item, Str] = protobuf.decode(protobuf.encode(item))
+    out.print("{p} {Code.Ok} {Code.None}")
+    let s: shape.Of[Item] = shape.of()
+    out.print("{(s.from)((s.to)(item)) == Result.Ok(item)}")
+}

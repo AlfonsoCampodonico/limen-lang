@@ -42,30 +42,20 @@ Getting Limen to people:
 
 For web services and small APIs:
 
-- `http` serves a folder of files, with ETags and ranges.
 - Sign-in with Google, GitHub and OpenID Connect.
-- Rate limits for an `http` server.
 - Sending mail.
-- Jobs on a schedule, run by one replica at a time.
 - Postgres `LISTEN`, `NOTIFY` and `COPY`.
 - API descriptions with the ranges of refined types, and errors that name
-  the field.
-- Compression for WebSockets, and Brotli or zstd for `http`.
-- A page to look at `workflow` runs.
-- A TypeScript client that updates while you type, with React and Vue
-  helpers.
+  the field (done, after 0.9.30).
+- A TypeScript client that updates each time the server is saved, with
+  React and Vue helpers (done, after 0.9.30).
 
 For Kubernetes:
 
 - Operators and `limen deploy` run on a real EKS or GKE cluster.
-- gRPC health checks, reflection, compression and load balancing.
-- Running a command in a pod and forwarding a port, from `kube`.
-- A Helm chart from `limen deploy`.
 
 The rest:
 
-- Limits on what each module of a program's own may reach, as `caps` does
-  for dependencies.
 - Faster builds after an edit to a type.
 - `ui` out of its experimental state.
 
@@ -76,7 +66,8 @@ The rest:
 - Clients for NATS and Kafka.
 - SQL checked against the database's schema when the program builds.
 - In the API gateway: HTTP/2 to clients, gRPC, and TLS to the services.
-- A command that makes a virtual machine's image with no operating system.
+- For programs that are a virtual machine's kernel (`--target vm-x86_64`):
+  arm64, more than one processor, and IPv6.
 - Windows.
 - Contracts proven when the program builds.
 - Android, and builds for a real iPhone.
@@ -352,7 +343,10 @@ kubeconfig.
   list of methods, unary or streaming. Typed streams are done: a
   `Stream`'s and a `ServerCall`'s `send_message` and `recv_message`,
   written by the compiler for each message type as `call` is, beside the
-  bytes `send` and `recv`.
+  bytes `send` and `recv`. What a cluster asks of it is done: `grpc.health`
+  for probes and balancers, `grpc.reflection` for `grpcurl`, from the
+  message types themselves, gzip both ways, and `grpc.balance`, a client
+  over every address of a headless Service.
 - Leader election, so an operator can run as several replicas and only one
   acts. Done: `kube.lease` and `k.lead`, which make, renew or take over a
   coordination.k8s.io/v1 Lease with `replace`, a `PUT` carrying the
@@ -401,8 +395,10 @@ kubeconfig.
   API over Postgres, also with what runs it in a cluster.
 - `limen deploy` (done): the image and the YAML of a program from its grants,
   with a network policy and, for an operator, the role its calls need; `--push`,
-  `--apply` and `--check`. The host rules for Cilium, GKE and EKS Auto Mode were
-  checked against their definitions, not yet on such a cluster.
+  `--apply` and `--check`. `--helm` adds a Helm chart (done), whose values have
+  what an installation changes and not what the program may do. The host rules
+  for Cilium, GKE and EKS Auto Mode were checked against their definitions, not
+  yet on such a cluster.
 - A work queue (done): `kube.work` takes the keys of what changed on a
   channel and hands them to worker tasks, a burst as one call, a key to one
   worker at a time, with exponential backoff for `Retry` and a delay for
@@ -444,6 +440,11 @@ kubeconfig.
   10 MB. On nodes that hand out memory 2 MB at a time (transparent huge pages
   set to `always`, as on Debian) it took 40 MB until it was told not to use
   them (`MIMALLOC_ALLOW_THP=0`). The images `limen deploy` makes say so too.
+- In a pod (done): `k.exec` runs a command and gives its output and exit code,
+  `k.start` gives it while it runs, in a terminal if need be, and `k.connect`
+  and `k.forward` reach a pod's port, all over WebSockets, with the role that
+  `limen deploy` writes for them. `kube.fake` answers the commands of a test.
+  Tried on k3s 1.34.
 - A `net` grant for a Service in any namespace. Done: `net=*.svc:15999` is
   every name that ends in `.svc`, and `net=*:15001` one port of any host, for
   pods, which are reached by address. The Vitess operator has these in place of
@@ -508,6 +509,10 @@ kubeconfig.
   `limen remove` takes a package out, `limen deps` shows them as a tree.
   A package that uses one it does not list is E0401 (done; it was
   warning W0005 before 1.0).
+- Limits on what each module of a program's own may reach, as `caps` does
+  for dependencies. Done: `[modules]` in limen.toml, `pricing = []`,
+  `"handlers/*" = ["net"]` or `"*" = []` for every module with no line of
+  its own (SPEC 18). `limen caps --diff` says when a line lets one take more.
 - The self-hosted compiler as the only one, so building Limen needs only a
   C compiler. Done: `limen` builds from a C seed (`bootstrap/`), a release
   ships the compiler as one C file (`limen-VERSION.c.gz`), every command and
@@ -687,8 +692,14 @@ of it breaks code, so it can land in a 1.x.
 - Durable workflows, done: the package `workflow` (`packages/workflow`) runs
   code of named steps that goes on where it stopped after a crash or a
   deploy, with sleeps of days, events, cancelling and steps side by side,
-  kept in the program's own Postgres or SQLite. Left for later: a page to
-  look at runs, and MySQL.
+  kept in the program's own Postgres or SQLite. `workflow/page` is a web
+  page to look at runs, cancel them and let stopped ones go on. Left for
+  later: MySQL.
+- Jobs on a schedule, done: the `schedule` module runs jobs at the times of
+  a crontab line in a time zone, or each so often, in one copy of the
+  program at a time, by a table in Postgres, MySQL or SQLite. When that copy
+  dies another runs the job again. Left for later: metrics, such as when a
+  job last went well.
 - Pictures, done: the package `image` (`packages/image`) reads and writes
   PNG and JPEG, resizes, crops and converts, in Limen alone, with limits for
   files that strangers send. Left for later: WebP, GIF, and writing
@@ -1015,6 +1026,14 @@ of it breaks code, so it can land in a 1.x.
   a program on a real one. Any other Cortex-M0+, M3, M4, M7 or
   M33 is a `[board.NAME]` table in limen.toml (SPEC 17). Next, a
   `[board.NAME]` for other RISC-V chips.
+- Programs with no operating system under them. `limen build --target
+  vm-x86_64` makes one that is a virtual machine's kernel, and `limen
+  run` starts it in QEMU (SPEC 17, Virtual machines); Firecracker starts
+  it too, and has its first answer in 13 ms (bench/unikernel). The runtime is
+  Linux's, on 2,100 lines of C that give it memory, threads, a clock and
+  sockets (src/runtime/limen_vm.c); the driver of the network card, IP
+  and TCP are Limen (src/std/vmnet.lmn). Next: arm64, more than one
+  processor, IPv6, and checksums and large segments left to the card.
 - Maybe: a data-oriented compiler, as Zig's is: the program held in
   flat arrays indexed by integers instead of a tree of nodes, so a pass
   reads memory in order and allocates little. The compiler written in

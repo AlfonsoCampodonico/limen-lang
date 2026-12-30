@@ -1,0 +1,58 @@
+use http
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    // more than one piece of it
+    let big = (0..<50_000).map(|i| "line {i}").join("\n")
+    root.fs.write("big.txt", big)?
+    root.fs.make_dir("page")?
+    root.fs.write("page/index.html", "<h1>hi</h1>")?
+    let site = http.files(root.fs.read_only())
+    let l = root.listen.on("127.0.0.1:0")?
+    let at = "http://127.0.0.1:{l.port()}"
+    let net = root.net
+    let stop: Chan[()] = channel(1)
+    let clock = root.clock
+    let results: List[Result[List[Str], IoError]] = group g {
+        g.go(|| {
+            http.server(clock).serve_calls_until(l, stop, |mut c: http.Call| {
+                if c.request.path == "/fixed" {
+                    return site.send_file(mut c, "page/index.html")
+                }
+                site.send(mut c)
+            })?
+            Ok([])
+        })
+        g.go(|| {
+            let mut said: List[Str] = []
+            let client = http.client(net)
+            let ask = |method: Str, path: Str, headers: List[http.Header]| client.request(method, at + path, headers, "")
+            let whole = ask("GET", "/big.txt", [])?
+            said.push("{whole.status} {whole.body == big} {whole.header("content-type")}")
+            let tag = whole.header("etag") ?? ""
+            let head = ask("HEAD", "/big.txt", [])?
+            said.push("{head.status} {head.body.len()} {head.header("content-length") == Some("{big.len()}")}")
+            let same = ask("GET", "/big.txt", [http.Header { name: "If-None-Match", value: tag }])?
+            said.push("{same.status} {same.body.len()}")
+            let part = ask("GET", "/big.txt", [http.Header { name: "Range", value: "bytes=1000-500000" }, http.Header { name: "If-Range", value: tag }])?
+            said.push("{part.status} {part.body == big.slice(1000, 500_001)} {part.header("content-range") == Some("bytes 1000-500000/{big.len()}")}")
+            let past = ask("GET", "/big.txt", [http.Header { name: "Range", value: "bytes=9999999-" }])?
+            said.push("{past.status} {past.header("content-range") == Some("bytes */{big.len()}")}")
+            for path in ["/page/", "/page", "/fixed", "/", "/../http-files-sent.lmn", "/big.txt/"] {
+                let r = ask("GET", path, [])?
+                said.push("{path}: {r.status} {r.header("location") ?? r.body.trim()}")
+            }
+            stop.send(())
+            Ok(said)
+        })
+    }
+    for r in results {
+        match r {
+            Ok(said) => {
+                for s in said { out.print(s) }
+            },
+            Err(e) => out.print("{e}"),
+        }
+    }
+    Ok(())
+}

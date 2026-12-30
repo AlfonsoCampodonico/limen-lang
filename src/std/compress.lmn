@@ -248,7 +248,33 @@ pub fn deflate(data: Bytes, level: Level) -> Bytes {
     if level == 0 {
         return stored(data)
     }
-    compress_blocks(data, level)
+    compress_blocks(data, level, true)
+}
+
+// `data` as a piece of a raw deflate stream that goes on, as WebSockets send a
+// message (RFC 7692): it ends with a whole byte and an empty block, the bytes
+// `00 00 ff ff`, and looks back at nothing before `data`.
+pub fn deflate_piece(data: Bytes, level: Level) -> Bytes {
+    compress_blocks(data, level, false)
+}
+
+// The data of a piece of a raw deflate stream, at most `max` bytes of it: whole
+// blocks, of which none need be the last. It may look back at nothing before
+// the piece.
+pub fn inflate_piece(data: Bytes, max: Int) -> Result[Bytes, Str] {
+    check_max(max)
+    // an empty last block gives it an end
+    let all = data + bytes([1, 0, 0, 255, 255])
+    let (first, at) = inflate_at(all, 0, max)?
+    let mut out = first
+    let mut end = at
+    // one that has a last block of its own goes on after it
+    while end < all.len() {
+        let (more, next) = inflate_at(all, end, max - out.len())?
+        out.push_all(more)
+        end = next
+    }
+    Ok(out)
 }
 
 // The data of a raw deflate stream, at most `max` bytes of it. Bytes after
@@ -877,17 +903,28 @@ fn match_length(data: Bytes, a: Int, b: Int, limit: Int) -> Int {
     l
 }
 
+// Where the three bytes at `i` are looked up in a table of 2^bits places. The
+// full table keeps the hash that decides what `gzip` has always written.
+fn hash_three(data: Bytes, i: Int, bits: Int) -> Int {
+    if bits == 15 {
+        return (data[i] << 10 ^ data[i + 1] << 5 ^ data[i + 2]) & 32767
+    }
+    ((data[i] | data[i + 1] << 8 | data[i + 2] << 16) *% 2654435761 & 0xffff_ffff) >> (32 - bits)
+}
+
 // The symbols of a block: a literal byte as itself, a repeat as its
 // length times 65536 plus its distance.
-fn compress_blocks(data: Bytes, level: Int) -> Bytes {
+fn compress_blocks(data: Bytes, level: Int, ends: Bool) -> Bytes {
     let n = data.len()
     let chain = chain_limit(level)
     let nice = nice_length(level)
     let lazy = level >= 4
     let lazy_length = lazy_limit(level)
     let wmask = 32767
-    let mut head = (0..<32768).map(|_| -1)
-    let mut prev = (0..<32768).map(|_| -1)
+    // no more room than the data needs: a message or a page is small
+    let hash_bits = if ends { 15 } else { (high_bit(n.max(2) - 1) + 1).max(8).min(15) }
+    let mut head = filled(-1, 1 << hash_bits)
+    let mut prev = filled(-1, n.min(32768))
     let mut w = Bits { out: bytes([]), acc: 0, count: 0 }
     let mut syms: List[Int] = []
     let mut block_start = 0
@@ -901,7 +938,7 @@ fn compress_blocks(data: Bytes, level: Int) -> Bytes {
         let mut best = held_len
         let mut best_dist = 0
         if i + 2 < n {
-            let h = (data[i] << 10 ^ data[i + 1] << 5 ^ data[i + 2]) & wmask
+            let h = hash_three(data, i, hash_bits)
             let mut cand = head[h]
             let limit = (n - i).min(258)
             // the longer the held match, the less it is worth to look on
@@ -957,7 +994,7 @@ fn compress_blocks(data: Bytes, level: Int) -> Bytes {
         // the places inside a match still go into the hash chains
         for j in i + 1..<i + step {
             if j + 2 < n {
-                let h = (data[j] << 10 ^ data[j + 1] << 5 ^ data[j + 2]) & wmask
+                let h = hash_three(data, j, hash_bits)
                 prev[j & wmask] = head[h]
                 head[h] = j
             }
@@ -972,7 +1009,11 @@ fn compress_blocks(data: Bytes, level: Int) -> Bytes {
     if held_len > 0 {
         syms.push(held_len * 65536 + held_dist)
     }
-    w = write_block(w, syms, data, block_start, n, true)
+    w = write_block(w, syms, data, block_start, n, ends)
+    if !ends {
+        w = align(put(w, 0, 3))
+        w.out.push_all(bytes([0, 0, 255, 255]))
+    }
     align(w).out
 }
 
@@ -1233,4 +1274,1355 @@ fn huffman(freqs: List[Int]) -> List[Int] {
         lens[s] = depth[j]
     }
     lens
+}
+
+// ---------- zstd: decompression (RFC 8878) ----------
+
+// The data of zstd `data`, at most `max` bytes of it. Several frames one
+// after another give their data joined, and skippable frames are skipped. An
+// error names the problem: not zstd at all, a dictionary (which this does not
+// support), a damaged stream, a checksum or length that does not match, bytes
+// after the end, or more than `max` bytes of output.
+pub fn unzstd(data: Bytes, max: Int) -> Result[Bytes, Str] {
+    check_max(max)
+    let n = data.len()
+    // eight bytes more, so that eight can be read at once anywhere in it
+    let mut src = data
+    src.push_all(bytes_of(0, 8))
+    let mut out = bytes([])
+    let mut at = 0
+    while at == 0 || at < n {
+        let magic = if n - at < 4 { 0 } else { read_little(src, at) }
+        if magic & 0xffff_fff0 == 0x184d_2a50 {
+            if n - at < 8 || read_little(src, at + 4) > n - at - 8 {
+                return Err(cut())
+            }
+            at = at + 8 + read_little(src, at + 4)
+        } else if magic == 0xfd2f_b528 {
+            at = zstd_frame(src, n, at + 4, mut out, max)?
+        } else {
+            return Err(if at == 0 { "compress: not zstd data" } else { "compress: bytes after the end of the zstd data, at byte {at}" })
+        }
+    }
+    Ok(out)
+}
+
+// The largest block, before it is compressed.
+fn zstd_block_max() -> Int {
+    131072
+}
+
+fn damaged(what: Str) -> Str {
+    "compress: damaged zstd data: {what}"
+}
+
+// A table that decodes: the next `log` bits of the stream index it. An entry
+// is a symbol, and 256 times how many bits to go on by; in an FSE table
+// (section 4.1) also 65536 times what they are added to for the next index.
+struct Decoder {
+    log: Int,
+    table: List[Int],
+}
+
+// What a block may use of the one before: its tables, which are there once
+// `log` is not negative, and the last three offsets.
+struct Before {
+    literals: Decoder,
+    lengths: Decoder,
+    offsets: Decoder,
+    matches: Decoder,
+    first: Int,
+    second: Int,
+    third: Int,
+}
+
+// Decompress the frame whose header starts at `from` of `src`, which has `n`
+// bytes and eight more, onto `out`: where it ends.
+fn zstd_frame(src: Bytes, n: Int, from: Int, mut out: Bytes, max: Int) -> Result[Int, Str] {
+    let start = out.len()
+    if from >= n {
+        return Err(cut())
+    }
+    let flags = src[from]
+    let single = flags & 32 != 0
+    if flags & 8 != 0 {
+        return Err(damaged("a reserved bit is set"))
+    }
+    let mut p = from + 1 + (if single { 0 } else { 1 })
+    // a block is never longer than what a frame can look back on
+    let far = if single || p > n { zstd_block_max() } else { (1 << (10 + (src[from + 1] >> 3))) / 8 * (8 + (src[from + 1] & 7)) }
+    let block_max = far.min(zstd_block_max())
+    let named = [0, 1, 2, 4][flags & 3]
+    let sized = [if single { 1 } else { 0 }, 2, 4, 8][flags >> 6]
+    if p + named + sized > n {
+        return Err(cut())
+    }
+    if src.i64_le(p) & ((1 << (named * 8)) - 1) != 0 {
+        return Err("compress: zstd data with a dictionary is not supported")
+    }
+    p = p + named
+    // how long the data is, or -1
+    let size = match sized {
+        0 => -1,
+        1 => src[p],
+        2 => (src[p] | src[p + 1] << 8) + 256,
+        4 => read_little(src, p),
+        _ => {
+            let s = src.i64_le(p)
+            if s < 0 { return Err(too_big(max)) }
+            s
+        },
+    }
+    if size > max - start {
+        return Err(too_big(max))
+    }
+    p = p + sized
+    let none = Decoder { log: -1, table: [] }
+    let mut before = Before { literals: none, lengths: none, offsets: none, matches: none, first: 1, second: 4, third: 8 }
+    let mut last = false
+    while !last {
+        if p + 3 > n {
+            return Err(cut())
+        }
+        let head = src[p] | src[p + 1] << 8 | src[p + 2] << 16
+        p = p + 3
+        last = head & 1 == 1
+        let kind = head >> 1 & 3
+        let len = head >> 3
+        if kind == 3 {
+            return Err(damaged("a block of the reserved type"))
+        }
+        if len > block_max {
+            return Err(damaged("a block that is too long"))
+        }
+        if p + (if kind == 1 { 1 } else { len }) > n {
+            return Err(cut())
+        }
+        if kind != 2 && len > max - out.len() {
+            return Err(too_big(max))
+        }
+        if kind == 0 {
+            out.push_all(src.slice(p, p + len))
+            p = p + len
+        } else if kind == 1 {
+            out.push_all(bytes_of(src[p], len))
+            p = p + 1
+        } else {
+            zstd_block(src, p, p + len, start, mut out, mut before, if size >= 0 { block_max.min(size - (out.len() - start)) } else { block_max })?
+            if out.len() > max {
+                return Err(too_big(max))
+            }
+            p = p + len
+        }
+    }
+    if size >= 0 && out.len() - start != size {
+        return Err("compress: the zstd data's length does not match")
+    }
+    if flags & 4 != 0 {
+        if p + 4 > n {
+            return Err(cut())
+        }
+        if read_little(src, p) != xxh64(out, start) & 0xffff_ffff {
+            return Err("compress: the zstd data's checksum does not match")
+        }
+        p = p + 4
+    }
+    Ok(p)
+}
+
+// The number of the highest bit set in `n`, which is more than 0.
+fn high_bit(n: Int) -> Int {
+    let mut b = 0
+    let mut x = n
+    if x >= 65536 {
+        b = 16
+        x = x >> 16
+    }
+    if x >= 256 {
+        b = b + 8
+        x = x >> 8
+    }
+    if x >= 16 {
+        b = b + 4
+        x = x >> 4
+    }
+    if x >= 4 {
+        b = b + 2
+        x = x >> 2
+    }
+    if x >= 2 { b + 1 } else { b }
+}
+
+// The streams of FSE and Huffman codes are read from their end. The `n` bits
+// (56 at most) before the `left` first ones that remain of the stream at
+// `start`; those from before its start are zeros.
+fn bits_before(src: Bytes, start: Int, left: Int, n: Int) -> Int {
+    let p = left - n
+    if p >= 0 {
+        return src.i64_le(start + (p >> 3)) >> (p & 7) & ((1 << n) - 1)
+    }
+    if left <= 0 {
+        return 0
+    }
+    (src.i64_le(start) & ((1 << left) - 1)) << -p
+}
+
+// How many bits the stream from `start` to `end` has: its last byte ends
+// with a 1 and zeros, which are not of it.
+fn stream_bits(src: Bytes, start: Int, end: Int) -> Result[Int, Str] {
+    if end <= start || src[end - 1] == 0 {
+        return Err(damaged("a stream without an end"))
+    }
+    Ok((end - start - 1) * 8 + high_bit(src[end - 1]))
+}
+
+// Reads how often each symbol comes (section 4.1.1) from `p`, before `end`:
+// the table's `log`, the counts, which add up to its size, and where they end.
+fn read_counts(src: Bytes, p: Int, end: Int, most: Int, symbols: Int) -> Result[(Int, List[Int], Int), Str] {
+    if p >= end {
+        return Err(damaged("a table that is cut off"))
+    }
+    let log = (src[p] & 15) + 5
+    if log > most {
+        return Err(damaged("a table that is too large"))
+    }
+    let mut at = 4
+    let mut left = (1 << log) + 1
+    let mut half = 1 << log
+    let mut width = log + 1
+    let mut counts: List[Int] = []
+    while left > 1 {
+        // each count takes at most 11 bits: never past the 8 bytes more
+        if p + (at >> 3) >= end || counts.len() >= symbols {
+            return Err(damaged("a table with wrong counts"))
+        }
+        let b = src.i64_le(p + (at >> 3)) >> (at & 7)
+        let spare = 2 * half - 1 - left
+        let mut c = b & (half - 1)
+        if c < spare {
+            at = at + width - 1
+        } else {
+            c = b & (2 * half - 1)
+            if c >= half {
+                c = c - spare
+            }
+            at = at + width
+        }
+        c = c - 1
+        left = left - c.abs()
+        if left < 1 {
+            return Err(damaged("a table with wrong counts"))
+        }
+        counts.push(c)
+        if c == 0 {
+            let mut more = 3
+            while more == 3 {
+                if p + (at >> 3) >= end {
+                    return Err(damaged("a table that is cut off"))
+                }
+                more = src.i64_le(p + (at >> 3)) >> (at & 7) & 3
+                at = at + 2
+                for _ in 0..<more {
+                    counts.push(0)
+                }
+            }
+        }
+        while left < half {
+            width = width - 1
+            half = half >> 1
+        }
+    }
+    let to = p + ((at + 7) >> 3)
+    if to > end || counts.len() > symbols {
+        return Err(damaged("a table with wrong counts"))
+    }
+    Ok((log, counts, to))
+}
+
+// Which symbol each place of an FSE table of `1 << log` places has, for
+// `counts` (-1 for less than one).
+fn spread(counts: List[Int], log: Int) -> List[Int] {
+    let size = 1 << log
+    let mut places = filled(0, size)
+    let mut top = size
+    for (s, c) in counts.with_index() {
+        if c == -1 {
+            top = top - 1
+            places[top] = s
+        }
+    }
+    let step = (size >> 1) + (size >> 3) + 3
+    let mut at = 0
+    for (s, c) in counts.with_index() {
+        for _ in 0..<c.max(0) {
+            places[at] = s
+            at = (at + step) & (size - 1)
+            while at >= top {
+                at = (at + step) & (size - 1)
+            }
+        }
+    }
+    places
+}
+
+fn filled(x: Int, n: Int) -> List[Int] {
+    let mut out: List[Int] = []
+    for _ in 0..<n {
+        out.push(x)
+    }
+    out
+}
+
+fn fse_decoder(counts: List[Int], log: Int) -> Decoder {
+    let mut table = spread(counts, log)
+    let mut next = counts.map(|c| c.abs())
+    for u in 0..<table.len() {
+        let s = table[u]
+        let x = next[s]
+        next[s] = x + 1
+        let width = log - high_bit(x)
+        table[u] = s | width << 8 | ((x << width) - (1 << log)) << 16
+    }
+    Decoder { log, table }
+}
+
+// The Huffman code of the literals (section 4.2.1), described from `p`, and
+// where its description ends.
+fn read_huffman(src: Bytes, p: Int, end: Int) -> Result[(Decoder, Int), Str] {
+    if p >= end {
+        return Err(damaged("a Huffman code that is cut off"))
+    }
+    let head = src[p]
+    let mut weights: List[Int] = []
+    let mut to = p + 1
+    if head >= 128 {
+        let count = head - 127
+        to = to + (count + 1) / 2
+        if to > end {
+            return Err(damaged("a Huffman code that is cut off"))
+        }
+        for i in 0..<count {
+            let b = src[p + 1 + i / 2]
+            weights.push(if i % 2 == 0 { b >> 4 } else { b & 15 })
+        }
+    } else {
+        to = to + head
+        if to > end {
+            return Err(damaged("a Huffman code that is cut off"))
+        }
+        let (log, counts, start) = read_counts(src, p + 1, to, 6, 13)?
+        let d = fse_decoder(counts, log)
+        let mut left = stream_bits(src, start, to)?
+        // two states take turns, until one has no bits left to go on by
+        let mut now = bits_before(src, start, left, log)
+        let mut other = bits_before(src, start, left - log, log)
+        left = left - 2 * log
+        while true {
+            let e = d.table[now]
+            weights.push(e & 255)
+            let width = e >> 8 & 255
+            let next = (e >> 16) + bits_before(src, start, left, width)
+            left = left - width
+            if left < 0 {
+                weights.push(d.table[other] & 255)
+                break
+            }
+            if weights.len() > 255 {
+                return Err(damaged("a Huffman code with too many symbols"))
+            }
+            now = other
+            other = next
+        }
+    }
+    // the last weight is what makes the code complete
+    let mut total = 0
+    for w in weights {
+        if w > 12 {
+            return Err(damaged("a Huffman code that is too long"))
+        }
+        total = total + (1 << w >> 1)
+    }
+    if total == 0 || weights.len() > 255 {
+        return Err(damaged("a wrong Huffman code"))
+    }
+    let log = high_bit(total) + 1
+    let rest = (1 << log) - total
+    if log > 11 || rest != 1 << high_bit(rest) {
+        return Err(damaged("a wrong Huffman code"))
+    }
+    weights.push(high_bit(rest) + 1)
+    let mut table = filled(0, 1 << log)
+    let mut at = 0
+    for w in 1..<log + 1 {
+        for (s, x) in weights.with_index() {
+            if x == w {
+                let e = s | (log + 1 - w) << 8
+                for k in at..<at + (1 << (w - 1)) {
+                    table[k] = e
+                }
+                at = at + (1 << (w - 1))
+            }
+        }
+    }
+    Ok((Decoder { log, table }, to))
+}
+
+// Decode `count` literals from the stream between `start` and `end`.
+fn read_literals(src: Bytes, start: Int, end: Int, d: Decoder, count: Int, mut out: Bytes) -> Result[(), Str] {
+    let mut left = stream_bits(src, start, end)?
+    let log = d.log
+    let mask = (1 << log) - 1
+    let mut k = 0
+    // five codes of at most 11 bits at a time
+    while k + 5 <= count && left >= 56 {
+        let p = left - 56
+        let w = src.i64_le(start + (p >> 3)) >> (p & 7)
+        let mut have = 56 - log
+        for _ in 0..<5 {
+            let e = d.table[w >> have & mask]
+            out.push(e & 255)
+            have = have - (e >> 8)
+        }
+        left = p + have + log
+        k = k + 5
+    }
+    while k < count {
+        let e = d.table[bits_before(src, start, left, log)]
+        out.push(e & 255)
+        left = left - (e >> 8)
+        k = k + 1
+    }
+    if left == 0 { Ok(()) } else { Err(damaged("literals of the wrong length")) }
+}
+
+// The first length of each code of a run of literals, and its extra bits.
+fn literal_base() -> List[Int] {
+    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+}
+
+fn literal_extra() -> List[Int] {
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+}
+
+// And of a repeat's length.
+fn match_base() -> List[Int] {
+    [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539]
+}
+
+fn match_extra() -> List[Int] {
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+}
+
+// The counts a block may use without writing its own (section 3.1.1.3.2.2),
+// for tables of 64, 32 and 64 places.
+fn usual_literals() -> List[Int] {
+    [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+}
+
+fn usual_offsets() -> List[Int] {
+    [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+}
+
+fn usual_matches() -> List[Int] {
+    [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+}
+
+// One of a block's three tables, given as `mode` says, and where it ends.
+fn read_table(src: Bytes, p: Int, end: Int, mode: Int, before: Decoder, usual: List[Int], usual_log: Int, most: Int, symbols: Int) -> Result[(Decoder, Int), Str] {
+    match mode {
+        0 => Ok((fse_decoder(usual, usual_log), p)),
+        1 => {
+            if p >= end || src[p] >= symbols {
+                return Err(damaged("a wrong code"))
+            }
+            Ok((Decoder { log: 0, table: [src[p]] }, p + 1))
+        },
+        2 => {
+            let (log, counts, to) = read_counts(src, p, end, most, symbols)?
+            Ok((fse_decoder(counts, log), to))
+        },
+        _ => if before.log < 0 { Err(damaged("a table that was never given")) } else { Ok((before, p)) },
+    }
+}
+
+// Decompress the block between `from` and `end` onto `out`, in which the
+// frame's data starts at `start`: `room` bytes at most.
+fn zstd_block(src: Bytes, from: Int, end: Int, start: Int, mut out: Bytes, mut before: Before, room: Int) -> Result[(), Str] {
+    // ---- the literals: bytes of `lits` from `lit` to `lit_end`
+    if end - from < 2 {
+        return Err(damaged("a block that is too short"))
+    }
+    let head = src.i64_le(from)
+    let kind = head & 3
+    let form = head >> 2 & 3
+    let mut p = from
+    let mut lits = src
+    let mut lit = 0
+    let mut lit_end = 0
+    if kind < 2 {
+        let (bytes, count) = match form {
+            1 => (2, head >> 4 & 4095),
+            3 => (3, head >> 4 & 1048575),
+            _ => (1, head >> 3 & 31),
+        }
+        p = p + bytes
+        if count > zstd_block_max() {
+            return Err(damaged("too many literals"))
+        }
+        if p + (if kind == 0 { count } else { 1 }) > end {
+            return Err(damaged("literals that are cut off"))
+        }
+        if kind == 0 {
+            lit = p
+            p = p + count
+        } else {
+            lits = bytes_of(src[p], count + 8)
+            p = p + 1
+        }
+        lit_end = lit + count
+    } else {
+        let width = [10, 10, 14, 18][form]
+        let count = head >> 4 & ((1 << width) - 1)
+        let size = head >> (4 + width) & ((1 << width) - 1)
+        p = p + [3, 3, 4, 5][form]
+        let to = p + size
+        if count > zstd_block_max() || to > end {
+            return Err(damaged("literals that are cut off"))
+        }
+        if kind == 2 {
+            let (d, after) = read_huffman(src, p, to)?
+            before.literals = d
+            p = after
+        } else if before.literals.log < 0 {
+            return Err(damaged("a Huffman code that was never given"))
+        }
+        let d = before.literals
+        lits = bytes([])
+        lits.reserve(count + 8)
+        if form == 0 {
+            read_literals(src, p, to, d, count, mut lits)?
+        } else {
+            if to - p < 10 || count < 6 {
+                return Err(damaged("literals that are cut off"))
+            }
+            let one = (count + 3) / 4
+            let mut at = p + 6
+            for k in 0..<4 {
+                let next = if k == 3 { to } else { at + (src[p + 2 * k] | src[p + 2 * k + 1] << 8) }
+                let many = if k == 3 { count - 3 * one } else { one }
+                if next > to || many < 0 {
+                    return Err(damaged("literals that are cut off"))
+                }
+                read_literals(src, at, next, d, many, mut lits)?
+                at = next
+            }
+        }
+        lits.push_all(bytes_of(0, 8))
+        lit_end = count
+        p = to
+    }
+    // ---- the sequences: a run of literals and a repeat, each
+    if p >= end {
+        return Err(damaged("a block that is cut off"))
+    }
+    let mut count = src[p]
+    p = p + 1
+    if count >= 128 {
+        if p + (if count == 255 { 2 } else { 1 }) > end {
+            return Err(damaged("a block that is cut off"))
+        }
+        if count == 255 {
+            count = (src[p] | src[p + 1] << 8) + 32512
+            p = p + 2
+        } else {
+            count = ((count - 128) << 8) + src[p]
+            p = p + 1
+        }
+    }
+    if count == 0 {
+        if p != end {
+            return Err(damaged("bytes after a block"))
+        }
+        if lit_end - lit > room {
+            return Err(damaged("more data than it says"))
+        }
+        out.push_all(lits.slice(lit, lit_end))
+        return Ok(())
+    }
+    if p >= end || src[p] & 3 != 0 {
+        return Err(damaged("a block without its tables"))
+    }
+    let modes = src[p]
+    let (ll, p1) = read_table(src, p + 1, end, modes >> 6, before.lengths, usual_literals(), 6, 9, 36)?
+    let (of, p2) = read_table(src, p1, end, modes >> 4 & 3, before.offsets, usual_offsets(), 5, 8, 32)?
+    let (ml, at) = read_table(src, p2, end, modes >> 2 & 3, before.matches, usual_matches(), 6, 9, 53)?
+    before.lengths = ll
+    before.offsets = of
+    before.matches = ml
+    let mut left = stream_bits(src, at, end)?
+    let mut ls = bits_before(src, at, left, ll.log)
+    left = left - ll.log
+    let mut os = bits_before(src, at, left, of.log)
+    left = left - of.log
+    let mut ms = bits_before(src, at, left, ml.log)
+    left = left - ml.log
+    let lbase = literal_base()
+    let lextra = literal_extra()
+    let mbase = match_base()
+    let mextra = match_extra()
+    let mut first = before.first
+    let mut second = before.second
+    let mut third = before.third
+    // room for all of the block, so that eight bytes can be copied at once,
+    // some of them past what is wanted
+    let mut w = out.len()
+    let most = w + room
+    out.push_all(bytes_of(0, most - w + 16))
+    for i in 0..<count {
+        let le = ll.table[ls]
+        let oe = of.table[os]
+        let me = ml.table[ms]
+        let oc = oe & 255
+        let value = (1 << oc) + bits_before(src, at, left, oc)
+        left = left - oc
+        let mx = mextra[me & 255]
+        let len = mbase[me & 255] + bits_before(src, at, left, mx)
+        left = left - mx
+        let lx = lextra[le & 255]
+        let run = lbase[le & 255] + bits_before(src, at, left, lx)
+        left = left - lx
+        // an offset of its own, or one of the last three
+        let mut offset = value - 3
+        if value > 3 {
+            third = second
+            second = first
+        } else {
+            let which = if run == 0 { value + 1 } else { value }
+            if which == 1 {
+                offset = first
+            } else if which == 2 {
+                offset = second
+                second = first
+            } else {
+                offset = if which == 3 { third } else { first - 1 }
+                third = second
+                second = first
+            }
+        }
+        first = offset
+        if run > lit_end - lit || w + run + len > most {
+            return Err(damaged("a repeat past the end of its block"))
+        }
+        let mut k = 0
+        while k < run {
+            out.put_i64_le(w + k, lits.i64_le(lit + k))
+            k = k + 8
+        }
+        w = w + run
+        lit = lit + run
+        if offset < 1 || offset > w - start {
+            return Err(damaged("a distance back past the start of the data"))
+        }
+        k = 0
+        if offset >= 8 {
+            while k < len {
+                out.put_i64_le(w + k, out.i64_le(w + k - offset))
+                k = k + 8
+            }
+        } else {
+            while k < len {
+                out[w + k] = out[w + k - offset]
+                k = k + 1
+            }
+        }
+        w = w + len
+        if i + 1 < count {
+            let lw = le >> 8 & 255
+            ls = (le >> 16) + bits_before(src, at, left, lw)
+            left = left - lw
+            let mw = me >> 8 & 255
+            ms = (me >> 16) + bits_before(src, at, left, mw)
+            left = left - mw
+            let ow = oe >> 8 & 255
+            os = (oe >> 16) + bits_before(src, at, left, ow)
+            left = left - ow
+        }
+        if left < 0 {
+            return Err(damaged("a block that is cut off"))
+        }
+    }
+    if left != 0 {
+        return Err(damaged("bits after a block's last repeat"))
+    }
+    before.first = first
+    before.second = second
+    before.third = third
+    if lit_end - lit > most - w {
+        return Err(damaged("more data than it says"))
+    }
+    let mut k = 0
+    while lit + k < lit_end {
+        out.put_i64_le(w + k, lits.i64_le(lit + k))
+        k = k + 8
+    }
+    out.truncate(w + lit_end - lit)
+    Ok(())
+}
+
+// The XXH64 of `data` from `from` on.
+fn xxh64(data: Bytes, from: Int) -> Int {
+    let p1: UInt64 = (-7046029288634856825).to_uint64()
+    let p2: UInt64 = (-4417276706812531889).to_uint64()
+    let p3: UInt64 = 0x165667b19e3779f9
+    let p4: UInt64 = (-8796714831421723037).to_uint64()
+    let p5: UInt64 = 0x27d4eb2f165667c5
+    let round = |acc: UInt64, x: UInt64| (acc +% x *% p2).rotate_left(31) *% p1
+    let n = data.len()
+    let mut i = from
+    let mut h = p5
+    if n - from >= 32 {
+        let mut a = p1 +% p2
+        let mut b = p2
+        let zero: UInt64 = 0
+        let mut c = zero
+        let mut d = zero -% p1
+        while i + 32 <= n {
+            a = round(a, data.u64_le(i))
+            b = round(b, data.u64_le(i + 8))
+            c = round(c, data.u64_le(i + 16))
+            d = round(d, data.u64_le(i + 24))
+            i = i + 32
+        }
+        h = a.rotate_left(1) +% b.rotate_left(7) +% c.rotate_left(12) +% d.rotate_left(18)
+        for v in [a, b, c, d] {
+            h = (h ^ round(zero, v)) *% p1 +% p4
+        }
+    }
+    h = h +% (n - from).to_uint64()
+    let zero: UInt64 = 0
+    while i + 8 <= n {
+        h = (h ^ round(zero, data.u64_le(i))).rotate_left(27) *% p1 +% p4
+        i = i + 8
+    }
+    if i + 4 <= n {
+        h = (h ^ data.u32_le(i).to_uint64() *% p1).rotate_left(23) *% p2 +% p3
+        i = i + 4
+    }
+    while i < n {
+        h = (h ^ data[i].to_uint64() *% p5).rotate_left(11) *% p1
+        i = i + 1
+    }
+    h = (h ^ h >> 33) *% p2
+    h = (h ^ h >> 29) *% p3
+    (h ^ h >> 32).to_int()
+}
+
+// ---------- zstd: compression ----------
+
+// How far back each level looks for repeats: `1 << window_log(level)`.
+fn window_log(level: Int) -> Int {
+    [10, 18, 18, 18, 19, 19, 20, 20, 21, 22][level]
+}
+
+// How many earlier places with the same four bytes it tries.
+fn zstd_tries(level: Int) -> Int {
+    [0, 1, 2, 6, 6, 12, 24, 48, 128, 512][level]
+}
+
+// `data` in the Zstandard format at `level` (0 to 9), with its length and a
+// checksum. It takes less time than `gzip`, and the result is smaller.
+pub fn zstd(data: Bytes, level: Level) -> Bytes {
+    let n = data.len()
+    // no larger than 8 MB, which is as far back as browsers can look
+    let wlog = window_log(level)
+    let whole = n <= 1 << wlog.max(17)
+    let mut out = bytes([0x28, 0xb5, 0x2f, 0xfd])
+    out.reserve(n / 3 + 32)
+    let form = if n > 0xffff_ffff { 3 } else if n >= 65792 { 2 } else if n >= 256 { 1 } else { 0 }
+    out.push(form << 6 | (if whole { 32 } else { 0 }) | 4)
+    if !whole {
+        out.push((wlog.max(17) - 10) << 3)
+    }
+    let at = out.len()
+    out.push_all(bytes_of(0, 8))
+    out.put_i64_le(at, if form == 1 { n - 256 } else { n })
+    out.truncate(at + (if form == 0 {
+        if whole { 1 } else { 0 }
+    } else { 1 << form }))
+    let slog = high_bit(n.max(2) - 1) + 1
+    let mut f = Finder {
+        head: filled(-1, if level == 0 { 0 } else { 1 << slog.max(6).min(17) }),
+        prev: filled(-1, if level == 0 { 0 } else { 1 << slog.max(6).min(wlog) }),
+        shift: 32 - slog.max(6).min(17),
+        next: 0,
+        first: 1,
+        second: 4,
+        third: 8,
+        level,
+    }
+    let mut from = 0
+    let mut last = false
+    while !last {
+        let to = (from + zstd_block_max()).min(n)
+        last = to == n
+        let start = out.len()
+        out.push_all(bytes_of(0, 3))
+        let kept = (f.first, f.second, f.third)
+        let good = level > 0 && put_block(mut out, mut f, data, from, to)
+        if !good {
+            (f.first, f.second, f.third) = kept
+            out.truncate(start + 3)
+            out.push_all(data.slice(from, to))
+        }
+        let head = (out.len() - start - 3) << 3 | (if good { 4 } else { 0 }) | (if last { 1 } else { 0 })
+        out[start] = head & 255
+        out[start + 1] = head >> 8 & 255
+        out[start + 2] = head >> 16
+        from = to
+    }
+    let sum = out.len()
+    out.push_all(bytes_of(0, 4))
+    out.put_u32_le(sum, xxh64(data, 0).to_uint32())
+    out
+}
+
+// Finds repeats: `head` has the last place with each hash of four bytes, and
+// `prev` the one before each place, those before `next`. The last three
+// offsets can be written short.
+struct Finder {
+    head: List[Int],
+    prev: List[Int],
+    shift: Int,
+    next: Int,
+    first: Int,
+    second: Int,
+    third: Int,
+    level: Int,
+}
+
+fn hash_four(data: Bytes, i: Int, shift: Int) -> Int {
+    (data.u32_le(i).to_int() *% 2654435761 & 0xffff_ffff) >> shift
+}
+
+// The best repeat for the bytes at `i`, before `end`: its length times 2^32
+// plus how far back it is, or 0.
+fn find(mut self: Finder, data: Bytes, i: Int, end: Int, tries: Int) -> Int {
+    let shift = self.shift
+    let mask = self.prev.len() - 1
+    let mut k = self.next
+    while k <= i {
+        let h = hash_four(data, k, shift)
+        self.prev[k & mask] = self.head[h]
+        self.head[h] = k
+        k = k + 1
+    }
+    self.next = k
+    let limit = end - i
+    let word = data.u32_le(i)
+    let mut best = 3
+    let mut dist = 0
+    // an offset used just before takes few bits
+    if i >= self.first && data.u32_le(i - self.first) == word {
+        best = match_length(data, i - self.first, i, limit)
+        dist = self.first
+    }
+    let mut cand = self.prev[i & mask]
+    let mut t = tries
+    while cand >= 0 && i - cand <= mask && t > 0 && best < limit {
+        if data.u32_le(cand + best - 3) == data.u32_le(i + best - 3) && data.u32_le(cand) == word {
+            let l = match_length(data, cand, i, limit)
+            if l > best && gain(l, i - cand) > gain(best, dist) {
+                best = l
+                dist = i - cand
+            }
+        }
+        let p = self.prev[cand & mask]
+        cand = if p < cand { p } else { -1 }
+        t = t - 1
+    }
+    if dist == 0 { 0 } else { best << 32 | dist }
+}
+
+// What a repeat saves, about, in quarters of a byte: a far one takes more.
+fn gain(len: Int, dist: Int) -> Int {
+    len * 4 - high_bit(dist + 1)
+}
+
+// Write the data from `from` to `to` as a compressed block, unless that takes
+// as much room as the data.
+fn put_block(mut out: Bytes, mut f: Finder, data: Bytes, from: Int, to: Int) -> Bool {
+    let start = out.len()
+    let tries = zstd_tries(f.level)
+    let lazy = f.level >= 4
+    let mut lits = bytes([])
+    // each a run of literals (17 bits), a repeat's length less 3 (17 bits)
+    // and its offset, 1 to 3 being one of the last three
+    let mut seqs: List[Int] = []
+    let mut anchor = from
+    let mut i = from
+    // eight bytes are read from the last place that is looked at
+    let stop = to - 8
+    while i < stop {
+        let mut m = f.find(data, i, to, tries)
+        if m == 0 {
+            // what does not compress is skipped faster and faster
+            i = i + 1 + ((i - anchor) >> 8)
+            continue
+        }
+        while lazy && i + 1 < stop {
+            let m2 = f.find(data, i + 1, to, tries)
+            if m2 == 0 || gain(m2 >> 32, m2 & 0xffff_ffff) <= gain(m >> 32, m & 0xffff_ffff) + 4 {
+                break
+            }
+            m = m2
+            i = i + 1
+        }
+        let mut len = m >> 32
+        let dist = m & 0xffff_ffff
+        while i > anchor && i - dist > 0 && data[i - 1] == data[i - dist - 1] {
+            i = i - 1
+            len = len + 1
+        }
+        let run = i - anchor
+        lits.push_all(data.slice(anchor, i))
+        seqs.push(run | (len - 3) << 17 | f.offset_value(dist, run) << 34)
+        i = i + len
+        anchor = i
+    }
+    lits.push_all(data.slice(anchor, to))
+    put_literals(mut out, lits)
+    put_sequences(mut out, seqs)
+    out.len() - start < to - from
+}
+
+// How the offset `dist` is written after `run` literals, and it becomes the
+// last one.
+fn offset_value(mut self: Finder, dist: Int, run: Int) -> Int {
+    let (a, b, c) = (self.first, self.second, self.third)
+    let which = if dist == a && run > 0 { 1 } else if dist == b { 2 } else if dist == c { 3 } else if run == 0 && dist == a - 1 { 4 } else { 0 }
+    if which == 1 {
+        return 1
+    }
+    self.first = dist
+    self.second = a
+    if which != 2 {
+        self.third = b
+    }
+    if which == 0 { dist + 3 } else if run == 0 { which - 1 } else { which }
+}
+
+// `n` more bits, the low ones of `value`, which has no others.
+fn put_bits(mut w: Bits, value: Int, n: Int) {
+    let mut acc = w.acc | value << w.count
+    let mut count = w.count + n
+    while count >= 8 {
+        w.out.push(acc & 255)
+        acc = acc >> 8
+        count = count - 8
+    }
+    w.acc = acc
+    w.count = count
+}
+
+// Ends a stream that is read from its end: a 1, and zeros up to a byte.
+fn end_bits(mut w: Bits) {
+    put_bits(mut w, 1, 1)
+    if w.count > 0 {
+        put_bits(mut w, 0, 8 - w.count)
+    }
+}
+
+// The literals of a block: in a Huffman code made for them, or as they are.
+fn put_literals(mut out: Bytes, lits: Bytes) {
+    let n = lits.len()
+    let start = out.len()
+    let mut freqs = filled(0, 256)
+    for i in 0..<n {
+        freqs[lits[i]] = freqs[lits[i]] + 1
+    }
+    let most = freqs.max() ?? 0
+    if n > 4 && most == n {
+        put_plain_head(mut out, 1, n)
+        out.push(lits[0])
+        return
+    }
+    if n >= 64 && most > n >> 7 && put_huffman(mut out, lits, freqs) {
+        return
+    }
+    out.truncate(start)
+    put_plain_head(mut out, 0, n)
+    out.push_all(lits)
+}
+
+fn put_plain_head(mut out: Bytes, kind: Int, n: Int) {
+    if n < 32 {
+        out.push(kind | n << 3)
+    } else if n < 4096 {
+        out.push(kind | 4 | (n & 15) << 4)
+        out.push(n >> 4)
+    } else {
+        out.push(kind | 12 | (n & 15) << 4)
+        out.push(n >> 4 & 255)
+        out.push(n >> 12)
+    }
+}
+
+// False when that would save too little, with something written or not.
+fn put_huffman(mut out: Bytes, lits: Bytes, freqs: List[Int]) -> Bool {
+    let n = lits.len()
+    let lens = code_lengths(freqs, 11)
+    let log = lens.max() ?? 0
+    let mut last = 255
+    while lens[last] == 0 {
+        last = last - 1
+    }
+    let weights = lens.take(last + 1).map(|l| if l == 0 { 0 } else { log + 1 - l })
+    let described = describe_huffman(weights.take(last)) ?? { return false }
+    let mut bits = 0
+    for s in 0..<last + 1 {
+        bits = bits + freqs[s] * lens[s]
+    }
+    let one = n < 1024
+    if described.len() + bits / 8 + (if one { 4 } else { 14 }) >= n - (n >> 6) {
+        return false
+    }
+    // the codes: those of the lowest weight come first
+    let mut codes = filled(0, 256)
+    let mut at = 0
+    for w in 1..<log + 1 {
+        for (s, x) in weights.with_index() {
+            if x == w {
+                codes[s] = at >> (w - 1) | (log + 1 - w) << 16
+                at = at + (1 << (w - 1))
+            }
+        }
+    }
+    let mut body = described
+    if one {
+        body.push_all(huffman_stream(lits, 0, n, codes))
+    } else {
+        let part = (n + 3) / 4
+        let jumps = body.len()
+        body.push_all(bytes_of(0, 6))
+        for k in 0..<4 {
+            let s = huffman_stream(lits, k * part, ((k + 1) * part).min(n), codes)
+            if k < 3 {
+                body.put_u16_le(jumps + 2 * k, s.len().to_uint16())
+            }
+            body.push_all(s)
+        }
+    }
+    let size = body.len()
+    if size >= n {
+        return false
+    }
+    // both sizes in 10, 14 or 18 bits each
+    let (form, width, bytes) = if one { (0, 10, 3) } else if n < 1024 { (1, 10, 3) } else if n < 16384 { (2, 14, 4) } else { (3, 18, 5) }
+    let head = 2 | form << 2 | n << 4 | size << (4 + width)
+    for k in 0..<bytes {
+        out.push(head >> (8 * k) & 255)
+    }
+    out.push_all(body)
+    true
+}
+
+// The literals from `from` to `to` in `codes`, the last one first.
+fn huffman_stream(lits: Bytes, from: Int, to: Int, codes: List[Int]) -> Bytes {
+    let mut w = Bits { out: bytes([]), acc: 0, count: 0 }
+    w.out.reserve(to - from + 8)
+    let mut acc = 0
+    let mut count = 0
+    let mut i = to - 1
+    while i >= from {
+        let c = codes[lits[i]]
+        acc = acc | (c & 65535) << count
+        count = count + (c >> 16)
+        while count >= 8 {
+            w.out.push(acc & 255)
+            acc = acc >> 8
+            count = count - 8
+        }
+        i = i - 1
+    }
+    w.acc = acc
+    w.count = count
+    end_bits(mut w)
+    w.out
+}
+
+// A Huffman code's weights but the last: in an FSE code, or four bits each.
+// None when neither can write them.
+fn describe_huffman(weights: List[Int]) -> Option[Bytes] {
+    let n = weights.len()
+    let mut freqs = filled(0, 13)
+    for x in weights {
+        freqs[x] = freqs[x] + 1
+    }
+    let mut best: Option[Bytes] = None
+    if n > 2 && freqs.count(|x| x > 0) > 1 && (freqs.max() ?? 0) > 1 {
+        let log = table_log(n, freqs.count(|x| x > 0), 6)
+        let counts = share_out(freqs, n, log)
+        let e = fse_encoder(counts, log)
+        let mut w = Bits { out: counts_bytes(counts, log), acc: 0, count: 0 }
+        // two states take turns, the first with the even places
+        let mut states = [0, 0]
+        let mut i = n - 1
+        while i >= 0 {
+            if i >= n - 2 {
+                states[i % 2] = e.start(weights[i])
+            } else {
+                states[i % 2] = e.step(mut w, states[i % 2], weights[i])
+            }
+            i = i - 1
+        }
+        put_bits(mut w, states[1] & ((1 << log) - 1), log)
+        put_bits(mut w, states[0] & ((1 << log) - 1), log)
+        end_bits(mut w)
+        if w.out.len() < 128 {
+            best = Some(bytes([w.out.len()]) + w.out)
+        }
+    }
+    let plain = 1 + (n + 1) / 2
+    if n <= 128 && (best.is_none() || plain < (best ?? bytes([])).len()) {
+        let mut b = bytes([127 + n])
+        for i in 0..<(n + 1) / 2 {
+            b.push(weights[2 * i] << 4 | (weights.get(2 * i + 1) ?? 0))
+        }
+        best = Some(b)
+    }
+    best
+}
+
+// An FSE code for writing (section 4.1): for each symbol, `width` says how
+// many bits a state gives (times 65536, less what rounds it), and `place`
+// where in `next` its states start.
+struct Encoder {
+    log: Int,
+    next: List[Int],
+    width: List[Int],
+    place: List[Int],
+}
+
+fn fse_encoder(counts: List[Int], log: Int) -> Encoder {
+    let size = 1 << log
+    let mut place: List[Int] = []
+    let mut width: List[Int] = []
+    let mut total = 0
+    for c in counts {
+        let c = c.abs()
+        // the largest state that gives one bit less
+        let w = if c < 2 { log } else { log - high_bit(c - 1) }
+        width.push(if c == 0 { 0 } else { (w << 16) - (c.max(1) << w) })
+        place.push(total - c)
+        total = total + c
+    }
+    // where each symbol's states start in `next`
+    let mut at = place.with_index().map(|x| x.1 + counts[x.0].abs())
+    let mut next = filled(0, size)
+    for (u, s) in spread(counts, log).with_index() {
+        next[at[s]] = size + u
+        at[s] = at[s] + 1
+    }
+    Encoder { log, next, width, place }
+}
+
+// The state that a stream's last symbol is decoded from.
+fn start(self: Encoder, s: Int) -> Int {
+    let w = (self.width[s] + 32768) >> 16
+    self.next[(((w << 16) - self.width[s]) >> w) + self.place[s]]
+}
+
+// Writes what leads from the state of `s` to `state`, which comes after it.
+fn step(self: Encoder, mut out: Bits, state: Int, s: Int) -> Int {
+    let w = (state + self.width[s]) >> 16
+    put_bits(mut out, state & ((1 << w) - 1), w)
+    self.next[(state >> w) + self.place[s]]
+}
+
+// The size of table that suits `n` symbols, `kinds` of them different.
+fn table_log(n: Int, kinds: Int, most: Int) -> Int {
+    (high_bit(n) - 2).max(high_bit(kinds) + 1).max(5).min(most)
+}
+
+// `freqs`, which add up to `n`, as counts that add up to `1 << log`, none 0
+// that was not.
+fn share_out(freqs: List[Int], n: Int, log: Int) -> List[Int] {
+    let size = 1 << log
+    let mut counts = freqs.map(|f| if f == 0 { 0 } else { ((f * size + n / 2) / n).max(1) })
+    let mut over = counts.sum() - size
+    while over != 0 {
+        let mut top = 0
+        for (s, c) in counts.with_index() {
+            if c > counts[top] { top = s }
+        }
+        let by = if over > 0 { over.min((counts[top] / 4).max(1)) } else { over }
+        counts[top] = counts[top] - by
+        over = over - by
+    }
+    let mut used = counts.len()
+    while counts[used - 1] == 0 {
+        used = used - 1
+    }
+    counts.take(used)
+}
+
+// The counts, as `read_counts` reads them.
+fn counts_bytes(counts: List[Int], log: Int) -> Bytes {
+    let mut w = Bits { out: bytes([]), acc: 0, count: 0 }
+    put_bits(mut w, log - 5, 4)
+    let mut left = (1 << log) + 1
+    let mut half = 1 << log
+    let mut width = log + 1
+    let mut s = 0
+    while left > 1 {
+        let c = counts[s]
+        s = s + 1
+        let spare = 2 * half - 1 - left
+        left = left - c.abs()
+        let mut v = c + 1
+        if v >= half {
+            v = v + spare
+        }
+        put_bits(mut w, v, if v < spare { width - 1 } else { width })
+        if c == 0 {
+            let from = s
+            while counts[s] == 0 {
+                s = s + 1
+            }
+            let mut zeros = s - from
+            while zeros >= 3 {
+                put_bits(mut w, 3, 2)
+                zeros = zeros - 3
+            }
+            put_bits(mut w, zeros, 2)
+        }
+        while left < half {
+            width = width - 1
+            half = half >> 1
+        }
+    }
+    if w.count > 0 {
+        put_bits(mut w, 0, 8 - w.count)
+    }
+    w.out
+}
+
+// How a block's codes of one kind are written: the mode, what describes the
+// table, and the table.
+fn choose_table(freqs: List[Int], n: Int, usual: List[Int], usual_log: Int, most: Int) -> (Int, Bytes, Encoder) {
+    let kinds = freqs.count(|f| f > 0)
+    let fits = freqs.with_index().all(|x| x.1 == 0 || x.0 < usual.len())
+    if kinds == 1 && (n > 2 || !fits) {
+        let s = (0..<freqs.len()).filter(|s| freqs[s] > 0)[0]
+        return (1, bytes([s]), fse_encoder(freqs.take(s + 1).map(|f| f.min(1)), 0))
+    }
+    if n < 32 && fits {
+        return (0, bytes([]), fse_encoder(usual, usual_log))
+    }
+    let log = table_log(n, kinds, most)
+    let counts = share_out(freqs, n, log)
+    let head = counts_bytes(counts, log)
+    if fits && code_cost(freqs, usual, usual_log) <= code_cost(freqs, counts, log) + head.len() * 8 * 16 {
+        return (0, bytes([]), fse_encoder(usual, usual_log))
+    }
+    (2, head, fse_encoder(counts, log))
+}
+
+// How many bits `freqs` symbols take with `counts`, about, times 16.
+fn code_cost(freqs: List[Int], counts: List[Int], log: Int) -> Int {
+    let mut cost = 0
+    for (s, f) in freqs.with_index() {
+        if f > 0 {
+            // the logarithm, straight between two powers of two
+            let c = counts[s].abs()
+            let b = high_bit(c)
+            cost = cost + f * ((log - b) * 16 - ((c << 4 >> b) - 16))
+        }
+    }
+    cost
+}
+
+fn length_code(n: Int, base: List[Int], from: Int) -> Int {
+    let mut c = base.len() - 1
+    if n < from {
+        return n - base[0]
+    }
+    while base[c] > n {
+        c = c - 1
+    }
+    c
+}
+
+// The repeats of a block, each with the literals before it.
+fn put_sequences(mut out: Bytes, seqs: List[Int]) {
+    let n = seqs.len()
+    if n < 128 {
+        out.push(n)
+    } else if n < 32512 {
+        out.push((n >> 8) + 128)
+        out.push(n & 255)
+    } else {
+        out.push(255)
+        out.push((n - 32512) & 255)
+        out.push((n - 32512) >> 8)
+    }
+    if n == 0 {
+        return
+    }
+    let lbase = literal_base()
+    let lextra = literal_extra()
+    let mbase = match_base()
+    let mextra = match_extra()
+    let mut lfreqs = filled(0, 36)
+    let mut ofreqs = filled(0, 32)
+    let mut mfreqs = filled(0, 53)
+    // the three codes of each
+    let mut codes: List[Int] = []
+    for q in seqs {
+        let lc = length_code(q & 131071, lbase, 16)
+        let mc = length_code((q >> 17 & 131071) + 3, mbase, 35)
+        let oc = high_bit(q >> 34)
+        lfreqs[lc] = lfreqs[lc] + 1
+        ofreqs[oc] = ofreqs[oc] + 1
+        mfreqs[mc] = mfreqs[mc] + 1
+        codes.push(lc | mc << 8 | oc << 16)
+    }
+    let (lmode, lhead, le) = choose_table(lfreqs, n, usual_literals(), 6, 9)
+    let (omode, ohead, oe) = choose_table(ofreqs, n, usual_offsets(), 5, 8)
+    let (mmode, mhead, me) = choose_table(mfreqs, n, usual_matches(), 6, 9)
+    out.push(lmode << 6 | omode << 4 | mmode << 2)
+    out.push_all(lhead)
+    out.push_all(ohead)
+    out.push_all(mhead)
+    let mut w = Bits { out: bytes([]), acc: 0, count: 0 }
+    w.out.reserve(n * 4)
+    let mut ls = 0
+    let mut os = 0
+    let mut ms = 0
+    let mut i = n - 1
+    while i >= 0 {
+        let c = codes[i]
+        let lc = c & 255
+        let mc = c >> 8 & 255
+        let oc = c >> 16
+        if i == n - 1 {
+            ls = le.start(lc)
+            os = oe.start(oc)
+            ms = me.start(mc)
+        } else {
+            os = oe.step(mut w, os, oc)
+            ms = me.step(mut w, ms, mc)
+            ls = le.step(mut w, ls, lc)
+        }
+        let q = seqs[i]
+        put_bits(mut w, (q & 131071) - lbase[lc], lextra[lc])
+        put_bits(mut w, (q >> 17 & 131071) + 3 - mbase[mc], mextra[mc])
+        put_bits(mut w, (q >> 34) - (1 << oc), oc)
+        i = i - 1
+    }
+    put_bits(mut w, ms & ((1 << me.log) - 1), me.log)
+    put_bits(mut w, os & ((1 << oe.log) - 1), oe.log)
+    put_bits(mut w, ls & ((1 << le.log) - 1), le.log)
+    end_bits(mut w)
+    out.push_all(w.out)
 }

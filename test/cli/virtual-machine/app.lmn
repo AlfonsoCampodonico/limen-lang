@@ -1,0 +1,7 @@
+fn main(root: Root) -> Int {
+    root.stdout.print("{root.args()} {platform.os}")
+    root.stderr.print("to stderr")
+    let text = root.stdin.read_all()
+    root.stdout.print("{text.len()} bytes of stdin, {text.lines().len()} lines")
+    3
+}

@@ -26,6 +26,7 @@
 // off; temporary tables live in memory, but for a WebAssembly library, where
 // the files are all the program's own.
 use hash
+use schedule
 use session
 
 // ---------- SQLite's C API, as much as this module needs ----------
@@ -890,5 +891,47 @@ pub fn sessions(db: Db) -> session.Store {
         },
         remove: |id| run("DELETE FROM limen_sessions WHERE id = ?", [Text(id)]),
         remove_user: |user| run("DELETE FROM limen_sessions WHERE owner = ?", [Text(user)]),
+    }
+}
+
+// ---------- the times of jobs ----------
+
+// The times of jobs kept in the database, for `schedule.run`: in the table
+// `limen_schedule`, which its `setup` makes. For a program on one machine:
+// the copies that share the file go by its clock. Give it a connection that
+// has no transactions of other tasks under way, which would take what is
+// written here with them when they are rolled back.
+pub fn schedule(db: Db) -> schedule.Store {
+    let run = |text: Str, params: List[Value]| db.exec(raw(text, params))
+    schedule.Store {
+        setup: || run("CREATE TABLE IF NOT EXISTS limen_schedule (name TEXT PRIMARY KEY, plan TEXT NOT NULL, due INTEGER NOT NULL, until_ INTEGER NOT NULL, tries INTEGER NOT NULL, began INTEGER NOT NULL, ended INTEGER NOT NULL, why TEXT NOT NULL, epoch INTEGER NOT NULL) WITHOUT ROWID", []).map(|_| ()),
+        read: || {
+            let rows = db.query(raw("SELECT name, plan, due, until_, tries, began, ended, why, epoch FROM limen_schedule"))?
+            Ok((None, rows.map(job_row)))
+        },
+        write: |r| {
+            let ms = |t: Int[ms]| Int(t.value())
+            let n = if r.epoch == 1 {
+                run("INSERT INTO limen_schedule (name, plan, due, until_, tries, began, ended, why, epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (name) DO NOTHING", [Text(r.name), Text(r.plan), ms(r.due), ms(r.until), Int(r.tries), ms(r.began), ms(r.ended), Text(r.why), Int(r.epoch)])?
+            } else {
+                run("UPDATE limen_schedule SET plan = ?, due = ?, until_ = ?, tries = ?, began = ?, ended = ?, why = ?, epoch = ? WHERE name = ? AND epoch = ?", [Text(r.plan), ms(r.due), ms(r.until), Int(r.tries), ms(r.began), ms(r.ended), Text(r.why), Int(r.epoch), Text(r.name), Int(r.epoch - 1)])?
+            }
+            Ok(n > 0)
+        },
+    }
+}
+
+fn job_row(r: Row) -> schedule.Row {
+    let ms = |name: Str| (r.int(name) ?? 0) * 1ms
+    schedule.Row {
+        name: r.text("name") ?? "",
+        plan: r.text("plan") ?? "",
+        due: ms("due"),
+        until: ms("until_"),
+        tries: r.int("tries") ?? 0,
+        began: ms("began"),
+        ended: ms("ended"),
+        why: r.text("why") ?? "",
+        epoch: r.int("epoch") ?? 0,
     }
 }

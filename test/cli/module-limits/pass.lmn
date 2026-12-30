@@ -1,0 +1,5 @@
+use deflt
+
+pub fn on[T: deflt.Reads](t: T) {
+    deflt.ask(t)
+}

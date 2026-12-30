@@ -2,7 +2,7 @@
   "kind": "steps",
   "steps": [
     {
-      "name": "api: deploy/base is what the program needs",
+      "name": "api: deploy/base and deploy/chart are what the program needs",
       "run": [
         "limen",
         "deploy",
@@ -10,10 +10,10 @@
         "--check"
       ],
       "exit": 0,
-      "stdout": "deploy/base is up to date\n"
+      "stdout": "deploy/base and deploy/chart are up to date\n"
     },
     {
-      "name": "operator: deploy/base is what the program needs",
+      "name": "operator: deploy/base and deploy/chart are what the program needs",
       "run": [
         "limen",
         "deploy",
@@ -21,7 +21,7 @@
         "--check"
       ],
       "exit": 0,
-      "stdout": "deploy/base is up to date\n"
+      "stdout": "deploy/base and deploy/chart are up to date\n"
     },
     {
       "name": "operator: its test, with the role of the program alone",
@@ -48,6 +48,39 @@
         "deploy/base/network.yaml is not there",
         "deploy/base/rbac.yaml is no longer needed",
         "`limen deploy` writes it again"
+      ]
+    },
+    {
+      "name": "a chart's file changed, one gone, one left over, its own version kept",
+      "run": [
+        "sh",
+        "-c",
+        "cp -r operator older && cd older && sed -i.was 's/^version: .*/version: 3.4.5/' deploy/chart/Chart.yaml && rm deploy/chart/Chart.yaml.was && limen deploy --check && sed -i.was 's/^replicas: 2/replicas: 3/' deploy/chart/values.yaml && rm deploy/chart/templates/rbac.yaml && cp deploy/chart/templates/workload.yaml deploy/chart/templates/old.yaml && echo 'kind: Service' > deploy/chart/templates/mine.yaml && limen deploy --check"
+      ],
+      "exit": 1,
+      "stdout": "deploy/base and deploy/chart are up to date\n",
+      "stderr_has": [
+        "deploy/chart/values.yaml is out of date",
+        "deploy/chart/templates/rbac.yaml is not there",
+        "deploy/chart/templates/old.yaml is no longer needed"
+      ]
+    },
+    {
+      "name": "the charts, as helm reads them",
+      "when": "command -v helm",
+      "run": [
+        "sh",
+        "-c",
+        "helm lint --strict api/deploy/chart operator/deploy/chart && helm template shop api/deploy/chart -n prod --set env.LOG_LEVEL=debug --set-string image.digest=sha256:1 --set networkPolicy.enabled=false --set fullnameOverride=mine && helm template shop operator/deploy/chart -n prod && ! helm template shop operator/deploy/chart -n prod --set crds.enabled=false | grep CustomResource"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 chart(s) linted, 0 chart(s) failed",
+        "image: \"ghcr.io/you/orders@sha256:1\"",
+        "value: \"debug\"",
+        "\n  name: mine\n",
+        "name: prod-sites",
+        "helm.sh/resource-policy: keep"
       ]
     },
     {
@@ -589,6 +622,17 @@
         "MIMALLOC_ALLOW_THP=0"
       ],
       "when": "command -v zig && command -v python3"
+    },
+    {
+      "name": "--helm: written once, kept up to date after",
+      "when": "command -v zig && command -v python3",
+      "run": [
+        "sh",
+        "-c",
+        "limen deploy files/main.lmn --helm >/dev/null && grep -q '^kind: CiliumNetworkPolicy' files/deploy/chart/templates/network.yaml && sed -i.was 's/^\\[deploy\\]/[deploy]\\nmemory = \"99Mi\"/' files/limen.toml && ! limen deploy files/main.lmn --check && limen deploy files/main.lmn >/dev/null && grep -c 99Mi files/deploy/chart/values.yaml && limen deploy files/main.lmn --check"
+      ],
+      "exit": 0,
+      "stdout": "1\ndeploy/base and deploy/chart are up to date\n"
     },
     {
       "name": "--push needs a place",

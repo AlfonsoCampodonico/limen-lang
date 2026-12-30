@@ -37,6 +37,7 @@
 // for: `time.within(clock, 5s, || postgres.using(pool, |db| ...))` gives up.
 use base64
 use hash
+use schedule
 use secret
 use session
 use url
@@ -1919,5 +1920,53 @@ pub fn sessions(pool: Chan[Db]) -> session.Store {
         },
         remove: |id| run("DELETE FROM limen_sessions WHERE id = $1", [Text(id)]),
         remove_user: |user| run("DELETE FROM limen_sessions WHERE owner = $1", [Text(user)]),
+    }
+}
+
+// ---------- the times of jobs ----------
+
+// The times of jobs kept in the database, for `schedule.run`: in the table
+// `limen_schedule`, which its `setup` makes. The copies of the program go by
+// the database's clock.
+pub fn schedule(pool: Chan[Db]) -> schedule.Store {
+    let run = |text: Str, params: List[Value]| using(pool, |db| db.exec(raw(text, params)))
+    schedule.Store {
+        setup: || using(pool, |db| db.transaction(|| {
+            // one copy at a time, as for sessions; the number is this
+            // table's own
+            db.query(raw("SELECT pg_advisory_xact_lock(7596835243154171)"))?
+            db.exec(raw("CREATE TABLE IF NOT EXISTS limen_schedule (name TEXT PRIMARY KEY, plan TEXT NOT NULL, due BIGINT NOT NULL, until_ BIGINT NOT NULL, tries BIGINT NOT NULL, began BIGINT NOT NULL, ended BIGINT NOT NULL, why TEXT NOT NULL, epoch BIGINT NOT NULL)"))?
+            Ok(())
+        })),
+        read: || {
+            // a row even when there is no job, for the time
+            let rows = using(pool, |db| db.query(raw("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint AS now, s.* FROM (SELECT 1) one LEFT JOIN limen_schedule s ON true")))?
+            let now = rows.first().flat_map(|r| r.int("now")).map(|t| t * 1ms)
+            Ok((now, rows.filter(|r| r.get("name") != Null).map(job_row)))
+        },
+        write: |r| {
+            let ms = |t: Int[ms]| Int(t.value())
+            let n = if r.epoch == 1 {
+                run("INSERT INTO limen_schedule (name, plan, due, until_, tries, began, ended, why, epoch) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (name) DO NOTHING", [Text(r.name), Text(r.plan), ms(r.due), ms(r.until), Int(r.tries), ms(r.began), ms(r.ended), Text(r.why), Int(r.epoch)])?
+            } else {
+                run("UPDATE limen_schedule SET plan = $1, due = $2, until_ = $3, tries = $4, began = $5, ended = $6, why = $7, epoch = $8 WHERE name = $9 AND epoch = $10", [Text(r.plan), ms(r.due), ms(r.until), Int(r.tries), ms(r.began), ms(r.ended), Text(r.why), Int(r.epoch), Text(r.name), Int(r.epoch - 1)])?
+            }
+            Ok(n > 0)
+        },
+    }
+}
+
+fn job_row(r: Row) -> schedule.Row {
+    let ms = |name: Str| (r.int(name) ?? 0) * 1ms
+    schedule.Row {
+        name: r.text("name") ?? "",
+        plan: r.text("plan") ?? "",
+        due: ms("due"),
+        until: ms("until_"),
+        tries: r.int("tries") ?? 0,
+        began: ms("began"),
+        ended: ms("ended"),
+        why: r.text("why") ?? "",
+        epoch: r.int("epoch") ?? 0,
     }
 }

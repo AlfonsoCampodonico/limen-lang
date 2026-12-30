@@ -1,0 +1,78 @@
+use other
+use protobuf
+
+enum Color {
+    Red,
+    DarkBlue @field(7),
+}
+
+enum Contact {
+    Email(Str) @field(20),
+    PhoneNumber(Int) @field(21, sint),
+    Home(Item) @field(22),
+}
+
+struct Item {
+    name: Str @field(1),
+    // itself, further down
+    parts: List[Item] @field(2),
+}
+
+struct Page[T] {
+    rows: List[T] @field(1),
+    next: Option[Str] @field(2),
+}
+
+// goes as its text
+struct Tag {
+    text: Str,
+}
+
+@encode
+fn tag_text(t: Tag) -> Str {
+    t.text
+}
+
+@decode
+fn text_tag(s: Str) -> Result[Tag, Str] {
+    Ok(Tag { text: s })
+}
+
+struct All {
+    a: Int @field(1),
+    b: Int32 @field(2, sfixed),
+    c: UInt8 @field(3),
+    d: Float @field(4, float),
+    e: Bytes @field(5),
+    color: Option[Color] @field(6),
+    items: List[Item] @field(7),
+    far: other.Item @field(8),
+    by_id: Map[Int, Item] @field(9),
+    page: Page[Item] @field(10),
+    tag: Tag @field(11),
+    contact: Option[Contact],
+}
+
+// takes messages of any type
+fn round[T](x: T, of: protobuf.Of[T]) -> Result[T, Str] {
+    (of.from)((of.to)(x))
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let all: protobuf.Of[All] = protobuf.of()
+    out.print(all.name)
+    for t in all.types {
+        match t {
+            protobuf.Type.Message(n, fields) => {
+                out.print("message {n}")
+                for f in fields {
+                    out.print("  {f.number} {f.name}: {f.label} {f.kind} {f.of}")
+                }
+            },
+            protobuf.Type.Enum(n, vs) => out.print("enum {n} {vs}"),
+        }
+    }
+    out.print("{round(Item { name: "a", parts: [Item { name: "b", parts: [] }] }, protobuf.of())}")
+    out.print("{round(Page { rows: [Item { name: "z", parts: [] }], next: None }, protobuf.of())}")
+}

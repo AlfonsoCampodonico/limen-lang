@@ -1,0 +1,12 @@
+{
+  "kind": "tsan",
+  "file": "grpc-balance.lmn",
+  "grants": [
+    "net=127.0.0.1",
+    "listen=127.0.0.1"
+  ],
+  "args": [],
+  "stdout": "turns: [(\"a\", 5), (\"b\", 5)]\nstream: Ok(Ok(true))\nonly b: true\nboth: true\nslow: Err(grpc.Status { code: DeadlineExceeded, message: \"the deadline of 200 ms passed\", details: bytes([]) })\nnone failed: true\nback: true\nnowhere: [(\"UNAVAILABLE\", 2)]\nwhy: Err(true)\nfound: true\nErr(grpc.Status { code: Unavailable, message: \"no server is known: not today\", details: bytes([]) })\nclosed: [(\"UNAVAILABLE\", 1)]\n",
+  "stderr": "",
+  "exit": 0
+}

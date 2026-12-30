@@ -1,0 +1,241 @@
+// Commands in pods and connections to their ports: `k.exec` and `k.start`
+// against `kube.fake`, and `k.connect` and `k.forward` against a server that
+// speaks a kubelet's side. Time is virtual.
+use http
+use json
+use kube
+use websocket
+
+fn pods() -> kube.Collection[json.Value] {
+    kube.collection("v1", "Pod", "pods", true, "shop", |v| Ok(v), |v| v)
+}
+
+fn pod(name: Str) -> json.Value {
+    json.Obj([json.field("metadata", json.Obj([json.field("name", json.Str(name))]))])
+}
+
+// What a command gives in the pods here.
+fn command(c: kube.Command) -> ProcessOutput {
+    match c.words[0] {
+        "wc" => ProcessOutput { code: 0, stdout: "{c.input.len()}\n", stderr: "" },
+        "cat" => ProcessOutput { code: 0, stdout: c.input, stderr: "" },
+        "where" => ProcessOutput { code: 0, stdout: "{c.namespace}/{c.pod}/{c.container}: {c.words.skip(1)}", stderr: "" },
+        _ => ProcessOutput { code: 3, stdout: "some", stderr: "no {c.words[0]} here" },
+    }
+}
+
+test "a command's output, errors and exit code" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    kube.fake(net, listen, |k, user| {
+        let mut k = k
+        let mut user = user
+        user.add(pods(), "test", pod("web-0"))?
+        let out = k.exec("shop", "web-0", ["where", "a b", "c&d=e"], rand, container: "app")?
+        assert_eq(out, ProcessOutput { code: 0, stdout: "shop/web-0/app: [\"a b\", \"c&d=e\"]", stderr: "" })
+        assert_eq(k.exec("shop", "web-0", ["ls"], rand)?, ProcessOutput { code: 3, stdout: "some", stderr: "no ls here" })
+        assert_eq((k.exec("shop", "web-0", ["wc"], rand, input: "hello")?).stdout, "5\n")
+        let big = (0..<20_000).map(|i| "{i},").join("")
+        assert((k.exec("shop", "web-0", ["cat"], rand, input: big)?).stdout == big)
+        Ok(())
+    }, exec: Some(command))
+}
+
+test "a command while it runs" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    kube.fake(net, listen, |_, user| {
+        let mut user = user
+        user.add(pods(), "test", pod("web-0"))?
+        let mut p = user.start("shop", "web-0", ["cat"], rand)?
+        p.write("one ")?
+        p.write("two")?
+        p.close_input()
+        assert_eq(p.read()?, "one two")
+        assert_eq(p.read()?, "")
+        assert_eq(p.wait()?, ProcessOutput { code: 0, stdout: "", stderr: "" })
+        Ok(())
+    }, exec: Some(command))
+}
+
+fn why[T](r: Result[T, kube.Error]) -> Str {
+    match r {
+        Ok(_) => "no error",
+        Err(e) => e.message(),
+    }
+}
+
+test "what cannot run says why" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    let role = `
+kind: ClusterRole
+rules:
+  - { apiGroups: [""], resources: [pods/exec], verbs: [get] }
+`
+    kube.fake(net, listen, |k, user| {
+        let mut k = k
+        let mut user = user
+        assert_eq(why(user.exec("shop", "none", ["ls"], rand)), "404 NotFound: pods \"none\" not found")
+        assert_eq(why(user.exec("shop", "", ["ls"], rand)), "kube: a pod is given by its namespace and its name")
+        assert_eq(why(user.exec("shop", "web-0", [], rand)), "kube: a command has at least the program's name")
+        user.add(pods(), "test", pod("web-0"))?
+        assert_eq(why(user.exec("shop", "web-0", ["ls"], rand)), "501 NotImplemented: kube.fake runs no pods: its argument `exec` says what a command gives")
+        assert_eq(why(user.connect("shop", "web-0", 80, rand)), "501 NotImplemented: kube.fake runs no pods, so nothing listens on their ports")
+        // Kubernetes 1.35 asks for `create` as well
+        assert_eq(why(k.exec("shop", "web-0", ["ls"], rand)), `403 Forbidden: the role does not let it create pods/exec in the namespace shop: no rule has apiGroups: [""], resources: ["pods/exec"], verbs: ["create"]`)
+        Ok(())
+    }, role: role)
+}
+
+// ---------- ports ----------
+
+fn on(channel: Int, text: Str) -> Bytes {
+    let mut b = bytes([channel])
+    b.push_all(text.to_bytes())
+    b
+}
+
+// A kubelet, whose pod `web-0` answers each piece it gets on port 80 in
+// capitals, ends the connection at "bye", and listens on no other port.
+fn kubelet(r: http.Request, c: Conn) -> Result[(), IoError] {
+    assert_eq(r.path.split("?")[0], "/api/v1/namespaces/shop/pods/web-0/portforward")
+    let port = r.query().int("ports") ?? 0
+    let ws = websocket.accept(r, c, protocols: ["v4.channel.k8s.io"])?
+    assert_eq(ws.protocol(), "v4.channel.k8s.io")
+    ws.send_bytes(bytes([0, port & 255, port >> 8]))?
+    ws.send_bytes(bytes([1, port & 255, port >> 8]))?
+    if port != 80 {
+        ws.send_bytes(on(1, "connection refused\n"))?
+        return ws.close()
+    }
+    let _ = websocket.fold_messages(ws, (), |_, m| match m {
+        Binary(b) => {
+            let text = b.slice(1, b.len()).to_str()
+            let _ = ws.send_bytes(on(0, text.to_upper()))
+            if text == "bye" {
+                let _ = ws.close()
+            }
+        },
+        _ => {},
+    })
+    Ok(())
+}
+
+fn with_kubelet(net: Net, listen: Listen, body: fn(kube.Client) -> Result[(), dyn Error]) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let done: Chan[()] = channel(0)
+    let _ = group g interleaved until done.recv() {
+        g.go(|| {
+            let _ = http.accept_forever(l, |c| http.serve_stream(c, kubelet))
+        })
+        g.go(|| {
+            if let Err(e) = body(kube.proxy(net, "http://api")) { panic(e.message()) }
+            done.close()
+        })
+    }
+}
+
+test "a connection to a pod" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    with_kubelet(net, listen, |k| {
+        let mut k = k
+        let mut c = k.connect("shop", "web-0", 80, rand)?
+        c.write("hello")?
+        assert_eq(c.read()?, "HELLO")
+        c.write("bye")?
+        assert_eq(c.read()?, "BYE")
+        assert_eq(c.read()?, "")
+        let mut none = k.connect("shop", "web-0", 81, rand)?
+        assert_eq(none.read().map_error(|e| e.message()), Err("kube: connection refused"))
+        Ok(())
+    })
+}
+
+test "a local port that is a pod's" (net: virtual Net, listen: virtual Listen, rand: Rand, clock: virtual Clock) {
+    let said: Shared[List[Str]] = shared([])
+    let report = |s: Str| {
+        let _ = said.update(|a| a + [s])
+    }
+    with_kubelet(net, listen, |k| {
+        let stop: Chan[()] = channel(0)
+        let l = listen.on("here:8080")?
+        let no = listen.on("here:8081")?
+        group g interleaved {
+            g.go(|| k.forward(l, "shop", "web-0", 80, clock, rand, stop, report))
+            g.go(|| k.forward(no, "shop", "web-0", 81, clock, rand, stop, report))
+            g.go(|| {
+                let c = net.connect("here:8080")?
+                let other = net.connect("here:8080")?
+                c.write("one")?
+                assert_eq(c.read()?, "ONE")
+                other.write("two")?
+                assert_eq(other.read()?, "TWO")
+                // the pod ends it
+                c.write("bye")?
+                assert_eq(c.read()?, "BYE")
+                assert_eq(c.read()?, "")
+                // the client does
+                other.close()
+                let refused = net.connect("here:8081")?
+                assert_eq(refused.read()?, "")
+                stop.close()
+                Ok(())
+            })
+        }
+        Ok(())
+    })
+    assert_eq(said.get(), ["web-0:81: kube: connection refused"])
+}
+
+test "a client that sends all it will and listens on" (net: virtual Net, listen: virtual Listen, rand: Rand, clock: virtual Clock) {
+    // the pod is given 5 s of silence to answer, no more
+    with_kubelet(net, listen, |k| {
+        let stop: Chan[()] = channel(0)
+        let l = listen.on("here:8080")?
+        group g interleaved {
+            g.go(|| k.forward(l, "shop", "web-0", 80, clock, rand, stop, |s| panic(s)))
+            g.go(|| {
+                let c = net.connect("here:8080")?
+                c.write("one")?
+                assert_eq(c.read()?, "ONE")
+                let from = clock.now_ms()
+                c.close()
+                clock.sleep(20s)
+                assert_eq(clock.now_ms() - from, 20s)
+                stop.close()
+                Ok(())
+            })
+        }
+        Ok(())
+    })
+}
+
+test "a command whose connection breaks" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let _ = group g {
+        g.go(|| {
+            let c = l.accept() ?? panic("accept")
+            let _ = http.serve_stream(c, |r, c| {
+                let ws = websocket.accept(r, c, protocols: ["v4.channel.k8s.io"])?
+                ws.send_bytes(on(1, "half"))?
+                c.close()
+                Ok(())
+            })
+        })
+        g.go(|| {
+            let mut k = kube.proxy(net, "http://api")
+            assert_eq(why(k.exec("shop", "web-0", ["ls"], rand)), "kube: the connection ended before the command did")
+        })
+    }
+}
+
+test "a server that speaks no protocol of Kubernetes" (net: virtual Net, listen: virtual Listen, rand: Rand) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let _ = group g {
+        g.go(|| {
+            let c = l.accept() ?? panic("accept")
+            let _ = http.serve_stream(c, |r, c| {
+                let ws = websocket.accept(r, c)?
+                websocket.fold_messages(ws, (), |_, _| ())
+            })
+        })
+        g.go(|| {
+            let mut k = kube.proxy(net, "http://api")
+            assert_eq(why(k.start("shop", "web-0", ["ls"], rand)), "kube: the API server speaks none of v5.channel.k8s.io, which Kubernetes 1.30 and later do")
+        })
+    }
+}

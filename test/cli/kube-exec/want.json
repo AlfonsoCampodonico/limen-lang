@@ -1,0 +1,8 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "kube-exec", "run": ["limen", "test", "pods.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["8 tests, 0 failed"]},
+    {"name": "websocket-open", "run": ["limen", "test", "sockets.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["5 tests, 0 failed"]},
+    {"name": "kube-exec-fmt", "run": ["limen", "fmt", "--check", "pods.lmn", "sockets.lmn"], "exit": 0}
+  ]
+}

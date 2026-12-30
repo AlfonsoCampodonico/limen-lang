@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-compress-piece.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "0 true bytes([0, 0, 255, 255]) true\n1 true bytes([0, 0, 255, 255]) true\n35 true bytes([0, 0, 255, 255]) true\n23400 true bytes([0, 0, 255, 255]) true\nOk(\"one, two\")\nErr(\"compress: the data is larger than the maximum of 50000 bytes\")\ntrue\ntrue\n",
+  "stderr": "",
+  "exit": 0
+}

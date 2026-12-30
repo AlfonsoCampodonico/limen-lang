@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "http-rate-limit.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "500\n",
+  "stderr": "",
+  "exit": 0
+}

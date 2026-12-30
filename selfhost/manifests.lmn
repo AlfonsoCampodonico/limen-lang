@@ -29,6 +29,9 @@ pub struct Plan {
     pub own: List[cluster.Rule],
     // the leases it takes, to lead
     pub leases: List[Str],
+    // whether it is for a Helm chart (chart.lmn), whose templates take from
+    // its values what people change
+    pub helm: Bool,
 }
 
 pub struct Made {
@@ -37,8 +40,8 @@ pub struct Made {
     pub notes: List[Str],
 }
 
-fn header() -> Str {
-    "# Written by `limen deploy` from the program and limen.toml. Do not edit it: your\n# changes go in ../kustomization.yaml, which it leaves alone.\n"
+fn header(helm: Bool) -> Str {
+    if helm { "# Written by `limen deploy` from the program and limen.toml. Do not edit it: what an\n# installation changes is in ../values.yaml.\n" } else { "# Written by `limen deploy` from the program and limen.toml. Do not edit it: your\n# changes go in ../kustomization.yaml, which it leaves alone.\n" }
 }
 
 // Whether a file of deploy/base is one this wrote.
@@ -58,8 +61,35 @@ fn words(xs: List[Str]) -> Str {
     "[" + xs.map(word).join(", ") + "]"
 }
 
-fn labels(name: Str) -> Str {
-    "\{ app.kubernetes.io/name: {word(name)} \}"
+fn labels(p: Plan) -> Str {
+    "\{ app.kubernetes.io/name: {word(p.name)}{if p.helm { ", app.kubernetes.io/instance: {fill(".Release.Name | quote")}" } else { "" }} \}"
+}
+
+// A template's `what`, in its braces: with `- ` first, without the line
+// break before it.
+pub fn fill(what: Str) -> Str {
+    if what.starts_with("- ") { "\{\{{what} \}\}" } else { "\{\{ {what} \}\}" }
+}
+
+// Text that a template has as it is, with braces that Helm would take for
+// its own.
+pub fn plain(s: Str) -> Str {
+    s.split("\{\{").join(fill("`\{\{`"))
+}
+
+// `text`, which a template has only when `what` is so.
+fn when(p: Plan, what: Str, text: Str) -> Str {
+    if p.helm { "\{\{- if {what} \}\}\n{text}\{\{- end \}\}\n" } else { text }
+}
+
+// What a template has in place of a value the YAML says itself.
+fn value(p: Plan, here: Str, path: Str) -> Str {
+    if p.helm { fill(path) } else { here }
+}
+
+// What the program's objects are called.
+fn own_name(p: Plan) -> Str {
+    value(p, word(p.name), "include \"{p.name}.name\" .")
 }
 
 // ---------- what a grant says ----------
@@ -213,7 +243,7 @@ fn network(p: Plan, ports: List[Port], mut notes: List[Str]) -> Str {
     let nets = p.grants.filter(|g| g.0 == "net").map(|g| g.1)
     let by_name = named(p)
     let cilium = p.deploy.network == "cilium"
-    let mut t = header() + "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: {word(p.name)}\nspec:\n  podSelector: \{ matchLabels: {labels(p.name)} \}\n  policyTypes: [Ingress, Egress]\n"
+    let mut t = "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: {own_name(p)}\nspec:\n  podSelector: \{ matchLabels: {labels(p)} \}\n  policyTypes: [Ingress, Egress]\n"
     if ports.is_empty() {
         // (an empty list would differ from what the cluster keeps, at each diff)
         t = t + "  # it listens on nothing, so nothing comes in\n"
@@ -239,19 +269,20 @@ fn network(p: Plan, ports: List[Port], mut notes: List[Str]) -> Str {
         rules = rules + "    # the API server, whose address and port differ between clusters\n    - to:\n        - {anywhere()}\n      ports: [\{ protocol: TCP, port: 443 \}, \{ protocol: TCP, port: 6443 \}]\n"
     }
     t = t + if rules == "" { "  # it is granted no host, so nothing goes out\n" } else { "  egress:\n" + rules }
-    if by_name.is_empty() && !(cilium && p.in_cluster) { t } else { t + "---\n" + hosts(p, by_name) }
+    let all = if by_name.is_empty() && !(cilium && p.in_cluster) { t } else { t + "---\n" + hosts(p, by_name) }
+    header(p.helm) + when(p, ".Values.networkPolicy.enabled", all)
 }
 
 // The hosts by name, as the cluster's network has a rule for it.
 fn hosts(p: Plan, names: List[Str]) -> Str {
-    let meta = "metadata:\n  name: {word(p.name)}-hosts\nspec:\n"
+    let meta = "metadata:\n  name: {own_name(p)}-hosts\nspec:\n"
     let of = |v: Str| {
         let a = address(v)
         (a.host, a.port, a.protocol)
     }
     match p.deploy.network {
         "cilium" => {
-            let mut t = "# The hosts by name, which Cilium sees in the DNS answers it lets through.\napiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\n{meta}  endpointSelector: \{ matchLabels: {labels(p.name)} \}\n  egress:\n"
+            let mut t = "# The hosts by name, which Cilium sees in the DNS answers it lets through.\napiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\n{meta}  endpointSelector: \{ matchLabels: {labels(p)} \}\n  egress:\n"
             if !names.is_empty() {
                 t = t + "    - toEndpoints:\n        - matchLabels: \{ \"k8s:io.kubernetes.pod.namespace\": kube-system, \"k8s:k8s-app\": kube-dns \}\n      toPorts:\n        - ports: [\{ port: \"53\", protocol: ANY \}]\n          rules: \{ dns: [\{ matchPattern: \"*\" \}] \}\n"
             }
@@ -267,7 +298,7 @@ fn hosts(p: Plan, names: List[Str]) -> Str {
             t + if p.in_cluster { "    - toEntities: [kube-apiserver]\n" } else { "" }
         },
         "gke" => {
-            let mut t = "# The hosts by name, for GKE Dataplane V2 with FQDN network policies on.\napiVersion: networking.gke.io/v1alpha1\nkind: FQDNNetworkPolicy\n{meta}  podSelector: \{ matchLabels: {labels(p.name)} \}\n  egress:\n"
+            let mut t = "# The hosts by name, for GKE Dataplane V2 with FQDN network policies on.\napiVersion: networking.gke.io/v1alpha1\nkind: FQDNNetworkPolicy\n{meta}  podSelector: \{ matchLabels: {labels(p)} \}\n  egress:\n"
             for v in names {
                 let (host, port, protocol) = of(v)
                 // its `*` is one name, where a grant's is any number: three
@@ -278,7 +309,7 @@ fn hosts(p: Plan, names: List[Str]) -> Str {
             t
         },
         _ => {
-            let mut t = "# The hosts by name, for EKS Auto Mode.\napiVersion: networking.k8s.aws/v1alpha1\nkind: ApplicationNetworkPolicy\n{meta}  podSelector: \{ matchLabels: {labels(p.name)} \}\n  policyTypes: [Egress]\n  egress:\n"
+            let mut t = "# The hosts by name, for EKS Auto Mode.\napiVersion: networking.k8s.aws/v1alpha1\nkind: ApplicationNetworkPolicy\n{meta}  podSelector: \{ matchLabels: {labels(p)} \}\n  policyTypes: [Egress]\n  egress:\n"
             for v in names {
                 let (host, port, protocol) = of(v)
                 t = t + "    - to:\n        - domainNames: [{diag.jstr(host)}]\n" + port_list(port, protocol)
@@ -343,7 +374,7 @@ fn size(q: Str) -> Int {
 }
 
 fn workload(p: Plan, ports: List[Port], mut notes: List[Str]) -> Result[Str, Str] {
-    let (d, name) = (p.deploy, word(p.name))
+    let (d, name) = (p.deploy, own_name(p))
     let dir = directory(p)?
     let disk = match dir {
         Some((_, false)) => true,
@@ -375,10 +406,14 @@ fn workload(p: Plan, ports: List[Port], mut notes: List[Str]) -> Result[Str, Str
     // the pod says these, so a program that reads one gets it
     let own = p.reads.filter(|v| from_pod(v).is_some() && !granted.contains(v)).distinct()
     let args = (args + own.map(|v| "env=" + v)).distinct()
-    let mut env = ""
+    // (a chart's values have those that limen.toml says)
+    let mut env = if p.helm && !d.env.is_empty() {
+        "            {fill("- range $name, $value := .Values.env")}\n            - name: {fill("$name")}\n              value: {fill("$value | quote")}\n            {fill("- end")}\n            {fill("- range $name, $secret := .Values.secrets")}\n            - name: {fill("$name")}\n              valueFrom: \{ secretKeyRef: \{ name: {fill("$secret.name | quote")}, key: {fill("$secret.key | quote")} \} \}\n            {fill("- end")}\n"
+    } else { "" }
     for v in granted + own {
         let says = d.env.find(|e| e.name == v)
         env = env + match (says, from_pod(v)) {
+            (Some(_), _) if p.helm => "",
             (Some(e), _) if e.secret != "" => "            - name: {v}\n              valueFrom: \{ secretKeyRef: \{ name: {word(e.secret)}, key: {word(e.key)} \} \}\n",
             (Some(e), _) => "            - name: {v}\n              value: {diag.jstr(e.text)}\n",
             (None, Some(field)) => "            - name: {v}\n              valueFrom: \{ fieldRef: \{ fieldPath: {field} \} \}\n",
@@ -400,17 +435,23 @@ fn workload(p: Plan, ports: List[Port], mut notes: List[Str]) -> Result[Str, Str
             notes.push("the program reads the variable {v}, which it is not granted, so it sees it unset")
         }
     }
-    let replicas = d.replicas ?? if disk { 1 } else { 2 }
-    let mut t = header() + "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\nspec:\n  replicas: {replicas}\n"
+    let mut t = header(p.helm) + "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\nspec:\n  replicas: {if disk { "1" } else { value(p, "{replicas(p)}", ".Values.replicas") }}\n"
     if disk {
         t = t + "  # one pod at a time has the disk\n  strategy: \{ type: Recreate \}\n"
     }
-    t = t + "  selector: \{ matchLabels: {labels(p.name)} \}\n  template:\n    metadata:\n      labels: {labels(p.name)}\n    spec:\n"
+    t = t + "  selector: \{ matchLabels: {labels(p)} \}\n  template:\n    metadata:\n      labels: {labels(p)}\n"
+    if p.helm {
+        t = t + block("podAnnotations", "annotations", 6)
+    }
+    t = t + "    spec:\n"
+    if p.helm {
+        t = t + ["imagePullSecrets", "nodeSelector", "tolerations", "affinity"].map(|k| block(k, k, 6)).join("")
+    }
     t = t + if p.in_cluster { "      serviceAccountName: {name}\n" } else { "      automountServiceAccountToken: false\n" }
     t = t + "      securityContext:\n        runAsNonRoot: true\n        runAsUser: 65532\n        runAsGroup: 65532\n{if disk { "        fsGroup: 65532\n" } else { "" }}        seccompProfile: \{ type: RuntimeDefault \}\n"
-    t = t + "      containers:\n        - name: {name}\n          image: {name}\n"
+    t = t + "      containers:\n        - name: {word(p.name)}\n          image: {value(p, name, "include \"{p.name}.image\" . | quote")}\n"
     if !args.is_empty() {
-        t = t + "          # what the program may do: nothing that is not here\n          args:\n" + args.map(|a| "            - --grant\n            - {word(a)}\n").join("")
+        t = t + "          # what the program may do: nothing that is not here\n          args:\n" + args.map(|a| "            - --grant\n            - {if p.helm { plain(word(a)) } else { word(a) }}\n").join("")
     }
     if env != "" {
         t = t + "          env:\n" + env
@@ -429,12 +470,13 @@ fn workload(p: Plan, ports: List[Port], mut notes: List[Str]) -> Result[Str, Str
             t = t + "          livenessProbe: \{ {probe(d.live)} \}\n"
         }
     }
-    // (a request may not be more than its limit)
-    let request = if d.memory != "" && size(d.memory) < 32 * 1024 * 1024 { d.memory } else { "32Mi" }
-    t = t + "          resources:\n            requests: \{ cpu: {if d.cpu == "" { "50m" } else { d.cpu }}, memory: {request} \}\n            limits: \{ memory: {if d.memory == "" { "128Mi" } else { d.memory }} \}\n"
+    t = t + "          resources:\n" + if p.helm { "            {fill("- toYaml .Values.resources | nindent 12")}\n" } else { resources(d, "            ") }
     t = t + "          securityContext:\n            allowPrivilegeEscalation: false\n            readOnlyRootFilesystem: true\n            capabilities: \{ drop: [ALL] \}\n"
     if let Some((at, false)) = dir {
-        t = t + "          volumeMounts: [\{ name: data, mountPath: {word(at)} \}]\n      volumes:\n        - name: data\n          persistentVolumeClaim: \{ claimName: {name} \}\n---\napiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: {name}\nspec:\n  accessModes: [ReadWriteOnce]\n  resources: \{ requests: \{ storage: {d.storage} \} \}\n"
+        t = t + "          volumeMounts: [\{ name: data, mountPath: {word(at)} \}]\n      volumes:\n        - name: data\n          persistentVolumeClaim: \{ claimName: {name} \}\n---\napiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: {name}\nspec:\n  accessModes: [ReadWriteOnce]\n  resources: \{ requests: \{ storage: {value(p, d.storage, ".Values.storage.size")} \} \}\n"
+        if p.helm {
+            t = t + "  {fill("- with .Values.storage.className")}\n  storageClassName: {fill(". | quote")}\n  {fill("- end")}\n"
+        }
     }
     if !ports.is_empty() {
         // (a webhook's configuration names the port the program has)
@@ -442,9 +484,27 @@ fn workload(p: Plan, ports: List[Port], mut notes: List[Str]) -> Result[Str, Str
         let first = ports[0]
         let rest = ports.skip(1)
         let line = |port: Int, o: Port| "    - \{ name: {if port == 443 { "https" } else if port == 80 { "http" } else { "port-{port}" }}{if o.protocol == "UDP" { "-udp" } else { "" }}, port: {port}, targetPort: {o.number}{if o.protocol == "UDP" { ", protocol: UDP" } else { "" }} \}\n"
-        t = t + "---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\nspec:\n  selector: {labels(p.name)}\n  ports:\n" + line(named(first), first) + rest.map(|o| line(if o.number == first.number { named(first) } else { o.number }, o)).join("")
+        t = t + "---\napiVersion: v1\nkind: Service\nmetadata:\n  name: {name}\n{if p.helm { block("service.annotations", "annotations", 2) } else { "" }}spec:\n{if p.helm { "  type: {fill(".Values.service.type")}\n" } else { "" }}  selector: {labels(p)}\n  ports:\n" + line(named(first), first) + rest.map(|o| line(if o.number == first.number { named(first) } else { o.number }, o)).join("")
     }
     Ok(t)
+}
+
+pub fn replicas(p: Plan) -> Int {
+    p.deploy.replicas ?? if p.deploy.storage != "" { 1 } else { 2 }
+}
+
+// What a pod asks for and may take, each line after `margin`.
+pub fn resources(d: cluster.Deploy, margin: Str) -> Str {
+    // (a request may not be more than its limit)
+    let request = if d.memory != "" && size(d.memory) < 32 * 1024 * 1024 { d.memory } else { "32Mi" }
+    "{margin}requests: \{ cpu: {if d.cpu == "" { "50m" } else { d.cpu }}, memory: {request} \}\n{margin}limits: \{ memory: {if d.memory == "" { "128Mi" } else { d.memory }} \}\n"
+}
+
+// The key `key` of a template with what the values have at `path`, or
+// nothing when that is empty.
+fn block(path: Str, key: Str, margin: Int) -> Str {
+    let at = (0..<margin).map(|_| " ").join("")
+    "{at}{fill("- with .Values." + path)}\n{at}{key}:\n{at}  {fill("- toYaml . | nindent {margin + 2}")}\n{at}{fill("- end")}\n"
 }
 
 // ---------- the role ----------
@@ -455,19 +515,23 @@ fn rule_text(r: cluster.Rule) -> Str {
 }
 
 fn role(p: Plan) -> Str {
-    let (name, space) = (word(p.name), word(if p.deploy.namespace == "" { "default" } else { p.deploy.namespace }))
-    let bound = |kind: Str| "---\napiVersion: rbac.authorization.k8s.io/v1\nkind: {kind}Binding\nmetadata:\n  name: {name}\nroleRef: \{ apiGroup: rbac.authorization.k8s.io, kind: {kind}, name: {name} \}\nsubjects: [\{ kind: ServiceAccount, name: {name}, namespace: {space} \}]\n"
-    let mut t = header() + "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: {name}\n"
+    let (name, space) = (own_name(p), value(p, word(if p.deploy.namespace == "" { "default" } else { p.deploy.namespace }), ".Release.Namespace"))
+    // (what is in no namespace says whose it is, as a chart may be installed
+    // in several)
+    let wide = if p.helm { "{space}-{name}" } else { name }
+    let bound = |kind: Str, called: Str| "---\napiVersion: rbac.authorization.k8s.io/v1\nkind: {kind}Binding\nmetadata:\n  name: {called}\nroleRef: \{ apiGroup: rbac.authorization.k8s.io, kind: {kind}, name: {called} \}\nsubjects: [\{ kind: ServiceAccount, name: {name}, namespace: {space} \}]\n"
+    let mut t = header(p.helm) + "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: {name}\n{if p.helm { block("serviceAccount.annotations", "annotations", 2) } else { "" }}"
     let rules = p.rules + p.deploy.rules
     if !rules.is_empty() {
-        t = t + "---\n# What the program's calls need, its tests left out{if p.deploy.rules.is_empty() { "" } else { ", then [deploy.rbac]'s" }}.\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: {name}\nrules:\n" + rules.map(rule_text).join("") + bound("ClusterRole")
+        t = t + "---\n# What the program's calls need, its tests left out{if p.deploy.rules.is_empty() { "" } else { ", then [deploy.rbac]'s" }}.\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRole\nmetadata:\n  name: {wide}\nrules:\n" + rules.map(rule_text).join("") + bound("ClusterRole", wide)
     }
     let leases = ["coordination.k8s.io"]
     let lease = if p.leases.is_empty() { [] } else { [cluster.Rule { groups: leases, resources: ["leases"], names: [], verbs: ["create"] }, cluster.Rule { groups: leases, resources: ["leases"], names: p.leases, verbs: ["get", "update"] }] }
     let own = lease + p.own
     if !own.is_empty() {
-        let what = [("the lease that says which pod works", !lease.is_empty()), ("its webhooks' certificate", !p.own.is_empty())].filter(|w| w.1).map(|w| w.0).join(", and ")
-        t = t + "---\n# In its own namespace: {what}.\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: {name}\nrules:\n" + own.map(rule_text).join("") + bound("Role")
+        let is_pods = |r: cluster.Rule| r.resources.any(|x| x.starts_with("pods/"))
+        let what = [("the lease that says which pod works", !lease.is_empty()), ("its webhooks' certificate", p.own.any(|r| !is_pods(r))), ("the pods it runs commands in or connects to", p.own.any(is_pods))].filter(|w| w.1).map(|w| w.0).join(", and ")
+        t = t + "---\n# In its own namespace: {what}.\napiVersion: rbac.authorization.k8s.io/v1\nkind: Role\nmetadata:\n  name: {name}\nrules:\n" + own.map(rule_text).join("") + bound("Role", name)
     }
     t
 }
@@ -486,6 +550,13 @@ pub fn make(p: Plan) -> Result[Made, Str] {
     let ports = listened(p)?
     let work = workload(p, ports, mut notes)?
     let net = network(p, ports, mut notes)
+    for r in p.rules {
+        for x in r.resources {
+            if x == "pods/exec" || x == "pods/portforward" {
+                notes.push("the program may {if x == "pods/exec" { "run commands in" } else { "connect to" }} pods of every namespace, since it names one: with \"\" for its own, a Role of that namespace is enough")
+            }
+        }
+    }
     let files = [("workload.yaml", work), ("network.yaml", net)] + if p.in_cluster { [("rbac.yaml", role(p))] } else { [] }
     Ok(Made { files, notes })
 }
@@ -493,7 +564,7 @@ pub fn make(p: Plan) -> Result[Made, Str] {
 // base/kustomization.yaml: `files`, and the image `name` stands for, whose
 // place `image` is "newTag: dev" or "digest: sha256:...".
 pub fn kustomization(name: Str, files: List[Str], to: Str, image: Str) -> Str {
-    header() + "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n{files.map(|f| "  - {word(f)}\n").join("")}images:\n  - name: {word(name)}\n    newName: {word(to)}\n    {image}\n"
+    header(false) + "apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n{files.map(|f| "  - {word(f)}\n").join("")}images:\n  - name: {word(name)}\n    newName: {word(to)}\n    {image}\n"
 }
 
 // deploy/kustomization.yaml, which is written once.

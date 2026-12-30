@@ -38,6 +38,9 @@ pub struct Of[T] {
 // description reaches it inside itself: `struct Tree { kids: List[Tree] }`
 // is `Struct("Tree", [field("kids", "kids", List([Again("Tree")]))])`. It
 // is the nearest type of that name around it in the description.
+// `Refined` is a refined type (`type Port = Int where 1..=65535`): its
+// name, its base's type, and what `where` says. Its values are its base's,
+// so a library that has nothing to say of ranges reads it as `base(t)`.
 pub enum Type {
     IntType,
     FloatType,
@@ -54,7 +57,19 @@ pub enum Type {
     Struct(Str, List[Field]),
     Enum(Str, List[Case]),
     Again(Str),
+    Refined(Str, List[Type], Limits),
     ..
+}
+
+// What a refined type's `where` says of its values: a whole number, or the
+// length of a `Str` in bytes for `len`, is from `low` to `high`, both
+// included, either None when that end is open; and a `Str` matches
+// `pattern` (std `regex`'s syntax) as a whole.
+pub struct Limits {
+    pub len: Bool,
+    pub low: Option[Int],
+    pub high: Option[Int],
+    pub pattern: Option[Str],
 }
 
 // A field of a struct: its name, its key (its `@key`, or its name), its
@@ -145,6 +160,35 @@ pub fn name(t: Type) -> Str {
         Type.Struct(n, _) => n,
         Type.Enum(n, _) => n,
         Type.Again(n) => n,
+        Type.Refined(n, _, _) => n,
+    }
+}
+
+// `t`, or the base of a refined type: what its values are made of.
+pub fn base(t: Type) -> Type {
+    match t {
+        Type.Refined(_, [b], _) => b,
+        _ => t,
+    }
+}
+
+// `r`, of the value at `step` in a larger one: an error says where, from
+// the outside in, `shape: `items[2].port`: expected ...`. A step is a
+// field's key, `[2]` in a list, or a variant's name. `@derive(shape)`
+// writes these calls.
+pub fn at[T](step: Str, r: Result[T, Str]) -> Result[T, Str] {
+    match r {
+        Ok(_) => r,
+        Err(e) => {
+            let why = if e.starts_with("shape: ") { e.slice(7, e.len()) } else { e }
+            Err("shape: `" + step + (if why.starts_with("`[") {
+                why.slice(1, why.len())
+            } else if why.starts_with("`") {
+                "." + why.slice(1, why.len())
+            } else {
+                "`: " + why
+            }))
+        },
     }
 }
 
@@ -266,10 +310,15 @@ pub fn uint64() -> Of[UInt64] {
     }
 }
 
-// A refined type (`type Port = Int where 1..=65535`) is described as its
-// base, and taken apart as its base's value; building one checks it with
+// A refined type (`type Port = Int where 1..=65535`) is described by its
+// name, its base and its limits, and taken apart as its base's value; building one checks it with
 // `check`, the type's `Port.from`, so a value out of range does not fit.
-// `widen` gives the base of a value, as `Port`'s `@encode` does.
+// `widen` gives the base of a value, as `Port`'s `@encode` does. A number
+// with a unit is its base alone, which `refined` makes.
+pub fn limited[T, B](name: Str, limits: Limits, base: Of[B], check: fn(B) -> Result[T, Str], widen: fn(T) -> B) -> Of[T] {
+    { refined(base, check, widen) with ty: Type.Refined(name, [base.ty], limits) }
+}
+
 pub fn refined[T, B](base: Of[B], check: fn(B) -> Result[T, Str], widen: fn(T) -> B) -> Of[T] {
     Of {
         ty: base.ty,
@@ -398,8 +447,11 @@ pub fn list[T](item: Of[T]) -> Of[List[T]] {
         from: |v: Value| match v {
             Value.Items(vs) => {
                 let mut out: List[T] = []
-                for x in vs {
-                    out.push((item.from)(x)?)
+                for (i, x) in vs.with_index() {
+                    out.push(match (item.from)(x) {
+                        Ok(y) => y,
+                        Err(e) => { return at("[{i}]", Err(e)) },
+                    })
                 }
                 Ok(out)
             },
@@ -430,10 +482,14 @@ pub fn map_of[K: Key, V](key: Of[K], value: Of[V]) -> Of[Map[K, V]] {
         from: |v: Value| match v {
             Value.Items(vs) => {
                 let mut out: Map[K, V] = map()
-                for x in vs {
+                for (i, x) in vs.with_index() {
                     match x {
                         Value.Items([k, y]) => {
-                            out[(key.from)(k)?] = (value.from)(y)?
+                            let step = match k {
+                                Value.Str(s) => s,
+                                _ => "[{i}]",
+                            }
+                            out[at(step, (key.from)(k))?] = at(step, (value.from)(y))?
                         },
                         _ => {
                             return Err(wrong("a key and a value", x))
@@ -508,7 +564,7 @@ pub fn tuple2[A, B](a: Of[A], b: Of[B]) -> Of[(A, B)] {
         to: |x: (A, B)| Value.Fields([(a.to)(x.0), (b.to)(x.1)]),
         from: |v: Value| {
             let f = fields(v, 2)?
-            Ok(((a.from)(f[0])?, (b.from)(f[1])?))
+            Ok((at("[0]", (a.from)(f[0]))?, at("[1]", (b.from)(f[1]))?))
         },
     }
 }
@@ -519,7 +575,7 @@ pub fn tuple3[A, B, C](a: Of[A], b: Of[B], c: Of[C]) -> Of[(A, B, C)] {
         to: |x: (A, B, C)| Value.Fields([(a.to)(x.0), (b.to)(x.1), (c.to)(x.2)]),
         from: |v: Value| {
             let f = fields(v, 3)?
-            Ok(((a.from)(f[0])?, (b.from)(f[1])?, (c.from)(f[2])?))
+            Ok((at("[0]", (a.from)(f[0]))?, at("[1]", (b.from)(f[1]))?, at("[2]", (c.from)(f[2]))?))
         },
     }
 }
@@ -530,7 +586,7 @@ pub fn tuple4[A, B, C, D](a: Of[A], b: Of[B], c: Of[C], d: Of[D]) -> Of[(A, B, C
         to: |x: (A, B, C, D)| Value.Fields([(a.to)(x.0), (b.to)(x.1), (c.to)(x.2), (d.to)(x.3)]),
         from: |v: Value| {
             let f = fields(v, 4)?
-            Ok(((a.from)(f[0])?, (b.from)(f[1])?, (c.from)(f[2])?, (d.from)(f[3])?))
+            Ok((at("[0]", (a.from)(f[0]))?, at("[1]", (b.from)(f[1]))?, at("[2]", (c.from)(f[2]))?, at("[3]", (d.from)(f[3]))?))
         },
     }
 }
@@ -546,9 +602,9 @@ pub fn result[T, E](ok: Of[T], err: Of[E]) -> Of[Result[T, E]] {
         from: |v: Value| {
             let p = variant_of(v, [1, 1])?
             if p.0 == 0 {
-                Ok(Ok((ok.from)(p.1[0])?))
+                Ok(Ok(at("Ok", (ok.from)(p.1[0]))?))
             } else {
-                Ok(Err((err.from)(p.1[0])?))
+                Ok(Err(at("Err", (err.from)(p.1[0]))?))
             }
         },
     }

@@ -68,6 +68,8 @@ pub struct Reach {
     pub grants: List[Grant],
     pub embed_roots: List[Str],
     pub packages: List[Pkg],
+    // what limen.toml lets the program's own modules take
+    pub limits: List[package.Limit],
     pub acts: List[Act],
     pub fns: List[Func],
     // limen.toml, for the place of what it says
@@ -75,7 +77,7 @@ pub struct Reach {
 }
 
 pub fn nothing() -> Reach {
-    Reach { uses: [], grants: [], embed_roots: [], packages: [], acts: [], fns: [], toml: None }
+    Reach { uses: [], grants: [], embed_roots: [], packages: [], limits: [], acts: [], fns: [], toml: None }
 }
 
 // ---------- what a program reaches ----------
@@ -182,7 +184,7 @@ fn named(resource: Str, api: Str) -> Str {
 // way round.
 pub struct Change {
     pub gained: Bool,
-    // "program", "grant", "package", "kubernetes" or "function"
+    // "program", "grant", "package", "module", "kubernetes" or "function"
     pub of: Str,
     // the kind of permission, `net`, or the package's or the function's name
     pub kind: Str,
@@ -257,6 +259,21 @@ fn one_way(gained: Bool, a: Reach, b: Reach) -> List[Change] {
             out.push({ c with name: line(named), new: gained && old.is_none() })
         }
     }
+    // a module that may take more: its line has more, or is gone. One that had
+    // no line could take anything, and a new one is no gain
+    for name in (a.limits + b.limits).map(|l| l.name).distinct() {
+        let at = b.limit_at(name)
+        match (package.limit_of(a.limits, name), package.limit_of(b.limits, name)) {
+            (Some(old), Some(new)) => {
+                let more = new.caps.filter(|c| !old.caps.contains(c))
+                if !more.is_empty() {
+                    out.push({ add("module", name, "module", line(more.join(", ")), "", at) with name })
+                }
+            },
+            (Some(old), None) => out.push({ add("module", name, "module", "anything", if old.caps.is_empty() { "nothing" } else { line(old.caps.join(", ")) }, None) with name }),
+            _ => {},
+        }
+    }
     for t in b.acts.filter(|t| !a.acts.any(|o| allows(o, t))).map(|t| (t.on, t.name)).distinct() {
         let verbs = b.acts.filter(|x| (x.on, x.name) == t && !a.acts.any(|o| allows(o, x))).map(|x| x.verb)
         out.push(add("kubernetes", "kubernetes", "Kubernetes", line("{verbs.join(", ")} {t.0}{if t.1 == "" { "" } else { " " + t.1 }}"), "", None))
@@ -300,6 +317,13 @@ fn said(self: Reach, text: Str) -> Option[Place] {
         let at = t.text.split("\n").with_index().find(|l| l.1.contains(text) && !l.1.trim().starts_with("#"))
         Place { file: tidy(t.path), line: at.map(|l| l.0 + 1) ?? 0 }
     })
+}
+
+// The line of [modules] for `name`, which a key of another table may be too.
+fn limit_at(self: Reach, name: Str) -> Option[Place] {
+    let t = self.toml?
+    let l = self.limits.find(|l| l.name == name)?
+    Some(Place { file: tidy(t.path), line: diag.line_col([t], 0, l.span.lo).0 })
 }
 
 fn allows(a: Act, b: Act) -> Bool {
@@ -414,6 +438,7 @@ pub fn headline(self: Diff) -> Str {
     let whole = more.filter(|c| c.of == "program" || c.of == "grant" || c.of == "kubernetes").map(|c| c.kind).distinct()
     let (fresh, wider) = (whole.filter(|k| self.fresh.contains(k)), whole.filter(|k| !self.fresh.contains(k)))
     let packages = more.filter(|c| c.of == "package").map(|c| "`{c.kind}`")
+    let modules = more.filter(|c| c.of == "module").map(|c| "`{c.kind}`")
     let fns = more.filter(|c| c.of == "function").len()
     let lets = list(fresh.map(can) + wider.map(more_of))
     let said = match self.before {
@@ -423,6 +448,8 @@ pub fn headline(self: Diff) -> Str {
             "This change lets {file} {lets}"
         } else if !packages.is_empty() {
             "This change lets {if packages.len() == 1 { "package" } else { "packages" }} {list(packages)} take more"
+        } else if !modules.is_empty() {
+            "This change lets {if modules.len() == 1 { "module" } else { "modules" }} {list(modules)} take more"
         } else if fns > 0 {
             "{file} can reach what it could before, and {if fns == 1 { "1 of its functions takes" } else { "{fns} of its functions take" }} more"
         } else if self.changes.any(|c| !c.gained) {

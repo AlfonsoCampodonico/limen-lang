@@ -1,0 +1,37 @@
+# Written by `limen deploy` from the program and limen.toml. Do not edit it: what an
+# installation changes goes in its own values (`helm install -f`).
+
+image:
+  repository: "ghcr.io/you/orders"
+  tag: "1.2"
+  # used in place of the tag, unless it is empty
+  digest: ""
+imagePullSecrets: []
+
+replicas: 2
+resources:
+  requests: { cpu: 0.1, memory: 16Mi }
+  limits: { memory: 16Mi }
+
+# The variables. The program sees no other than these: it is granted them by name.
+env:
+  LOG_LEVEL: "info"
+# Those that a Secret has: its name, and the key in it.
+secrets:
+  DATABASE_URL: { name: "orders", key: "DATABASE_URL" }
+  TOKEN: { name: "stripe", key: "token" }
+
+service:
+  type: ClusterIP
+  annotations: {}
+
+networkPolicy:
+  enabled: true
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# In place of the name that comes from the release's.
+fullnameOverride: ""

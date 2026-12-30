@@ -1,7 +1,7 @@
 {
   "name": "limen-lang",
   "version": "0.0.0",
-  "description": "The Limen compiler, and a Vite plugin to import Limen from JavaScript and TypeScript",
+  "description": "The Limen compiler, a Vite plugin to import Limen from JavaScript and TypeScript, and React and Vue helpers for its APIs",
   "homepage": "https://limen-lang.org",
   "repository": { "type": "git", "url": "git+https://github.com/AlfonsoCampodonico/limen-lang.git", "directory": "npm" },
   "license": "MIT OR Apache-2.0",
@@ -10,10 +10,12 @@
   "bin": { "limen": "bin.js" },
   "exports": {
     ".": { "types": "./index.d.ts", "default": "./index.js" },
-    "./vite": { "types": "./vite.d.ts", "default": "./vite.js" }
+    "./react": { "types": "./react.d.ts", "default": "./react.js" },
+    "./vite": { "types": "./vite.d.ts", "default": "./vite.js" },
+    "./vue": { "types": "./vue.d.ts", "default": "./vue.js" }
   },
-  "files": ["bin.js", "index.js", "index.d.ts", "vite.js", "vite.d.ts", "zig.js"],
+  "files": ["bin.js", "index.js", "index.d.ts", "live.js", "live.d.ts", "react.js", "react.d.ts", "vite.js", "vite.d.ts", "vue.js", "vue.d.ts", "zig.js"],
   "dependencies": { "binaryen": "134.0.0" },
-  "peerDependencies": { "vite": ">=6" },
-  "peerDependenciesMeta": { "vite": { "optional": true } }
+  "peerDependencies": { "react": ">=18", "vite": ">=6", "vue": ">=3.3" },
+  "peerDependenciesMeta": { "react": { "optional": true }, "vite": { "optional": true }, "vue": { "optional": true } }
 }

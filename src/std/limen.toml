@@ -9,7 +9,7 @@ name = "std"
 json = { path = ".", caps = [] }
 list = { path = ".", caps = [] }
 text = { path = ".", caps = [] }
-http = { path = ".", caps = ["net", "listen", "clock"] }
+http = { path = ".", caps = ["net", "listen", "clock", "fs"] }
 format = { path = ".", caps = [] }
 time = { path = ".", caps = ["clock", "fs"] }
 regex = { path = ".", caps = [] }
@@ -34,6 +34,7 @@ websocket = { path = ".", caps = ["net", "rand"] }
 crypto = { path = ".", caps = ["rand"] }
 password = { path = ".", caps = ["rand"] }
 session = { path = ".", caps = ["rand", "clock"] }
+schedule = { path = ".", caps = ["clock"] }
 jwt = { path = ".", caps = ["net", "clock"] }
 api = { path = ".", caps = [] }
 unicode = { path = ".", caps = [] }
@@ -59,10 +60,11 @@ mmio = { path = ".", caps = ["mmio", "foreign=mmio"] }
 arena = { path = ".", caps = [] }
 secret = { path = ".", caps = [] }
 supervisor = { path = ".", caps = ["clock"] }
+vmnet = { path = ".", caps = [] }
 ui = { path = ".", caps = ["ui", "foreign=limen_ui"] }
 
 # Modules whose foreign blocks are part of the standard library's trusted
 # base: their C calls need no Foreign capability, so a program using them
 # only grants what the module's own functions take (sql: an Fs).
 [trust]
-foreign = ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "jwt"]
+foreign = ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "jwt", "vmnet", "grpc"]
