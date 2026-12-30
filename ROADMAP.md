@@ -12,7 +12,7 @@ before the promise not to break it: what is listed first below.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-12-30, after 0.9.30.
+Updated 2026-12-30, after 0.9.31.
 
 ## What is next
 
@@ -44,11 +44,11 @@ For web services and small APIs:
 
 - Sign-in with Google, GitHub and OpenID Connect.
 - Sending mail.
-- Postgres `LISTEN`, `NOTIFY` and `COPY` (done, after 0.9.30).
+- Postgres `LISTEN`, `NOTIFY` and `COPY` (done, 0.9.31).
 - API descriptions with the ranges of refined types, and errors that name
-  the field (done, after 0.9.30).
+  the field (done, 0.9.31).
 - A TypeScript client that updates each time the server is saved, with
-  React and Vue helpers (done, after 0.9.30).
+  React and Vue helpers (done, 0.9.31).
 
 For Kubernetes:
 
