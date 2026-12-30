@@ -2406,7 +2406,7 @@ static void w_uring_last(WCap *c);
 #else
 #define w_uring_last(c) ((void)0)
 #endif
-W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->train) w_udp_train_free(c->train); if (c->kept) w_kept_drop(c->kept); if (c->child) w_child_drop(c->child); if (c->fd >= 0) { w_uring_last(c); w_sock_release_fd(c->fd); } w_free(c); }
+W_RT void Cap_release(WCap *c) { if (c->rv) w_rv_release(c); for (int i = 0; i < c->nhosts; i++) free(c->hosts[i]); free(c->hosts); free(c->at); free(c->root); free(c->alpn); if (c->tls) w_tls_release(c); if (c->client) w_tls_client_drop(c->client); if (c->to) w_udp_to_free(c->to); if (c->train) w_udp_train_free(c->train); if (c->kept) w_kept_drop(c->kept); if (c->child) w_child_drop(c->child); if (c->fd >= 0) { w_uring_last(c); w_sock_release_fd(c->fd); } w_free(c); }
 W_RT void Cap_drop(WCap *c) { if (w_rc_dec(&c->rc)) Cap_release(c); }
 W_RT void Cap_show(WBuf *b, WCap *c, bool top) {
   (void)top;
@@ -2459,11 +2459,23 @@ W_RT WCap *Cap_copy_kind(WCap *x) {
   c->hosts = (char **)w_raw(sizeof(char *) * (size_t)(x->nhosts + 1));
   for (int i = 0; i < x->nhosts; i++) c->hosts[i] = w_strdup(x->hosts[i]);
   c->nhosts = x->nhosts;
+  c->at = x->at ? w_strdup(x->at) : NULL;
   c->root = x->root ? w_strdup(x->root) : NULL;
   c->ro = x->ro;
   c->named = x->named;
   if (x->client) c->client = w_tls_client_dup(x->client);
   if (x->alpn) { c->alpn = (char *)w_raw((size_t)x->nalpn); memcpy(c->alpn, x->alpn, (size_t)x->nalpn); c->nalpn = x->nalpn; }
+  return c;
+}
+/* A Net like n, with the same grants, whose connections go to the address ip
+   (as w_net_addresses gives it) instead of asking what their name resolves
+   to: the name is what is granted, and what a certificate is for. */
+W_RT WCap *w_net_at(WCap *n, WStr *ip) {
+  WCap *c = Cap_copy_kind(n);
+  w_rv_inherit(c, n);
+  free(c->at);
+  bool six = ip->len > 2 && ip->data[0] == '[';
+  c->at = w_strndup(ip->data + six, (size_t)ip->len - 2 * (size_t)six);
   return c;
 }
 /* `x.revocable()`: the copy, and through *revoker its switch */
@@ -3586,6 +3598,7 @@ W_RT WCap *Cap_net_only(WCap *n, WStr *req_s) {
   WCap *c = cap_new(CAP_NET);
   w_rv_inherit(c, n);
   if (n->client) c->client = w_tls_client_dup(n->client);   /* it keeps the trust */
+  c->at = n->at ? w_strdup(n->at) : NULL;
   c->hosts = (char **)w_raw(sizeof(char *));
   if (covered) { c->hosts[0] = req; c->nhosts = 1; } else free(req);
   return c;
@@ -6131,7 +6144,8 @@ W_RT int64_t w_mono_ns(void) {
 /* now + ms, saturating: a deadline far in the future never overflows */
 W_RT int64_t w_deadline_ms(int64_t ms) {
   if (ms > (int64_t)1000000000000) ms = (int64_t)1000000000000;   /* about 31 years */
-  return w_mono_ns() + ms * 1000000;
+  int64_t at = w_mono_ns() + ms * 1000000;
+  return at ? at : 1;   /* 0 is no deadline, and where virtual time starts */
 }
 
 static void w_tm_put(WTimers *h, int64_t i, WTimer *t) { h->heap[i] = t; t->pos = i; }
@@ -8814,7 +8828,7 @@ W_RT WIo Cap_net_connect(WCap *n, WStr *addr) {
   if (!w_parse_addr(addr, h, sizeof h, &port)) return io_err(2, "address must be HOST:PORT");
   if (!net_permits(n, h, port)) { char m[400]; snprintf(m, sizeof m, "net: %s:%d is not granted", h, port); return io_err(1, m); }
   char err[400];
-  struct addrinfo *res = w_mem_net ? NULL : w_lookup(h, port, err, sizeof err);
+  struct addrinfo *res = w_mem_net ? NULL : w_lookup(n->at ? n->at : h, port, err, sizeof err);
   if (!res && !w_mem_net) return io_err(2, err);
   /* each address in turn, as the resolver ordered them (IPv6 first where
      the host has a route for it); the last failure is the error */
@@ -8833,6 +8847,40 @@ W_RT WIo Cap_net_connect(WCap *n, WStr *addr) {
   w_rv_inherit(c, n);
   if (n->client) c->client = w_tls_client_dup(n->client);   /* for connect_tls and start_tls */
   return io_ok_ptr(c);
+}
+/* The addresses that HOST:PORT's name resolves to, each once, in the order
+   the resolver gives, joined by spaces, IPv6 ones in brackets: `10.42.0.7
+   [fd00::7]`. The name must be granted, as to connect to it. An error
+   starts with `!`. On a test's network a name is its own one address. */
+W_RT WStr *w_net_addresses(WCap *n, WStr *addr) {
+  char h[256], m[420]; int port;
+  if (w_revoked(n)) return Str_from("!net: revoked", 13);
+  if (!w_parse_addr(addr, h, sizeof h, &port)) return Str_from("!address must be HOST:PORT", 26);
+  if (!net_permits(n, h, port)) { snprintf(m, sizeof m, "!net: %s:%d is not granted", h, port); return Str_from(m, (int64_t)strlen(m)); }
+  if (w_mem_net) return Str_from(h, (int64_t)strlen(h));
+  m[0] = '!';
+  struct addrinfo *res = w_lookup(h, port, m + 1, sizeof m - 1);
+  if (!res) return Str_from(m, (int64_t)strlen(m));
+  WBuf b;
+  buf_init(&b);
+  for (struct addrinfo *a = res; a; a = a->ai_next) {
+    char ip[INET6_ADDRSTRLEN + 2];
+    if (a->ai_family == AF_INET) {
+      if (!inet_ntop(AF_INET, &((struct sockaddr_in *)a->ai_addr)->sin_addr, ip, sizeof ip)) continue;
+    } else if (a->ai_family == AF_INET6) {
+      ip[0] = '[';
+      if (!inet_ntop(AF_INET6, &((struct sockaddr_in6 *)a->ai_addr)->sin6_addr, ip + 1, sizeof ip - 2)) continue;
+      strcat(ip, "]");
+    } else continue;
+    bool seen = false;
+    for (struct addrinfo *o = res; o != a && !seen; o = o->ai_next)
+      seen = o->ai_family == a->ai_family && o->ai_addrlen == a->ai_addrlen && memcmp(o->ai_addr, a->ai_addr, a->ai_addrlen) == 0;
+    if (seen) continue;
+    if (b.len) buf_puts(&b, " ");
+    buf_puts(&b, ip);
+  }
+  freeaddrinfo(res);
+  return buf_take(&b);
 }
 /* One step of a read or a write: how many bytes; -1 when it has to wait,
    with *dir the direction; -2 for an error, with err its text and *dir its
@@ -9336,6 +9384,7 @@ static WIo w_net_with_client(WCap *n, VTlsClient *v) {
   c->hosts = (char **)w_raw(sizeof(char *) * (size_t)(n->nhosts + 1));
   for (int i = 0; i < n->nhosts; i++) c->hosts[i] = w_strdup(n->hosts[i]);
   c->nhosts = n->nhosts;
+  c->at = n->at ? w_strdup(n->at) : NULL;
   c->client = v;
   w_rv_inherit(c, n);
   return io_ok_ptr(c);
@@ -13207,6 +13256,12 @@ W_REFUSE(WStr *, w_quic_open, (WStr *keys, WStr *d, int64_t from, int64_t at, in
 W_REFUSE(int64_t, w_udp_same, (WCap *a, WCap *b))
 W_REFUSE(WCap *, w_udp_again, (WCap *l, int64_t n))
 /* one task does everything */
+W_RT WStr *w_net_addresses(WCap *n, WStr *addr) {
+  char h[256]; int port;
+  if (w_revoked(n)) return Str_from("!net: revoked", 13);
+  if (!w_parse_addr(addr, h, sizeof h, &port)) return Str_from("!address must be HOST:PORT", 26);
+  return Str_from(h, (int64_t)strlen(h));
+}
 W_RT WCap *w_listen_again(WCap *l, int64_t n) { (void)l; (void)n; WCap *c = cap_new(CAP_LISTENER); c->fd = -1; return c; }
 W_REFUSE(WStr *, w_udp_train, (WCap *c, WStr *s, int64_t seg))
 W_REFUSE(WStr *, w_quic, (WCap *u, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c))

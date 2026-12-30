@@ -58,16 +58,38 @@
 //
 // A method of any kind reads and writes typed messages the same way, with
 // a `ServerCall`'s `recv_message` and `send_message`.
+//
+// For what runs in a cluster: `health` answers the health checks of load
+// balancers and Kubernetes, `reflection` tells `grpcurl` and its like what a
+// server's methods are and take, `gzip` compresses, and `balance` is a client
+// that spreads its calls over every server behind a name.
 use base64
+use compress
 use hex
 use http
 use http2
 use protobuf
+use time
 
-// One connection to a gRPC server. Several tasks may make calls on it at
-// once, each a stream of its own.
+// The runtime's lookup of a name: every address it has, joined by spaces
+// (an error starts with `!`), and a Net whose connections go to one of them.
+foreign "limen" {
+    fn limen_net_addresses(net: Net, address: Str) -> Str
+    fn limen_net_at(net: Net, ip: Str) -> Net
+}
+
+// A client: one connection to a gRPC server (`connect`), or one to each of
+// several (`balance`). Several tasks may make calls on it at once, each a
+// stream of its own.
 pub struct Client {
-    h2: http2.Client,
+    to: To,
+    // whether its messages go compressed
+    zip: Bool,
+}
+
+enum To {
+    One(http2.Client),
+    Many(Balancer),
 }
 
 // A call's status codes, numbered 0 to 16 as gRPC numbers them.
@@ -148,18 +170,29 @@ fn status(c: Code, message: Str) -> Status {
 // the server's certificate checked through `net`'s trust, and HTTP/2
 // agreed by ALPN.
 pub fn connect(net: Net, address: Str) -> Result[Client, IoError] {
-    Result.Ok(Client { h2: http2.connect(net, address)? })
+    Result.Ok(Client { to: One(http2.connect(net, address)?), zip: false })
 }
 
 // Connect to `address` over plain TCP, speaking HTTP/2 from the first
 // byte, as `http2.connect_plain` does: for servers inside a cluster.
 pub fn connect_plain(net: Net, address: Str) -> Result[Client, IoError] {
-    Result.Ok(Client { h2: http2.connect_plain(net, address)? })
+    Result.Ok(Client { to: One(http2.connect_plain(net, address)?), zip: false })
 }
 
 // End the connection. Calls still waiting end UNAVAILABLE.
 pub fn close(self: Client) {
-    self.h2.close()
+    match self.to {
+        One(h2) => h2.close(),
+        Many(b) => (b.close)(),
+    }
+}
+
+// The client with its messages compressed: `grpc.connect(net, address)?
+// .gzip()`. A message that gzip does not make smaller goes as it is. Answers
+// may come compressed on any client: a server that has gzip is told that
+// this end reads it.
+pub fn gzip(self: Client) -> Client {
+    { self with zip: true }
 }
 
 // ---------- calls ----------
@@ -183,10 +216,14 @@ pub fn call_within[Req, Resp](self: Client, clock: Clock, ms: Int[ms], path: Str
 
 // `call` with the messages as bytes, encoded and decoded by the caller.
 pub fn call_bytes(self: Client, path: Str, req: Bytes, metadata: List[http.Header] = []) -> Result[Bytes, Status] {
-    let headers = request_headers(metadata, "")?
-    match self.h2.request("POST", path, headers, frame(req)) {
-        Err(e) => Err(status(Unavailable, e.message())),
-        Result.Ok(r) => answer(r),
+    let headers = request_headers(metadata, "", self.zip)?
+    let body = framed(req, self.zip)
+    match self.to {
+        One(h2) => match h2.request("POST", path, headers, body) {
+            Err(e) => Err(status(Unavailable, e.message())),
+            Result.Ok(r) => answer(r),
+        },
+        Many(b) => answer(b.make(None, |h2| h2.request("POST", path, headers, body))?),
     }
 }
 
@@ -195,12 +232,23 @@ pub fn call_bytes_within(self: Client, clock: Clock, ms: Int[ms], path: Str, req
     if ms <= 0ms {
         return Err(status(DeadlineExceeded, "the deadline of {ms} ms passed before the call"))
     }
-    let headers = request_headers(metadata, timeout(ms))?
-    match self.h2.request_within(clock, ms, "POST", path, headers, frame(req)) {
-        Err(TimedOut(_)) => Err(status(DeadlineExceeded, "the deadline of {ms} ms passed")),
-        Err(e) => Err(status(Unavailable, e.message())),
-        Result.Ok(r) => answer(r),
+    let headers = request_headers(metadata, timeout(ms), self.zip)?
+    let body = framed(req, self.zip)
+    match self.to {
+        One(h2) => match h2.request_within(clock, ms, "POST", path, headers, body) {
+            Err(TimedOut(_)) => Err(late(ms)),
+            Err(e) => Err(status(Unavailable, e.message())),
+            Result.Ok(r) => answer(r),
+        },
+        Many(b) => {
+            let at = clock.now_ms() + ms
+            answer(b.make(Some((clock, at, ms)), |h2| h2.request_within(clock, (at - clock.now_ms()).max(0ms), "POST", path, headers, body))?)
+        },
     }
+}
+
+fn late(ms: Int[ms]) -> Status {
+    status(DeadlineExceeded, "the deadline of {ms} ms passed")
 }
 
 // ---------- streaming calls ----------
@@ -225,16 +273,27 @@ pub struct Stream {
     headers: List[http.Header],
     // the response's metadata after its messages, once `recv` gave None
     trailers: List[http.Header],
+    // whether messages go compressed, and what those that come may be
+    // compressed with
+    zip: Bool,
+    encoding: Str,
+}
+
+fn stream(x: http2.Exchange, zip: Bool) -> Stream {
+    Stream { x, buf: bytes([]), started: false, headers: [], trailers: [], zip, encoding: "" }
 }
 
 // Start a streaming call of the method at `path`, sending `metadata` as
 // `call` does. The server sees the call at once; its answer is read with
 // `recv`.
 pub fn open(self: Client, path: Str, metadata: List[http.Header] = []) -> Result[Stream, Status] {
-    let headers = request_headers(metadata, "")?
-    match self.h2.open("POST", path, headers) {
-        Err(e) => Err(status(Unavailable, e.message())),
-        Result.Ok(x) => Result.Ok(Stream { x, buf: bytes([]), started: false, headers: [], trailers: [] }),
+    let headers = request_headers(metadata, "", self.zip)?
+    match self.to {
+        One(h2) => match h2.open("POST", path, headers) {
+            Err(e) => Err(status(Unavailable, e.message())),
+            Result.Ok(x) => Result.Ok(stream(x, self.zip)),
+        },
+        Many(b) => Result.Ok(stream(b.make(None, |h2| h2.open("POST", path, headers))?, self.zip)),
     }
 }
 
@@ -245,10 +304,16 @@ pub fn open_within(self: Client, clock: Clock, ms: Int[ms], path: Str, metadata:
     if ms <= 0ms {
         return Err(status(DeadlineExceeded, "the deadline of {ms} ms passed before the call"))
     }
-    let headers = request_headers(metadata, timeout(ms))?
-    match self.h2.open_within(clock, ms, "POST", path, headers) {
-        Err(e) => Err(status(Unavailable, e.message())),
-        Result.Ok(x) => Result.Ok(Stream { x, buf: bytes([]), started: false, headers: [], trailers: [] }),
+    let headers = request_headers(metadata, timeout(ms), self.zip)?
+    match self.to {
+        One(h2) => match h2.open_within(clock, ms, "POST", path, headers) {
+            Err(e) => Err(status(Unavailable, e.message())),
+            Result.Ok(x) => Result.Ok(stream(x, self.zip)),
+        },
+        Many(b) => {
+            let at = clock.now_ms() + ms
+            Result.Ok(stream(b.make(Some((clock, at, ms)), |h2| h2.open_within(clock, (at - clock.now_ms()).max(0ms), "POST", path, headers))?, self.zip))
+        },
     }
 }
 
@@ -262,7 +327,7 @@ fn failed(e: IoError) -> Status {
 
 // Send one message.
 pub fn send(self: Stream, msg: Bytes) -> Result[(), Status] {
-    self.x.send(frame(msg)).map_error(failed)
+    self.x.send(framed(msg, self.zip)).map_error(failed)
 }
 
 // Send one message of a type with a protobuf form, encoded as
@@ -289,9 +354,10 @@ pub fn recv(mut self: Stream) -> Result[Option[Bytes], Status] {
         }
         self.started = true
         self.headers = headers
+        self.encoding = http.find_header(headers, "grpc-encoding") ?? ""
     }
     while true {
-        match next_message(self.buf) {
+        match next_message(self.buf, self.encoding) {
             Err(e) => { return Err(e) },
             Result.Ok(Some((msg, rest))) => {
                 self.buf = rest
@@ -341,15 +407,13 @@ pub fn end(self: Stream) {
 }
 
 // The first whole message in `buf` and what follows it, None when `buf`
-// does not hold one yet, or the status for a message gRPC refuses.
-fn next_message(buf: Bytes) -> Result[Option[(Bytes, Bytes)], Status] {
+// does not hold one yet, or the status for a message gRPC refuses. One that
+// is compressed is so as `encoding`, the sender's `grpc-encoding`, says.
+fn next_message(buf: Bytes, encoding: Str) -> Result[Option[(Bytes, Bytes)], Status] {
     if buf.len() < 5 {
         return Result.Ok(None)
     }
-    if buf[0] == 1 {
-        return Err(status(Unimplemented, "a message is compressed, and no compression was asked for"))
-    }
-    if buf[0] != 0 {
+    if buf[0] > 1 {
         return Err(status(Internal, "a message has the flags {buf[0]}"))
     }
     let n = buf[1] << 24 | buf[2] << 16 | buf[3] << 8 | buf[4]
@@ -359,7 +423,461 @@ fn next_message(buf: Bytes) -> Result[Option[(Bytes, Bytes)], Status] {
     if 5 + n > buf.len() {
         return Result.Ok(None)
     }
-    Result.Ok(Some((buf.slice(5, 5 + n), buf.slice(5 + n, buf.len()))))
+    let msg = buf.slice(5, 5 + n)
+    Result.Ok(Some((if buf[0] == 1 { opened(msg, encoding)? } else { msg }, buf.slice(5 + n, buf.len()))))
+}
+
+// A compressed message as it was, at most `max_message` bytes of it, so
+// that a small one cannot grow to fill the memory.
+fn opened(msg: Bytes, encoding: Str) -> Result[Bytes, Status] {
+    if encoding == "gzip" {
+        match compress.gunzip(msg, max_message()) {
+            Result.Ok(b) => Result.Ok(b),
+            Err(e) if e.contains("larger than the maximum") => Err(status(ResourceExhausted, "a compressed message is larger than the {max_message()} bytes allowed")),
+            Err(e) => Err(status(Internal, "a compressed message does not read: {e}")),
+        }
+    } else if encoding == "" || encoding == "identity" {
+        Err(status(Internal, "a message is compressed, and no `grpc-encoding` says how"))
+    } else {
+        Err(status(Unimplemented, "a message is compressed with `{encoding}`, and only gzip is known here"))
+    }
+}
+
+// The message in its frame, compressed if that is wanted and makes it
+// smaller. gzip adds some 20 bytes, so a very short one is not tried.
+fn framed(msg: Bytes, zip: Bool) -> Bytes {
+    if zip && msg.len() > 64 {
+        let small = compress.gzip(msg, 6)
+        if small.len() < msg.len() {
+            let mut out = frame(small)
+            out[0] = 1
+            return out
+        }
+    }
+    frame(msg)
+}
+
+// ---------- balancing ----------
+
+// A client that spreads its calls over several servers, a connection to
+// each: over every address that the names in `targets` have, such as those
+// of the pods behind a headless Kubernetes Service. A plain Service has one
+// address, which stays with one pod for as long as a connection lasts, so
+// `connect` would send every call to the same pod.
+//
+//   let users = grpc.balance(net, clock, ["users.shop:50051"], tls: false)
+//   let r: GetReply = users.call("/shop.Users/Get", GetRequest { id: 7 })?
+//
+// Nothing is connected until the first call, so this cannot fail. Each call
+// goes to the next server that is up. A name is looked up again every 30
+// seconds, and soon after a connection is lost, so servers come and go; one
+// that does not answer is tried again after 1 second, then at growing
+// intervals up to 10. A call that a server refused before doing anything
+// with it, as one that is stopping does, is made again on another.
+//
+// With `health`, the name of a service (`""` for the server as a whole),
+// each server's own word on whether it serves (`grpc.health`) is followed
+// too, and those that say no get no calls. A server without health checks
+// counts as healthy.
+//
+// With TLS each server's certificate must be for the name in `targets`.
+//
+// The upkeep is done by the calls themselves, which costs one of them a
+// lookup or a connection now and then, at most 1 second of it while another
+// server is up. `tend` moves it to a task of its own.
+pub fn balance(net: Net, clock: Clock, targets: List[Str], tls: Bool = true, health: Option[Str] = None) -> Client {
+    balance_by(net, clock, || Result.Ok(targets), tls, health)
+}
+
+// `balance` over what `find` says, asked where a name would be looked up:
+// each `HOST:PORT` that it returns is a target. For servers that something
+// else than DNS knows, such as the EndpointSlices of a Kubernetes Service.
+// While it fails, or finds none, the servers known before stay.
+pub fn balance_by(net: Net, clock: Clock, find: fn() -> Result[List[Str], IoError], tls: Bool = true, health: Option[Str] = None) -> Client {
+    let held = shared(Held { servers: [], look: clock.now_ms(), looked: clock.now_ms() - 1h, why: "", closed: false })
+    // whoever holds this does the upkeep
+    let turn: Chan[()] = channel(1)
+    let tended = atomic(0)
+    // not the same first server for every client
+    let next = atomic(clock.now_ms().value() % 1000000007)
+
+    // the next server that is up; those found gone are noted
+    let choose = || {
+        let mut found: Option[http2.Client] = None
+        while found.is_none() {
+            let up = held.get().servers.filter(|s| s.conn.is_some() && s.well)
+            if up.is_empty() {
+                break
+            }
+            let s = up[(next.add(1) % up.len() + up.len()) % up.len()]
+            match s.conn {
+                Some(h2) if h2.usable(clock) => { found = Some(h2) },
+                _ => {
+                    let now = clock.now_ms()
+                    let _ = held.update(|h| h.without(s, now))
+                },
+            }
+        }
+        found
+    }
+    // what the servers say about their health, as far as it has arrived;
+    // for the holder of the turn
+    let listen = || {
+        for s in held.get().servers {
+            let (Some(h2), Some(watch)) = (s.conn, s.watch) else { continue }
+            if !h2.usable(clock) {
+                let now = clock.now_ms()
+                let _ = held.update(|h| h.without(s, now))
+                continue
+            }
+            let mut w = watch
+            while w.news() {
+                match time.within(clock, 1s, || Result.Ok(serving_next(w))) {
+                    Result.Ok(Result.Ok((after, well))) => {
+                        w = after
+                        let _ = held.update(|h| h.with_server(s, |x| { x with watch: Some(after), well }))
+                    },
+                    _ => {
+                        // the word ended: a new connection asks again
+                        let now = clock.now_ms()
+                        let _ = held.update(|h| h.without(s, now))
+                        break
+                    },
+                }
+            }
+        }
+    }
+    let look = |most: Int[ms]| {
+        let now = clock.now_ms()
+        let _ = held.update(|h| { h with look: now + 5s, looked: now })
+        let got = time.within(clock, most, || {
+            let targets = find()?
+            Result.Ok(group g {
+                for t in targets {
+                    g.go(|| (t, limen_net_addresses(net, t)))
+                }
+            })
+        })
+        let _ = held.update(|h| h.looked_up(now, got))
+    }
+    // connect to every server that is due, at the same time; each task
+    // notes its own success, and what is not done at the end has failed
+    let dial = |any: Bool| {
+        let now = clock.now_ms()
+        let due = held.get().servers.filter(|s| s.due(now, any))
+        if !due.is_empty() {
+            let _ = held.update(|h| due.fold(h, |h, s| h.with_server(s, |x| x.tried(now))))
+            let done: Chan[Bool] = channel(due.len())
+            let over: Chan[()] = channel(1)
+            let most = if any { due.map(|s| 250ms * (1 << s.tries.min(2))).max() ?? 250ms } else { 5s }
+            let _ = group g until over.recv() {
+                for s in due {
+                    g.go(|| {
+                        let up = match s.connected(net, tls, health) {
+                            Result.Ok((h2, watch, well)) => {
+                                let since = clock.now_ms()
+                                let after = held.update(|h| h.with_server(s, |x| { x with conn: Some(h2), watch, well, since, why: "" }))
+                                if after.closed {
+                                    h2.close()
+                                }
+                                well
+                            },
+                            Err(why) => {
+                                let _ = held.update(|h| h.with_server(s, |x| { x with why }))
+                                false
+                            },
+                        }
+                        done.send(up)
+                    })
+                }
+                let mut left = due.len()
+                let mut end = now + most
+                while left > 0 {
+                    select {
+                        up = done.recv() => {
+                            left = left - 1
+                            if up == Some(true) && !any {
+                                // the others may take a little longer than the first
+                                end = end.min(clock.now_ms() + 250ms)
+                            }
+                        },
+                        clock.after((end - clock.now_ms()).max(0ms)) => { left = 0 },
+                    }
+                }
+                over.send(())
+            }
+        }
+    }
+    let upkeep = |any: Bool| {
+        let now = clock.now_ms()
+        let h = held.get()
+        if now >= h.look || !any && now >= h.looked + 1s && (h.servers.is_empty() || now >= h.looked + 5s) {
+            look(if any { 1s } else { 5s })
+        }
+        dial(any)
+    }
+    let pick = || {
+        let mut found = choose()
+        let mut mine = false
+        if found.is_some() {
+            if held.get().wants(clock.now_ms(), tended.get() > 0) {
+                mine = select {
+                    turn.send(()) => true,
+                    _ => false,
+                }
+            }
+        } else {
+            turn.send(())
+            mine = true
+        }
+        if mine {
+            defer turn.recv()
+            listen()
+            // another call may have done it in the meantime
+            found = choose()
+            if !held.get().closed && (found.is_none() || tended.get() == 0) {
+                upkeep(found.is_some())
+                if found.is_none() {
+                    found = choose()
+                }
+            }
+        }
+        match found {
+            Some(h2) => Result.Ok(h2),
+            None => Err(status(Unavailable, held.get().none_up())),
+        }
+    }
+    let round = || {
+        turn.send(())
+        defer turn.recv()
+        listen()
+        upkeep(held.get().servers.any(|s| s.conn.is_some() && s.well))
+    }
+    let close = || {
+        let before = held.get()
+        let _ = held.update(|h| { h with servers: [], closed: true })
+        for s in before.servers {
+            if let Some(h2) = s.conn {
+                h2.close()
+            }
+        }
+    }
+    Client { to: Many(Balancer { clock, pick, round, tended: |by| {
+        let _ = tended.add(by)
+    }, closed: || held.get().closed, close }), zip: false }
+}
+
+// Do the upkeep of a balanced client here, until `stop` gives something or
+// is closed: look names up, connect to new servers and to those that are
+// back, and follow their health. Then no call waits for it but the first
+// ones. Run it in a task: `g.go(|| users.tend(stop))`. Nothing for a client
+// that `connect` made.
+pub fn tend(self: Client, stop: Chan[()]) {
+    match self.to {
+        One(_) => {
+            let _ = stop.recv()
+        },
+        Many(b) => {
+            (b.tended)(1)
+            defer (b.tended)(-1)
+            let _ = group g until stop.recv() {
+                while !(b.closed)() {
+                    (b.round)()
+                    b.clock.sleep(500ms)
+                }
+            }
+        },
+    }
+}
+
+struct Balancer {
+    clock: Clock,
+    // a server for the next call
+    pick: fn() -> Result[http2.Client, Status],
+    // one round of upkeep; how many tasks do that all the time
+    round: fn(),
+    tended: fn(Int),
+    closed: fn() -> Bool,
+    close: fn(),
+}
+
+// Make a call on the next server, and on another when that one did nothing
+// with it. `by` is the clock, the moment and the time of its deadline.
+fn make[R](self: Balancer, by: Option[(Clock, Int[ms], Int[ms])], f: fn(http2.Client) -> Result[R, IoError]) -> Result[R, Status] {
+    let mut tries = 1
+    while true {
+        let h2 = match by {
+            None => (self.pick)()?,
+            Some((clock, at, ms)) => match time.within(clock, (at - clock.now_ms()).max(0ms), || Result.Ok((self.pick)())) {
+                Result.Ok(r) => r?,
+                Err(_) => { return Err(late(ms)) },
+            },
+        }
+        match f(h2) {
+            Result.Ok(r) => { return Result.Ok(r) },
+            Err(e) if tries < 5 && http2.unprocessed(e) => { tries = tries + 1 },
+            Err(TimedOut(m)) => match by {
+                Some((_, _, ms)) => { return Err(late(ms)) },
+                None => { return Err(status(Unavailable, m)) },
+            },
+            Err(e) => { return Err(status(Unavailable, e.message())) },
+        }
+    }
+    Err(status(Internal, "unreachable"))
+}
+
+// What a balanced client knows: its servers, when to look the names up
+// next, when it last did, and why there are none.
+struct Held {
+    servers: List[Server],
+    look: Int[ms],
+    looked: Int[ms],
+    why: Str,
+    closed: Bool,
+}
+
+// One address of one target.
+struct Server {
+    target: Str,
+    ip: Str,
+    conn: Option[http2.Client],
+    // when it was connected, which also tells one connection from the next
+    since: Int[ms],
+    // its answers about its health, and whether the last one was good
+    watch: Option[Stream],
+    well: Bool,
+    // how often in a row connecting failed, when it is tried next, and what
+    // was wrong the last time
+    tries: Int,
+    again: Int[ms],
+    last: Int[ms],
+    why: Str,
+}
+
+// Whether to connect to it now. While `any` server is up a lost one waits
+// its time; otherwise a second is enough.
+fn due(self: Server, now: Int[ms], any: Bool) -> Bool {
+    self.conn.is_none() && (now >= self.again || !any && now >= self.last + 1s)
+}
+
+fn tried(self: Server, now: Int[ms]) -> Server {
+    let wait = 1s * (1 << self.tries.min(4))
+    { self with tries: self.tries + 1, last: now, again: now + wait.min(10s).to(ms), why: "connecting took too long" }
+}
+
+// A connection to the server, and its health if that is asked for.
+fn connected(self: Server, net: Net, tls: Bool, health: Option[Str]) -> Result[(http2.Client, Option[Stream], Bool), Str] {
+    let to = limen_net_at(net, self.ip)
+    let h2 = if tls { http2.connect(to, self.target) } else { http2.connect_plain(to, self.target) }.map_error(|e| e.message())?
+    let Some(service) = health else {
+        return Result.Ok((h2, None, true))
+    }
+    let c = Client { to: One(h2), zip: false }
+    let ask = || {
+        let s = c.open("/grpc.health.v1.Health/Watch")?
+        s.send(protobuf.encode(HealthCheckRequest { service }))?
+        s.close_send()?
+        serving_next(s)
+    }
+    match ask() {
+        Result.Ok((s, well)) => Result.Ok((h2, Some(s), well)),
+        // it has no health checks
+        Err(e) if e.code == Unimplemented => Result.Ok((h2, None, true)),
+        Err(e) => {
+            h2.close()
+            Err("asking for its health: {e.message()}")
+        },
+    }
+}
+
+fn news(self: Stream) -> Bool {
+    self.buf.len() >= 5 || self.x.ready()
+}
+
+// The next word on a server's health, and the stream after it.
+fn serving_next(s: Stream) -> Result[(Stream, Bool), Status] {
+    let mut s = s
+    match s.recv()? {
+        Some(b) => {
+            let r: HealthCheckResponse = protobuf.decode(b).map_error(|e| status(Internal, e))?
+            Result.Ok((s, r.status == SERVING))
+        },
+        None => Err(status(Unavailable, "the server ended its health check")),
+    }
+}
+
+// The state with `f` done to the server that `s` is a copy of, unless its
+// connection is another one by now.
+fn with_server(self: Held, s: Server, f: fn(Server) -> Server) -> Held {
+    { self with servers: self.servers.map(|x| if x.target == s.target && x.ip == s.ip && x.since == s.since { f(x) } else { x }) }
+}
+
+// The state once the connection of `s` is found lost. It is made again at
+// once, unless it did not last a second, and the names are looked up soon.
+fn without(self: Held, s: Server, now: Int[ms]) -> Held {
+    let h = self.with_server(s, |x| if x.conn.is_none() {
+        x
+    } else {
+        let short = now - x.since < 1s
+        { x with conn: None, watch: None, tries: if short { x.tries } else { 0 }, again: if short { now + 1s } else { now }, why: "the connection was lost" }
+    })
+    { h with look: h.look.min((h.looked + 5s).max(now)) }
+}
+
+// The state after a lookup: each target with its addresses, `!` and the
+// reason where there are none.
+fn looked_up(self: Held, now: Int[ms], got: Result[List[(Str, Str)], IoError]) -> Held {
+    let found = match got {
+        Err(e) => { return { self with why: e.message() } },
+        Result.Ok(l) => l,
+    }
+    let mut why = if found.is_empty() { "there are no servers" } else { "" }
+    let mut servers: List[Server] = []
+    for (target, ips) in found {
+        if ips.starts_with("!") || ips == "" {
+            why = "{target}: {ips.slice(ips.len().min(1), ips.len())}"
+            servers = servers + self.servers.filter(|s| s.target == target)
+        } else {
+            for ip in ips.split(" ") {
+                if !servers.any(|s| s.target == target && s.ip == ip) {
+                    servers.push(self.servers.find(|s| s.target == target && s.ip == ip) ?? Server { target, ip, conn: None, since: 0ms, watch: None, well: false, tries: 0, again: now, last: now - 1h, why: "" })
+                }
+            }
+        }
+    }
+    if servers.is_empty() {
+        return { self with why }
+    }
+    { self with servers, why, look: if why == "" { now + 30s } else { now + 5s } }
+}
+
+// Whether there is upkeep to do, health aside when a task does the rest.
+fn wants(self: Held, now: Int[ms], tended: Bool) -> Bool {
+    if !tended && (now >= self.look || self.servers.any(|s| s.due(now, true))) {
+        return true
+    }
+    self.servers.any(|s| match (s.conn, s.watch) {
+        (Some(_), Some(w)) => w.news(),
+        _ => false,
+    })
+}
+
+// Why no server can take a call.
+fn none_up(self: Held) -> Str {
+    if self.closed {
+        return "the client is closed"
+    }
+    if self.servers.is_empty() {
+        return "no server is known: {self.why}"
+    }
+    let s = self.servers[0]
+    let more = if self.servers.len() > 1 { " (and {self.servers.len() - 1} more)" } else { "" }
+    let of = self.servers.find(|s| s.conn.is_none() && s.why != "") ?? s
+    if of.conn.is_some() {
+        "no server is healthy: {of.target} at {of.ip} says that it does not serve{more}"
+    } else {
+        "no server can be reached: {of.target} at {of.ip}: {of.why}{more}"
+    }
 }
 
 // ---------- serving ----------
@@ -375,6 +893,11 @@ pub struct ServerCall {
     started: Bool,
     // the client said it sends no more
     done: Bool,
+    // how the client's messages may be compressed, whether it reads gzip,
+    // and whether its answers go so
+    encoding: Str,
+    reads_gzip: Bool,
+    zip: Bool,
 }
 
 // One method a server answers: the path it is called at
@@ -383,12 +906,13 @@ pub struct ServerCall {
 pub struct Method {
     path: Str,
     run: fn(mut ServerCall) -> Result[(), Status],
+    about: Option[About],
 }
 
 // A method of any kind, its function reading the client's messages with
 // `recv` and sending its own with `send`.
 pub fn method(path: Str, run: fn(mut ServerCall) -> Result[(), Status]) -> Method {
-    Method { path, run }
+    Method { path, run, about: None }
 }
 
 // A unary method: one message in, one out. `run` is given the request's
@@ -409,7 +933,33 @@ pub fn unary(path: Str, run: fn(Bytes, List[http.Header]) -> Result[Bytes, Statu
             let resp = run(req, c.metadata)?
             c.send(resp)
         },
+        about: None,
     }
+}
+
+// A unary method of typed messages, which knows what they are, so that
+// `reflection` can say:
+//
+//   grpc.typed("/helloworld.Greeter/SayHello", |r: HelloRequest, md| {
+//       Ok(HelloReply { message: "Hello, {r.name}" })
+//   }, protobuf.of(), protobuf.of())
+//
+// A request that does not decode is INVALID_ARGUMENT.
+pub fn typed[Req, Resp](path: Str, run: fn(Req, List[http.Header]) -> Result[Resp, Status], req: protobuf.Of[Req], resp: protobuf.Of[Resp]) -> Method {
+    unary(path, |b, md| {
+        let r = decode_request((req.from)(b))?
+        Result.Ok((resp.to)(run(r, md)?))
+    }).describe(req, resp)
+}
+
+// The method with its answers compressed, for a client that reads gzip,
+// whether or not its request came so: `grpc.typed(...).gzip()`.
+pub fn gzip(self: Method) -> Method {
+    let run = self.run
+    { self with run: |mut c: ServerCall| {
+        let _ = c.gzip()
+        run(mut c)
+    } }
 }
 
 // What a method returns when a request's message does not decode:
@@ -468,7 +1018,7 @@ pub fn deadline_ms(self: ServerCall) -> Option[Int[ms]] {
 // The client's next message, or None once it sent its last.
 pub fn recv(mut self: ServerCall) -> Result[Option[Bytes], Status] {
     while true {
-        match next_message(self.buf) {
+        match next_message(self.buf, self.encoding) {
             Err(e) => { return Err(e) },
             Result.Ok(Some((msg, rest))) => {
                 self.buf = rest
@@ -500,6 +1050,16 @@ pub fn recv_message[T](mut self: ServerCall) -> Result[Option[T], Status] {
     panic("grpc.ServerCall.recv_message: the compiler writes this for each type it is used with")
 }
 
+// Compress the messages sent from here on, if the client reads gzip and
+// nothing was sent yet; whether they will be. A client that compresses its
+// own is answered so without asking.
+pub fn gzip(mut self: ServerCall) -> Bool {
+    if !self.started && self.reads_gzip {
+        self.zip = true
+    }
+    self.zip
+}
+
 // Send `metadata` as the response's headers, before any message. Once at
 // most; `send` sends the headers without metadata when it was not called.
 pub fn send_headers(mut self: ServerCall, metadata: List[http.Header] = []) -> Result[(), Status] {
@@ -507,6 +1067,9 @@ pub fn send_headers(mut self: ServerCall, metadata: List[http.Header] = []) -> R
         return Err(status(Internal, "the response's headers were sent already"))
     }
     let mut hs = [http.Header { name: "content-type", value: "application/grpc" }]
+    if self.zip {
+        hs.push(http.Header { name: "grpc-encoding", value: "gzip" })
+    }
     for m in metadata {
         let n = m.name.to_lower()
         if n == "" || n.starts_with(":") || n.starts_with("grpc-") || ["content-type", "te", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade"].contains(n) {
@@ -523,7 +1086,7 @@ pub fn send(mut self: ServerCall, msg: Bytes) -> Result[(), Status] {
     if !self.started {
         self.send_headers()?
     }
-    self.call.send(frame(msg)).map_error(|e| status(Cancelled, e.message()))
+    self.call.send(framed(msg, self.zip)).map_error(|e| status(Cancelled, e.message()))
 }
 
 // Send one message of a type with a protobuf form, encoded as
@@ -538,7 +1101,12 @@ pub fn send_message[T](mut self: ServerCall, msg: T) -> Result[(), Status] {
 fn finish_call(mut c: ServerCall, st: Status) -> Result[(), IoError] {
     if !c.started {
         c.started = true
-        c.call.send_head(200, [http.Header { name: "content-type", value: "application/grpc" }])?
+        // a client whose compression is not known here is told what is
+        let mut hs = [http.Header { name: "content-type", value: "application/grpc" }]
+        if st.code == Unimplemented && c.encoding != "" {
+            hs.push(http.Header { name: "grpc-accept-encoding", value: "gzip" })
+        }
+        c.call.send_head(200, hs)?
     }
     c.call.finish(trailers_of(st))
 }
@@ -567,7 +1135,14 @@ pub fn handler(methods: List[Method]) -> fn(http2.Call) -> Result[(), IoError] {
             call.send("not a gRPC request\n".to_bytes())?
             return call.finish()
         }
-        let mut c = ServerCall { call, path: r.path, metadata: r.headers, buf: bytes([]), started: false, done: false }
+        let encoding = r.header("grpc-encoding") ?? ""
+        let taken = r.header("grpc-accept-encoding")
+        // one that compresses and does not say what it reads reads the same
+        let reads_gzip = match taken {
+            Some(l) => l.split(",").any(|x| x.trim() == "gzip"),
+            None => encoding == "gzip",
+        }
+        let mut c = ServerCall { call, path: r.path, metadata: r.headers, buf: bytes([]), started: false, done: false, encoding, reads_gzip, zip: reads_gzip && encoding == "gzip" }
         let st = match methods.find(|m| m.path == r.path) {
             None => status(Unimplemented, "unknown method {r.path}"),
             Some(m) => match (m.run)(mut c) {
@@ -626,6 +1201,11 @@ pub fn raw_handler(methods: List[Raw]) -> fn(http2.Raw, mut http2.Reply) {
             return out.send(415, "text/plain; charset=utf-8", "not a gRPC request\n")
         }
         match raw_answer(methods, r) {
+            // a request that came compressed is answered so
+            Result.Ok(b) if r.body.len() > 0 && r.body.to_bytes()[0] == 1 => {
+                let hs = [http.Header { name: "content-type", value: "application/grpc" }, http.Header { name: "grpc-encoding", value: "gzip" }]
+                out.send_with(200, hs, framed(b, true).to_str(), ok_trailers())
+            },
             Result.Ok(b) => out.send(200, "application/grpc", frame(b).to_str(), ok_trailers()),
             Err(st) => out.send(200, "application/grpc", "", trailers_of(st)),
         }
@@ -654,7 +1234,7 @@ fn raw_answer(methods: List[Raw], r: http2.Raw) -> Result[Bytes, Status] {
         // one message, and all of it
         return (methods[i].run)(body.slice(5, body.len()), r)
     }
-    match next_message(body)? {
+    match next_message(body, r.header("grpc-encoding") ?? "")? {
         None if r.body == "" => Err(status(Internal, "the request holds no message")),
         None => Err(status(Internal, "the request's last message is cut short: {r.body.len()} bytes")),
         Some((msg, rest)) if rest.is_empty() => (methods[i].run)(msg, r),
@@ -717,8 +1297,11 @@ fn request_next[T](r: Result[Option[Bytes], Status], read: fn(Bytes) -> Result[T
 
 // The headers of a call: gRPC's own, then the metadata, which may not
 // take their names or HTTP/2's.
-fn request_headers(metadata: List[http.Header], deadline: Str) -> Result[List[http.Header], Status] {
-    let mut hs = [http.Header { name: "content-type", value: "application/grpc" }, http.Header { name: "te", value: "trailers" }]
+fn request_headers(metadata: List[http.Header], deadline: Str, zip: Bool) -> Result[List[http.Header], Status] {
+    let mut hs = [http.Header { name: "content-type", value: "application/grpc" }, http.Header { name: "te", value: "trailers" }, http.Header { name: "grpc-accept-encoding", value: "gzip" }]
+    if zip {
+        hs.push(http.Header { name: "grpc-encoding", value: "gzip" })
+    }
     if deadline != "" {
         hs.push(http.Header { name: "grpc-timeout", value: deadline })
     }
@@ -762,6 +1345,13 @@ fn answer(r: http2.Response) -> Result[Bytes, Status] {
     if st.code != Ok {
         return Err(st)
     }
+    if !r.body.is_empty() && r.body[0] == 1 {
+        return match next_message(r.body, http.find_header(r.headers, "grpc-encoding") ?? "")? {
+            Some((msg, rest)) if rest.is_empty() => Result.Ok(msg),
+            Some(_) => Err(status(Internal, "the response holds more than one message")),
+            None => Err(status(Internal, "the response's message is cut short")),
+        }
+    }
     unframe(r.body).map_error(|e| status(Internal, e))
 }
 
@@ -804,6 +1394,730 @@ fn of_http(n: Int) -> Code {
     }
 }
 
+// ---------- health ----------
+
+enum ServingStatus {
+    UNKNOWN,
+    SERVING,
+    NOT_SERVING,
+    SERVICE_UNKNOWN,
+}
+
+struct HealthCheckRequest {
+    service: Str @field(1),
+}
+
+struct HealthCheckResponse {
+    status: ServingStatus @field(1),
+}
+
+struct HealthListRequest {}
+
+struct HealthListResponse {
+    statuses: Map[Str, HealthCheckResponse] @field(1),
+}
+
+// What a server says about its health, under the names of its services. It
+// answers `grpc.health.v1.Health`, which load balancers, `grpc.balance` and
+// Kubernetes ask (a probe with `grpc: { port: 50051 }`):
+//
+//   let health = grpc.health()
+//   grpc.serve_until(server, l, stop, methods + health.methods())
+//
+// The server as a whole, whose name is `""`, serves from the start.
+pub struct Health {
+    put: fn(Str, Bool),
+    all: fn() -> Map[Str, Bool],
+    halt: fn(),
+    halted: fn() -> Bool,
+    // a watcher's channel, which gets something after each change, and its
+    // number to leave with
+    join: fn() -> (Int, fn()),
+    leave: fn(Int),
+}
+
+pub fn health() -> Health {
+    let first: Map[Str, Bool] = map()
+    let said = shared({
+        let mut m = first
+        m[""] = true
+        m
+    })
+    let over = atomic(0)
+    let ids = atomic(0)
+    let chans: Shared[Map[Int, Chan[()]]] = shared(map())
+    let tell = || {
+        for ch in chans.get().values() {
+            select {
+                ch.send(()) => (),
+                // it has not seen the change before yet
+                _ => (),
+            }
+        }
+    }
+    Health {
+        put: |service, well| {
+            let _ = said.update(|m| {
+                let mut m = m
+                m[service] = well && over.get() == 0
+                m
+            })
+            tell()
+        },
+        all: || said.get(),
+        halt: || {
+            over.set(1)
+            let _ = said.update(|m| {
+                let mut m = m
+                for k in m.keys() {
+                    m[k] = false
+                }
+                m
+            })
+            tell()
+        },
+        halted: || over.get() == 1,
+        join: || {
+            let id = ids.add(1)
+            let ch: Chan[()] = channel(1)
+            let _ = chans.update(|m| {
+                let mut m = m
+                m[id] = ch
+                m
+            })
+            (id, || {
+                let _ = ch.recv()
+            })
+        },
+        leave: |id| {
+            let _ = chans.update(|m| {
+                let mut m = m
+                m.remove(id)
+                m
+            })
+        },
+    }
+}
+
+// Say whether the service of that name, `"shop.Users"`, serves; `""` is the
+// server as a whole. Those who watch it are told.
+pub fn set(self: Health, service: Str, serving: Bool) {
+    (self.put)(service, serving)
+}
+
+// Say from now on that nothing serves, whatever `set` says, and end the
+// calls that watch, which would keep a server that is stopping from ending.
+// For the moment a server is told to stop, so that its clients go elsewhere:
+//
+//   g.go(|| { let _ = stop.recv(); health.stop() })
+pub fn stop(self: Health) {
+    (self.halt)()
+}
+
+fn status_of(self: Health, service: Str) -> Option[ServingStatus] {
+    (self.all)().get(service).map(|well| if well { SERVING } else { NOT_SERVING })
+}
+
+// The methods of `grpc.health.v1.Health`, to serve with the others.
+pub fn methods(self: Health) -> List[Method] {
+    let check = typed("/grpc.health.v1.Health/Check", |r: HealthCheckRequest, _md| match self.status_of(r.service) {
+        Some(s) => Result.Ok(HealthCheckResponse { status: s }),
+        None => Err(status(NotFound, "no service `{r.service}` is known here")),
+    }, protobuf.of(), protobuf.of())
+    let list = typed("/grpc.health.v1.Health/List", |_r: HealthListRequest, _md| {
+        let mut statuses: Map[Str, HealthCheckResponse] = map()
+        let all = (self.all)()
+        for (k, well) in all.entries() {
+            statuses[k] = HealthCheckResponse { status: if well { SERVING } else { NOT_SERVING } }
+        }
+        Result.Ok(HealthListResponse { statuses })
+    }, protobuf.of(), protobuf.of())
+    let about_req: protobuf.Of[HealthCheckRequest] = protobuf.of()
+    let about_resp: protobuf.Of[HealthCheckResponse] = protobuf.of()
+    let watch = method("/grpc.health.v1.Health/Watch", |mut c: ServerCall| {
+        let r: HealthCheckRequest = match c.recv()? {
+            Some(b) => decode_request(protobuf.decode(b))?,
+            None => { return Err(status(Internal, "the client sent no message")) },
+        }
+        let (id, changed) = (self.join)()
+        defer (self.leave)(id)
+        let gone: Chan[()] = channel(2)
+        let call = c.call
+        let _ = group g until gone.recv() {
+            g.go(|| {
+                call.wait_gone()
+                gone.send(())
+            })
+            let mut last: Option[ServingStatus] = None
+            while true {
+                // one that is not known now may be later
+                let now = self.status_of(r.service) ?? SERVICE_UNKNOWN
+                if last != Some(now) {
+                    last = Some(now)
+                    if c.send(protobuf.encode(HealthCheckResponse { status: now })).is_err() {
+                        break
+                    }
+                }
+                if (self.halted)() {
+                    break
+                }
+                changed()
+            }
+            gone.send(())
+        }
+        if (self.halted)() { Err(status(Unavailable, "the server is stopping")) } else { Result.Ok(()) }
+    }).describe(about_req, about_resp, sends_many: true)
+    [check, list, watch]
+}
+
+// Ask the server whether `service` serves; `""` is the server as a whole.
+// NOT_FOUND when it does not know the name, UNIMPLEMENTED when it has no
+// health checks.
+pub fn healthy(self: Client, service: Str = "") -> Result[Bool, Status] {
+    let r: HealthCheckResponse = protobuf.decode(self.call_bytes("/grpc.health.v1.Health/Check", protobuf.encode(HealthCheckRequest { service }))?).map_error(|e| status(Internal, e))?
+    Result.Ok(r.status == SERVING)
+}
+
+// ---------- reflection ----------
+
+// What a method takes and gives, for reflection.
+struct About {
+    req: (Str, List[protobuf.Type]),
+    resp: (Str, List[protobuf.Type]),
+    takes_many: Bool,
+    sends_many: Bool,
+}
+
+// The method with what it takes and gives, for `reflection` to tell, where
+// `typed` does not know it: `grpc.method(path, run).describe(protobuf.of(),
+// protobuf.of(), sends_many: true)`, with the types from the annotations of
+// two variables or `protobuf.Of[...]` arguments. `takes_many` and
+// `sends_many` say that the client or the server sends any number of
+// messages.
+pub fn describe[Req, Resp](self: Method, req: protobuf.Of[Req], resp: protobuf.Of[Resp], takes_many: Bool = false, sends_many: Bool = false) -> Method {
+    { self with about: Some(About { req: (req.name, req.types), resp: (resp.name, resp.types), takes_many, sends_many }) }
+}
+
+// The parts of descriptor.proto that are written and read here, by its
+// names and numbers.
+struct FileSet {
+    file: List[Bytes] @field(1),
+}
+
+struct FileDesc {
+    name: Str @field(1),
+    package: Str @field(2),
+    dependency: List[Str] @field(3),
+    message_type: List[MessageDesc] @field(4),
+    enum_type: List[EnumDesc] @field(5),
+    service: List[ServiceDesc] @field(6),
+    extension: List[FieldDesc] @field(7),
+    syntax: Str @field(12),
+}
+
+struct MessageDesc {
+    name: Str @field(1),
+    field: List[FieldDesc] @field(2),
+    nested_type: List[MessageDesc] @field(3),
+    enum_type: List[EnumDesc] @field(4),
+    extension: List[FieldDesc] @field(6),
+    options: Option[MessageOptions] @field(7),
+    oneof_decl: List[OneofDesc] @field(8),
+}
+
+struct MessageOptions {
+    map_entry: Bool @field(7),
+}
+
+struct OneofDesc {
+    name: Str @field(1),
+}
+
+struct FieldDesc {
+    name: Str @field(1),
+    extendee: Option[Str] @field(2),
+    number: Int32 @field(3),
+    label: Int32 @field(4),
+    kind: Int32 @field(5),
+    type_name: Option[Str] @field(6),
+    oneof_index: Option[Int32] @field(9),
+    proto3_optional: Bool @field(17),
+}
+
+struct EnumDesc {
+    name: Str @field(1),
+    value: List[EnumValueDesc] @field(2),
+}
+
+struct EnumValueDesc {
+    name: Str @field(1),
+    number: Option[Int32] @field(2),
+}
+
+struct ServiceDesc {
+    name: Str @field(1),
+    method: List[MethodDesc] @field(2),
+}
+
+struct MethodDesc {
+    name: Str @field(1),
+    input_type: Str @field(2),
+    output_type: Str @field(3),
+    client_streaming: Bool @field(5),
+    server_streaming: Bool @field(6),
+}
+
+struct ServerReflectionRequest {
+    host: Str @field(1),
+    message_request: Option[Asked],
+}
+
+enum Asked {
+    FileByFilename(Str) @field(3),
+    FileContainingSymbol(Str) @field(4),
+    FileContainingExtension(ExtensionRequest) @field(5),
+    AllExtensionNumbersOfType(Str) @field(6),
+    ListServices(Str) @field(7),
+}
+
+struct ExtensionRequest {
+    containing_type: Str @field(1),
+    extension_number: Int32 @field(2),
+}
+
+struct ServerReflectionResponse {
+    valid_host: Str @field(1),
+    original_request: ServerReflectionRequest @field(2),
+    message_response: Option[Told],
+}
+
+enum Told {
+    FileDescriptorResponse(FilesFound) @field(4),
+    AllExtensionNumbersResponse(ExtensionNumbersFound) @field(5),
+    ListServicesResponse(ServicesFound) @field(6),
+    ErrorResponse(NotThere) @field(7),
+}
+
+struct FilesFound {
+    file_descriptor_proto: List[Bytes] @field(1),
+}
+
+struct ExtensionNumbersFound {
+    base_type_name: Str @field(1),
+    extension_number: List[Int32] @field(2),
+}
+
+struct ServicesFound {
+    service: List[ServiceFound] @field(1),
+}
+
+struct ServiceFound {
+    name: Str @field(1),
+}
+
+struct NotThere {
+    error_code: Int32 @field(1),
+    error_message: Str @field(2),
+}
+
+// Everything reflection answers from: the files by name, with the names of
+// those they need, and where each name and each extension stands.
+struct Index {
+    services: List[Str],
+    files: Map[Str, (Bytes, List[Str])],
+    symbols: Map[Str, Str],
+    extensions: Map[Str, Map[Int, Str]],
+}
+
+// The methods of gRPC's reflection service, for the versions `v1` and
+// `v1alpha`: what `methods` are and what they take, for `grpcurl`, Postman
+// and their like, which then need no `.proto` files.
+//
+//   grpc.serve_forever(server, l, methods + grpc.reflection(methods))
+//
+// A method says what it takes when it was made with `typed` or has a
+// `describe`; the others are only listed by their service. The descriptions
+// are of the Limen types: a struct is a message under its own name, with
+// its fields and their numbers, and a variant `Paid` of an enum `Phase` is
+// `PHASE_PAID`, unless its name is all capitals.
+//
+// `files` are descriptor sets written by `protoc --include_imports
+// --descriptor_set_out`, for a server that has its `.proto` files: what they
+// hold is told as it stands there, comments and options included, before
+// what the types say. One that does not read is left out.
+//
+// Whoever can call a server with it sees all its methods.
+pub fn reflection(methods: List[Method], files: List[Bytes] = []) -> List[Method] {
+    let bare = ["/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo"]
+    let req: protobuf.Of[ServerReflectionRequest] = protobuf.of()
+    let resp: protobuf.Of[ServerReflectionResponse] = protobuf.of()
+    let own = bare.map(|p| method(p, |mut _c: ServerCall| Result.Ok(())).describe(req, resp, takes_many: true, sends_many: true))
+    let index = index_of(methods + own, files)
+    own.map(|m| { m with run: |mut c: ServerCall| {
+        while let Some(b) = c.recv()? {
+            let r: ServerReflectionRequest = decode_request(protobuf.decode(b))?
+            let told = match r.message_request {
+                Some(a) => index.answer(a),
+                None => not_there(InvalidArgument, "the request asks for nothing"),
+            }
+            c.send(protobuf.encode(ServerReflectionResponse { valid_host: r.host, original_request: r, message_response: Some(told) }))?
+        }
+        Result.Ok(())
+    } })
+}
+
+fn not_there(c: Code, why: Str) -> Told {
+    ErrorResponse(NotThere { error_code: c.number().to_int32(), error_message: why })
+}
+
+fn answer(self: Index, a: Asked) -> Told {
+    match a {
+        FileByFilename(n) => self.with_needs(self.files.get(n).map(|_| n), "the file `{n}`"),
+        FileContainingSymbol(n) => {
+            let bare = if n.starts_with(".") { n.slice(1, n.len()) } else { n }
+            self.with_needs(self.symbols.get(bare), "`{n}`")
+        },
+        FileContainingExtension(x) => self.with_needs(self.extensions.get(x.containing_type).flat_map(|m| m.get(x.extension_number.to_int())), "the extension {x.extension_number} of `{x.containing_type}`"),
+        AllExtensionNumbersOfType(n) => if self.symbols.contains(n) {
+            let all = (self.extensions.get(n) ?? map()).keys().map(|k| k.to_int32())
+            AllExtensionNumbersResponse(ExtensionNumbersFound { base_type_name: n, extension_number: all })
+        } else {
+            not_there(NotFound, "`{n}` is not known here")
+        },
+        ListServices(_) => ListServicesResponse(ServicesFound { service: self.services.map(|name| ServiceFound { name }) }),
+    }
+}
+
+// The file of that name and all that it needs, itself first.
+fn with_needs(self: Index, name: Option[Str], what: Str) -> Told {
+    let Some(first) = name else { return not_there(NotFound, "{what} is not known here") }
+    let mut names = [first]
+    let mut out: List[Bytes] = []
+    let mut at = 0
+    while at < names.len() {
+        if let Some((b, needs)) = self.files.get(names[at]) {
+            out.push(b)
+            for n in needs {
+                if !names.contains(n) {
+                    names.push(n)
+                }
+            }
+        }
+        at = at + 1
+    }
+    FileDescriptorResponse(FilesFound { file_descriptor_proto: out })
+}
+
+// `("shop.v1", "Users", "Get")` of `/shop.v1.Users/Get`.
+fn path_parts(path: Str) -> Option[(Str, Str, Str)] {
+    match path.split("/") {
+        ["", service, name] if service != "" && name != "" => {
+            let words = service.split(".")
+            let n = words.len() - 1
+            Some((words.take(n).join("."), words[n], name))
+        },
+        _ => None,
+    }
+}
+
+fn in_package(package: Str, name: Str) -> Str {
+    if package == "" { name } else { "{package}.{name}" }
+}
+
+fn index_of(methods: List[Method], files: List[Bytes]) -> Index {
+    let mut index = Index { services: [], files: map(), symbols: map(), extensions: map() }
+    for set in files {
+        let read: Result[FileSet, Str] = protobuf.decode(set)
+        for b in read.map(|s| s.file) ?? [] {
+            let file: Result[FileDesc, Str] = protobuf.decode(b)
+            if let Result.Ok(f) = file {
+                index.add(f, b)
+            }
+        }
+    }
+    // the methods to describe, by package and service, in their order
+    let mut packages: Map[Str, Map[Str, List[(Str, About)]]] = map()
+    for m in methods {
+        let Some((package, service, name)) = path_parts(m.path) else { continue }
+        let full = in_package(package, service)
+        if !index.services.contains(full) {
+            index.services.push(full)
+        }
+        let Some(about) = m.about else { continue }
+        if index.symbols.contains(full) {
+            // a file has it
+            continue
+        }
+        let mut services = packages.get(package) ?? map()
+        let mut its = services.get(service) ?? []
+        if !its.any(|x| x.0 == name) {
+            its.push((name, about))
+        }
+        services[service] = its
+        packages[package] = services
+    }
+    index.services = index.services.sort()
+    for (package, services) in packages.entries() {
+        let mut name = if package == "" { "services.proto" } else { "{package}.proto" }
+        while index.files.contains(name) {
+            name = "limen/" + name
+        }
+        let f = file_of(name, package, services)
+        index.add(f, protobuf.encode(f))
+    }
+    index
+}
+
+// Put a file with all it names into the index; the first of a name stays.
+fn add(mut self: Index, f: FileDesc, b: Bytes) {
+    if self.files.contains(f.name) {
+        return
+    }
+    self.files[f.name] = (b, f.dependency)
+    for e in f.enum_type {
+        self.add_enum(f.package, e, f.name)
+    }
+    for m in f.message_type {
+        self.add_message(f.package, m, f.name)
+    }
+    for s in f.service {
+        let full = in_package(f.package, s.name)
+        self.add_name(full, f.name)
+        for m in s.method {
+            self.add_name("{full}.{m.name}", f.name)
+        }
+    }
+    self.add_extensions(f.package, f.extension, f.name)
+}
+
+fn add_name(mut self: Index, name: Str, file: Str) {
+    if !self.symbols.contains(name) {
+        self.symbols[name] = file
+    }
+}
+
+fn add_enum(mut self: Index, scope: Str, e: EnumDesc, file: Str) {
+    self.add_name(in_package(scope, e.name), file)
+    // an enum's values are names beside it, as in C
+    for v in e.value {
+        self.add_name(in_package(scope, v.name), file)
+    }
+}
+
+fn add_message(mut self: Index, scope: Str, m: MessageDesc, file: Str) {
+    let full = in_package(scope, m.name)
+    self.add_name(full, file)
+    for f in m.field {
+        self.add_name("{full}.{f.name}", file)
+    }
+    for o in m.oneof_decl {
+        self.add_name("{full}.{o.name}", file)
+    }
+    for e in m.enum_type {
+        self.add_enum(full, e, file)
+    }
+    for n in m.nested_type {
+        self.add_message(full, n, file)
+    }
+    self.add_extensions(full, m.extension, file)
+}
+
+fn add_extensions(mut self: Index, scope: Str, all: List[FieldDesc], file: Str) {
+    for x in all {
+        self.add_name(in_package(scope, x.name), file)
+        let of = x.extendee ?? ""
+        let bare = if of.starts_with(".") { of.slice(1, of.len()) } else { of }
+        let mut its = self.extensions.get(bare) ?? map()
+        its[x.number.to_int()] = file
+        self.extensions[bare] = its
+    }
+}
+
+// The file that describes a package's services and every type they reach.
+fn file_of(name: Str, package: Str, services: Map[Str, List[(Str, About)]]) -> FileDesc {
+    let mut f = FileDesc { name, package, dependency: [], message_type: [], enum_type: [], service: [], extension: [], syntax: "proto3" }
+    // a type's name in the file, by all that it is made of: two methods may
+    // each have a type `Item`, the same one or not
+    let mut names: Map[Str, Str] = map()
+    let mut taken: Map[Str, Bool] = map()
+    for s in services.keys() {
+        taken[s] = true
+    }
+    for (service, methods) in services.entries() {
+        let mut out: List[MethodDesc] = []
+        for (method, a) in methods {
+            let input_type = f.add_types(a.req, mut names, mut taken)
+            let output_type = f.add_types(a.resp, mut names, mut taken)
+            out.push(MethodDesc { name: method, input_type, output_type, client_streaming: a.takes_many, server_streaming: a.sends_many })
+        }
+        f.service.push(ServiceDesc { name: service, method: out })
+    }
+    f
+}
+
+fn type_name(t: protobuf.Type) -> Str {
+    match t {
+        protobuf.Type.Message(n, _) => n,
+        protobuf.Type.Enum(n, _) => n,
+    }
+}
+
+// A name that `taken` does not hold, which it does afterwards.
+fn free_name(mut taken: Map[Str, Bool], name: Str) -> Str {
+    let mut n = name
+    let mut i = 2
+    while taken.contains(n) {
+        n = "{name}{i}"
+        i = i + 1
+    }
+    taken[n] = true
+    n
+}
+
+// Add a message and what it reaches, but for what is there already; the
+// full name of the message.
+fn add_types(mut self: FileDesc, of: (Str, List[protobuf.Type]), mut names: Map[Str, Str], mut taken: Map[Str, Bool]) -> Str {
+    let (top, types) = of
+    let mut by_name: Map[Str, protobuf.Type] = map()
+    for t in types {
+        by_name[type_name(t)] = t
+    }
+    // this type's names to the file's
+    let mut here: Map[Str, Str] = map()
+    let mut fresh: List[protobuf.Type] = []
+    for t in types {
+        let n = type_name(t)
+        // the type with all it reaches, written out
+        let mut reach = [n]
+        let mut text = ""
+        let mut at = 0
+        while at < reach.len() {
+            if let Some(r) = by_name.get(reach[at]) {
+                text = text + "{r}\n"
+                if let protobuf.Type.Message(_, fields) = r {
+                    for x in fields {
+                        if x.of != "" && !reach.contains(x.of) {
+                            reach.push(x.of)
+                        }
+                    }
+                }
+            }
+            at = at + 1
+        }
+        here[n] = names.get(text) ?? {
+            let name = free_name(mut taken, n)
+            names[text] = name
+            fresh.push(t)
+            name
+        }
+    }
+    let package = self.package
+    let full = |n: Str| "." + in_package(package, here.get(n) ?? n)
+    for t in fresh {
+        match t {
+            protobuf.Type.Message(n, fields) => { self.message_type.push(message_desc(here.get(n) ?? n, full(n), fields, full)) },
+            protobuf.Type.Enum(n, variants) => { self.enum_type.push(enum_desc(here.get(n) ?? n, variants, mut taken)) },
+        }
+    }
+    full(top)
+}
+
+fn message_desc(name: Str, own: Str, fields: List[protobuf.Field], full: fn(Str) -> Str) -> MessageDesc {
+    let mut m = MessageDesc { name, field: [], nested_type: [], enum_type: [], extension: [], options: None, oneof_decl: [] }
+    let mut taken: Map[Str, Bool] = map()
+    // the oneofs come first, then one for each optional field, which is how
+    // proto3 says that a field may be missing
+    let mut oneofs: List[Str] = []
+    for f in fields {
+        if let protobuf.Label.OneOf(o) = f.label {
+            if !oneofs.contains(o) {
+                oneofs.push(o)
+            }
+        }
+    }
+    let mut alone: List[Str] = []
+    for f in fields {
+        let field = free_name(mut taken, f.name)
+        let scalar = kind_number(f.kind)
+        let type_name = if f.of == "" { None } else { Some(full(f.of)) }
+        let one = FieldDesc { name: field, extendee: None, number: f.number.to_int32(), label: 1, kind: scalar, type_name, oneof_index: None, proto3_optional: false }
+        m.field.push(match f.label {
+            protobuf.Label.One => one,
+            protobuf.Label.Repeated => { one with label: 3 },
+            protobuf.Label.OneOf(o) => { one with oneof_index: Some(place(oneofs, o).to_int32()) },
+            // a message is there or not without it
+            protobuf.Label.Optional if f.kind == "message" => one,
+            protobuf.Label.Optional => {
+                alone.push(field)
+                { one with oneof_index: Some((oneofs.len() + alone.len() - 1).to_int32()), proto3_optional: true }
+            },
+            protobuf.Label.MapOf(key) => {
+                let entry = free_name(mut taken, camel(f.name) + "Entry")
+                m.nested_type.push(MessageDesc {
+                    name: entry,
+                    field: [{ one with name: "key", number: 1, kind: kind_number(key), type_name: None }, { one with name: "value", number: 2 }],
+                    nested_type: [],
+                    enum_type: [],
+                    extension: [],
+                    options: Some(MessageOptions { map_entry: true }),
+                    oneof_decl: [],
+                })
+                { one with label: 3, kind: kind_number("message"), type_name: Some("{own}.{entry}") }
+            },
+        })
+    }
+    for o in oneofs + alone.map(|o| "_" + o) {
+        m.oneof_decl.push(OneofDesc { name: free_name(mut taken, o) })
+    }
+    m
+}
+
+// An enum as proto3 has them: the first value is the one numbered 0, and
+// its values' names, which stand beside the enum's, start with it.
+fn enum_desc(name: Str, variants: List[(Str, Int)], mut taken: Map[Str, Bool]) -> EnumDesc {
+    let caps = variants.all(|x| x.0 == x.0.to_upper() && !taken.contains(x.0))
+    let of = |v: Str| if caps { v } else { capitals(name) + "_" + capitals(v) }
+    let mut all = variants.filter(|x| x.1 == 0) + variants.filter(|x| x.1 != 0)
+    if !variants.any(|x| x.1 == 0) {
+        all = [(if caps { capitals(name) + "_UNSPECIFIED" } else { "Unspecified" }, 0)] + all
+    }
+    let mut value: List[EnumValueDesc] = []
+    for (v, n) in all {
+        value.push(EnumValueDesc { name: free_name(mut taken, of(v)), number: Some(n.to_int32()) })
+    }
+    EnumDesc { name, value }
+}
+
+// protobuf's number for a kind of field.
+fn kind_number(kind: Str) -> Int32 {
+    let all = ["double", "float", "int64", "uint64", "int32", "fixed64", "fixed32", "bool", "string", "group", "message", "bytes", "uint32", "enum", "sfixed32", "sfixed64", "sint32", "sint64"]
+    (place(all, kind) + 1).to_int32()
+}
+
+// Where `x` stands in `all`, which holds it.
+fn place(all: List[Str], x: Str) -> Int {
+    all.take_while(|y| y != x).len()
+}
+
+// `PartlyPaid` and `HTTPError` as `PARTLY_PAID` and `HTTP_ERROR`.
+fn capitals(s: Str) -> Str {
+    let big = |c: Int| c >= 65 && c <= 90
+    let b = s.to_bytes()
+    let mut out: List[Int] = []
+    for i in 0..<b.len() {
+        if i > 0 && big(b[i]) && b[i - 1] != 95 && (!big(b[i - 1]) || i + 1 < b.len() && b[i + 1] >= 97) {
+            out.push(95)
+        }
+        out.push(b[i])
+    }
+    bytes(out).to_str().to_upper()
+}
+
+// `by_name` as `ByName`, as protoc names a map's entries.
+fn camel(s: Str) -> Str {
+    s.split("_").map(|w| w.slice(0, w.len().min(1)).to_upper() + w.slice(w.len().min(1), w.len())).join("")
+}
+
 // ---------- framing ----------
 
 // A message as gRPC sends it: a byte saying it is not compressed, its
@@ -822,7 +2136,7 @@ pub fn frame(msg: Bytes) -> Bytes {
 }
 
 // The one message in a unary response's body, or why the body is not
-// exactly one uncompressed message.
+// exactly one message that is not compressed.
 pub fn unframe(body: Bytes) -> Result[Bytes, Str] {
     if body.is_empty() {
         return Err("the response holds no message")
@@ -831,7 +2145,7 @@ pub fn unframe(body: Bytes) -> Result[Bytes, Str] {
         return Err("the response's message is cut short: {body.len()} bytes")
     }
     if body[0] == 1 {
-        return Err("the response's message is compressed, and no compression was asked for")
+        return Err("the response's message is compressed")
     }
     if body[0] != 0 {
         return Err("the response's message has the flags {body[0]}")

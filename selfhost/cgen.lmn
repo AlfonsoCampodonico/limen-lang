@@ -1676,6 +1676,8 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                 ("limen_udp_conn_train" | "limen_udp_peer_train", [sock, b, n]) => self.set(ind, dst, "w_udp_train({sock}, {b}, {n})"),
                 ("limen_udp_same", [a, b]) => self.set(ind, dst, "w_udp_same({a}, {b})"),
                 ("limen_udp_again", [l, n]) => self.set(ind, dst, "w_udp_again({l}, {n})"),
+                ("limen_net_addresses", [n, a]) => self.set(ind, dst, "w_net_addresses({n}, {a})"),
+                ("limen_net_at", [n, ip]) => self.set(ind, dst, "w_net_at({n}, {ip})"),
                 ("limen_listen_again", [l, n]) => self.set(ind, dst, "w_listen_again({l}, {n})"),
                 ("limen_listen_last", [l]) => {
                     self.line(ind, "w_listen_last({l});")

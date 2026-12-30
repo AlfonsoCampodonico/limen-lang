@@ -1413,6 +1413,7 @@ typedef struct WRevoke { int64_t rc; int off; struct WRevoke *parent; } WRevoke;
 struct WCap {
   int64_t rc; int kind;
   char **hosts; int nhosts;   /* Net: allowlist entries */
+  char *at;                   /* Net: the one address its connections go to, whatever the name resolves to (w_net_at), or NULL */
   char *root; bool ro;        /* Fs: realpath of root, NULL = not granted */
   bool named;                 /* Fs: `fs=args`, the files the command line names (w_named), with no root */
   int fd; int port;           /* Listener, Conn, UdpConn, UdpListener: the socket */
@@ -2321,6 +2322,8 @@ W_RT WStr *w_udp_train(WCap *c, WStr *s, int64_t seg);
 W_RT int64_t w_udp_same(WCap *a, WCap *b);
 W_RT WCap *w_udp_again(WCap *l, int64_t n);
 W_RT WCap *w_listen_again(WCap *l, int64_t n);
+W_RT WStr *w_net_addresses(WCap *n, WStr *addr);  /* for std grpc's balanced clients */
+W_RT WCap *w_net_at(WCap *n, WStr *ip);
 W_RT void w_listen_last(WCap *l);
 W_RT WStr *w_quic(WCap *s, int64_t op, int64_t id, int64_t level, WStr *a, WStr *b, WStr *c);
 /* `--profile`: a sampling CPU profile. Every function counts its calls and

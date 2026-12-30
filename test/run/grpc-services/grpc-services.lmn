@@ -1,0 +1,212 @@
+// The services beside a server's own: health, reflection, and gzip.
+use grpc
+use http
+use http2
+use protobuf
+
+enum Phase {
+    Open @field(1),
+    PartlyPaid @field(2),
+}
+
+struct Line {
+    text: Str @field(1),
+    phase: Phase @field(2),
+}
+
+struct Order {
+    lines: List[Line] @field(1),
+    note: Option[Str] @field(2),
+    prices: Map[Str, Int] @field(3),
+}
+
+// what the health and reflection services send, as this side reads them
+struct Name {
+    name: Str @field(1),
+}
+
+struct Word {
+    status: Int @field(1),
+}
+
+struct Ask {
+    symbol: Option[Str] @field(4),
+    extension: Option[Name] @field(5),
+    list: Option[Str] @field(7),
+}
+
+struct Files {
+    files: List[File] @field(1),
+}
+
+struct File {
+    name: Str @field(1),
+    package: Str @field(2),
+    needs: List[Str] @field(3),
+    messages: List[Message] @field(4),
+    enums: List[Message] @field(5),
+    services: List[Message] @field(6),
+    syntax: Str @field(12),
+}
+
+struct Message {
+    name: Str @field(1),
+    parts: List[Name] @field(2),
+    nested: List[Name] @field(3),
+}
+
+// a descriptor set, as protoc writes one
+struct Set {
+    files: List[File] @field(1),
+}
+
+struct Services {
+    names: List[Name] @field(1),
+}
+
+struct NotThere {
+    code: Int @field(1),
+    why: Str @field(2),
+}
+
+struct Told {
+    files: Option[Files] @field(4),
+    services: Option[Services] @field(6),
+    error: Option[NotThere] @field(7),
+}
+
+fn long(n: Int) -> Str {
+    (0..<n).map(|_i| "abcdefgh").join("")
+}
+
+fn ask(s: grpc.Stream, a: Ask, out: Stdout) {
+    let mut s = s
+    let _ = s.send_message(a)
+    let r: Result[Option[Told], grpc.Status] = s.recv_message()
+    let Ok(Some(t)) = r else {
+        out.print("reflection: {r.map(|_t| "")}")
+        return
+    }
+    if let Some(l) = t.services {
+        out.print("services: {l.names.map(|n| n.name)}")
+    }
+    if let Some(e) = t.error {
+        out.print("error: {e.code} {e.why}")
+    }
+    for f in t.files.map(|x| x.files) ?? [] {
+        out.print("file {f.name} package {f.package} {f.syntax}")
+        for m in f.messages + f.enums + f.services {
+            out.print("  {m.name}: {m.parts.map(|p| p.name)} {m.nested.map(|p| p.name)}")
+        }
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let (clock, net) = (root.clock, root.net)
+    let Ok(l) = root.listen.on("127.0.0.1:0") else { panic("listen") }
+    let Ok(raw) = root.listen.on("127.0.0.1:0") else { panic("listen") }
+    let health = grpc.health()
+    health.set("t.Orders", false)
+    let double = grpc.typed("/t.Orders/Double", |o: Order, _md| Ok(Order { lines: o.lines + o.lines, note: Some("{o.lines.len()}"), prices: map() }), protobuf.of(), protobuf.of())
+    let echo = grpc.method("/t.Orders/Echo", |mut c: grpc.ServerCall| {
+        let _ = c.gzip()
+        while let Some(b) = c.recv()? {
+            c.send(b)?
+        }
+        Ok(())
+    })
+    let by_file = grpc.unary("/h.Own/Do", |b, _md| Ok(b))
+    let set = Set { files: [
+        File { name: "h/own.proto", package: "h", needs: ["h/dep.proto"], messages: [], enums: [], services: [Message { name: "Own", parts: [Name { name: "Do" }], nested: [] }], syntax: "proto3" },
+        File { name: "h/dep.proto", package: "h", needs: [], messages: [Message { name: "Dep", parts: [], nested: [] }], enums: [], services: [], syntax: "proto3" },
+    ] }
+    let methods = [double, echo, by_file] + health.methods()
+    let stop: Chan[()] = channel(1)
+    let done: Chan[()] = channel(1)
+    let _ = group g until done.recv() {
+        g.go(|| {
+            let _ = grpc.serve_until(http2.server(clock), l, stop, methods + grpc.reflection(methods, [protobuf.encode(set), bytes([1, 2, 3])]))
+        })
+        g.go(|| {
+            let _ = grpc.serve_raw(http2.server(clock), raw, [grpc.raw("/t.Raw/Echo", |b, _r| Ok(b))])
+        })
+        let Ok(c) = grpc.connect_plain(net, "127.0.0.1:{l.port()}") else { panic("connect") }
+        let z = c.gzip()
+
+        out.print("health: {c.healthy()} {c.healthy("t.Orders")} {c.healthy("no").is_err()}")
+        health.set("t.Orders", true)
+        out.print("then: {c.healthy("t.Orders")}")
+
+        let line = Line { text: long(100), phase: PartlyPaid }
+        for (name, x) in [("plain", c), ("gzip", z)] {
+            let r: Result[Order, grpc.Status] = x.call("/t.Orders/Double", Order { lines: [line], note: None, prices: map() })
+            out.print("{name}: {r.map(|o| (o.lines == [line, line], o.note))}")
+            let Ok(st) = x.open("/t.Orders/Echo") else { panic("open") }
+            let mut st = st
+            let _ = st.send(long(1000).to_bytes())
+            out.print("  {st.recv().map(|b| b.map(|b| b.len()))} answered as {http.find_header(st.headers(), "grpc-encoding")}")
+            let _ = st.close_send()
+            out.print("  {st.recv()}")
+        }
+
+        // what does not read, and what grows too large
+        let by_hand = |encoding: Str, body: Bytes| {
+            let Ok(h2) = http2.connect_plain(net, "127.0.0.1:{l.port()}") else { panic("connect") }
+            let hs = [http.Header { name: "content-type", value: "application/grpc" }] + (if encoding == "" { [] } else { [http.Header { name: "grpc-encoding", value: encoding }] })
+            let r = h2.request("POST", "/t.Orders/Double", hs, body)
+            h2.close()
+            match r {
+                Ok(r) => "{r.trailer("grpc-status")} {r.trailer("grpc-message")} {r.header("grpc-accept-encoding")}",
+                Err(e) => e.message(),
+            }
+        }
+        out.print("no encoding: {by_hand("", bytes([1, 0, 0, 0, 1, 0]))}")
+        out.print("another: {by_hand("zstd", bytes([1, 0, 0, 0, 1, 0]))}")
+        out.print("not gzip: {by_hand("gzip", bytes([1, 0, 0, 0, 1, 0]))}")
+        let big: Result[Order, grpc.Status] = z.call("/t.Orders/Double", Order { lines: [{ line with text: long(600000) }], note: None, prices: map() })
+        out.print("big: {big.map(|_o| "")}")
+
+        // serve_raw answers in kind
+        let Ok(r) = grpc.connect_plain(net, "127.0.0.1:{raw.port()}") else { panic("connect") }
+        for x in [r, r.gzip()] {
+            out.print("raw: {x.call_bytes("/t.Raw/Echo", long(1000).to_bytes()).map(|b| b.len())}")
+        }
+
+        for version in ["v1", "v1alpha"] {
+            let Ok(s) = c.open("/grpc.reflection.{version}.ServerReflection/ServerReflectionInfo") else { panic("open") }
+            ask(s, Ask { symbol: None, extension: None, list: Some("*") }, out)
+            if version == "v1" {
+                for symbol in ["t.Orders", ".t.Line", "t.Orders.Double", "t.PHASE_OPEN", "h.Own.Do", "h.Dep", "t.Nope"] {
+                    ask(s, Ask { symbol: Some(symbol), extension: None, list: None }, out)
+                }
+                ask(s, Ask { symbol: None, extension: Some(Name { name: "t.Line" }), list: None }, out)
+                ask(s, Ask { symbol: None, extension: None, list: None }, out)
+            }
+            s.end()
+        }
+
+        let Ok(w) = c.open("/grpc.health.v1.Health/Watch") else { panic("watch") }
+        let mut w = w
+        let _ = w.send_message(Name { name: "t.Later" })
+        let _ = w.close_send()
+        let next = |mut w: grpc.Stream| {
+            let r: Result[Option[Word], grpc.Status] = w.recv_message()
+            match r {
+                Ok(x) => "{x.map(|x| x.status)}",
+                Err(e) => e.message(),
+            }
+        }
+        out.print("watch: {next(mut w)}")
+        health.set("t.Later", true)
+        out.print("watch: {next(mut w)}")
+        // the server stops: its watchers end, so that it can
+        stop.send(())
+        health.stop()
+        out.print("watch: {next(mut w)}")
+        out.print("watch: {next(mut w)}")
+        health.set("t.Later", true)
+        out.print("stopped: {health.methods().len()}")
+        done.send(())
+    }
+}

@@ -1,5 +1,6 @@
 // A test's own network: `net: virtual Net` and `listen: virtual Listen`,
 // with the standard library's clients and servers on it.
+use grpc
 use http
 use http2
 use redis
@@ -189,5 +190,20 @@ test "redis, its answer in pieces" (net: virtual Net, listen: virtual Listen) {
         let r = redis.connect(net, "cache:6379") ?? panic("connect")
         assert_eq(r.get("k"), Ok(Some("hi")))
         r.close()
+    }
+}
+
+test "a balanced client, in memory" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let Ok(l) = listen.on("a.test:50051") else { panic("listen") }
+    let done: Chan[()] = channel(1)
+    let _ = group g until done.recv() {
+        g.go(|| {
+            let _ = grpc.serve_forever(http2.server(clock), l, [grpc.unary("/a/B", |b, _m| Ok(b))])
+        })
+        let c = grpc.balance(net, clock, ["a.test:50051"], tls: false)
+        for _ in 0..<3 {
+            assert_eq(c.call_bytes("/a/B", bytes([1])), Ok(bytes([1])))
+        }
+        done.send(())
     }
 }
