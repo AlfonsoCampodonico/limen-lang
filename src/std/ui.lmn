@@ -2437,7 +2437,6 @@ fn chosen[M](lines: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
 // font's bytes, as `embed_bytes` gives them; which is the bold and which the
 // italic is read from them, and a face that is in none stays the platform's.
 // Call it before `run`. It needs the window's grant and installs nothing.
-// On Linux code stays in the desktop's font.
 pub fn code_font(ui: Ui, files: List[Bytes]) -> Result[(), IoError] {
     if !ui.allows("window") {
         return Err(Denied("ui: windows are not granted (--grant ui=window)"))

@@ -91,12 +91,15 @@
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
 #include <glib-unix.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -114,6 +117,16 @@ extern const WUiHooks *w_ui_hooks;
 typedef void (*UiEvent)(int64_t id, int64_t seq, int64_t value, const char *text);
 
 static UiEvent ui_event;
+static char ui_code[256];   /* the family of the program's own font for code, and what stands in for it */
+static const char *ui_code_family(void) { return *ui_code ? ui_code : "monospace"; }
+/* the same as CSS has it, where a name is quoted */
+static const char *ui_code_css(void) {
+  static char css[300];
+  char *end = strrchr(ui_code, ',');
+  if (!end) return "monospace";
+  snprintf(css, sizeof css, "\"%.*s\"%s", (int)(end - ui_code), ui_code, end);
+  return css;
+}
 #include "limen_ui_board.h"
 #include "limen_ui_ask.h"
 
@@ -497,7 +510,20 @@ int64_t limen_ui_photo(const char *data, int64_t n) {
   if (!ok) { cairo_surface_destroy(is); return -1; }
   return ui_photo_keep(is, w, h);
 }
+/* Letters as wide as their font has them, not whole points: a program that puts
+   words of several colours in one line counts on it */
+static void sketch_exact(GtkWidget *w) {
+  PangoContext *p = gtk_widget_get_pango_context(w);
+  const cairo_font_options_t *had = pango_cairo_context_get_font_options(p);
+  if (had && cairo_font_options_get_hint_metrics(had) == CAIRO_HINT_METRICS_OFF && !pango_context_get_round_glyph_positions(p)) return;
+  cairo_font_options_t *o = had ? cairo_font_options_copy(had) : cairo_font_options_create();
+  cairo_font_options_set_hint_metrics(o, CAIRO_HINT_METRICS_OFF);
+  pango_cairo_context_set_font_options(p, o);
+  pango_context_set_round_glyph_positions(p, FALSE);
+  cairo_font_options_destroy(o);
+}
 static void sketch_marks(GtkWidget *w, const UiSketch *k, cairo_t *c) {
+  sketch_exact(w);
   gboolean off = !gtk_widget_is_sensitive(w);
   int deep = 0;
   double left, top, right, bottom;
@@ -550,7 +576,7 @@ static void sketch_marks(GtkWidget *w, const UiSketch *k, cairo_t *c) {
         PangoLayout *l = gtk_widget_create_pango_layout(w, text);
         PangoFontDescription *f = pango_font_description_copy(pango_context_get_font_description(pango_layout_get_context(l)));
         pango_font_description_set_absolute_size(f, m->w * PANGO_SCALE);
-        if (m->face & 4) pango_font_description_set_family(f, "monospace");
+        if (m->face & 4) pango_font_description_set_family(f, ui_code_family());
         if (m->face & 1) pango_font_description_set_weight(f, PANGO_WEIGHT_BOLD);
         if (m->face & 2) pango_font_description_set_style(f, PANGO_STYLE_ITALIC);
         pango_layout_set_font_description(l, f);
@@ -846,7 +872,7 @@ static void canvas_place(LimenCanvas *c, char **f, int n, gboolean late) {
   pango_attr_list_insert(as, pango_attr_size_new_absolute(13 * PANGO_SCALE));
   if (face & 1) pango_attr_list_insert(as, pango_attr_weight_new(PANGO_WEIGHT_BOLD));
   if (face & 2) pango_attr_list_insert(as, pango_attr_style_new(PANGO_STYLE_ITALIC));
-  if (face & 4) pango_attr_list_insert(as, pango_attr_family_new("monospace"));
+  if (face & 4) pango_attr_list_insert(as, pango_attr_family_new(ui_code_family()));
   gtk_text_set_attributes(GTK_TEXT(c->text), as);
   pango_attr_list_unref(as);
   gtk_text_set_placeholder_text(GTK_TEXT(c->text), f[8]);
@@ -1161,7 +1187,7 @@ G_DEFINE_TYPE(LimenText, limen_text, GTK_TYPE_TEXT_VIEW)
 static void text_tall(GtkWidget *w, double size, double *up, double *down, double *wide) {
   PangoLayout *l = gtk_widget_create_pango_layout(w, "x");
   PangoFontDescription *f = pango_font_description_copy(pango_context_get_font_description(pango_layout_get_context(l)));
-  pango_font_description_set_family(f, "monospace");
+  pango_font_description_set_family(f, ui_code_family());
   if (size > 0) pango_font_description_set_absolute_size(f, size * PANGO_SCALE);
   pango_layout_set_font_description(l, f);
   int tw, th, base = pango_layout_get_baseline(l);
@@ -1192,7 +1218,7 @@ static void text_layer(GtkTextView *t, GtkTextViewLayer layer, GtkSnapshot *snap
     if (x->hint && *x->hint && !gtk_text_buffer_get_char_count(b)) {
       PangoLayout *l = gtk_widget_create_pango_layout(GTK_WIDGET(t), x->hint);
       PangoFontDescription *f = pango_font_description_copy(pango_context_get_font_description(pango_layout_get_context(l)));
-      pango_font_description_set_family(f, "monospace");
+      pango_font_description_set_family(f, ui_code_family());
       if (x->size > 0) pango_font_description_set_absolute_size(f, x->size * PANGO_SCALE);
       pango_layout_set_font_description(l, f);
       pango_font_description_free(f);
@@ -3110,12 +3136,36 @@ static int64_t ui_clip(char *text) {
   ui_clip_free(c);
   return got;
 }
-/* A font the program brings is for Apple's systems (limen_ui_font.h): here
-   code stays in the desktop's. Only what no font starts with is refused. */
+/* A font the program brings, for code: fontconfig, which GTK has loaded, takes
+   it as a file of this process alone, in memory, as the sandbox shows no
+   folder to put one in. Without that code stays in the desktop's font. The
+   bold and the italic are other files of the same family. */
 int64_t limen_ui_font(const uint8_t *from, int64_t n) {
   static const char *const starts[] = { "\0\1\0\0", "OTTO", "true", "ttcf" };
-  for (int i = 0; n >= 4 && i < 4; i++) if (!memcmp(from, starts[i], 4)) return 1;
-  return 0;
+  int is = 0;
+  for (int i = 0; n >= 4 && i < 4; i++) if (!memcmp(from, starts[i], 4)) is = 1;
+  if (!is) return 0;
+  typedef struct { int n, room; void **all; } Fonts;
+  int (*add)(void *, const unsigned char *) = (int (*)(void *, const unsigned char *))dlsym(RTLD_DEFAULT, "FcConfigAppFontAddFile");
+  Fonts *(*had)(void *, int) = (Fonts *(*)(void *, int))dlsym(RTLD_DEFAULT, "FcConfigGetFonts");
+  int (*get)(void *, const char *, int, unsigned char **) = (int (*)(void *, const char *, int, unsigned char **))dlsym(RTLD_DEFAULT, "FcPatternGetString");
+  int fd = add && had && get ? memfd_create("limen-font", MFD_CLOEXEC) : -1;
+  if (fd < 0) return 1;
+  for (int64_t at = 0; at < n;) {
+    ssize_t w = write(fd, from + at, (size_t)(n - at));
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) { close(fd); return 1; }
+    at += w;
+  }
+  char path[40];
+  snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+  unsigned char *family = NULL;
+  /* fd stays open: the file is read again when its letters are drawn */
+  if (!add(NULL, (const unsigned char *)path)) { close(fd); return 1; }
+  Fonts *own = had(NULL, 1);
+  if (own && own->n > 0 && get(own->all[own->n - 1], "family", 0, &family) == 0 && !strpbrk((char *)family, ",\"\\{};") && !*ui_code)
+    snprintf(ui_code, sizeof ui_code, "%s, monospace", (char *)family);
+  return 1;
 }
 int64_t limen_ui_copy(const char *text, int64_t len) { return ui_clip(g_utf8_make_valid(text, (gssize)len)); }
 int64_t limen_ui_paste(void) { return ui_clip(NULL); }
@@ -3177,7 +3227,8 @@ static void ui_look(void) {
     ".limen .limen-over > label { font-size: 0.86em; font-weight: 600; color: alpha(currentColor, 0.6); margin-top: 10px; }\n"
     ".limen .limen-card button.image-button { padding-top: 0; padding-bottom: 0; }\n"
     ".limen headerbar separator.spacer { background: none; }\n"
-    "%s", UI_ROUND, UI_CARD_LINE, UI_CARD_SIDE, UI_LINE, UI_CARD_SIDE - 4, UI_LINE, own ?
+    ".limen textview.monospace { font-family: %s; }\n"
+    "%s", UI_ROUND, UI_CARD_LINE, UI_CARD_SIDE, UI_LINE, UI_CARD_SIDE - 4, UI_LINE, ui_code_css(), own ?
     ".limen button, .limen entry { min-height: 24px; box-shadow: none; border: none; background-image: none; border-radius: 8px; }\n"
     ".limen button:not(.flat) { background-color: alpha(currentColor, 0.1); padding: 4px 14px; }\n"
     ".limen button:not(.flat):hover { background-color: alpha(currentColor, 0.15); }\n"
