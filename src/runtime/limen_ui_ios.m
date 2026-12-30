@@ -34,6 +34,7 @@ extern const WUiHooks *w_ui_hooks;
 #include "limen_ui_look.h"
 #include "limen_ui_draw.h"
 #include "limen_ui_page.h"
+#include "limen_ui_media.h"
 #include "limen_ui_photo.h"
 #include "limen_ui_ink.h"
 #include "limen_ui_app.h"
@@ -398,6 +399,7 @@ static NSString *ui_key(UIKey *k) {
 typedef void (^UiTook)(NSUInteger line, NSString *says);
 static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, UiTook took);
 
+static NSHashTable<LimenCanvas *> *ui_canvases;   // those in a window, for a film's next picture
 @implementation LimenCanvas
 - (instancetype)init {
   if (!(self = [super initWithFrame:CGRectZero])) return nil;
@@ -434,7 +436,9 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
 }
 - (void)didMoveToWindow {
   [super didMoveToWindow];
-  if (!self.window) { [self stops]; [self.still invalidate]; self.still = nil; return; }
+  if (!self.window) { [ui_canvases removeObject:self]; [self stops]; [self.still invalidate]; self.still = nil; return; }
+  if (!ui_canvases) ui_canvases = [NSHashTable weakObjectsHashTable];
+  [ui_canvases addObject:self];
   // the way back from the screen's edge goes first
   for (UIResponder *r = self.nextResponder; r; r = r.nextResponder)
     if ([r isKindOfClass:UIViewController.class]) {
@@ -445,6 +449,10 @@ static NSArray<UIMenuElement *> *ui_menu(NSArray<NSString *> *f, NSUInteger *i, 
   dispatch_async(dispatch_get_main_queue(), ^{ [self focus]; });
 }
 - (void)drawRect:(CGRect)dirty { if (self.sketch) sketch_marks(self.sketch); }
+- (BOOL)films:(int64_t)id in:(const UiSketch *)k {
+  for (int i = 0; k && i < k->n; i++) if ((k->marks[i].kind == 'i' && k->marks[i].n == id) || (k->marks[i].kind == 'p' && [self films:id in:k->marks[i].inner])) return YES;
+  return NO;
+}
 
 // ---------- a finger
 
@@ -879,6 +887,11 @@ static char ui_style;
   return v;
 }
 @end
+static void ui_film_shown(int64_t id) {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    for (LimenCanvas *c in ui_canvases) if ([c films:id in:c.sketch]) [c setNeedsDisplay];
+  });
+}
 
 // ---------- widgets ----------
 

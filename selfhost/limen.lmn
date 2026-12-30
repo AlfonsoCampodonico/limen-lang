@@ -2132,9 +2132,8 @@ fn built_units(cx: Ctx, exec: Exec, env: Env, rand: Rand, m: Mode, slot: stamp.S
                 }
                 Ok(Built { path, listed, items: f.loaded.items, files: f.files })
             },
-            Err(msg) => {
-                Err(failed(msg))
-            },
+            // most likely a foreign library that is not there
+            Err(msg) => Err(failed(builder.explained(msg, !tls_libs.is_empty(), ffi.libs(c.items)))),
         })
     }
     None
