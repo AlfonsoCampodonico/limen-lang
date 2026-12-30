@@ -1,0 +1,6 @@
+use prices
+use shop
+
+fn main(root: Root) {
+    root.stdout.print("{prices.of(shop.open(root))}")
+}

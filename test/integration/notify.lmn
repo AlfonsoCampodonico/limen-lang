@@ -1,0 +1,101 @@
+// LISTEN and NOTIFY on a real Postgres. Run by databases.sh, with the
+// server's address in TEST_POSTGRES.
+use postgres
+use text
+use time
+
+fn address(env: Env) -> Str { env.get("TEST_POSTGRES") ?? panic("no TEST_POSTGRES") }
+
+fn next(l: postgres.Listener) -> postgres.Notification {
+    match l.next() {
+        Ok(n) => n,
+        Err(e) => panic(e.message()),
+    }
+}
+
+test "messages arrive in order, on the channels asked for" (net: Net, rand: Rand, env: Env) {
+    let db = postgres.connect(net, rand, address(env)) ?? panic("no server")
+    let l = postgres.listen(net, rand, address(env), ["jobs", "Two \"words\""]) ?? panic("no listener")
+    assert(db.notify("other", "not heard").is_ok())
+    assert(db.notify("jobs").is_ok())
+    assert(db.notify("Two \"words\"", "é\n'quoted'").is_ok())
+    assert(db.exec(postgres"NOTIFY JOBS, 'from SQL'").is_ok())
+    let pid = (db.query_one(postgres"SELECT pg_backend_pid() AS pid") ?? None).flat_map(|r| r.int("pid"))
+    let first = next(l)
+    assert_eq((first.channel, first.payload, Some(first.pid)), ("jobs", "", pid))
+    let second = next(l)
+    assert_eq((second.channel, second.payload), ("Two \"words\"", "é\n'quoted'"))
+    assert_eq(next(l).payload, "from SQL")
+    l.close()
+    assert(l.next().is_err())
+    db.close()
+}
+
+test "a transaction's go out when it commits" (net: Net, rand: Rand, env: Env, clock: Clock) {
+    let db = postgres.connect(net, rand, address(env)) ?? panic("no server")
+    let l = postgres.listen(net, rand, address(env), ["jobs"]) ?? panic("no listener")
+    let undone: Result[Int, IoError] = db.transaction(|| {
+        db.notify("jobs", "undone")?
+        Err(Failed("no"))
+    })
+    assert(undone.is_err())
+    let done = db.transaction(|| {
+        db.notify("jobs", "done")?
+        assert(time.within(clock, 100ms, || l.next()).is_err())
+        Ok(1)
+    })
+    assert(done.is_ok())
+    assert_eq(next(l).payload, "done")
+    l.close()
+    db.close()
+}
+
+test "giving up again and again loses none" (net: Net, rand: Rand, env: Env, clock: Clock) {
+    let l = postgres.listen(net, rand, address(env), ["many"]) ?? panic("no listener")
+    let total = 20000
+    let got = group g {
+        g.go(|| {
+            let db = postgres.connect(net, rand, address(env)) ?? panic("no server")
+            for i in 0..<total / 100 {
+                assert(db.exec(postgres"SELECT pg_notify('many', repeat('x', 500) || g) FROM generate_series({i * 100}::int, {i * 100 + 99}::int) g").is_ok())
+            }
+            db.close()
+        })
+        g.go(|| {
+            let mut n = 0
+            let mut cuts = 0
+            while n < total {
+                match time.within(clock, 1ms, || l.next()) {
+                    Ok(x) => {
+                        assert_eq(x.payload.slice(500, x.payload.len()), "{n}")
+                        n = n + 1
+                    },
+                    Err(TimedOut(_)) => {
+                        cuts = cuts + 1
+                    },
+                    Err(e) => panic(e.message()),
+                }
+            }
+            n
+        })
+    }
+    assert_eq(got, [total])
+    l.close()
+}
+
+test "what can't be listened to, and a server that ends the connection" (net: Net, rand: Rand, env: Env) {
+    for bad in [[], [""], [text.repeat("x", 64)]] {
+        assert(postgres.listen(net, rand, address(env), bad).is_err())
+    }
+    let db = postgres.connect(net, rand, address(env)) ?? panic("no server")
+    assert(db.notify("jobs", text.repeat("x", 8000)).is_err())
+    let l = postgres.listen(net, rand, address(env), [text.repeat("x", 63)]) ?? panic("no listener")
+    assert(db.notify(text.repeat("x", 63), "last").is_ok())
+    assert_eq(next(l).payload, "last")
+    assert(db.notify(text.repeat("x", 63), "me").is_ok())
+    let _ = db.query(postgres"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN \"xxx%'") ?? panic("not ended")
+    assert_eq(next(l).payload, "me")
+    assert(l.next().is_err())
+    assert(l.next().is_err())
+    db.close()
+}

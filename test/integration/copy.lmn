@@ -1,0 +1,195 @@
+// COPY in and out of a real Postgres: `copy_rows`, `copy_in` and `copy_out`.
+// Run by databases.sh, with the server's address in TEST_POSTGRES.
+use postgres
+use text
+use time
+
+struct Sample {
+    id: Int,
+    note: Option[Str],
+    ratio: Float,
+    blob: Bytes,
+    flag: Bool,
+}
+
+fn with_table(net: Net, rand: Rand, env: Env, body: fn(postgres.Db)) {
+    let server = env.get("TEST_POSTGRES") ?? panic("no TEST_POSTGRES")
+    postgres.scratch(net, rand, server, |address| {
+        let db = postgres.connect(net, rand, address) ?? panic("no server")
+        let _ = db.exec(postgres"CREATE TABLE samples (id INT PRIMARY KEY, note TEXT, ratio DOUBLE PRECISION, blob BYTEA, flag BOOLEAN)") ?? panic("no table")
+        body(db)
+    })
+}
+
+fn count(db: postgres.Db) -> Int {
+    let row = db.query_one(postgres"SELECT count(*) AS n FROM samples") ?? None
+    row.flat_map(|r| r.int("n")) ?? -1
+}
+
+fn why[T](r: Result[T, IoError]) -> Str {
+    match r {
+        Ok(_) => "no error",
+        Err(e) => e.message(),
+    }
+}
+
+fn says[T](r: Result[T, IoError], part: Str) {
+    if !why(r).contains(part) {
+        panic("`{why(r)}` does not say `{part}`")
+    }
+}
+
+fn numbers(n: Int) -> Iter[Int] {
+    for i in 0..<n {
+        yield i
+    }
+}
+
+test "rows of every type come back as they went in" (net: Net, rand: Rand, env: Env) {
+    with_table(net, rand, env, |db| {
+        let hard = ["", "\\N", "\\.", "a\tb\nc\rd\\e", "\\", "\n", "é漢🎉", "'\"$1,"]
+        let rows = hard.with_index().map(|p| Sample { id: p.0, note: Some(p.1), ratio: 1.0 / (p.0 + 1).to_float(), blob: bytes([0, 9, 10, 92, 255, p.0]), flag: p.0 % 2 == 0 })
+        let rows = rows + [Sample { id: 100, note: None, ratio: -2.5e300, blob: bytes([]), flag: true }]
+        assert_eq(db.copy_rows(postgres"samples", rows.iter().map(|s| Ok(postgres.values(s)))), Ok(rows.len()))
+        let back: List[Sample] = db.all(postgres"SELECT * FROM samples ORDER BY id") ?? []
+        assert_eq(back, rows)
+        assert(back.with_index().all(|p| p.1.ratio == rows[p.0].ratio))
+        // as parameters too
+        let third = db.query_one(postgres"SELECT {1.0 / 3.0}::float8 AS x, {0.1}::text AS y") ?? None
+        assert_eq(third.flat_map(|r| r.float("x")), Some(1.0 / 3.0))
+        assert_eq(third.flat_map(|r| r.text("y")), Some("0.1"))
+        // some of the columns, in another order
+        assert_eq(db.copy_rows(postgres"public.{postgres.ident("samples")} (note, id)", [Ok([postgres.Text("x"), postgres.Int(7000)]), Ok([postgres.Null, postgres.Int(7001)])].iter()), Ok(2))
+        assert_eq(db.copy_rows(postgres"samples", [].iter()), Ok(0))
+        assert_eq(count(db), rows.len() + 2)
+    })
+}
+
+test "all rows or none" (net: Net, rand: Rand, env: Env) {
+    with_table(net, rand, env, |db| {
+        let row = |i: Int| Ok([postgres.Int(i), postgres.Text("n{i}")])
+        // the server refuses one, long before the end
+        let many = db.copy_rows(postgres"samples (id, note)", numbers(1000000).map(|i| row(if i == 5000 { 1 } else { i })))
+        says(many, "(23505, samples_pkey)")
+        says(many, "in COPY samples, line 5001")
+        assert_eq(postgres.server_error(many.err() ?? Failed("")).map(|s| s.code), Some("23505"))
+        assert_eq(count(db), 0)
+        // the data ends in an error
+        let cut = db.copy_rows(postgres"samples (id, note)", numbers(30000).map(|i| if i == 20000 { Err(Failed("bad line")) } else { row(i) }))
+        assert_eq(why(cut), "bad line")
+        assert_eq(count(db), 0)
+        // making the data panics, and the connection goes on
+        let end = catch(|| db.copy_rows(postgres"samples (id, note)", numbers(30000).map(|i| if i == 20000 { panic("no row") } else { row(i) })))
+        assert_eq(end.err(), Some("no row"))
+        assert_eq(count(db), 0)
+        // as part of a transaction
+        let undone = db.transaction(|| {
+            let n = db.copy_rows(postgres"samples (id, note)", numbers(10).map(row))?
+            assert_eq(n, 10)
+            assert_eq(count(db), 10)
+            let no: Result[Int, IoError] = Err(Failed("no"))
+            no
+        })
+        assert_eq(why(undone), "no")
+        assert_eq(count(db), 0)
+    })
+}
+
+test "bytes in the format the statement says" (net: Net, rand: Rand, env: Env) {
+    with_table(net, rand, env, |db| {
+        let csv = "id,note\n1,\"a,\"\"b\"\"\"\n2,\n"
+        // in pieces of one byte
+        let pieces = csv.to_bytes().to_list().iter().map(|b| Ok(bytes([b])))
+        assert_eq(db.copy_in(postgres"COPY samples (id, note) FROM STDIN (FORMAT csv, HEADER)", pieces), Ok(2))
+        let out = shared("")
+        let n = db.copy_out(postgres"COPY (SELECT id, note FROM samples WHERE note <> {postgres.literal("it's")} OR id = 2 ORDER BY id) TO STDOUT (FORMAT csv, HEADER)", |piece| {
+            let _ = out.update(|s| s + piece.to_str())
+            Ok(())
+        })
+        assert_eq(n, Ok(2))
+        assert_eq(out.get(), csv)
+        // one piece of 3 MB, and binary data from one table to another
+        let long = text.repeat("x", 3000000)
+        assert_eq(db.copy_in(postgres"COPY samples (id, note) FROM STDIN", [Ok("3\t{long}\n".to_bytes())].iter()), Ok(1))
+        let kept = shared([])
+        assert_eq(db.copy_out(postgres"COPY samples TO STDOUT (FORMAT binary)", |piece| {
+            let _ = kept.update(|l| l + [Ok(piece)])
+            Ok(())
+        }), Ok(3))
+        let _ = db.exec(postgres"CREATE TABLE again (LIKE samples)") ?? panic("no table")
+        assert_eq(db.copy_in(postgres"COPY again FROM STDIN (FORMAT binary)", kept.get().iter()), Ok(3))
+        let same = db.query(postgres"SELECT * FROM samples EXCEPT SELECT * FROM again")
+        assert_eq(same.map(|l| l.len()), Ok(0))
+    })
+}
+
+test "many rows out, and a writer that fails" (net: Net, rand: Rand, env: Env) {
+    with_table(net, rand, env, |db| {
+        let size = atomic(0)
+        let n = db.copy_out(postgres"COPY (SELECT g FROM generate_series(1, 300000) g) TO STDOUT", |piece| {
+            size.add(piece.len())
+            Ok(())
+        })
+        assert_eq(n, Ok(300000))
+        assert_eq(size.get(), 1988895)
+        // the server fails on the way
+        let halfway = db.copy_out(postgres"COPY (SELECT 1 / (200000 - g) FROM generate_series(1, 300000) g) TO STDOUT", |_| Ok(()))
+        says(halfway, "22012")
+        assert_eq(count(db), 0)
+        let failed = db.copy_out(postgres"COPY (SELECT g FROM generate_series(1, 300000) g) TO STDOUT", |_| Err(Failed("disk full")))
+        assert_eq(why(failed), "disk full")
+        assert(db.query(postgres"SELECT 1").is_err())
+    })
+}
+
+test "statements in the wrong place" (net: Net, rand: Rand, env: Env) {
+    with_table(net, rand, env, |db| {
+        let data = || [Ok("1\n".to_bytes())].iter()
+        for r in [
+            db.exec(postgres"COPY samples FROM STDIN"),
+            db.query(postgres"COPY samples FROM STDIN").map(|l| l.len()),
+            db.query(postgres"COPY samples FROM STDIN").map(|l| l.len()),
+            db.copy_in(postgres"COPY samples (id) FROM STDIN; COPY samples (id) FROM STDIN", data()),
+        ] {
+            says(r, "goes in through `db.copy_in`")
+            assert_eq(count(db), 0)
+        }
+        for r in [
+            db.exec(postgres"COPY samples TO STDOUT"),
+            db.query(postgres"COPY samples TO STDOUT").map(|l| l.len()),
+            db.copy_in(postgres"COPY samples TO STDOUT", data()),
+        ] {
+            says(r, "comes out through `db.copy_out`")
+            assert_eq(count(db), 0)
+        }
+        for r in [
+            db.copy_in(postgres"SELECT 1", data()),
+            db.copy_in(postgres"CREATE TABLE x (a INT)", data()),
+            db.copy_out(postgres"SELECT 1", |_| Ok(())),
+            db.copy_out(postgres"SET work_mem = '8MB'", |_| Ok(())),
+        ] {
+            says(r, "runs a COPY")
+            assert_eq(count(db), 0)
+        }
+        says(db.copy_out(postgres"COPY samples FROM STDIN", |_| Ok(())), "goes in through")
+        says(db.copy_in(postgres"COPY nothing FROM STDIN", data()), "42P01")
+        says(db.copy_out(postgres"COPY (SELECT {1}) TO STDOUT", |_| Ok(())), "takes no parameters")
+        assert_eq(count(db), 0)
+    })
+}
+
+test "a COPY that is given up, in a pool" (net: Net, rand: Rand, env: Env, clock: Clock) {
+    let server = env.get("TEST_POSTGRES") ?? panic("no TEST_POSTGRES")
+    postgres.scratch(net, rand, server, |address| {
+        let pool = postgres.pool(net, rand, address, 1) ?? panic("no pool")
+        let run = |q: postgres.Query| postgres.using(pool, |db| db.exec(q))
+        let _ = run(postgres"CREATE TABLE t (id INT)") ?? panic("no table")
+        let slow = numbers(1000).map(|i| {
+            clock.sleep(10ms)
+            Ok([postgres.Int(i)])
+        })
+        let r = time.within(clock, 200ms, || postgres.using(pool, |db| db.copy_rows(postgres"t", slow)))
+        says(r, "timed out")
+        assert_eq(postgres.using(pool, |db| db.query_one(postgres"SELECT count(*) AS n FROM t")).map(|r| r.flat_map(|r| r.int("n"))), Ok(Some(0)))
+    })
+}

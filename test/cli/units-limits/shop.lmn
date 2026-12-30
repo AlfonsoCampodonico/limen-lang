@@ -1,0 +1,7 @@
+pub struct Shop {
+    pub n: Int,
+}
+
+pub fn open(_r: Root) -> Shop {
+    Shop { n: 2 }
+}
