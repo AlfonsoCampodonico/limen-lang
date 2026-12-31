@@ -65,6 +65,8 @@ pub struct Client {
     // with it, since a connection has the client certificate it was opened
     // with.
     conns: http.Client,
+    // the proxy that the kubeconfig or the program names for it
+    through: Option[http.Proxy],
     base: Str,
     ns: Str,
     // the file the token is read from, read again when it changes; None
@@ -198,7 +200,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
     let ns = (read_account(fs, "namespace")?).trim()
     let addr = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
     let net = trusting.only(addr)
-    Ok(Client { net, conns: http.client(net), base: "https://{addr}", ns, token_file: Some(file), token, token_ms, stores: [], live: false, partial: false, rows: false, lender: None, run: 0 })
+    Ok(Client { net, conns: http.client(net), through: None, base: "https://{addr}", ns, token_file: Some(file), token, token_ms, stores: [], live: false, partial: false, rows: false, lender: None, run: 0 })
 }
 
 // The client through `kubectl proxy` (or any API server that needs no
@@ -206,7 +208,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
 // "default".
 pub fn proxy(net: Net, base: Str) -> Client {
     let b = if base.ends_with("/") { base.slice(0, base.len() - 1) } else { base }
-    Client { net, conns: http.client(net), base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms, stores: [], live: false, partial: false, rows: false, lender: None, run: 0 }
+    Client { net, conns: http.client(net), through: None, base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms, stores: [], live: false, partial: false, rows: false, lender: None, run: 0 }
 }
 
 // A kubeconfig, as much of it as the client reads.
@@ -228,6 +230,7 @@ struct ClusterEntry {
     ca_data: Option[Str] @key("certificate-authority-data"),
     ca_file: Option[Str] @key("certificate-authority"),
     insecure: Option[Bool] @key("insecure-skip-tls-verify"),
+    proxy: Option[Str] @key("proxy-url"),
 }
 
 struct NamedUser {
@@ -353,8 +356,13 @@ fn data_or_file(fs: Fs, dir: Str, what: Str, key: Str, data: Option[Str], file: 
 // again when its modified time moves on, and after a 401, as a projected
 // token rotates); a user may have both, as for kubectl. A user whose token would
 // come from an exec plugin is refused: see `from_config_exec`.
-pub fn from_config(fs: Fs, path: Str, context: Str, net: Net) -> Result[Client, IoError] {
-    Ok((load_config(fs, path, context, net, None)?).0)
+//
+// A cluster with a `proxy-url` (http:// or socks5://) is reached through that
+// proxy, and one without through `proxy`, when that is not "": kubectl takes
+// that one from HTTPS_PROXY, which is up to the program here. The client's
+// `net` is then narrowed to the proxy's address.
+pub fn from_config(fs: Fs, path: Str, context: Str, net: Net, proxy: Str = "") -> Result[Client, IoError] {
+    Ok((load_config(fs, path, context, net, None, proxy)?).0)
 }
 
 // `from_config`, and a user whose token comes from an exec plugin runs it
@@ -372,8 +380,8 @@ pub fn from_config(fs: Fs, path: Str, context: Str, net: Net) -> Result[Client, 
 // A kubeconfig can ask for some, as `aws eks update-kubeconfig --profile` has
 // it ask for AWS_PROFILE: with `env`, the program's, that is fine when they are
 // granted and have the values it asks for, and an `Err` that says so otherwise.
-pub fn from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec, clock: Clock, env: Option[Env] = None) -> Result[ExecClient, IoError] {
-    let (client, plugin) = load_config(fs, path, context, net, Some(Runner { exec, clock, env }))?
+pub fn from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec, clock: Clock, env: Option[Env] = None, proxy: Str = "") -> Result[ExecClient, IoError] {
+    let (client, plugin) = load_config(fs, path, context, net, Some(Runner { exec, clock, env }), proxy)?
     let newest: Shared[Option[Login]] = shared(None)
     let turn: Chan[()] = channel(1)    // full while a copy runs the plugin
     let mut k = ExecClient {
@@ -402,7 +410,7 @@ pub fn from_config_exec(fs: Fs, path: Str, context: Str, net: Net, exec: Exec, c
 
 // The client, and the exec plugin its token is to come from (with a
 // `runner` only), not yet run.
-fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]) -> Result[(Client, Option[Plugin]), IoError] {
+fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner], proxy: Str) -> Result[(Client, Option[Plugin]), IoError] {
     let text = fs.read(file).map_error(|e| failed("the kubeconfig `{file}`", e))?
     let config: KubeConfig = yaml.decode(text).map_error(|e| Failed("kube: the kubeconfig `{file}`: {e}"))?
     let dir = path.dir(file)
@@ -471,8 +479,12 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]
     let c = credentials(fs, dir, user_name, user, trusting, runner)?
     let base = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
     let ns = given(ctx.namespace) ?? "default"
-    let net = c.net.only(hostport)
-    Ok((Client { net, conns: http.client(net), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms, stores: [], live: false, partial: false, rows: false, lender: None, run: 0 }, c.plugin))
+    let through = match given(Some(given(cl.proxy) ?? proxy)) {
+        Some(p) => Some(http.proxy(p).map_error(|e| Failed("kube: {who}'s proxy: {e}"))?),
+        None => None,
+    }
+    let net = c.net.only(through.map(|p| p.address()) ?? hostport)
+    Ok((Client { net, conns: http.client(net, through), through, base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms, stores: [], live: false, partial: false, rows: false, lender: None, run: 0 }, c.plugin))
 }
 
 // The user's credentials: `net` presenting its client certificate, if it
@@ -855,9 +867,9 @@ pub fn watch(mut self: Client, path: Str, resource_version: Str, f: fn(Str) -> B
     }
     let token = self.current_token()?
     let accept = self.accepts("PartialObjectMetadata")
-    let mut r = http.request_lines(self.net, "GET", target, headers(token, "", accept), "", each)?
+    let mut r = http.request_lines(self.net, "GET", target, headers(token, "", accept), "", each, self.through)?
     if r.status == 401 && self.after_401()? {
-        r = http.request_lines(self.net, "GET", target, headers(self.token.reveal(), "", accept), "", each)?
+        r = http.request_lines(self.net, "GET", target, headers(self.token.reveal(), "", accept), "", each, self.through)?
     }
     match failed.get() {
         Some(s) => Ok(Watch { status: s.get("code").flat_map(|c| c.as_int()) ?? 500, resource_version: last.get(), message: status_message(s) }),
@@ -879,9 +891,9 @@ pub fn lines(mut self: Client, path: Str, f: fn(Str) -> Bool) -> Result[(Int, St
     // JSON is for the errors, as kubectl asks
     let accept = "application/json, */*"
     let token = self.current_token()?
-    let mut r = http.request_lines(self.net, "GET", self.base + path, headers(token, "", accept), "", f)?
+    let mut r = http.request_lines(self.net, "GET", self.base + path, headers(token, "", accept), "", f, self.through)?
     if r.status == 401 && self.after_401()? {
-        r = http.request_lines(self.net, "GET", self.base + path, headers(self.token.reveal(), "", accept), "", f)?
+        r = http.request_lines(self.net, "GET", self.base + path, headers(self.token.reveal(), "", accept), "", f, self.through)?
     }
     if r.status < 300 {
         return Ok((r.status, ""))
@@ -916,10 +928,11 @@ fn catch_up(mut self: ExecClient) {
 fn refresh(mut self: ExecClient, p: Plugin) -> Result[(), IoError] {
     let run = self.run
     let plain = self.net
+    let through = self.client.through
     let l = (self.after)(run, || {
         let c = run_plugin(p)?
         let net = with_credential(plain, p, c)?
-        Ok(Login { run: run + 1, net, conns: http.client(net), token: c.token, expires_ms: c.expires_ms })
+        Ok(Login { run: run + 1, net, conns: http.client(net, through), token: c.token, expires_ms: c.expires_ms })
     })?
     self.use_login(l)
     Ok(())
@@ -2481,7 +2494,7 @@ fn ask_socket(self: Client, path: Str, rand: Rand, protocols: List[Str], token: 
     let address = "ws" + self.base.slice(4, self.base.len()) + path
     // (no Accept: a kubelet has no JSON to give here, and would refuse)
     let login = headers(token, "").filter(|h| h.name == "Authorization")
-    let a = websocket.open(self.net, rand, address, headers: login, protocols: protocols).map_error(|e| NoAnswer(e))?
+    let a = websocket.open(self.net, rand, address, headers: login, protocols: protocols, through: self.through).map_error(|e| NoAnswer(e))?
     if let Opened(ws) = a && ws.protocol() == "" {
         ws.cut()
         return Err(Mismatch("kube: the API server speaks none of {protocols.join(", ")}, which Kubernetes 1.30 and later do"))

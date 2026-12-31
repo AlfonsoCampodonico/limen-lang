@@ -1,0 +1,10 @@
+{
+  "kind": "out",
+  "file": "kube-config-proxy.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1", "env=KUBERNETES_SERVICE_PORT", "fs=@FIXTURE@"],
+  "args": [],
+  "env": {"KUBERNETES_SERVICE_PORT": "23104"},
+  "stdout": "  through the proxy to localhost:23104\n  through the proxy to localhost:23104\n  through the proxy to localhost:23104\n  through the proxy to localhost:23104\n200 {\"path\":\"/version\"}\n{\"path\":\"/lines\"}\nOk((200, \"\"))\n200 {\"path\":\"/version\"}\n{\"path\":\"/lines\"}\nOk((200, \"\"))\nDenied(\"net: localhost:23104 is not granted\")\nErr(Denied(\"net: localhost:23104 is not granted\"))\nFailed(\"kube: cluster `k`'s proxy: a proxy's address starts with http:// or socks5://, not https://\")\n",
+  "stderr": "",
+  "exit": 0
+}

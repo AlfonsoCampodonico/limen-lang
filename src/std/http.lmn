@@ -13,9 +13,11 @@
 //   let l = root.listen.on("0.0.0.0:8080")?
 //   http.server(root.clock).serve_until(l, root.signals.stop_requested(), |r| http.route(r, routes))?
 use arena
+use base64
 use compress
 use format
 use hex
+use secret
 use time
 use url
 
@@ -1552,9 +1554,9 @@ fn read_body_rest[T](c: Conn, method: Str, resp: Response, rest: Str, init: T, f
 }
 
 // Connect for `url` and send the request; the connection, ready for the response.
-fn send_request(net: Net, method: Str, url: Str, headers: List[Header], body: Str) -> Result[Conn, IoError] {
+fn send_request(net: Net, method: Str, url: Str, headers: List[Header], body: Str, through: Option[Proxy]) -> Result[Conn, IoError] {
     let (u, sent) = written(method, url, headers, body, false)?
-    let c = dial(net, u)?
+    let c = dial(net, u, through)?
     match c.write(sent) {
         Ok(_) => Ok(c),
         Err(e) => {
@@ -1586,16 +1588,153 @@ fn written(method: Str, url: Str, headers: List[Header], body: Str, keep: Bool) 
 }
 
 // It speaks HTTP/1.1, so it offers no protocol by ALPN whatever net offers.
-fn dial(net: Net, u: Target) -> Result[Conn, IoError] {
-    if u.tls { (net.offering([])?).connect_tls(u.addr) } else { net.connect(u.addr) }
+fn dial(net: Net, u: Target, through: Option[Proxy]) -> Result[Conn, IoError] {
+    match through {
+        Some(p) => tunnel(p, net, u.addr, u.tls, ""),
+        None => if u.tls { (net.offering([])?).connect_tls(u.addr) } else { net.connect(u.addr) },
+    }
+}
+
+// ---------- through a proxy ----------
+
+// A proxy that passes connections on to servers without a look into them: one
+// that knows HTTP's CONNECT, or SOCKS 5. From `proxy`, for `through`.
+pub struct Proxy {
+    socks: Bool,
+    addr: Str,
+    // who asks, for a proxy that wants to know
+    user: Str,
+    password: secret.Secret[Str],
+}
+
+// The proxy at `at`: `http://proxy:3128`, or `socks5://127.0.0.1:1080`, as
+// `ssh -D` makes one; with `user:password@` before the host for one that asks
+// for that. The proxy looks the servers' names up, with SOCKS too.
+//
+//   let r = http.request(net, "GET", "https://example.com/", through: Some(http.proxy("http://proxy:3128")?))?
+//
+// The `Net` then needs the proxy's address and not the server's: what else
+// can be reached through it is up to the proxy. TLS is with the server, whose
+// certificate is checked as ever.
+pub fn proxy(at: Str) -> Result[Proxy, Str] {
+    let u = url.parse(if at.contains("://") { at } else { "http://" + at })?
+    let socks = u.scheme == "socks5" || u.scheme == "socks5h"
+    if !socks && u.scheme != "http" {
+        return Err("a proxy's address starts with http:// or socks5://, not {u.scheme}://")
+    }
+    if u.host == "" {
+        return Err("the proxy's address has no host")
+    }
+    let host = if u.host.contains(":") { "[{u.host}]" } else { u.host }
+    Ok(Proxy { socks, addr: "{host}:{u.port ?? if socks { 1080 } else { 80 }}", user: u.user, password: u.password })
+}
+
+// Where it is, `HOST:PORT`, which the `Net` has to allow.
+pub fn address(self: Proxy) -> Str {
+    self.addr
+}
+
+// A connection to `addr` through the proxy, over TLS or not. `name` is the name
+// for the certificate when that is not the host's.
+fn tunnel(p: Proxy, net: Net, addr: Str, tls: Bool, name: Str) -> Result[Conn, IoError] {
+    let c = (net.offering([])?).connect(p.addr).map_error(|e| e.prefix("the proxy {p.addr}: "))?
+    let mut whole = false
+    defer if !whole {
+        c.close()
+    }
+    let i = addr.last_index_of(":") ?? addr.len()
+    let host = addr.slice(0, i).replace("[", "").replace("]", "")
+    if p.socks { socks(p, c, host, addr.slice(i + 1, addr.len()).parse_int() ?? 0) } else { ask_through(p, c, addr) }.map_error(|e| e.prefix("the proxy {p.addr}: "))?
+    if tls {
+        c.start_tls(if name == "" { host } else { name })?
+    }
+    whole = true
+    Ok(c)
+}
+
+fn ask_through(p: Proxy, c: Conn, addr: Str) -> Result[(), IoError] {
+    let login = if p.user == "" { "" } else { "Proxy-Authorization: Basic {base64.encode("{p.user}:{p.password.reveal()}".to_bytes())}\r\n" }
+    c.write("CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n{login}\r\n")?
+    let (r, rest) = read_status(c)?
+    if r.status == 407 {
+        return Err(Failed("it asks who you are (407): put user:password@ in its address"))
+    }
+    if r.status < 200 || r.status > 299 {
+        return Err(Failed("it answered {r.status} {reason(r.status)} for {addr}"))
+    }
+    // the client speaks first, so this is no server's answer
+    if rest == "" { Ok(()) } else { Err(bad("bytes after a proxy's answer")) }
+}
+
+// RFC 1928, and 1929 for the name and password.
+fn socks(p: Proxy, c: Conn, host: Str, port: Int) -> Result[(), IoError] {
+    let (user, password) = (p.user.to_bytes(), p.password.reveal().to_bytes())
+    if user.len() > 255 || password.len() > 255 || host.len() > 255 {
+        return Err(Failed("a name or password is too long for SOCKS"))
+    }
+    let say = |b: List[Int], more: List[Bytes]| {
+        let mut out = bytes(b)
+        for m in more {
+            out.push_all(m)
+        }
+        c.write(out.to_str())
+    }
+    say(if p.user == "" { [5, 1, 0] } else { [5, 2, 0, 2] }, [])?
+    let mut had = bytes([])
+    let chosen = just(c, mut had, 2)?
+    match (chosen[0], chosen[1]) {
+        (5, 0) => (),
+        (5, 2) if p.user != "" => {
+            say([1, user.len()], [user, bytes([password.len()]), password])?
+            if just(c, mut had, 2)?[1] != 0 {
+                return Err(Failed("it does not take that name and password"))
+            }
+        },
+        (5, _) => { return Err(Failed("it asks who you are: put user:password@ in its address")) },
+        _ => { return Err(Failed("it does not speak SOCKS 5")) },
+    }
+    let parts = host.split(".").map(|x| x.parse_int() ?? -1)
+    let to = if parts.len() == 4 && parts.all(|n| n >= 0 && n < 256) { bytes([1] + parts) } else {
+        let mut b = bytes([3, host.len()])
+        b.push_all(host.to_bytes())
+        b
+    }
+    say([5, 1, 0], [to, bytes([port / 256, port % 256])])?
+    let head = just(c, mut had, 4)?
+    if head[1] != 0 {
+        let why = ["", "it failed", "it does not allow that", "no way to its network", "no way to that host", "the connection was refused", "it took too long"]
+        return Err(Failed("{why.get(head[1]) ?? "error {head[1]}"} ({host}:{port})"))
+    }
+    // the address that it uses itself, which nobody needs
+    let n = match head[3] {
+        1 => 4,
+        4 => 16,
+        _ => just(c, mut had, 1)?[0],
+    }
+    let _ = just(c, mut had, n + 2)?
+    if had.is_empty() { Ok(()) } else { Err(bad("bytes after a proxy's answer")) }
+}
+
+// The next `n` bytes; `had` has what came with them.
+fn just(c: Conn, mut had: Bytes, n: Int) -> Result[Bytes, IoError] {
+    while had.len() < n {
+        let more = c.read()?
+        if more == "" {
+            return Err(cut("connection closed before its answer"))
+        }
+        had.push_all(more.to_bytes())
+    }
+    let out = had.slice(0, n)
+    had = had.slice(n, had.len())
+    Ok(out)
 }
 
 // Send a request and pass the response body to `f` piece by piece as it
 // arrives, folding it into a value, so a large body need not be held in
 // memory: `request_fold(net, "GET", url, [], "", 0, |n, s| n + s.len())`.
 // Returns the response, with an empty body, and the folded value.
-pub fn request_fold[T](net: Net, method: Str, url: Str, headers: List[Header], body: Str, init: T, f: fn(T, Str) -> T) -> Result[(Response, T), IoError] {
-    let c = send_request(net, method, url, headers, body)?
+pub fn request_fold[T](net: Net, method: Str, url: Str, headers: List[Header], body: Str, init: T, f: fn(T, Str) -> T, through: Option[Proxy] = None) -> Result[(Response, T), IoError] {
+    let c = send_request(net, method, url, headers, body, through)?
     let r = match read_status(c) {
         Ok((resp, rest)) => match read_body(c, method, resp, rest, init, f, |_| false) {
             Ok(acc) => Ok((resp, acc)),
@@ -1642,8 +1781,8 @@ fn split_lines(s: Lines, data: Str, f: fn(Str) -> Bool) -> Lines {
 // follow. `f` returns false to stop; the connection is closed then. Only a
 // 2xx response is streamed; any other is returned with its whole body, and
 // `f` is not called. Returns the response, with an empty body when streamed.
-pub fn request_lines(net: Net, method: Str, url: Str, headers: List[Header], body: Str, f: fn(Str) -> Bool) -> Result[Response, IoError] {
-    let c = send_request(net, method, url, headers, body)?
+pub fn request_lines(net: Net, method: Str, url: Str, headers: List[Header], body: Str, f: fn(Str) -> Bool, through: Option[Proxy] = None) -> Result[Response, IoError] {
+    let c = send_request(net, method, url, headers, body, through)?
     let r = match read_status(c) {
         Ok((resp, rest)) if resp.status >= 200 && resp.status < 300 => {
             let lines = read_body(c, method, resp, rest, Lines { rest: "", more: true }, |s, data| split_lines(s, data, f), |s| !s.more)
@@ -1674,8 +1813,8 @@ pub fn request_lines(net: Net, method: Str, url: Str, headers: List[Header], bod
 // that comes back with `Content-Encoding: gzip` (or `deflate` or `zstd`) is
 // decompressed, up to 64 MB, with that header and Content-Length left out
 // of the response, since they describe the bytes sent and not the body.
-pub fn request(net: Net, method: Str, url: Str, headers: List[Header] = [], body: Str = "") -> Result[Response, IoError] {
-    let (r, text) = request_fold(net, method, url, encodings(headers), body, "", |a, s| a + s)?
+pub fn request(net: Net, method: Str, url: Str, headers: List[Header] = [], body: Str = "", through: Option[Proxy] = None) -> Result[Response, IoError] {
+    let (r, text) = request_fold(net, method, url, encodings(headers), body, "", |a, s| a + s, through)?
     decoded(Response { status: r.status, headers: r.headers, body: text })
 }
 
@@ -1692,6 +1831,7 @@ fn encodings(headers: List[Header]) -> List[Header] {
 // once: a connection carries one request at a time.
 pub struct Client {
     net: Net,
+    through: Option[Proxy],
     // an idle connection to a server, and one put back
     take: fn(Str) -> Option[Conn],
     give: fn(Str, Conn),
@@ -1702,8 +1842,8 @@ fn max_idle() -> Int {
     16
 }
 
-// A client for the servers that `net` allows.
-pub fn client(net: Net) -> Client {
+// A client for the servers that `net` allows, `through` a proxy or not.
+pub fn client(net: Net, through: Option[Proxy] = None) -> Client {
     let idle: Chan[(Str, Conn)] = channel(max_idle())
     let give = |server: Str, c: Conn| select {
         idle.send((server, c)) => (),
@@ -1712,6 +1852,7 @@ pub fn client(net: Net) -> Client {
     }
     Client {
         net,
+        through,
         take: |server| {
             for _ in 0..<max_idle() {
                 let next = select {
@@ -1751,7 +1892,7 @@ pub fn request(self: Client, method: Str, url: Str, headers: List[Header] = [], 
             },
         }
     }
-    match self.exchange(dial(self.net, u)?, server, method, text, false)? {
+    match self.exchange(dial(self.net, u, self.through)?, server, method, text, false)? {
         Some(r) => decoded(r),
         None => Err(cut("connection closed before the response")),
     }
@@ -1851,6 +1992,7 @@ pub fn post(net: Net, url: Str, content_type: Str, body: Str) -> Result[Response
 // Copies of an Upstream share the connections, and tasks may use it at once.
 pub struct Upstream {
     net: Net,
+    through: Option[Proxy],
     tls: Bool,
     addr: Str,
     host: Str,         // for the Host header
@@ -1864,7 +2006,7 @@ pub struct Upstream {
 // while nothing uses them. Over TLS, `name` is the name its certificate is
 // checked against when that is not the URL's host: for a server reached by
 // its address.
-pub fn upstream(net: Net, url: Str, idle: Int = 32, name: Str = "") -> Result[Upstream, IoError] {
+pub fn upstream(net: Net, url: Str, idle: Int = 32, name: Str = "", through: Option[Proxy] = None) -> Result[Upstream, IoError] {
     let u = target(url)?
     let kept: Chan[Conn] = channel(idle.max(1))
     let take = || select {
@@ -1876,12 +2018,14 @@ pub fn upstream(net: Net, url: Str, idle: Int = 32, name: Str = "") -> Result[Up
         // enough of them
         _ => c.close(),
     }
-    Ok(Upstream { net, tls: u.tls, addr: u.addr, host: u.host, name, take, give })
+    Ok(Upstream { net, through, tls: u.tls, addr: u.addr, host: u.host, name, take, give })
 }
 
 // A new connection, by `by`.
 fn dial(self: Upstream, by: By) -> Result[Conn, IoError] {
-    let go = || if !self.tls {
+    let go = || if let Some(p) = self.through {
+        tunnel(p, self.net, self.addr, self.tls, self.name)
+    } else if !self.tls {
         self.net.connect(self.addr)
     } else if self.name == "" {
         // HTTP/1.1, so no protocol is offered by ALPN

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-http-proxy.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "  proxy: CONNECT web.test | Proxy-Authorization YW5uOnMzY3I6ZXQ=\n  proxy: CONNECT web.test | Proxy-Authorization YW5uOnMzY3I6ZXQ=\n  proxy: CONNECT web.test | Proxy-Authorization YW5uOnMzY3I6ZXQ=\n  proxy: CONNECT web.test | Proxy-Authorization YW5uOnMzY3I6ZXQ=\n  proxy: CONNECT gone.test | Proxy-Authorization YW5uOnMzY3I6ZXQ=\n  proxy: CONNECT web.test | Proxy-Authorization YW5uOm5v\n  proxy: socks ann s3cr:et\n  proxy: socks to name web.test\n  proxy: socks ann s3cr:et\n  proxy: socks to name web.test\n  proxy: socks ann s3cr:et\n  proxy: socks to name web.test\n  proxy: socks ann s3cr:et\n  proxy: socks to name web.test\n  proxy: socks ann s3cr:et\n  proxy: socks to name gone.test\n  proxy: socks ann no\n  proxy: socks to address 127.0.0.1\nPROXY\nOk(\"200 [\\\"GET /one\\\", \\\"bye\\\"]\")\nGET /lines\nbye\nOk(\"GET /kept/0\")\nOk(\"GET /kept/1\")\nOk(\"200\")\nErr(Failed(\"the proxy PROXY: it answered 502 Bad Gateway for gone.test:9\"))\nErr(Failed(\"the proxy PROXY: it asks who you are (407): put user:password@ in its address\"))\nPROXY\nOk(\"200 [\\\"GET /one\\\", \\\"bye\\\"]\")\nGET /lines\nbye\nOk(\"GET /kept/0\")\nOk(\"GET /kept/1\")\nOk(\"200\")\nErr(Failed(\"the proxy PROXY: the connection was refused (gone.test:9)\"))\nErr(Failed(\"the proxy PROXY: it does not take that name and password\"))\nOk(200)\nErr(\"a proxy's address starts with http:// or socks5://, not https://\")\nErr(\"a proxy's address starts with http:// or socks5://, not ftp://\")\nErr(\"the proxy's address has no host\")\nOk(\"proxy:80\") Ok(\"[::1]:1080\")\n",
+  "stderr": "",
+  "exit": 0
+}

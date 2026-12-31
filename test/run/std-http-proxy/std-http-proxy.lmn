@@ -1,0 +1,145 @@
+use http
+use websocket
+
+// A proxy of both kinds: what it is asked, and then only bytes, both ways.
+fn need(c: Conn, mut had: Bytes, n: Int) -> Result[Bytes, IoError] {
+    while had.len() < n {
+        let more = c.read()?
+        if more == "" {
+            return Err(Failed("ended"))
+        }
+        had.push_all(more.to_bytes())
+    }
+    let out = had.slice(0, n)
+    had = had.slice(n, had.len())
+    Ok(out)
+}
+
+// A text with its length before it.
+fn text(c: Conn, mut had: Bytes) -> Result[Str, IoError] {
+    let n = need(c, mut had, 1)?
+    let b = need(c, mut had, n[0])?
+    Ok(b.to_str())
+}
+
+fn pass(net: Net, c: Conn, to: Str, yes: Bytes) -> Result[(), IoError] {
+    let up = net.connect(to)?
+    c.write(yes.to_str())?
+    let _ = group g {
+        for (a, b) in [(c, up), (up, c)] {
+            g.go(|| {
+                while let Ok(s) = a.read() && s != "" {
+                    if b.write(s).is_err() {
+                        break
+                    }
+                }
+                b.close()
+            })
+        }
+    }
+    Ok(())
+}
+
+fn serve(net: Net, c: Conn, say: fn(Str)) -> Result[(), IoError] {
+    let mut had = "".to_bytes()
+    let first = need(c, mut had, 2)?
+    if first[0] != 5 {
+        let mut head = first.to_str()
+        while !head.ends_with("\r\n\r\n") {
+            head = head + (need(c, mut had, 1)?).to_str()
+        }
+        say(head.lines().filter(|l| l != "" && !l.starts_with("Host")).map(|l| l.split(":")[0] + if l.contains("Basic") { l.split("Basic")[1] } else { "" }).join(" | "))
+        if !head.contains("Basic YW5uOnMzY3I6ZXQ=") {
+            return c.write("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+        }
+        let to = head.split(" ")[1]
+        if to.starts_with("gone") {
+            return c.write("HTTP/1.1 502 Bad Gateway\r\n\r\n")
+        }
+        return pass(net, c, to.replace("web.test", "127.0.0.1"), "HTTP/1.1 200 Connection established\r\n\r\n".to_bytes())
+    }
+    let ways = need(c, mut had, first[1])?
+    if ways.to_list().contains(2) {
+        c.write(bytes([5, 2]).to_str())?
+        let _ = need(c, mut had, 1)?
+        let user = text(c, mut had)?
+        let password = text(c, mut had)?
+        say("socks {user} {password}")
+        c.write(bytes([1, if password == "s3cr:et" { 0 } else { 1 }]).to_str())?
+        if password != "s3cr:et" {
+            return Ok(())
+        }
+    } else {
+        c.write(bytes([5, 0]).to_str())?
+    }
+    let ask = need(c, mut had, 4)?
+    let host = if ask[3] == 1 { (need(c, mut had, 4)?).to_list().map(|b| "{b}").join(".") } else { text(c, mut had)? }
+    let p = need(c, mut had, 2)?
+    say("socks to {if ask[3] == 1 { "address" } else { "name" }} {host}")
+    if host == "gone.test" {
+        return c.write(bytes([5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).to_str())
+    }
+    pass(net, c, "{host.replace("web.test", "127.0.0.1")}:{p[0] * 256 + p[1]}", bytes([5, 0, 0, 1, 127, 0, 0, 1, 0, 80]))
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let web = root.listen.on("127.0.0.1:0")?
+    let proxy = root.listen.on("127.0.0.1:0")?
+    let (net, out) = (root.net, root.stdout)
+    let _ = group g {
+        g.go(|| {
+            let _ = http.serve_forever(web, |r| http.text(200, "{r.method} {r.path}\nbye\n"))
+        })
+        g.go(|| {
+            let _ = http.accept_forever(proxy, |c| {
+                if let Err(e) = serve(net, c, |s| out.print("  proxy: {s}")) {
+                    out.print("  proxy: {e}")
+                }
+                0
+            })
+        })
+        g.go(|| {
+            if let Err(e) = ask(root, out, proxy.port(), web.port()) {
+                out.print("{e}")
+            }
+            web.close()
+            proxy.close()
+        })
+    }
+    Ok(())
+}
+
+fn ask(root: Root, out: Stdout, proxy: Int, web: Int) -> Result[(), dyn Error] {
+    let at = "127.0.0.1:{proxy}"
+    let hide = |s: Str| s.replace(at, "PROXY").replace("{web}", "PORT")
+    // the net may reach the proxy and nothing else
+    let narrow = root.net.only(at)
+    for scheme in ["http://", "socks5://"] {
+        let p = http.proxy("{scheme}ann:s3cr%3Aet@{at}")?
+        out.print("{hide(p.address())}")
+        let base = "http://web.test:{web}"
+        out.print("{http.request(narrow, "GET", base + "/one", through: Some(p)).map(|r| "{r.status} {r.body.lines()}")}")
+        let _ = http.request_lines(narrow, "GET", base + "/lines", [], "", |l| {
+            out.print(l)
+            true
+        }, through: Some(p))
+        // a kept connection asks the proxy once
+        let k = http.client(narrow, through: Some(p))
+        for i in 0..<2 {
+            out.print("{k.get("{base}/kept/{i}").map(|r| r.body.lines()[0])}")
+        }
+        out.print("{websocket.open(narrow, root.rand, "ws://web.test:{web}/ws", through: Some(p)).map(|a| match a {
+                Refused(r) => "{r.status}",
+                Opened(_) => "opened",
+            })}")
+        out.print(hide("{http.request(narrow, "GET", "http://gone.test:9/", through: Some(p)).map(|r| r.status)}"))
+        out.print(hide("{http.request(narrow, "GET", base, through: Some(http.proxy("{scheme}ann:no@{at}")?)).map(|r| r.status)}"))
+    }
+    let p = http.proxy("socks5h://{at}")?
+    out.print("{http.request(narrow, "GET", "http://127.0.0.1:{web}/address", through: Some(p)).map(|r| r.status)}")
+    for bad in ["https://proxy:1", "ftp://x", "http://"] {
+        out.print("{http.proxy(bad).map(|p| p.address())}")
+    }
+    out.print("{http.proxy("proxy").map(|p| p.address())} {http.proxy("socks5://[::1]").map(|p| p.address())}")
+    Ok(())
+}

@@ -184,8 +184,8 @@ pub fn accept_key(key: Str) -> Str {
 // the best first; the server picks one (`ws.protocol()`) or none. `compress` asks
 // the server to have messages compressed, as for `accept`; it may answer that it
 // will not, and then they go as they are.
-pub fn connect(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [], protocols: List[Str] = [], compress: Bool = false) -> Result[Socket, IoError] {
-    match open(net, rand, address, headers, protocols, compress)? {
+pub fn connect(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [], protocols: List[Str] = [], compress: Bool = false, through: Option[http.Proxy] = None) -> Result[Socket, IoError] {
+    match open(net, rand, address, headers, protocols, compress, through)? {
         Opened(ws) => Ok(ws),
         Refused(r) => Err(Failed("websocket: the server answered {r.status} {http.reason(r.status)}, not 101")),
     }
@@ -200,7 +200,7 @@ pub enum Answer {
 
 // `connect`, for a client to which it matters why the server refused: its
 // response is not an Err but `Refused`, with the first 64 KB of its body.
-pub fn open(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [], protocols: List[Str] = [], compress: Bool = false) -> Result[Answer, IoError] {
+pub fn open(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [], protocols: List[Str] = [], compress: Bool = false, through: Option[http.Proxy] = None) -> Result[Answer, IoError] {
     let u = match url.parse(address) {
         Ok(u) => u,
         Err(e) => {
@@ -225,7 +225,7 @@ pub fn open(net: Net, rand: Rand, address: Str, headers: List[http.Header] = [],
     if compress {
         asked.push(head("Sec-WebSocket-Extensions", "permessage-deflate; server_no_context_takeover; client_no_context_takeover"))
     }
-    let server = http.upstream(net, "{if u.scheme == "wss" { "https" } else { "http" }}://{host}{port}")?
+    let server = http.upstream(net, "{if u.scheme == "wss" { "https" } else { "http" }}://{host}{port}", through: through)?
     let mut x = server.open("GET", path, asked + headers)?
     let r = match x.head() {
         Ok(r) => r,

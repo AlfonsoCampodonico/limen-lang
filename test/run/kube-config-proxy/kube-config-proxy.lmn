@@ -1,0 +1,117 @@
+use base64
+use http
+use json
+use kube
+
+fn port(env: Env) -> Str {
+    env.get("KUBERNETES_SERVICE_PORT") ?? "0"
+}
+
+fn b64(fs: Fs, name: Str) -> Result[Str, IoError] {
+    Ok(base64.encode_str(fs.read(name)?))
+}
+
+fn kubeconfig(server: Str, cluster: List[Str], user: List[Str], ns: Str) -> Str {
+    let c = cluster.map(|l| "\n    {l}").join("")
+    let u = if user.len() == 0 { " \{}" } else { user.map(|l| "\n    {l}").join("") }
+    let n = if ns == "" { "" } else { "\n    namespace: {ns}" }
+    """
+    apiVersion: v1
+    kind: Config
+    current-context: c
+    clusters:
+    - name: k
+      cluster:
+        server: {server}{c}
+    users:
+    - name: u
+      user:{u}
+    contexts:
+    - name: c
+      context:
+        cluster: k
+        user: u{n}
+    preferences: \{}
+    """
+}
+
+fn show(r: Result[(Int, json.Value), IoError]) -> Str {
+    match r {
+        Ok((code, v)) => "{code} {json.stringify(v)}",
+        Err(e) => "{e}",
+    }
+}
+
+// A proxy that knows CONNECT: every name is this machine.
+fn pass(net: Net, out: Stdout, c: Conn) -> Result[(), IoError] {
+    let mut head = ""
+    while !head.ends_with("\r\n\r\n") {
+        head = head + c.read()?
+    }
+    let to = head.split(" ")[1]
+    out.print("  through the proxy to {to}")
+    let up = net.connect("127.0.0.1:" + to.split(":")[1])?
+    c.write("HTTP/1.0 200 OK\r\n\r\n")?
+    let _ = group g {
+        for (a, b) in [(c, up), (up, c)] {
+            g.go(|| {
+                while let Ok(s) = a.read() && s != "" {
+                    if b.write(s).is_err() {
+                        break
+                    }
+                }
+                b.close()
+            })
+        }
+    }
+    Ok(())
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let (fs, net, out) = (root.fs, root.net, root.stdout)
+    let api = root.listen.on_tls("127.0.0.1:{port(root.env)}", fs.read("server.pem")?, fs.read("server-key.pem")?)?
+    let proxy = root.listen.on("127.0.0.1:0")?
+    let at = "http://127.0.0.1:{proxy.port()}"
+    let _ = group g {
+        g.go(|| {
+            let _ = http.serve_forever(api, |r| http.json(200, "\{\"path\":\"{r.path}\"}"))
+        })
+        g.go(|| {
+            let _ = http.accept_forever(proxy, |c| {
+                let _ = pass(net, out, c)
+                0
+            })
+        })
+        g.go(|| {
+            if let Err(e) = ask(root, at) {
+                out.print("{e}")
+            }
+            api.close()
+            proxy.close()
+        })
+    }
+    Ok(())
+}
+
+fn ask(root: Root, at: Str) -> Result[(), IoError] {
+    let fs = root.fs
+    let ca = "certificate-authority-data: {b64(fs, "ca.pem")?}"
+    // no grant reaches the server's address itself: only the proxy's does
+    let net = root.net.only(at.replace("http://", ""))
+    let server = "https://localhost:{port(root.env)}"
+    for (more, proxy) in [(["proxy-url: {at}"], ""), ([], at), ([], ""), (["proxy-url: https://proxy:1"], "")] {
+        fs.write("config", kubeconfig(server, [ca] + more, ["token: t"], ""))?
+        match kube.from_config(fs, "config", "", net, proxy: proxy) {
+            Ok(client) => {
+                let mut k = client
+                root.stdout.print(show(k.get("/version")))
+                root.stdout.print("{k.lines("/lines", |l| {
+                    root.stdout.print(l)
+                    true
+                })}")
+            },
+            Err(e) => root.stdout.print("{e}"),
+        }
+    }
+    Ok(())
+}
