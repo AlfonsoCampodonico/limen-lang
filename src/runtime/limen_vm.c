@@ -1795,11 +1795,30 @@ static long start_thread(Frame *f) {
   runs(t);
   return t->id;
 }
+/* The program ends, and with it the machine. What it wrote to its connections
+   may still be on the way: a system would see to that afterwards, so this
+   closes them and waits, for a while, until the other side has it all. */
+#define LAST_WORDS 3000000000ul
+static Thread *leaving;
+static int unsent(void) {
+  if (telling || !net->waits) return 1;
+  for (int i = 0; i < nsocks; i++) if (socks[i] && socks[i]->known && (socks[i]->out_n || socks[i]->ngoing)) return 1;
+  return 0;
+}
+NORETURN static void leave(int code) {
+  if (net && nets && cur != net) {
+    leaving = cur;
+    for (int i = 0; i < nfds; i++) if (fds[i] && (fds[i]->kind == F_TCP || fds[i]->kind == F_UDP)) fd_close(i);
+    u64 end = now() + LAST_WORDS;
+    while (unsent() && now() < end) wait_until(now() + 1000000);
+  }
+  vm_exit(code);
+}
 NORETURN static void end_thread(int code) {
   if (cur->clear) { *cur->clear = 0; futex_wake(cur->clear, 1, ~0u); }
   int others = 0;
   for (Thread *t = all_threads; t; t = t->all) others += t != cur && !t->idles && t != net;
-  if (!others) vm_exit(code);
+  if (!others) leave(code);
   if (dead) thread_free(dead);
   me()->ended = cur;
   cur->waits = 1;
@@ -1808,6 +1827,7 @@ NORETURN static void end_thread(int code) {
 }
 
 static long call(Frame *f, u64 a, u64 b, u64 c, u64 d, u64 e, u64 g) {
+  while (leaving && cur != leaving && cur != net) { cur->waits = 1; turn(); }     /* the program is over */
   switch (f->nr) {
   case SYS_read: return do_read((int)a, (u8 *)b, c);
   case SYS_write: return do_write((int)a, (const u8 *)b, c);
@@ -1848,7 +1868,7 @@ static long call(Frame *f, u64 a, u64 b, u64 c, u64 d, u64 e, u64 g) {
   case SYS_sched_yield: step_aside(); return 0;
   case SYS_clone: return start_thread(f);
   case SYS_exit: end_thread((int)a);
-  case SYS_exit_group: vm_exit((int)a);
+  case SYS_exit_group: leave((int)a);
   case SYS_kill: case SYS_tkill: case SYS_tgkill: vm_exit(128 + (int)(f->nr == SYS_tgkill ? c : b));
   case SYS_set_tid_address: cur->clear = (u32 *)a; return cur->id;
   case SYS_getpid: return 1;
