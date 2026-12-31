@@ -12,7 +12,7 @@
 // runs many, compiling the module once (dev/wasm/check.sh): each line of
 // JOBS is ROOT, DIR, OUT and the arguments, separated by tabs; stdout goes
 // to OUT, stderr to OUT.err, and `exit N` is added to OUT.
-import { appendFileSync, closeSync, openSync, readFileSync, readdirSync, readSync, statSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, openSync, readFileSync, readdirSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
 import { join, dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomFillSync } from 'node:crypto';
@@ -24,9 +24,15 @@ const module = new WebAssembly.Module(readFileSync(join(here, '../../_build/wasm
 
 // DIR's files by path relative to it, without what a build or a checkout
 // keeps beside the sources
-const skip = new Set(['.git', '_build', 'node_modules', '_opam', 'target']);
-function walk(dir, rel = '', files = new Map()) {
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
+const skip = new Set(['.git', '_build', 'node_modules', '_opam']);
+function walk(dir, rel = '', files = new Map(), above = []) {
+  // a link to a directory it is in would never end: leave it out
+  const real = realpathSync(dir);
+  if (above.includes(real)) return files;
+  const entries = readdirSync(dir, { withFileTypes: true });
+  // what cargo builds: its `target` has this file, test/cli/target does not
+  if (entries.some((e) => e.name === 'CACHEDIR.TAG')) return files;
+  for (const e of entries) {
     if (skip.has(e.name)) continue;
     const path = join(dir, e.name), name = rel ? rel + '/' + e.name : e.name;
     let isDir = e.isDirectory(), isFile = e.isFile();
@@ -39,7 +45,7 @@ function walk(dir, rel = '', files = new Map()) {
         continue;
       }
     }
-    if (isDir) walk(path, name, files);
+    if (isDir) walk(path, name, files, [...above, real]);
     else if (isFile) files.set(name, readFileSync(path));
   }
   return files;
