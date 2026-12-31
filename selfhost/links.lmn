@@ -221,7 +221,8 @@ struct Open {
 // The file `text`, whose functions and types are at `at`, and which uses the
 // modules `uses`. `std`: it is one of the standard library's. `refuses`: a
 // name then the symbol after it that keep the file from being parsed without
-// its bodies.
+// its bodies. A property test, `for all (...)`, does too: the shape of its
+// inputs is written once their types are known, as a conversion is.
 pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, refuses: fn(Str, Str) -> Bool) -> Declared {
     let n = text.len()
     let Ok((toks, _)) = lexer.lex_comments(text) else {
@@ -234,6 +235,7 @@ pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, refuses: fn(Str, S
     let mut says: Map[Str, Bool] = map()
     let mut refused = !words_in(toks, used, maybe_variant, mut says)
     let mut before = ""
+    let mut after_for = false
     for t in toks {
         let sym = match t.kind {
             Symbol(x) => x,
@@ -242,8 +244,14 @@ pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, refuses: fn(Str, S
         if (sym == "(" || sym == ".") && before != "" && refuses(before, sym) {
             refused = true
         }
+        if sym == "(" && before == "all" && after_for {
+            refused = true
+        }
+        // (whether a `for` came before the name in `before`)
+        after_for = before == "for"
         before = match t.kind {
             Ident(x) => x,
+            Keyword("for") => "for",
             _ => "",
         }
     }

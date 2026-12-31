@@ -3960,6 +3960,12 @@ pub fn unit_fns(self: Decls, u: Str, roots: Option[List[Str]]) -> List[Str] {
     }
 }
 
+// Whether the program has no function of one of these names: one another
+// unit calls that is written only when a body left unchecked is read.
+pub fn lacks(self: Decls, roots: Option[List[Str]]) -> Bool {
+    (roots ?? []).any(|n| !self.ro.fns.contains(n))
+}
+
 // The program, or with `unit` one unit of a development build: that
 // module's functions with no type parameters, and the instances and
 // prelude functions they use, with the other units' functions it calls

@@ -1,0 +1,40 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "name": "a property test",
+   "run": [
+    "limen",
+    "test",
+    "main.lmn"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 0,
+   "stdout_has": [
+    "1 test, 0 failed"
+   ]
+  },
+  {
+   "write": {
+    "part.lmn": "pub fn same(b: Int) -> Int {\n    let c = b\n    c\n}\n"
+   }
+  },
+  {
+   "name": "after an edit to another module",
+   "run": [
+    "limen",
+    "test",
+    "main.lmn"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache"
+   },
+   "exit": 0,
+   "stdout_has": [
+    "1 test, 0 failed"
+   ]
+  }
+ ]
+}

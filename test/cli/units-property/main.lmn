@@ -1,0 +1,15 @@
+use part
+
+// (longer than a body that is read all the same, `ast.short`)
+test "sizes" for all (xs: List[Int], a: Int, b: Int) {
+    let first = part.same(a)
+    let second = part.same(b)
+    assert_eq(first, a)
+    assert_eq(second, b)
+    assert(xs.len() >= 0)
+    assert(xs.filter(|x| x == a).len() <= xs.len())
+}
+
+fn main(root: Root) {
+    root.stdout.print("{part.same(1)}")
+}

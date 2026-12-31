@@ -2100,7 +2100,7 @@ fn built_units(cx: Ctx, exec: Exec, env: Env, rand: Rand, m: Mode, slot: stamp.S
         let mut now = lines
         now.context_of(requested(requests))
     } else { us.context + "\0" + lines.all() }
-    let objs = builder.unit_objects(units, part_program(machine, us.how.around), |u, roots| if skipped.contains(u) { None } else {
+    let objs = builder.unit_objects(units, part_program(machine, us.how.around), |u, roots| if skipped.contains(u) || ds.lacks(roots) { None } else {
         Some(unit_c(ds, f.files, starts, m.tests && u == "", u, roots, how))
     }, native.Shared { which: |r| group_in(grouped, r), context, make: |g, requests| part_c(ds, f.files, starts, requests, how, g, grouped) }, |fns| thunks_c(ds, f.files, starts, fns), tmp)
     gitdeps.remove_all(fs, cx.place.locate(tmp))
@@ -2176,7 +2176,7 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
     }
     let units = quick_units(us.units, machine)
     let mut without: List[Str] = []
-    let made = builder.release_objects(units, |u, roots| if skipped.contains(u) { None } else { Some(release_unit(ds, f.files, starts, u, roots, how)) }, |name| copy_digest(ds, f.loaded, f.files, starts, name), short_fns(ds, |_| true), |fns| thunks_c(ds, f.files, starts, fns), tmp, mut without)
+    let made = builder.release_objects(units, |u, roots| if skipped.contains(u) || ds.lacks(roots) { None } else { Some(release_unit(ds, f.files, starts, u, roots, how)) }, |name| copy_digest(ds, f.loaded, f.files, starts, name), short_fns(ds, |_| true), |fns| thunks_c(ds, f.files, starts, fns), tmp, mut without)
     gitdeps.remove_all(fs, cx.place.locate(tmp))
     let t0 = phases.mark(cx.tm, "units", t0)
     match made {
