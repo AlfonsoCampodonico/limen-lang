@@ -50,6 +50,7 @@ static NSMenuItem *said(const char *c) {
 }
 // Choose the line of a toolbar's menu that is line n of the toolbar.
 static BOOL tagged(NSMenu *m, NSInteger n) {
+  if ([m isKindOfClass:LimenLater.class]) [(LimenLater *)m menuNeedsUpdate:m];   // as when it opens
   for (NSMenuItem *it in m.itemArray)
     if (it.submenu) { if (tagged(it.submenu, n)) return YES; }
     else if (it.action && it.enabled && it.tag == n) { [m performActionForItemAtIndex:[m indexOfItem:it]]; return YES; }

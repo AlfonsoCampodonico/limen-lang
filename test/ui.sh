@@ -159,7 +159,7 @@ said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/place
 [ "$said" = "$want" ] || { echo "ui: the places are $said"; exit 1; }
 # buttons of the toolbar that have their words beside their pictures: the last
 # is off, and what is in a menu is chosen on macOS
-if [ "$(uname -s)" = Darwin ]; then steps="1000 bFind Anything;1300 bFavorite;1600 bwork;2000 bFind Anything;2300 bFavorite;2600 bFavorite" want="work true 2"
+if [ "$(uname -s)" = Darwin ]; then steps="1000 bFind Anything;1300 bFavorite;1600 bwork;2000 bFind Anything;2300 bFavorite;2600 bFavorite;2800 bmoon" want="moon true 2"
 else steps="1000 b0;1300 b1;1600 b0;1900 b1;2200 b1" want="home true 2"; fi
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/worded.lmn" "$steps;3000 q") || { echo "ui: the worded buttons failed"; exit 1; }
 [ "$said" = "$want" ] || { echo "ui: the worded buttons left $said"; exit 1; }

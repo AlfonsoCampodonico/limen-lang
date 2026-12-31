@@ -548,6 +548,15 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
   }
   return all;
 }
+// The lines of a menu in a menu, made when it first opens: there may be
+// hundreds, seldom looked at, and all of them come again with each change of a
+// menu. Not where a line has a key, which counts though the menu is closed.
+@interface LimenLater : NSMenu <NSMenuDelegate>
+@property NSArray<NSString *> *fields;   // of all the menus, until it is made
+@property NSUInteger from;
+@property SEL act;
+@property(weak) LimenWin *of;   // who does what is chosen, or else the program's menu bar
+@end
 @implementation LimenWin
 - (BOOL)trails { return [ui_kept(self.tools) containsObject:@"p"]; }
 // Enter, and going elsewhere, take the name; Escape gives up.
@@ -774,6 +783,7 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
 - (void)inFoot:(NSMenuItem *)it { ui_event(-22, self.ident, it.tag, ((NSString *)it.representedObject).UTF8String); }
 - (void)inDeed:(NSMenuItem *)it { ui_event(-20, self.ident, it.tag, ((NSString *)it.representedObject).UTF8String); }
 - (void)owns:(NSMenu *)m {
+  if ([m isKindOfClass:LimenLater.class]) ((LimenLater *)m).of = self;   // its lines may come only as it opens
   for (NSMenuItem *it in m.itemArray) if (it.submenu) [self owns:it.submenu]; else if (it.action) it.target = self;
 }
 - (void)inMore:(NSMenuItem *)it { ui_event(-5, self.ident, it.tag, ((NSString *)it.representedObject).UTF8String); }
@@ -4025,14 +4035,6 @@ static void ui_yield(SEL does) {
     }
 }
 static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours, SEL act);
-// The lines of a menu in a menu, made when it first opens: there may be
-// hundreds, seldom looked at, and all of them come again with each change of a
-// menu. Not where a line has a key, which counts though the menu is closed.
-@interface LimenLater : NSMenu <NSMenuDelegate>
-@property NSArray<NSString *> *fields;   // of all the menus, until it is made
-@property NSUInteger from;
-@property SEL act;
-@end
 @implementation LimenLater
 - (void)menuNeedsUpdate:(NSMenu *)m {
   NSArray<NSString *> *f = self.fields;
@@ -4040,6 +4042,7 @@ static void ui_menu(NSMenu *m, NSArray<NSString *> *f, NSUInteger *i, BOOL ours,
   self.fields = nil;
   NSUInteger i = self.from;
   ui_menu(self, f, &i, YES, self.act);
+  [self.of owns:self];
 }
 - (BOOL)menuHasKeyEquivalent:(NSMenu *)m forEvent:(NSEvent *)e target:(id *)to action:(SEL *)does { return NO; }
 @end

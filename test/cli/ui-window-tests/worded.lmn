@@ -19,7 +19,7 @@ fn view(a: App) -> ui.Node[Msg] {
         ui.Worded(ui.Action(ui.Lens, "Find Anything", Press)),
         ui.Worded(ui.Toggle(ui.Star, "Favorite", a.on, Turn)),
         // words that change
-        ui.Worded(ui.More(ui.Folder, a.where_, ["home", "work"].map(|s| ui.Tick(s, "", s == a.where_, To(s))))),
+        ui.Worded(ui.More(ui.Folder, a.where_, ["home", "work"].map(|s| ui.Tick(s, "", s == a.where_, To(s))) + [ui.Submenu(ui.Menu("Away", [ui.Tick("moon", "", a.where_ == "moon", To("moon"))]))])),
         ui.Worded(ui.NoAction(ui.Trash, "Delete")),
         ui.Worded(ui.Space),
         ui.Action(ui.Reload, "Reload", Press),
@@ -54,5 +54,8 @@ test "a button with its words beside its picture is one like any other" {
     assert(t.state.on)
     assert(t.menu("work"))
     assert_eq(t.state.where_, "work")
+    // a line of a menu in the menu
+    assert(t.menu("moon"))
+    assert_eq(t.state.where_, "moon")
     assert(!t.click("Delete"))
 }
