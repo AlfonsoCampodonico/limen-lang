@@ -2292,11 +2292,17 @@ fn marks[M](n: Node[M]) -> List[Choosable[M]] {
     }
 }
 
-// The message of the button of these that was number `i` and says `text`.
+// The message of the button of these that was number `i` and says `text`. The
+// lines of a menu may have moved while it was open: then the one that says it,
+// unless several do.
 fn used[M](all: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
-    let c = all.get(i)?
     // a line of a menu says it one field before
-    if c.fields.2 == text || c.fields.1 == text { c.msg } else { None }
+    let says = |c: Choosable[M]| c.fields.2 == text || c.fields.1 == text
+    if let Some(c) = all.get(i) && says(c) {
+        return c.msg
+    }
+    let now = all.filter(|c| c.fields.0 == "k" || c.fields.0 == "i").filter(|c| c.fields.1 == text && c.msg.is_some())
+    if now.len() == 1 { now[0].msg } else { None }
 }
 
 // The sidebar's fields: the place it is at, then each place's icon, title
