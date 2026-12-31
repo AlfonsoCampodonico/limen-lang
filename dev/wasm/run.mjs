@@ -26,8 +26,8 @@ const module = new WebAssembly.Module(readFileSync(join(here, '../../_build/wasm
 // keeps beside the sources
 const skip = new Set(['.git', '_build', 'node_modules', '_opam']);
 function walk(dir, rel = '', files = new Map(), above = []) {
-  // a link to a directory it is in would never end: leave it out
   const real = realpathSync(dir);
+  // a link to a directory it is in would never end: leave it out
   if (above.includes(real)) return files;
   const entries = readdirSync(dir, { withFileTypes: true });
   // what cargo builds: its `target` has this file, test/cli/target does not
@@ -38,6 +38,8 @@ function walk(dir, rel = '', files = new Map(), above = []) {
     let isDir = e.isDirectory(), isFile = e.isFile();
     if (e.isSymbolicLink()) {
       try {
+        // what a link names outside the root is not the program's to read
+        if (!realpathSync(path).startsWith((above[0] ?? real) + sep)) continue;
         const st = statSync(path);
         isDir = st.isDirectory();
         isFile = st.isFile();

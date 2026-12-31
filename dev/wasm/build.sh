@@ -70,8 +70,11 @@ LIMEN_STAMP=off LIMEN_CACHE=off _build/limen build --target wasi-wasm32 selfhost
   -Wl,-z,stack-size=67108864 -Wl,--stack-first -Wl,--max-memory=4294967296 \
   -o _build/wasm/limen.wasm _build/wasm/limen.c \
   -lsetjmp -lwasi-emulated-signal -lwasi-emulated-process-clocks -lwasi-emulated-getpid -lm
+# -ocimfs 0: no function goes into the only one that calls it. Eval's nested
+# calls take the engine's stack (about 1 MB), and with that each took 40% more
+# of it, so 1200 of them (max_depth, selfhost/eval.lmn) had no room on arm64
 if command -v wasm-opt > /dev/null 2>&1; then
-  wasm-opt -O2 --enable-exception-handling --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int \
+  wasm-opt -O2 -ocimfs 0 --enable-exception-handling --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int \
     -o _build/wasm/limen.opt.wasm _build/wasm/limen.wasm
   mv _build/wasm/limen.opt.wasm _build/wasm/limen.wasm
 fi
