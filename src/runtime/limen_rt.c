@@ -8766,6 +8766,16 @@ W_RT int w_sock_claim(int *slot, int *held) {
 W_RT void w_sock_unclaim(int *slot, int held) { if (held) __atomic_store_n(slot, 0, __ATOMIC_RELEASE); }
 #endif
 #ifndef LIMEN_ONE
+#ifdef __APPLE__
+/* accept, but with no descriptor left the connection stays in the queue:
+   macOS takes it out first and then closes it. So one is tried before. */
+static int accept_kept(int fd) {
+  int spare = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (spare < 0) return -1;
+  close(spare);
+  return accept(fd, NULL, NULL);
+}
+#endif
 W_RT WIo Cap_accept(WCap *l) {
   int fd = w_sock_enter(l);
   if (fd < 0) return io_err(2, "listener is closed");
@@ -8774,6 +8784,8 @@ W_RT WIo Cap_accept(WCap *l) {
   for (;;) {
 #ifdef __linux__   /* the listener's TCP_NODELAY holds for it too */
     int c = w_is_mem(fd) ? w_mem_accept(fd) : accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+#elif defined __APPLE__
+    int c = w_is_mem(fd) ? w_mem_accept(fd) : accept_kept(fd);
 #else
     int c = w_is_mem(fd) ? w_mem_accept(fd) : accept(fd, NULL, NULL);
 #endif

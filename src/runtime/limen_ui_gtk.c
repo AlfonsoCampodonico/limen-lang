@@ -457,6 +457,9 @@ static void image_measure(GtkWidget *w, GtkOrientation o, int across, int *least
   int size = wide ? width : height, other = wide ? height : width;
   *natural = across >= 0 && across < other ? (int)((gint64)size * across / other) : size;
   *least = MIN(*natural, 32);   /* never quite gone from a window that is full */
+  /* The least height is the same at every width, which is what it is at the least width: GTK warns of a widget that is less high
+     when it is less wide (4.22), or whose least with no width said is not that of a wide place (4.14). */
+  if (!wide && width > 32) *least = MIN((int)((gint64)height * 32 / width), 32);
   *b = *c = -1;
 }
 static int ui_is_dark(GtkWidget *w) {

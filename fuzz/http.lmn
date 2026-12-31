@@ -87,10 +87,19 @@ fn well_formed(reply: Str) -> Bool {
     true
 }
 
+fn quiet() -> Int[ms] {
+    50ms
+}
+
 // Send one input on a fresh connection and read everything the server sends back.
+// The server closes a connection that says nothing for `quiet`, and one written
+// to after that may be reset. A machine that is busy for so long between the
+// connection and the write has shown nothing, so that input is sent again.
 fn exchange(net: Net, clock: Clock, addr: Str, input: Str) -> Result[Str, IoError] {
+    let start = clock.now_ms()
     let c = net.connect(addr)?
     let _ = c.write_within(clock, 1s, input)
+    let late = clock.now_ms() - start >= quiet()
     let mut got = ""
     while true {
         match c.read_within(clock, 2s) {
@@ -101,6 +110,9 @@ fn exchange(net: Net, clock: Clock, addr: Str, input: Str) -> Result[Str, IoErro
             Ok(chunk) => { got = got + chunk },
             Err(e) => {
                 c.close()
+                if late && let Closed(_) = e {
+                    return exchange(net, clock, addr, input)
+                }
                 return Err(e)
             },
         }
@@ -134,7 +146,7 @@ fn main(root: Root) -> Result[(), IoError] {
     let l = root.listen.on("127.0.0.1:0")?
     let addr = "127.0.0.1:{l.port()}"
     let net = root.net.only("127.0.0.1")
-    let s = { http.server(clock) with head_ms: 50ms, body_ms: 50ms, write_ms: 500ms, idle_ms: 50ms, conn_ms: 1500ms }
+    let s = { http.server(clock) with head_ms: quiet(), body_ms: quiet(), write_ms: 500ms, idle_ms: quiet(), conn_ms: 1500ms }
     let clients = 16
     let found = group g {
         g.go(|| {
