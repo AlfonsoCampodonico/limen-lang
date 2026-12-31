@@ -1,7 +1,15 @@
 #!/bin/sh
 # Cut a release from the checked-out commit:
 #   dev/release/release.sh --prepare 0.9.0  build and check everything
+#   dev/release/release.sh --prepare 0.9.0 --run 123456
+#                                           the same, with the files that run
+#                                           of packages.yml built
 #   dev/release/release.sh 0.9.0            publish it
+#
+# --run takes the built files from GitHub: the run has to be of this commit
+# and to have passed, tests of the packages included. Then Docker and the
+# wasm toolchain are not needed, and limen is not compiled here: its macOS
+# package has to emit the run's C from this checkout, and builds the book.
 #
 # --prepare uploads and pushes nothing (--dry-run is its old name), so it can
 # run before anyone has decided to release. It leaves the files in
@@ -26,8 +34,8 @@
 # tap, bumps the tap's formula, adds the .debs to the signed apt repository
 # (apt.sh), and pushes the book.
 #
-# Needs docker (running), a C compiler, the wasm toolchain
-# (dev/wasm/build.sh), python3, gh signed in, git push access to the tap,
+# Needs a C compiler and, to build the files here, docker (running) and the
+# wasm toolchain (dev/wasm/build.sh); python3, gh signed in, git push access to the tap,
 # the apt repository and the book, and LIMEN_APT_KEY: the fingerprint of the
 # signing key, in this machine's GnuPG keyring (dev/release/apt-key.sh).
 set -e
@@ -35,10 +43,18 @@ cd "$(dirname "$0")/../.."
 
 dry=
 case "$1" in --prepare|--dry-run|-n) dry=1; shift ;; esac
-v="${1:?usage: dev/release/release.sh [--prepare] VERSION}"
+v="${1:?usage: dev/release/release.sh [--prepare] VERSION [--run RUN]}"
+run=
+case "${2:-}" in
+  "") ;;
+  --run) run="${3:?--run takes the number of a run of packages.yml}" ;;
+  *) echo "release.sh: no option $2" >&2; exit 2 ;;
+esac
+case "$run" in *[!0-9]*) echo "release.sh: $run is not a run's number" >&2; exit 2 ;; esac
 case "$v" in v*) echo "release.sh: give the version without the v ($v)" >&2; exit 2 ;; esac
 tag="v$v"
 tap=AlfonsoCampodonico/homebrew-limen
+lang=AlfonsoCampodonico/limen-lang
 out=dist-release
 notes="$out/notes-$v.md"
 assets="limen-$v-linux-amd64.tar.gz limen-$v-linux-arm64.tar.gz limen-$v-macos-arm64.tar.gz
@@ -90,11 +106,9 @@ git diff --quiet HEAD -- || die "the tree has uncommitted changes to tracked fil
 own=$(sed -n 's/^    "\([0-9][0-9.a-z-]*\)"$/\1/p' selfhost/release.lmn | head -n 1)
 [ "$own" = "$v" ] || die "selfhost/release.lmn says $own; set version() to \"$v\" in the release commit"
 [ -s "$notes" ] || die "no release notes at $notes"
-for t in docker cc curl shasum gh git tar python3 make gpg gpgv; do
+for t in cc curl shasum gh git tar python3 make gpg gpgv; do
   command -v "$t" >/dev/null || die "$t is not installed"
 done
-docker info >/dev/null 2>&1 || die "docker is not running"
-sh dev/wasm/build.sh --probe >/dev/null || die "the wasm toolchain is missing (see dev/wasm/build.sh)"
 gh auth status >/dev/null 2>&1 || die "gh is not signed in"
 [ -n "${LIMEN_APT_KEY:-}" ] || die "set LIMEN_APT_KEY to the signing key's fingerprint (dev/release/apt-key.sh)"
 sh dev/release/apt-key.sh --check "$LIMEN_APT_KEY" || die "LIMEN_APT_KEY cannot sign this release"
@@ -117,13 +131,50 @@ prepared() {
   signed && (cd "$out" && shasum -a 256 -c SHA256SUMS > /dev/null 2>&1)
 }
 
+# What only a build on this machine needs, asked before anything is built.
+can_build() {
+  command -v docker >/dev/null || die "docker is not installed"
+  docker info >/dev/null 2>&1 || die "docker is not running"
+  sh dev/wasm/build.sh --probe >/dev/null || die "the wasm toolchain is missing (see dev/wasm/build.sh)"
+}
+
+# The files as run $run of packages.yml built them, and its limen as
+# _build/limen, which the book is built with.
+fetch() {
+  step "the files of run $run"
+  got=$(gh run view "$run" --repo "$lang" --json workflowName,headSha,status,conclusion \
+    --jq '[.workflowName, .headSha, .status, .conclusion] | join(" ")') || die "no run $run"
+  [ "$got" = "packages $head completed success" ] || die "run $run is \"$got\", not one of packages that passed at $head"
+  gh run download "$run" --repo "$lang" --dir "$d/run" --pattern 'release-*'
+  for f in $assets; do
+    set -- "$d"/run/*/"$f"
+    [ $# -eq 1 ] && [ -s "$1" ] || die "run $run has no $f"
+    cp "$1" "$out/$f"
+  done
+  cat "$d"/run/release-tested-*/tested >> "$out/tested"
+  cmp -s "$out/wasi-$v.mjs" dev/wasm/wasi.mjs || die "wasi-$v.mjs is not dev/wasm/wasi.mjs"
+  mkdir -p _build/wasm
+  tar -xzOf "$out/limen-$v-macos-arm64.tar.gz" "limen-$v/bin/limen" > _build/limen.new
+  chmod +x _build/limen.new
+  mv _build/limen.new _build/limen
+  gzip -dc "$out/limen-$v.c.gz" > _build/limen.c
+  gzip -dc "$out/limen-$v.wasm.gz" > _build/wasm/limen.wasm
+  shasum -a 256 < _build/limen.c > _build/wasm/of
+}
+
 prepare() {
+
+if [ -z "$run" ]; then can_build; fi
 
 # Start from nothing, so a failed build can't leave last time's file to upload.
 mkdir -p "$out"
 rm -f "${ready:?}"
 for f in $assets SHA256SUMS SHA256SUMS.asc; do rm -f "${out:?}/${f:?}"; done
 
+linux=
+if [ -n "$run" ]; then
+fetch
+else
 step "the compiler as C"
 sh bootstrap/build.sh --c "$out/limen-$v.c"
 gzip -9 -n -f "$out/limen-$v.c"
@@ -144,6 +195,7 @@ else
 fi
 start macos sh dev/release/macos.sh "$v"
 finish macos
+fi
 
 step "macos binary"
 # The same checks as the formula's test: run a program, build one natively.
@@ -167,9 +219,9 @@ echo "ok: run and build work"
 # builds and runs a program.
 step "wasm, book"
 start fixedpoint sh dev/compiler-c.sh check "$bin" "$out/limen-$v.c.gz"
-start wasm sh dev/release/wasm.sh "$v"
+if [ -z "$run" ]; then start wasm sh dev/release/wasm.sh "$v"; fi
 finish fixedpoint
-finish wasm
+if [ -z "$run" ]; then finish wasm; fi
 # An example of the book whose output this release changed stops it here,
 # before anything is published.
 start book sh dev/release/book.sh --prepare "$v"

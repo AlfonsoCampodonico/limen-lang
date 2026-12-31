@@ -1,0 +1,157 @@
+# The files of a release, built on GitHub's machines from the commit that
+# sets its version, and tested as they are: the compiler as C, the Linux
+# .debs and tarballs, the macOS tarball and the playground's wasm.
+#
+# It publishes nothing: the files are kept with the run for two weeks.
+# `dev/release/release.sh --prepare VERSION --run RUN` takes them from here
+# in place of building them, so a release needs neither Docker nor a build
+# of limen on the machine it is published from.
+name: packages
+
+on:
+  push:
+    paths: [selfhost/release.lmn]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # the compiler as one C file, which every platform's limen is built from
+  c:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: The version
+        id: version
+        run: |
+          v=$(sed -n 's/^    "\([0-9][0-9.a-z-]*\)"$/\1/p' selfhost/release.lmn | head -n 1)
+          [ -n "$v" ] || { echo "selfhost/release.lmn has no version" >&2; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: The compiler as C
+        run: |
+          v=${{ steps.version.outputs.version }}
+          sh bootstrap/build.sh --c "dist-release/limen-$v.c"
+          gzip -9 -n "dist-release/limen-$v.c"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-c
+          path: dist-release/limen-*.c.gz
+          retention-days: 14
+          if-no-files-found: error
+
+  linux:
+    needs: c
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-26.04, arch: amd64 }
+          - { os: ubuntu-26.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-c
+          path: dist-release
+
+      - name: The .deb and the tarball
+        run: sh dev/release/linux.sh "${{ needs.c.outputs.version }}" ${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: |
+            dist-release/*.deb
+            dist-release/*.tar.gz
+          retention-days: 14
+          if-no-files-found: error
+
+  macos:
+    needs: c
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-c
+          path: dist-release
+
+      - name: The wasm toolchain and OpenSSL's headers
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: brew install --quiet openssl@3 llvm lld wasi-libc wasi-runtimes binaryen
+
+      - name: The tarball
+        run: sh dev/release/macos.sh "${{ needs.c.outputs.version }}"
+
+      # (its limen is _build/limen now, which the wasm is built with)
+      - name: The playground's wasm
+        run: |
+          sh dev/release/wasm.sh "${{ needs.c.outputs.version }}"
+          rm dist-release/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: |
+            dist-release/*.tar.gz
+            dist-release/*.wasm.gz
+            dist-release/*.mjs
+          retention-days: 14
+          if-no-files-found: error
+
+  # The packaged limen, not one like it. The sanitizers' tests are ci.yml's.
+  test:
+    name: test (${{ matrix.file }}, ${{ matrix.modes }})
+    needs: [c, linux, macos]
+    strategy:
+      fail-fast: false
+      matrix:
+        file: [linux-amd64, linux-arm64, macos-arm64]
+        modes: [plain, dev quick tools grammar]
+        include:
+          - { file: linux-amd64, os: ubuntu-26.04 }
+          - { file: linux-arm64, os: ubuntu-26.04-arm }
+          - { file: macos-arm64, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-${{ matrix.file }}
+          path: dist-release
+
+      - name: System packages
+        if: runner.os == 'Linux'
+        run: (sudo apt-get update || true) && sudo apt-get install -y libssl-dev libsqlite3-dev pkg-config clang
+
+      - name: Tests
+        run: |
+          v=${{ needs.c.outputs.version }}
+          git rev-parse HEAD > "dist-release/ready-$v"
+          sh dev/release/test.sh --release "$v" ${{ matrix.modes }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-tested-${{ matrix.file }}-${{ strategy.job-index }}
+          path: dist-release/tested
+          retention-days: 14
+          if-no-files-found: error

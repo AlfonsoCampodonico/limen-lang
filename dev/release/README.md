@@ -22,6 +22,20 @@ from it at the same time, then the playground's wasm and the book, all into
 indexes and signs the apt repository, and shows the formula change. What
 each build printed is in `dist-release/log-NAME`.
 
+The files can be built on GitHub's machines instead, which leaves no work for
+Docker here and compiles no limen here:
+
+```bash
+git push origin HEAD:refs/heads/next    # any branch: the commit that sets the version
+dev/release/release.sh --prepare 0.9.0 --run RUN   # when its `packages` run has passed
+```
+
+The workflow `packages` runs for each push that changes
+`selfhost/release.lmn`. It builds the same files with the same scripts,
+tests the packages on all three platforms, and publishes nothing. `--run`
+refuses a run of another commit or one that failed, and checks that the
+macOS limen emits the run's C from this checkout.
+
 Without `--prepare` it creates the GitHub release on the Homebrew tap,
 pushes the formula bump, adds the `.deb`s to the signed apt repository
 (`apt.sh`) and pushes the book (`book.sh`). It takes the prepared files when
@@ -36,8 +50,8 @@ commit with the same files, but for the version and the documents, so main
 can be tested before the version is set. `dist-release/` belongs to one
 clone, so prepare, test and publish in the same one.
 
-It needs Docker running, a C compiler, `gh` signed in, the wasm toolchain
-(`dev/wasm/build.sh`), and the signing key in your GnuPG keyring with its
+It needs a C compiler, `gh` signed in, for a build here Docker running and
+the wasm toolchain (`dev/wasm/build.sh`), and the signing key in your GnuPG keyring with its
 fingerprint in `LIMEN_APT_KEY`.
 
 The key is made once, with `apt-key.sh`, which prints how to
