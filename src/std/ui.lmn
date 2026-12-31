@@ -678,6 +678,9 @@ pub enum Tool[M] {
     // a field to search with, one for a window: its text, the hint while it is
     // empty, and the message for a change
     Search(Str, Str, fn(Str) -> M),
+    // an Action, NoAction, Toggle or More with its words beside its picture,
+    // such as one that says what is chosen. Any other is as it is
+    Worded(Tool[M]),
     ..
 }
 
@@ -2256,6 +2259,12 @@ fn buttons[M](ts: List[Tool[M]]) -> List[Choosable[M]] {
         Trail(ps) => trail(ps),
         TrailMenu(ps, s, es) => trail(ps) + opening(Icon.Down, s, "up", es),
         More(i, s, es) => opening(i, s, "u", es),
+        Worded(Search(_, _, _)) => [],
+        Worded(t) => buttons([t]).with_index().map(|x| {
+            let (kind, icon, s, state) = x.1.fields
+            // the lines of a menu are as they are
+            if x.0 == 0 && (kind == "a" || kind == "o") { Choosable { fields: (kind, icon, s, "{state}w"), msg: x.1.msg } } else { x.1 }
+        }),
     })
 }
 

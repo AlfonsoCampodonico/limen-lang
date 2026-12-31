@@ -1,0 +1,56 @@
+// Buttons of the toolbar that have their words beside their pictures, without a
+// window, and in one (test/ui.sh).
+use ui
+
+struct App {
+    where_: Str,
+    on: Bool,
+    pressed: Int,
+}
+
+enum Msg {
+    To(Str),
+    Turn,
+    Press,
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let tools = [
+        ui.Worded(ui.Action(ui.Lens, "Find Anything", Press)),
+        ui.Worded(ui.Toggle(ui.Star, "Favorite", a.on, Turn)),
+        // words that change
+        ui.Worded(ui.More(ui.Folder, a.where_, ["home", "work"].map(|s| ui.Tick(s, "", s == a.where_, To(s))))),
+        ui.Worded(ui.NoAction(ui.Trash, "Delete")),
+        ui.Worded(ui.Space),
+        ui.Action(ui.Reload, "Reload", Press),
+    ]
+    ui.Toolbar(tools, ui.Label("at {a.where_}"))
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        To(s) => { a.where_ = s },
+        Turn => { a.on = !a.on },
+        Press => { a.pressed = a.pressed + 1 },
+    }
+}
+
+fn first() -> App { App { where_: "home", on: false, pressed: 0 } }
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Worded", first(), channel(0), view, step)?
+    root.stdout.print("{end.where_} {end.on} {end.pressed}")
+    Ok(())
+}
+
+test "a button with its words beside its picture is one like any other" {
+    let mut t = ui.start(first(), view, step)
+    assert(t.click("Find Anything"))
+    assert(t.click("Reload"))
+    assert_eq(t.state.pressed, 2)
+    assert(t.click("Favorite"))
+    assert(t.state.on)
+    assert(t.menu("work"))
+    assert_eq(t.state.where_, "work")
+    assert(!t.click("Delete"))
+}

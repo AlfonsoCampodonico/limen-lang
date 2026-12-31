@@ -84,7 +84,7 @@ fn entries(mut d: Dice, deep: Int) -> List[ui.Entry[Msg]] {
 fn tools(mut d: Dice) -> List[ui.Tool[Msg]] {
     let mut out: List[ui.Tool[Msg]] = []
     for _ in 0..<roll(mut d, 7) {
-        out.push(match roll(mut d, 9) {
+        out.push(match roll(mut d, 11) {
             0 => ui.Action(icon(mut d), text(mut d), Heard),
             1 => ui.NoAction(icon(mut d), text(mut d)),
             2 => ui.Mode(icon(mut d), text(mut d), roll(mut d, 2) == 0, Heard),
@@ -93,6 +93,8 @@ fn tools(mut d: Dice) -> List[ui.Tool[Msg]] {
             5 => ui.TrailMenu(places(mut d, 3), text(mut d), entries(mut d, 1)),
             6 => ui.More(icon(mut d), text(mut d), entries(mut d, 1)),
             7 => ui.Search(text(mut d), text(mut d), |_| Heard),
+            8 => ui.Worded(ui.Toggle(icon(mut d), text(mut d), roll(mut d, 2) == 0, Heard)),
+            9 => ui.Worded(ui.More(icon(mut d), text(mut d), entries(mut d, 1))),
             _ => ui.Space,
         })
     }

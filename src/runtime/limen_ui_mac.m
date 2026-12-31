@@ -434,6 +434,8 @@ static BOOL ui_has_parts(NSTextView *t);
 static NSImage *ui_dyed(NSImage *is, NSColor *ink) { return [is imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[ink]]] ?: is; }
 // Whether line i of a toolbar is the menu of the trail before it.
 static BOOL ui_of_trail(NSArray<NSString *> *f, NSUInteger i) { return [f[i * 4] isEqual:@"o"] && [f[i * 4 + 3] containsString:@"p"]; }
+// Whether line i of a toolbar has its words beside its picture.
+static BOOL ui_of_words(NSArray<NSString *> *f, NSUInteger i) { return ([f[i * 4] isEqual:@"o"] || [f[i * 4] isEqual:@"a"]) && [f[i * 4 + 3] containsString:@"w"]; }
 // Where what the window shows is, in the title's place: the places that lead to
 // it, faint, and that itself.
 @interface LimenTrail : NSStackView
@@ -541,7 +543,7 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
     if (in) { if ([kind isEqual:@"<"]) in++; else if ([kind isEqual:@">"]) in--; continue; }
     if ([kind isEqual:@"o"]) in = 1;
     if (ui_of_trail(f, i)) continue;
-    if (![kind isEqual:@"p"]) [all addObject:[NSString stringWithFormat:@"%@%@\n%@", kind, f[i * 4 + 1], f[i * 4 + 2]]];
+    if (![kind isEqual:@"p"]) [all addObject:[NSString stringWithFormat:@"%@%@%@\n%@", kind, ui_of_words(f, i) ? @"w" : @"", f[i * 4 + 1], f[i * 4 + 2]]];
     else if (![all.lastObject isEqual:@"p"]) [all addObject:@"p"];
   }
   return all;
@@ -648,6 +650,22 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
     it.label = @"Search";
     return it;
   }
+  if (ui_of_words(self.tools, i)) {   // an item of AppKit's shows one of the two
+    NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:name];
+    BOOL opens = [self.tools[i * 4] isEqual:@"o"];
+    NSButton *b = opens ? [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:YES] : [NSButton buttonWithTitle:self.tools[i * 4 + 2] target:self action:@selector(worded:)];
+    b.bezelStyle = NSBezelStyleTexturedRounded;   // a toolbar's
+    b.bordered = !self.trails;
+    b.imagePosition = NSImageLeading;
+    b.toolTip = it.label = self.tools[i * 4 + 2];
+    b.tag = name.integerValue;
+    b.cell.lineBreakMode = NSLineBreakByTruncatingTail;
+    [b.widthAnchor constraintLessThanOrEqualToConstant:260].active = YES;
+    it.view = b;
+    it.autovalidates = NO;
+    [self words:it];
+    return it;
+  }
   if ([self.tools[i * 4] isEqual:@"o"]) {
     NSMenuToolbarItem *it = [[NSMenuToolbarItem alloc] initWithItemIdentifier:name];
     it.image = ui_icon(self.tools[i * 4 + 1], self.tools[i * 4 + 2]);
@@ -682,6 +700,25 @@ static NSArray<NSString *> *ui_kept(NSArray<NSString *> *f) {
   [self usable:it];   // after the action, which turns it on
   return it;
 }
+// The same of one with its words beside its picture, and the menu that it opens.
+- (void)words:(NSToolbarItem *)it {
+  NSButton *b = (NSButton *)it.view;
+  NSUInteger i = self.heads[(NSUInteger)b.tag].unsignedIntegerValue;
+  NSString *text = self.tools[i * 4 + 2];
+  NSImage *is = ui_icon(self.tools[i * 4 + 1], text);
+  if ([b isKindOfClass:NSPopUpButton.class]) {
+    NSMenu *m = [self more:i];
+    NSMenuItem *says = [[NSMenuItem alloc] initWithTitle:text action:nil keyEquivalent:@""];   // what it shows
+    says.image = is;
+    [m insertItem:says atIndex:0];
+    ((NSPopUpButton *)b).menu = m;
+    return;
+  }
+  BOOL on = [self.tools[i * 4 + 3] containsString:@"t"];
+  b.image = on && is ? ui_dyed(is, ui_ink(UI_ACCENT, NSColor.controlAccentColor)) : is;
+  b.enabled = [self.tools[i * 4 + 3] containsString:@"u"];
+}
+- (void)worded:(NSButton *)b { ui_event(-5, self.ident, self.heads[(NSUInteger)b.tag].integerValue, b.title.UTF8String); }
 // Whether a button can be used, and its picture: one that is on is filled, if
 // there is such a one, and in the accent.
 - (void)usable:(NSToolbarItem *)it {
@@ -4212,6 +4249,7 @@ static void ui_tools(LimenWin *w, NSArray<NSString *> *f) {
     for (NSToolbarItem *it in w.window.toolbar.items)
       if ([it isKindOfClass:NSToolbarItemGroup.class]) [w modes:(NSToolbarItemGroup *)it];
       else if (it.action == @selector(tool:)) [w usable:it];
+      else if ([it.view isKindOfClass:NSButton.class]) [w words:it];
       else if ([it.view isKindOfClass:LimenTrail.class]) [(LimenTrail *)it.view holds:f from:w.heads[(NSUInteger)it.itemIdentifier.integerValue].unsignedIntegerValue];
       else if ([it isKindOfClass:NSMenuToolbarItem.class]) ((NSMenuToolbarItem *)it).menu = [w more:w.heads[(NSUInteger)it.itemIdentifier.integerValue].unsignedIntegerValue];
     return;

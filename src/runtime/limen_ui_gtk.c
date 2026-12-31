@@ -2547,12 +2547,25 @@ static void ui_seek(Win *w, char **f, int n) {
   if (times != w->seeks) gtk_widget_grab_focus(w->seeker);
   w->seeks = times;
 }
+/* What a tool is known by: one whose words are beside its picture is another. */
+static char *ui_tool_is(char **f) { return g_strconcat(f[0], f[1], strchr("ao", f[0][0]) && strchr(f[3], 'w') ? "\n\n" : "\n", f[2], NULL); }
+/* a picture and the words beside it, and the arrow of what opens a menu */
+static GtkWidget *ui_beside(const char *names, const char *text, gboolean opens) {
+  GtkWidget *b = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, UI_NEAR), *x = gtk_label_new(text);
+  const char *is = ui_icon(names);
+  gtk_box_append(GTK_BOX(b), *is == '=' ? gtk_label_new(is + 1) : gtk_image_new_from_icon_name(is));
+  gtk_label_set_ellipsize(GTK_LABEL(x), PANGO_ELLIPSIZE_END);
+  gtk_label_set_max_width_chars(GTK_LABEL(x), 32);
+  gtk_box_append(GTK_BOX(b), x);
+  if (opens) gtk_box_append(GTK_BOX(b), gtk_image_new_from_icon_name("pan-down-symbolic"));
+  return b;
+}
 static void ui_tools(Win *w, char **f, int n) {
   GPtrArray *had = g_object_get_data(G_OBJECT(w->head), "limen-tools");
   gboolean same = had && (int)had->len == n, trails = FALSE;
   for (int i = 0; same && i < n; i++) {
     const char *was = g_object_get_data(had->pdata[i], "limen-is");
-    char *is = g_strconcat(f[i * 4], f[i * 4 + 1], "\n", f[i * 4 + 2], NULL);
+    char *is = ui_tool_is(f + i * 4);
     same = strcmp(was, is) == 0;
     g_free(is);
   }
@@ -2594,7 +2607,8 @@ static void ui_tools(Win *w, char **f, int n) {
       } else if (f[i * 4][0] == 'o') {
         b = gtk_menu_button_new();
         const char *is = ui_icon(f[i * 4 + 1]);
-        if (*is == '=') gtk_menu_button_set_label(GTK_MENU_BUTTON(b), is + 1); else gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(b), is);
+        if (strchr(f[i * 4 + 3], 'w')) gtk_menu_button_set_child(GTK_MENU_BUTTON(b), ui_beside(f[i * 4 + 1], f[i * 4 + 2], TRUE));
+        else if (*is == '=') gtk_menu_button_set_label(GTK_MENU_BUTTON(b), is + 1); else gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(b), is);
         ui_worded(b, f[i * 4 + 2]);
         GSimpleActionGroup *acts = g_simple_action_group_new();
         int at = i + 1;
@@ -2614,12 +2628,12 @@ static void ui_tools(Win *w, char **f, int n) {
         if (mode && first) gtk_toggle_button_set_group(GTK_TOGGLE_BUTTON(b), GTK_TOGGLE_BUTTON(first));
         if (mode && !first && (i + 1 == n || f[i * 4 + 4][0] != 'm')) g_object_set_data(G_OBJECT(b), "limen-alone", b);
         if (mode) first = b;
-        ui_pictured(GTK_BUTTON(b), f[i * 4 + 1]);
+        if (strchr(f[i * 4 + 3], 'w')) gtk_button_set_child(GTK_BUTTON(b), ui_beside(f[i * 4 + 1], f[i * 4 + 2], FALSE)); else ui_pictured(GTK_BUTTON(b), f[i * 4 + 1]);
         ui_worded(b, f[i * 4 + 2]);
         g_object_set_data(G_OBJECT(b), "limen-line", GINT_TO_POINTER(i));
         g_signal_connect_data(b, mode ? "toggled" : "clicked", mode ? G_CALLBACK(on_mode) : G_CALLBACK(on_tool), g_strdup(f[i * 4 + 2]), (GClosureNotify)(void (*)(void))g_free, 0);
       }
-      g_object_set_data_full(G_OBJECT(b), "limen-is", g_strconcat(f[i * 4], f[i * 4 + 1], "\n", f[i * 4 + 2], NULL), g_free);
+      g_object_set_data_full(G_OBJECT(b), "limen-is", ui_tool_is(f + i * 4), g_free);
       g_ptr_array_add(had, b);
     }
     /* the last is at the end */
