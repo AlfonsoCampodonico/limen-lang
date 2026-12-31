@@ -4249,7 +4249,7 @@ static void ui_tools(LimenWin *w, NSArray<NSString *> *f) {
     for (NSToolbarItem *it in w.window.toolbar.items)
       if ([it isKindOfClass:NSToolbarItemGroup.class]) [w modes:(NSToolbarItemGroup *)it];
       else if (it.action == @selector(tool:)) [w usable:it];
-      else if ([it.view isKindOfClass:NSButton.class]) [w words:it];
+      else if ([it.view isKindOfClass:NSButton.class] && it.view.tag >= 0) [w words:it];   // the sidebar's own is -1
       else if ([it.view isKindOfClass:LimenTrail.class]) [(LimenTrail *)it.view holds:f from:w.heads[(NSUInteger)it.itemIdentifier.integerValue].unsignedIntegerValue];
       else if ([it isKindOfClass:NSMenuToolbarItem.class]) ((NSMenuToolbarItem *)it).menu = [w more:w.heads[(NSUInteger)it.itemIdentifier.integerValue].unsignedIntegerValue];
     return;

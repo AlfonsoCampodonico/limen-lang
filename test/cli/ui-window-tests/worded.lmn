@@ -24,7 +24,9 @@ fn view(a: App) -> ui.Node[Msg] {
         ui.Worded(ui.Space),
         ui.Action(ui.Reload, "Reload", Press),
     ]
-    ui.Toolbar(tools, ui.Label("at {a.where_}"))
+    // whose button on macOS is one of the toolbar too
+    let side = ui.Sidebar([ui.Place(ui.Document, "Here")], 0, |_| Press, ui.Label("at {a.where_}"))
+    ui.Toolbar(tools, side)
 }
 
 fn step(mut a: App, m: Msg) {

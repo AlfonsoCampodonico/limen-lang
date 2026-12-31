@@ -207,7 +207,7 @@ static void act(const char *c) {
         return;
       } else if (it.action == @selector(tool:) && ui_win_of(ui_window).heads[(NSUInteger)it.tag].integerValue == atoi(c + 1) && it.enabled) { [NSApp sendAction:it.action to:it.target from:it]; return; }
     for (NSToolbarItem *it in ui_window.toolbar.items) {   // one with its words, and a line of a menu there
-      NSButton *b = [it.view isKindOfClass:NSButton.class] ? (NSButton *)it.view : nil;
+      NSButton *b = [it.view isKindOfClass:NSButton.class] && it.view.tag >= 0 ? (NSButton *)it.view : nil;
       if (b && ui_win_of(ui_window).heads[(NSUInteger)b.tag].integerValue == atoi(c + 1) && b.enabled && ![b isKindOfClass:NSPopUpButton.class]) { [b performClick:nil]; return; }
       NSMenu *m = [b isKindOfClass:NSPopUpButton.class] ? b.menu : [it isKindOfClass:NSMenuToolbarItem.class] ? ((NSMenuToolbarItem *)it).menu : [it.view isKindOfClass:LimenTrail.class] ? ((LimenTrail *)it.view).last.menu : nil;
       if (m && tagged(m, atoi(c + 1))) return;
