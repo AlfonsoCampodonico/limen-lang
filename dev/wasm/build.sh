@@ -63,7 +63,10 @@ LIMEN_STAMP=off LIMEN_CACHE=off _build/limen build --target wasi-wasm32 selfhost
 # the data, so running past it traps instead of overwriting globals.
 # LIMEN_WASM_NO_CATCH: what the compiler's own frames own when it catches a
 # panic (one in a program it evaluates) is not freed, which halves the size.
-"$CLANG" --target=wasm32-wasip1 --sysroot="$WASI_SYSROOT" -O2 -DLIMEN_WASM -DLIMEN_NO_TASKS -DLIMEN_WASM_NO_CATCH \
+# --no-wasm-opt: clang would run wasm-opt itself, without the flags below.
+own_opt=
+if "$CLANG" --help | grep -q -e --no-wasm-opt; then own_opt=--no-wasm-opt; fi
+"$CLANG" --target=wasm32-wasip1 --sysroot="$WASI_SYSROOT" -O2 $own_opt -DLIMEN_WASM -DLIMEN_NO_TASKS -DLIMEN_WASM_NO_CATCH \
   -fwrapv -ffp-contract=off -fblocks -w \
   -mexception-handling -mllvm -wasm-enable-sjlj \
   -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS -D_WASI_EMULATED_GETPID \
