@@ -79,6 +79,8 @@ pub struct Client {
     live: Bool,
     // whether to ask for no more than the metadata of objects
     partial: Bool,
+    // whether to ask for rows, as `kubectl get` shows them (`tables`)
+    rows: Bool,
     // the `ExecClient` this one is lent by (`lend`), and which run of its
     // plugin gave the token
     lender: Option[Lender],
@@ -196,7 +198,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
     let ns = (read_account(fs, "namespace")?).trim()
     let addr = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
     let net = trusting.only(addr)
-    Ok(Client { net, conns: http.client(net), base: "https://{addr}", ns, token_file: Some(file), token, token_ms, stores: [], live: false, partial: false, lender: None, run: 0 })
+    Ok(Client { net, conns: http.client(net), base: "https://{addr}", ns, token_file: Some(file), token, token_ms, stores: [], live: false, partial: false, rows: false, lender: None, run: 0 })
 }
 
 // The client through `kubectl proxy` (or any API server that needs no
@@ -204,7 +206,7 @@ pub fn in_cluster(fs: Fs, env: Env, net: Net) -> Result[Client, IoError] {
 // "default".
 pub fn proxy(net: Net, base: Str) -> Client {
     let b = if base.ends_with("/") { base.slice(0, base.len() - 1) } else { base }
-    Client { net, conns: http.client(net), base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms, stores: [], live: false, partial: false, lender: None, run: 0 }
+    Client { net, conns: http.client(net), base: b, ns: "default", token_file: None, token: secret.hide(""), token_ms: 0ms, stores: [], live: false, partial: false, rows: false, lender: None, run: 0 }
 }
 
 // A kubeconfig, as much of it as the client reads.
@@ -470,7 +472,7 @@ fn load_config(fs: Fs, file: Str, context: Str, net: Net, runner: Option[Runner]
     let base = if prefix.ends_with("/") { prefix.slice(0, prefix.len() - 1) } else { prefix }
     let ns = given(ctx.namespace) ?? "default"
     let net = c.net.only(hostport)
-    Ok((Client { net, conns: http.client(net), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms, stores: [], live: false, partial: false, lender: None, run: 0 }, c.plugin))
+    Ok((Client { net, conns: http.client(net), base: "https://{hostport}{base}", ns, token_file: c.token_file, token: c.token, token_ms: c.token_ms, stores: [], live: false, partial: false, rows: false, lender: None, run: 0 }, c.plugin))
 }
 
 // The user's credentials: `net` presenting its client certificate, if it
@@ -622,6 +624,19 @@ pub fn namespace(self: Client) -> Str {
     self.ns
 }
 
+// This client, asking for rows rather than objects: `get`, `list` and
+// `watch` then give a `Table` (meta.k8s.io/v1), with the columns that
+// `kubectl get` shows (`columnDefinitions`), those a custom resource's
+// definition names among them, and in each of its `rows` the `cells` and the
+// object's metadata. A list of pods is so about a third of its size. A
+// watch's events hold a `Table` with one row, and only the first one names
+// the columns.
+//
+//   let (code, table) = (k.tables()).list("/api/v1/pods?limit=500")?
+pub fn tables(self: Client) -> Client {
+    { self with rows: true }
+}
+
 // The token to send now: the one read before, unless the file has changed
 // since (the kubelet rewrites it as it rotates, about hourly); then it is
 // read again and kept.
@@ -691,6 +706,10 @@ fn request(mut self: Client, method: Str, path: Str, content_type: Str, body: St
 // What to accept: an object or a list whole, or as the kind that has only the
 // metadata.
 fn accepts(self: Client, partial_kind: Str) -> Str {
+    if self.rows {
+        // the few kinds with no rows of their own come as they are
+        return "application/json;as=Table;g=meta.k8s.io;v=v1,application/json"
+    }
     if self.partial { "application/json;as={partial_kind};g=meta.k8s.io;v=v1" } else { "application/json" }
 }
 

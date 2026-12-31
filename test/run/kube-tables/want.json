@@ -1,0 +1,12 @@
+{
+  "kind": "out",
+  "file": "kube-tables.lmn",
+  "grants": [
+    "net=127.0.0.1",
+    "listen=127.0.0.1:0"
+  ],
+  "args": [],
+  "stdout": "GET /api/v1/pods?limit=500 auth=- accept=application/json;as=Table;g=meta.k8s.io;v=v1,application/json type=- body=\nGET /api/v1/pods/web-0 auth=- accept=application/json;as=Table;g=meta.k8s.io;v=v1,application/json type=- body=\nGET /api/v1/pods?watch=1&resourceVersion=7&allowWatchBookmarks=true auth=- accept=application/json;as=Table;g=meta.k8s.io;v=v1,application/json type=- body=\nGET /api/v1/pods auth=- accept=application/json type=- body=\n200 {\"kind\":\"Table\",\"columnDefinitions\":[{\"name\":\"Name\"}],\"rows\":[{\"cells\":[\"web-0\"]}]}\n200 {\"kind\":\"Table\",\"columnDefinitions\":[{\"name\":\"Name\"}],\"rows\":[{\"cells\":[\"web-0\"]}]}\n{\"type\":\"ADDED\",\"object\":{\"kind\":\"Table\",\"columnDefinitions\":null,\"rows\":[{\"cells\":[\"web-1\"]}]}}\nOk(kube.Watch { status: 200, resource_version: \"7\", message: \"\" })\n200 {\"kind\":\"Table\",\"columnDefinitions\":[{\"name\":\"Name\"}],\"rows\":[{\"cells\":[\"web-0\"]}]}\n",
+  "stderr": "",
+  "exit": 0
+}
