@@ -192,7 +192,7 @@ static void act(const char *c) {
   if (c[0] == 'b' && c[1] && (c[1] < '0' || c[1] > '9')) {   // by its words
     NSArray<NSString *> *f = ui_win_of(ui_window).tools;
     for (NSUInteger i = 0; i * 4 < f.count; i++)
-      if ([f[i * 4 + 2] isEqual:@(c + 1)] || ([f[i * 4] isEqual:@"i"] && [f[i * 4 + 1] isEqual:@(c + 1)])) { char n[24]; snprintf(n, sizeof n, "b%lu", (unsigned long)i); act(n); return; }
+      if ([f[i * 4 + 2] isEqual:@(c + 1)] || (([f[i * 4] isEqual:@"i"] || [f[i * 4] isEqual:@"k"]) && [f[i * 4 + 1] isEqual:@(c + 1)])) { char n[24]; snprintf(n, sizeof n, "b%lu", (unsigned long)i); act(n); return; }
     fprintf(stderr, "ui drive: no button %s\n", c + 1);
     return;
   }
