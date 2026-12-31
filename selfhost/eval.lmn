@@ -111,10 +111,11 @@ struct World {
 
 // The call depth at which eval stops: past it, the program ran out of
 // the playground's stack. In the WebAssembly build each call of the
-// program takes the frames of `call` and `exec` on the engine's own stack
-// (about 1 MB in node and in browsers' workers), which held 1431 nested
-// calls in node 22 (dev/wasm/check.sh runs selfhost/tests/eval/deep.lmn
-// and too-deep.lmn there); this leaves room below that.
+// program takes the frames of `body` and `exec` on the engine's own stack
+// (in node 984 KB on x86-64 and 864 KB on arm64), however the call is
+// written. dev/wasm/build.sh keeps those frames small, and
+// dev/wasm/check.sh runs selfhost/tests/eval/deep.lmn, deep-calls.lmn and
+// too-deep.lmn there.
 pub fn max_depth() -> Int {
     1200
 }
@@ -531,7 +532,7 @@ enum Blk {
 
 // Run a function's body. Nested blocks (if, loop, defer) go on a stack
 // of exec's own rather than on the evaluator's, so each call of the
-// program costs only this frame and call's there: in the WebAssembly
+// program costs only this frame and body's there: in the WebAssembly
 // build that stack is the engine's, about 1 MB.
 fn exec(mut self: Ev, mut env: Map[Int, eval_value.Value], ss: List[ir.Stmt]) -> Flow {
     let mut lists: List[List[ir.Stmt]] = [ss]
@@ -608,10 +609,12 @@ fn exec(mut self: Ev, mut env: Map[Int, eval_value.Value], ss: List[ir.Stmt]) ->
             Return(x) => {
                 return Ret(atom(env, x))
             },
-            Let(v, Call(f, args)) | Init(v, Call(f, args)) | Set(v, Call(f, args), _) if f != ir.append() => {
-                match self.call(f, atoms(env, args), []).0 {
-                    Ok(x) => {
-                        env[v.id] = fit(v.ty, x)
+            Let(v, r) | Init(v, r) | Set(v, r, _) if enters(r) => {
+                match self.enter(env, r) {
+                    Ok(e) => {
+                        // `call` has nothing to do for a program's own call
+                        let got = if self.counted || self.tag != "" { self.call(e.name, e.args, e.caps) } else { self.body(e.name, e.args, e.caps) }
+                        flow = leave(mut env, v, e.after, got)
                     },
                     Err(e) => {
                         flow = e
@@ -638,6 +641,99 @@ fn exec(mut self: Ev, mut env: Map[Int, eval_value.Value], ss: List[ir.Stmt]) ->
         }
     }
     flow
+}
+
+// A call `exec` is to make: the function, what it gets, and what is left to
+// do with what it gives back.
+struct Entry {
+    name: Str,
+    args: List[eval_value.Value],
+    caps: List[eval_value.Value],
+    after: After,
+}
+
+enum After {
+    // write the `mut` arguments back to their places
+    Back(List[(ir.Var, List[Hop])]),
+    // the same for a method whose receiver is a `dyn` in a place: what the
+    // method changed is the value inside it, and it stays a `dyn`
+    BackDyn(List[(ir.Var, List[Hop])], types.Ty, List[Str]),
+    // `catch`: a panic is a value
+    Caught,
+}
+
+// Whether a right-hand side is a call of the program's own.
+fn enters(r: ir.Rhs) -> Bool {
+    match r {
+        Call(f, _) => f != ir.append(),
+        CallMut(..) | CallClo(..) | CallDyn(..) | Catch(..) => true,
+        _ => false,
+    }
+}
+
+// Get such a call ready. `exec` makes every one of them itself, so that
+// each costs the same of the stack, however it is written.
+fn enter(self: Ev, env: Map[Int, eval_value.Value], r: ir.Rhs) -> Result[Entry, Flow] {
+    match r {
+        Call(name, args) => Ok(Entry { name, args: atoms(env, args), caps: [], after: Back([]) }),
+        CallMut(name, args) => {
+            let (args, places) = self.call_args(env, args)?
+            Ok(Entry { name, args, caps: [], after: Back(places) })
+        },
+        CallClo(f, args) => match atom(env, f) {
+            VClo(name, caps) => {
+                let (args, places) = self.call_args(env, args)?
+                Ok(Entry { name, args, caps, after: Back(places) })
+            },
+            _ => panic("eval: calling a value that is not a closure"),
+        },
+        CallDyn(k, _, _, recv, args) => {
+            let (vals, places) = self.call_args(env, [recv] + args)?
+            match vals[0] {
+                VDyn(ty, ms, x) => {
+                    let after = match recv {
+                        ByPlace(..) => BackDyn(places, ty, ms),
+                        ByValue(_) => Back(places),
+                    }
+                    Ok(Entry { name: ms[k], args: [x] + vals.skip(1), caps: [], after })
+                },
+                _ => panic("eval: a method call on a value that is not dyn"),
+            }
+        },
+        Catch(clo, _) => match atom(env, clo) {
+            VClo(name, caps) => Ok(Entry { name, args: [], caps, after: Caught }),
+            _ => panic("eval: catch of a value that is not a closure"),
+        },
+        _ => panic("eval: not a call"),
+    }
+}
+
+// Finish a call: its `mut` arguments and its result go to their places.
+fn leave(mut env: Map[Int, eval_value.Value], v: ir.Var, after: After, got: (Result[eval_value.Value, Flow], List[eval_value.Value])) -> Flow {
+    let (res, outs) = got
+    let res = match after {
+        Back(places) => {
+            write_back(mut env, places, outs)
+            res
+        },
+        BackDyn(places, ty, ms) => {
+            // (none where the call ran out of stack)
+            write_back(mut env, places, outs.take(1).map(|x| VDyn(ty, ms, x)) + outs.skip(1))
+            res
+        },
+        Caught => match res {
+            Ok(x) => Ok(VTag(0, [x])),
+            Err(Panicked(m, _)) => Ok(VTag(1, [VText(m)])),
+            Err(f) => Err(f),
+        },
+    }
+    match res {
+        Ok(x) => {
+            env[v.id] = fit(v.ty, x)
+            Next
+        },
+        Err(f) => f,
+    }
 }
 
 // A statement that is not a block, a jump or a return.
@@ -908,7 +1004,7 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
             (VBytes(a), VBytes(b)) => Ok(VBytes(a + b)),
             (a, b) => Ok(VText(eval_value.str_of(a) + eval_value.str_of(b))),
         },
-        Call(f, args) => self.call(f, atoms(env, args), []).0,
+        Call(..) | CallMut(..) | CallClo(..) | CallDyn(..) | Catch(..) => panic("eval: a call outside `exec`"),
         Bin(op, ty, x, y, sp) => self.bin(op, ty, atom(env, x), atom(env, y), sp),
         Negate(TInt, x) => Ok(negate(TInt, atom(env, x))),
         Negate(TFixed(_, bits), x) => Ok(VInt(eval_value.sext(0 - eval_value.int_of(atom(env, x)), bits))),
@@ -916,21 +1012,6 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
         Negate(TSimd(l, _), x) => Ok(VList(eval_value.list_of(atom(env, x)).map(|v| negate(l, v)))),
         Negate(_, x) => Ok(VFloat(-eval_value.float_of(atom(env, x)))),
         Flip(x) => Ok(VBool(!eval_value.bool_of(atom(env, x)))),
-        CallMut(f, args) => {
-            let (vals, places) = self.call_args(env, args)?
-            let (res, outs) = self.call(f, vals, [])
-            write_back(mut env, places, outs)
-            res
-        },
-        CallClo(f, args) => match atom(env, f) {
-            VClo(name, caps) => {
-                let (vals, places) = self.call_args(env, args)?
-                let (res, outs) = self.call(name, vals, caps)
-                write_back(mut env, places, outs)
-                res
-            },
-            _ => panic("eval: calling a value that is not a closure"),
-        },
         Prim(name, rt, args, sp) => {
             let xs = atoms(env, args)
             if self.counted && !self.spend(prim_steps(name, xs)) {
@@ -971,31 +1052,6 @@ fn rhs(mut self: Ev, mut env: Map[Int, eval_value.Value], t: types.Ty, r: ir.Rhs
         },
         Panic(m, sp) => Err(self.panic_at(eval_value.str_of(atom(env, m)), sp)),
         MkDyn(ty, _, x, ms) => Ok(VDyn(ty, ms.map(|m| self.held(m.fname)), atom(env, x))),
-        CallDyn(k, _, _, recv, args) => {
-            let (vals, places) = self.call_args(env, [recv] + args)?
-            match vals[0] {
-                VDyn(ty, ms, x) => {
-                    let (res, outs) = self.call(ms[k], [x] + vals.skip(1), [])
-                    // a `mut self` method changes the value inside the
-                    // `dyn`, which stays a `dyn` in its place
-                    let outs = match recv {
-                        ByPlace(..) => [VDyn(ty, ms, outs[0])] + outs.skip(1),
-                        ByValue(_) => outs,
-                    }
-                    write_back(mut env, places, outs)
-                    res
-                },
-                _ => panic("eval: a method call on a value that is not dyn"),
-            }
-        },
-        Catch(clo, _) => match atom(env, clo) {
-            VClo(name, caps) => match self.call(name, [], caps).0 {
-                Ok(v) => Ok(VTag(0, [v])),
-                Err(Panicked(m, _)) => Ok(VTag(1, [VText(m)])),
-                Err(f) => Err(f),
-            },
-            _ => panic("eval: catch of a value that is not a closure"),
-        },
         CallC(cs, _, _, _) if by_hand(cs).is_some() => Ok(by_hand(cs) ?? VUnit),
         GroupNew(..) | Spawn(..) | GroupJoin(..) | ChanNew(..) | ChanSend(..) | Select(..) | SelGot(..) | CallC(..) => match what_rhs(r) {
             // (`refusal` has kept a program from getting here)

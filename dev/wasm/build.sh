@@ -55,6 +55,16 @@ sh bootstrap/build.sh
 mkdir -p _build/wasm
 rm -f _build/wasm/of
 LIMEN_STAMP=off LIMEN_CACHE=off _build/limen build --target wasi-wasm32 selfhost/limen.lmn --emit-c -o _build/wasm/limen > /dev/null
+# Eval's nested calls take the engine's stack (about 1 MB), and 1200 of them
+# (max_depth, selfhost/eval.lmn) have to fit in it, on arm64 in 864 KB. So
+# what `exec` calls beside them stays out of its frame.
+apart='^static .* wm4_eval_\(Ev__enter\|Ev__stmt\|leave\)('
+if [ "$(grep -c "$apart" _build/wasm/limen.c)" != 6 ]; then
+  echo "dev/wasm/build.sh: enter, leave or stmt of selfhost/eval.lmn has another name in the C" >&2
+  exit 1
+fi
+sed "/$apart/s/^static/static __attribute__((noinline))/" _build/wasm/limen.c > _build/wasm/limen.apart.c
+mv _build/wasm/limen.apart.c _build/wasm/limen.c
 # The flags: the native build's (-fwrapv -ffp-contract=off), wasm
 # exception handling for the runtime's setjmp/longjmp panics, WASI's
 # emulated signal, process clocks and getpid (the hash seed's fallback
@@ -73,9 +83,8 @@ if "$CLANG" --help | grep -q -e --no-wasm-opt; then own_opt=--no-wasm-opt; fi
   -Wl,-z,stack-size=67108864 -Wl,--stack-first -Wl,--max-memory=4294967296 \
   -o _build/wasm/limen.wasm _build/wasm/limen.c \
   -lsetjmp -lwasi-emulated-signal -lwasi-emulated-process-clocks -lwasi-emulated-getpid -lm
-# -ocimfs 0: no function goes into the only one that calls it. Eval's nested
-# calls take the engine's stack (about 1 MB), and with that each took 40% more
-# of it, so 1200 of them (max_depth, selfhost/eval.lmn) had no room on arm64
+# -ocimfs 0: no function goes into the only one that calls it, for the same
+# stack: with that each nested call took 40% more of it
 if command -v wasm-opt > /dev/null 2>&1; then
   wasm-opt -O2 -ocimfs 0 --enable-exception-handling --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int \
     -o _build/wasm/limen.opt.wasm _build/wasm/limen.wasm

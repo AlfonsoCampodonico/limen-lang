@@ -1,0 +1,53 @@
+// Recursion about 1000 calls deep in each way a call is written: with a `mut`
+// argument, of a closure, of a `dyn` method, inside `catch`.
+fn through_mut(n: Int, mut seen: List[Int]) -> Int {
+    seen.push(n)
+    if n == 0 { 0 } else { 1 + through_mut(n - 1, mut seen) }
+}
+
+// (n calls, then n closures inside one another)
+fn through_closures(n: Int, f: fn(Int) -> Int) -> Int {
+    if n == 0 { f(0) } else { through_closures(n - 1, |x| 1 + f(x)) }
+}
+
+interface Node {
+    fn depth(self) -> Int
+}
+
+struct Leaf {
+    n: Int,
+}
+
+fn depth(self: Leaf) -> Int {
+    self.n
+}
+
+struct Inner {
+    next: dyn Node,
+}
+
+fn depth(self: Inner) -> Int {
+    1 + self.next.depth()
+}
+
+fn through_catch(n: Int) -> Int {
+    if n == 0 {
+        return 0
+    }
+    match catch(|| through_catch(n - 1)) {
+        Ok(x) => x + 2,
+        Err(_) => -1,
+    }
+}
+
+fn main(root: Root) {
+    let mut seen: List[Int] = []
+    root.stdout.print("{through_mut(1000, mut seen)} {seen.len()}")
+    root.stdout.print("{through_closures(490, |x| x)}")
+    let mut node: dyn Node = Leaf { n: 0 }
+    for _ in 0..<1000 {
+        node = Inner { next: node }
+    }
+    root.stdout.print("{node.depth()}")
+    root.stdout.print("{through_catch(490)}")
+}
