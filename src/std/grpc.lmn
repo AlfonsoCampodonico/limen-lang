@@ -1550,15 +1550,21 @@ pub fn methods(self: Health) -> List[Method] {
             })
             let mut last: Option[ServingStatus] = None
             while true {
-                // one that is not known now may be later
-                let now = self.status_of(r.service) ?? SERVICE_UNKNOWN
+                // read before the status: a stop after it comes round again,
+                // so the last status told is always the one after the stop
+                let over = (self.halted)()
+                let now = match self.status_of(r.service) {
+                    Some(s) => if over { NOT_SERVING } else { s },
+                    // one that is not known now may be later
+                    None => SERVICE_UNKNOWN,
+                }
                 if last != Some(now) {
                     last = Some(now)
                     if c.send(protobuf.encode(HealthCheckResponse { status: now })).is_err() {
                         break
                     }
                 }
-                if (self.halted)() {
+                if over {
                     break
                 }
                 changed()
