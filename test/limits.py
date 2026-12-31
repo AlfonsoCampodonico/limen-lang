@@ -173,7 +173,7 @@ ok("mcp: a check that would not end", err and "limen: stopped" in out and time.t
 ok("mcp: and the server goes on", m.call("limen_check", source=main_("")) == (False, "ok"), "")
 m.end()
 
-m = Mcp("--grant", "fs=data:ro", "--grant", "net=example.com:443", "--limit", "memory=150MB")
+m = Mcp("--grant", "fs=data:ro", "--grant", "net=example.com:443", "--limit", "memory=300MB")   # 10000 tasks have 213 MB on macOS, whose pages are of 16 KB
 tools = {t["name"]: t for t in m.rpc("tools/list", {})["tools"]}
 ok("mcp: says what can be granted", "fs=data:ro, net=example.com:443" in json.dumps(tools["limen_run"]), tools["limen_run"])
 for name, args, says, lacks in [
@@ -186,7 +186,7 @@ for name, args, says, lacks in [
     ("a program", dict(source=read("a.txt"), grants=["exec=sh"]), "not granted: exec=sh.", "READ"),
     ("another host", dict(source=main_('    root.stdout.print("{root.net.get("https://example.org/").is_err()}")'), grants=["net=example.com:443"]), "true", "false"),
     ("arguments and input", dict(source=main_('    root.stdout.print("{root.args()} {root.stdin.read_line()}")'), args=["--grant", "fs=/", "--no-sandbox"], stdin="hey\n"), '["--grant", "fs=/", "--no-sandbox"] Some("hey")', "error"),
-    ("its memory limit", dict(source=hostile["memory-lists"][0]), "(--limit memory=150MB)", "exit 0"),
+    ("its memory limit", dict(source=hostile["memory-lists"][0]), "(--limit memory=300MB)", "exit 0"),
     ("the usual task limit", dict(source=hostile["tasks"][0]), "(--limit tasks=10000)", "exit 0"),
     ("the usual output limit", dict(source=hostile["output"][0]), "(--limit output=1MB)", "exit 0"),
     ("without a clock", dict(source=main_("    let _ = root.clock.now_ms()"), without=["clock"]), "asked for root.clock", "exit 0"),
