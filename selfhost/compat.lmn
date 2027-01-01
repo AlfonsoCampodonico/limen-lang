@@ -270,7 +270,7 @@ fn widens(st: env.State, want: types.Ty, t: types.Ty) -> Bool {
     match (st.subst.repr(want), st.subst.repr(t)) {
         (w, TRefined(_, b)) => w == b,
         (TNamed("Option", [w]), TNamed("Option", [TRefined(_, b)])) => w == b,
-        (TNamed(w, ws), TNamed(n, ts)) if ast.is_errors_name(w) => if ast.is_errors_name(n) { ts.all(|t| ws.contains(t)) } else { ws.contains(TNamed(n, ts)) },
+        (TNamed(w, ws), TNamed(n, held)) if ast.is_errors_name(w) => if ast.is_errors_name(n) { held.all(|t| ws.contains(t)) } else { ws.contains(TNamed(n, held)) },
         (TNamed(w, ws), TStr) if ast.is_errors_name(w) => ws.contains(TStr),
         _ => false,
     }
