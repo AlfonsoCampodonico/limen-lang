@@ -50,7 +50,7 @@ pub fn problems(p: loader.Program, c: typecheck.Checked, convs: Map[Str, derive.
     })
     // the tables the program makes itself, which a test may
     let made = mine.flat_map(|i| walk.item(i).flat_map(|e| match e.desc {
-        EStr(parts) => tables_made(e.span.file, parts),
+        EStr(parts) if !migrations(p, parts) => tables_made(if embedded(p, e.span) { -1 } else { e.span.file }, parts),
         _ => [],
     }))
     let mut structs: Map[Str, ast.StructDecl] = map()
@@ -107,6 +107,17 @@ fn tagged(dbs: List[Database], e: ast.Expr) -> Option[Tagged] {
 
 // ---------- tables the program makes ----------
 
+// Whether a string is one of the files that [sql] names, which a program
+// embeds for `db.migrate`: what it makes is in the schema already.
+fn migrations(p: loader.Program, parts: List[ast.StrPart]) -> Bool {
+    if let [SPLit(text)] = parts { p.schemas.any(|t| t.files.any(|f| f.1 == text)) } else { false }
+}
+
+// Whether the string at `sp` is the text of an embedded file.
+fn embedded(p: loader.Program, sp: ast.Span) -> Bool {
+    p.files.get(sp.file).map(|f| f.text.slice(sp.lo, sp.hi).starts_with("embed")) ?? false
+}
+
 // The tables, by name, that SQL in this string makes or changes, in which
 // file; "" for one whose name is not in it.
 fn tables_made(file: Int, parts: List[ast.StrPart]) -> List[(Int, Str)] {
@@ -147,7 +158,8 @@ fn tables_made(file: Int, parts: List[ast.StrPart]) -> List[(Int, Str)] {
 }
 
 // `s` as the code of `file` can find it: what that file makes is its own
-// affair, and what another one makes is there at least.
+// affair, and what another one makes, or an embedded file (-1), is there at
+// least.
 fn with_made(s: sqlschema.Schema, file: Int, made: List[(Int, Str)]) -> sqlschema.Schema {
     let mut s = s
     for (f, name) in made {
