@@ -3,6 +3,6 @@
   "file": "gadt-noresult.lmn",
   "grants": [],
   "args": [],
-  "code": "E0173",
+  "code": "E0180",
   "says": "has a type parameter in it"
 }

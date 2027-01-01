@@ -258,7 +258,7 @@ fn for_refined(i: ast.Item) -> Bool {
     }
 }
 
-// E0177 for a closure that uses an effect, given to a function that does
+// E0182 for a closure that uses an effect, given to a function that does
 // more with it than call it, or pass it to one that only does.
 fn check_lends(mut st: env.State, sigs: List[Fn]) {
     if st.lends.is_empty() {
@@ -282,7 +282,7 @@ fn check_lends(mut st: env.State, sigs: List[Fn]) {
     for (n, sp, g) in st.lends {
         if kept.contains(g) || !st.cb_uses.contains(g) {
             let shown = env.short(g).replace("::", ".")
-            st.report(diag.error("E0177", sp, "effect `{n}` is used in a closure that `{shown}` may keep").note("an effect ends with its `handle`, so the closure may only go to a function that calls it and does nothing else with it"))
+            st.report(diag.error("E0182", sp, "effect `{n}` is used in a closure that `{shown}` may keep").note("an effect ends with its `handle`, so the closure may only go to a function that calls it and does nothing else with it"))
         }
     }
 }
@@ -2016,12 +2016,12 @@ fn makes(mut st: env.State, cx: env.Cx, genv: List[(Str, types.Ty)], e: ast.Enum
     let args = match te.desc {
         TyName(n, args) if n == e.name => args,
         _ => {
-            st.report(diag.error("E0173", te.span, "variant `{v.name}` belongs to `{env.short(e.name)}`, so it makes one").note("write `{form}`, with a type in place of a type parameter that `{v.name}` fixes"))
+            st.report(diag.error("E0180", te.span, "variant `{v.name}` belongs to `{env.short(e.name)}`, so it makes one").note("write `{form}`, with a type in place of a type parameter that `{v.name}` fixes"))
             return None
         },
     }
     if e.generics.is_empty() {
-        st.report(diag.error("E0173", te.span, "`{env.short(e.name)}` has no type parameters for `{v.name}` to fix").note("leave out the `->` and the type"))
+        st.report(diag.error("E0180", te.span, "`{env.short(e.name)}` has no type parameters for `{v.name}` to fix").note("leave out the `->` and the type"))
         return None
     }
     let before = st.error_count()
@@ -2040,7 +2040,7 @@ fn makes(mut st: env.State, cx: env.Cx, genv: List[(Str, types.Ty)], e: ast.Enum
         if t == TParam(g) {
             out.push(None)
         } else if !params_in(st, [], t).is_empty() {
-            st.report(diag.error("E0173", at.span, "`{v.name}` gives `{g}` the type `{st.show(t)}`, which has a type parameter in it").note("a variant leaves `{g}` as it is, or gives it a type without type parameters, such as `Int` or `List[Str]`"))
+            st.report(diag.error("E0180", at.span, "`{v.name}` gives `{g}` the type `{st.show(t)}`, which has a type parameter in it").note("a variant leaves `{g}` as it is, or gives it a type without type parameters, such as `Int` or `List[Str]`"))
             return None
         } else {
             out.push(Some(t))
@@ -2990,7 +2990,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         }
         for (p, t) in d.params.zip(s.params) {
             if st.effect_of(cx, t).is_some() {
-                st.report(diag.error("E0177", p.span, "a generator cannot take effect `{p.name}`: it runs after the call returns, when the `handle` may have ended").note("make the list of what it hands out, and return that"))
+                st.report(diag.error("E0182", p.span, "a generator cannot take effect `{p.name}`: it runs after the call returns, when the `handle` may have ended").note("make the list of what it hands out, and return that"))
             }
             if p.mutable {
                 st.report(diag.error("E0134", p.span, "a generator cannot take `mut {p.name}`: it runs after the call returns, when the caller's place is gone").note("take the value, and hand out what changes"))

@@ -2,7 +2,7 @@
 // signature that it asks, and not who answers: here a person at the
 // terminal, in the test below a list, and for a dry run nobody.
 //
-//     limen run examples/ask_first.lmn --grant fs=. -- DIR --dry-run
+//     limen run examples/ask_first.lmn --grant fs=DIR -- --dry-run
 
 effect Confirm {
     // may `what` be done?
@@ -49,13 +49,8 @@ fn plan(dir: Fs) -> Result[List[Str], IoError] {
 
 fn main(root: Root) -> Result[(), IoError] {
     let out = root.stdout
-    let args = root.args()
-    let Some(at) = args.first() else {
-        out.print("usage: ask_first DIR [--dry-run]")
-        return Ok(())
-    }
-    let dir = root.fs.under(at)
-    let done = if args.contains("--dry-run") { plan(dir)? } else { at_terminal(dir, out, root.stdin)? }
+    let dir = root.fs
+    let done = if root.args().contains("--dry-run") { plan(dir)? } else { at_terminal(dir, out, root.stdin)? }
     for d in done {
         out.print(d)
     }

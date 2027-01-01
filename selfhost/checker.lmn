@@ -1801,7 +1801,7 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
     st.calling = false
     match cx.fns.get(n) {
         Some(s) if !direct && !st.subst.loose && s.params.any(|p| st.effect_of(cx, p).is_some()) => {
-            st.report(diag.error("E0177", sp, "`{env.short(n)}` takes an effect, so it can only be called, not used as a value").note("wrap it in a closure that is called where the effect is"))
+            st.report(diag.error("E0182", sp, "`{env.short(n)}` takes an effect, so it can only be called, not used as a value").note("wrap it in a closure that is called where the effect is"))
             return TErr
         },
         Some(_) if cx.foreign_fns.contains(n) && !direct => {
@@ -4626,7 +4626,7 @@ fn with_context(mut st: env.State, cx: env.Cx, fx: env.Fx, context: Option[ast.E
 
 fn check_try_ok(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context: Option[ast.Expr], sp: ast.Span) -> types.Ty {
     if let Some(w) = fx.within {
-        st.report(diag.error("E0179", sp, "`?` cannot leave {w}").note("make the value of the `handle` a Result, and use `?` on that: `(handle ... in e)?`"))
+        st.report(diag.error("E0184", sp, "`?` cannot leave {w}").note("make the value of the `handle` a Result, and use `?` on that: `(handle ... in e)?`"))
     } else if fx.in_group > 0 {
         st.report(diag.error("E0311", sp, "`?` cannot leave a `group` block early; every task must finish first").note("handle the error inside the task, or after the group returns its results"))
     }
@@ -5376,7 +5376,7 @@ fn check_struct_lit(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, nsp: a
         },
     }
     if !st.subst.loose && cx.structs.get(name).map(|s| s.effect.is_some()) ?? false {
-        st.report(diag.error("E0177", nsp, "`{env.short(name)}` is an effect: only a `handle` makes one").note("write `handle name: {env.short(name)} \{ ... } in ...`"))
+        st.report(diag.error("E0182", nsp, "`{env.short(name)}` is an effect: only a `handle` makes one").note("write `handle name: {env.short(name)} \{ ... } in ...`"))
         check_values(mut st, cx, fx, fields)
         return TErr
     }
@@ -6215,7 +6215,7 @@ fn check_variant_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: 
             },
             why => {
                 let made = TNamed(en, targs.zip(narrow.fixed(cx, en, v)).map(|x| x.1 ?? x.0))
-                let d = diag.error("E0174", p.span, "`{v}` makes `{st.show(made)}`, and this value is `{st.show(t)}`")
+                let d = diag.error("E0181", p.span, "`{v}` makes `{st.show(made)}`, and this value is `{st.show(t)}`")
                 st.report(if why == Unsure { d.note("say what the value is, with a type on the parameter or the `let` that holds it") } else { d.note("this pattern can never match: leave it out") })
                 return all_err(mut st, cx, fx, args)
             },
@@ -6447,7 +6447,7 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
             if let Some(word) = fx.in_defer {
                 st.report(diag.error("E0115", s.span, "`return` cannot leave {a_body(word)}"))
             } else if let Some(w) = fx.within {
-                st.report(diag.error("E0179", s.span, "`return` cannot leave {w}").note("its last expression is its value"))
+                st.report(diag.error("E0184", s.span, "`return` cannot leave {w}").note("its last expression is its value"))
             } else if fx.in_group > 0 {
                 st.report(diag.error("E0311", s.span, "`return` cannot leave a `group` block early; every task must finish first"))
             }
@@ -6567,7 +6567,7 @@ fn use_effect(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, v: env.Var, sp:
     st.lending = false
     st.arg_of = None
     if !lending {
-        st.report(diag.error("E0177", sp, "effect `{n}` cannot leave its `handle`").note("ask it, as in `{n}.{op_names(cx, st.effect_of(cx, v.ty) ?? "").first() ?? "ask"}(...)`, or pass it to a function with a parameter of type `{st.show(v.ty)}`; it is never stored, returned or sent"))
+        st.report(diag.error("E0182", sp, "effect `{n}` cannot leave its `handle`").note("ask it, as in `{n}.{op_names(cx, st.effect_of(cx, v.ty) ?? "").first() ?? "ask"}(...)`, or pass it to a function with a parameter of type `{st.show(v.ty)}`; it is never stored, returned or sent"))
         return v.ty
     }
     crosses(mut st, fx, n, sp)
@@ -6583,7 +6583,7 @@ fn crosses(mut st: env.State, fx: env.Fx, n: Str, sp: ast.Span) {
         if s.barrier {
             match s.lent {
                 None => {
-                    st.report(diag.error("E0177", sp, "effect `{n}` is used in a closure that may outlive its `handle`").note("a closure written as the argument of a function that only calls it, such as `xs.map(|x| ...)`, may use an effect; one that is stored, returned or run by a task may not"))
+                    st.report(diag.error("E0182", sp, "effect `{n}` is used in a closure that may outlive its `handle`").note("a closure written as the argument of a function that only calls it, such as `xs.map(|x| ...)`, may use an effect; one that is stored, returned or run by a task may not"))
                     return
                 },
                 Some("") => {},
@@ -6668,7 +6668,7 @@ fn check_handle(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, h: ast.H
         Some(n) => n,
         None => {
             if st.subst.repr(et) != TErr {
-                st.report(diag.error("E0178", h.effect.span, "`handle` answers an effect, but `{st.show(et)}` is not one").note("an effect is declared `effect Name \{ fn ask(self, what: Str) -> Bool }`"))
+                st.report(diag.error("E0183", h.effect.span, "`handle` answers an effect, but `{st.show(et)}` is not one").note("an effect is declared `effect Name \{ fn ask(self, what: Str) -> Bool }`"))
             }
             return result
         },
@@ -6683,16 +6683,16 @@ fn check_handle(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, h: ast.H
         st.next_id = st.next_id + 1
         let op = ops.find(|o| o.0 == a.op.text)
         if op.is_none() {
-            st.did_you_mean(diag.error("E0178", a.op.span, "effect `{env.short(eff)}` has no operation `{a.op.text}`"), a.op.text, op_names(cx, eff))
+            st.did_you_mean(diag.error("E0183", a.op.span, "effect `{env.short(eff)}` has no operation `{a.op.text}`"), a.op.text, op_names(cx, eff))
         } else if done.any(|d| d.0.op.text == a.op.text) {
-            st.report(diag.error("E0178", a.op.span, "`{a.op.text}` is answered twice"))
+            st.report(diag.error("E0183", a.op.span, "`{a.op.text}` is answered twice"))
         }
         let mut pts: List[types.Ty] = match op {
             Some(o) => o.1,
             None => st.fresh_list(ps.len()),
         }
         if pts.len() != ps.len() {
-            st.report(diag.error("E0178", a.op.span, "`{a.op.text}` has {pts.len()} parameter{env.plural(pts.len())} besides `self`, but its arm names {ps.len()}"))
+            st.report(diag.error("E0183", a.op.span, "`{a.op.text}` has {pts.len()} parameter{env.plural(pts.len())} besides `self`, but its arm names {ps.len()}"))
             pts = st.fresh_list(ps.len())
         }
         let mut vars: Map[Str, env.Var] = map()
@@ -6715,7 +6715,7 @@ fn check_handle(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, h: ast.H
     }
     let missing = ops.filter(|o| !h.arms.any(|a| a.op.text == o.0))
     if !missing.is_empty() {
-        st.report(diag.error("E0178", h.effect.span, "this `handle` does not answer {missing.map(|o| "`" + o.0 + "`").join(", ")}").note("every operation of `{env.short(eff)}` needs an arm, `{missing[0].0}({op_params(cx, eff, missing[0].0)}) => ...`"))
+        st.report(diag.error("E0183", h.effect.span, "this `handle` does not answer {missing.map(|o| "`" + o.0 + "`").join(", ")}").note("every operation of `{env.short(eff)}` needs an arm, `{missing[0].0}({op_params(cx, eff, missing[0].0)}) => ...`"))
         return result
     }
     // a variable one side changes is not for the other to use: each has its
@@ -6725,10 +6725,10 @@ fn check_handle(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, h: ast.H
     let mut clashed = false
     if let Some(u) = body_uses.find(|u| arm_uses.any(|a| a.changed && same(a, u))) {
         clashed = true
-        st.report(diag.error("E0179", u.span, "an arm of this `handle` changes `{u.name}`, so what runs after `in` cannot use it").note("read it after the `handle`, where it has what the arms made of it"))
+        st.report(diag.error("E0184", u.span, "an arm of this `handle` changes `{u.name}`, so what runs after `in` cannot use it").note("read it after the `handle`, where it has what the arms made of it"))
     } else if let Some(u) = arm_uses.find(|u| body_uses.any(|b| b.changed && same(b, u))) {
         clashed = true
-        st.report(diag.error("E0179", u.span, "what runs after `in` changes `{u.name}`, so an arm of this `handle` cannot use it").note("give the arm what it needs as an argument of the operation"))
+        st.report(diag.error("E0184", u.span, "what runs after `in` changes `{u.name}`, so an arm of this `handle` cannot use it").note("give the arm what it needs as an argument of the operation"))
     }
     if clashed {
         return result
@@ -6748,15 +6748,15 @@ fn check_stop(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, x: ast.Exp
     let (want, cell) = match fx.stop {
         Some(s) => s,
         None => {
-            st.report(diag.error("E0179", e.span, "`stop` ends a `handle`, so it is written in one of its arms").note("not in a closure inside the arm, which may run after it"))
+            st.report(diag.error("E0184", e.span, "`stop` ends a `handle`, so it is written in one of its arms").note("not in a closure inside the arm, which may run after it"))
             let _ = check_expr(mut st, cx, fx, x)
             return t
         },
     }
     if let Some(word) = fx.in_defer {
-        st.report(diag.error("E0179", e.span, "`stop` cannot leave {a_body(word)}"))
+        st.report(diag.error("E0184", e.span, "`stop` cannot leave {a_body(word)}"))
     } else if fx.in_group > 0 {
-        st.report(diag.error("E0179", e.span, "`stop` cannot leave a `group` block early; every task must finish first"))
+        st.report(diag.error("E0184", e.span, "`stop` cannot leave a `group` block early; every task must finish first"))
     }
     expect(mut st, cx, fx, x, want)
     let sp = e.span

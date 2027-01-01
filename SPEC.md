@@ -215,10 +215,10 @@ eval(If(Eq(Num(1), Num(1)), Num(10), Num(20)))   // 10, an Int
 
 `Num(1)` is always an `Expr[Int]`, so `Add(Flag(true), Num(1))` is a type error where it is written, and `eval` has no case for it. Other languages call these GADTs. They suit an interpreter, a query builder, or a protocol whose states are types.
 
-- **The type** after `->` is the enum itself (E0173). In place of each type parameter it has that parameter, left open, or a type without type parameters: `Int`, `List[Str]`, `Expr[Int]`. A variant without `->` leaves them all open.
+- **The type** after `->` is the enum itself (E0180). In place of each type parameter it has that parameter, left open, or a type without type parameters: `Int`, `List[Str]`, `Expr[Int]`. A variant without `->` leaves them all open.
 - **In an arm** whose pattern names such a variant, the type parameters are what the variant says, for everything in scope: with `x: T`, `Num(n) => n + x` is right. It ends with the arm. A guard and a nested `match` know it too; an arm of several alternatives, `A | B`, does not.
-- **Exhaustive** means the variants the type can have: a `match` on an `Expr[Int]` needs no arm for `Flag`, and one that has it is E0174. Of two values, `match (a, b)` with `a` and `b` both `Expr[T]`, a `(Num(_), Flag(_))` cannot be, and is not asked for.
-- **The type must be known**: a closure parameter that nothing gives a type, matched with such a variant, is E0174. A `match` whose arms give different types, as `eval`'s do, needs its type from outside: a function's result, or the annotation of a `let`.
+- **Exhaustive** means the variants the type can have: a `match` on an `Expr[Int]` needs no arm for `Flag`, and one that has it is E0181. Of two values, `match (a, b)` with `a` and `b` both `Expr[T]`, a `(Num(_), Flag(_))` cannot be, and is not asked for.
+- **The type must be known**: a closure parameter that nothing gives a type, matched with such a variant, is E0181. A `match` whose arms give different types, as `eval`'s do, needs its type from outside: a function's result, or the annotation of a `let`.
 - It prints and compares as any enum does, and can `@derive(eq, ord, hash, show)`. It has no default, no shape and no JSON (E0132, E0212), which could make a variant that the type cannot have, and an `@export` function cannot take one (E0334).
 
 ### Contracts
@@ -832,7 +832,7 @@ let gone = handle ok: Confirm {
 ```
 
 - **`effect`** declares operations, written as an interface's methods with `self`, no `mut` and no body. It can be generic (`effect State[T]`) and `pub`. A function that asks takes the effect as a parameter, so its signature says so, as it says which capabilities it uses, and `limen caps` lists it: `clean  Fs + asks Confirm`. An operation that returns a capability is listed as the way to it, `Fs (via Approve.disk)`.
-- **`handle name: E { ... } in e`** gives its value to `e` under `name`. Each operation has one arm (E0178), `op(a, b) => answer`, whose value is what the asker gets. Asking is a call: the arm runs, and the function goes on with the answer. The arms see the variables around the `handle` and can change them, so a log, a counter or a state is a `let mut` outside:
+- **`handle name: E { ... } in e`** gives its value to `e` under `name`. Each operation has one arm (E0183), `op(a, b) => answer`, whose value is what the asker gets. Asking is a call: the arm runs, and the function goes on with the answer. The arms see the variables around the `handle` and can change them, so a log, a counter or a state is a `let mut` outside:
 
 ```
 let mut n = 0
@@ -850,8 +850,8 @@ let r = handle ok: Confirm { ask(what) => stop Err("asked about {what}") } in fi
 ```
 
 - An operation asked of an outer effect from an inner arm goes to the outer `handle`, and its `stop` ends both. A panic in an arm is a panic where it was asked. Under deferred code that a `stop` is running, a `handle` of its own works as anywhere; a `stop` of the same or an outer `handle` there takes the first one's place, and so does a panic.
-- **An effect never outlives its `handle`** (E0177). It is asked, or passed to a function with a parameter of its type; it is not stored, returned, sent, given to a task, or taken by a generator. A closure may use it where the closure is only called: as the argument of a list, map or option method, of `catch`, or of a function that does nothing with that parameter but call it or pass it on to another such.
-- **Both sides are left by their values** (E0179): no `return`, `?`, `break` or `continue` crosses a `handle`, and a variable that an arm changes is not used after `in`, nor the other way round. For `?`, make the `handle`'s value a Result: `(handle ... in e)?`.
+- **An effect never outlives its `handle`** (E0182). It is asked, or passed to a function with a parameter of its type; it is not stored, returned, sent, given to a task, or taken by a generator. A closure may use it where the closure is only called: as the argument of a list, map or option method, of `catch`, or of a function that does nothing with that parameter but call it or pass it on to another such.
+- **Both sides are left by their values** (E0184): no `return`, `?`, `break` or `continue` crosses a `handle`, and a variable that an arm changes is not used after `in`, nor the other way round. For `?`, make the `handle`'s value a Result: `(handle ... in e)?`.
 - There is no way to keep what was running and go on with it later, or twice. An arm that has to wait, for a person or a channel, waits, and its task with it.
 - `effect`, `handle` and `stop` are words only where these forms are, so a variable can have those names. Inside a string's braces a `handle` needs parentheses, since a `:` there starts a format.
 - Asking costs about what calling a closure does. A `handle` with no `stop` in it adds nothing to that, and one with a `stop` what a `catch` does.
@@ -3063,11 +3063,11 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0170 | a `device` or `chip` that is not one: a register that overlaps another, is not at a multiple of its size or is of a type a register cannot hold; or a device used as a struct; or an interrupt whose number is taken or that the board has not (section 4, Devices, Interrupts) |
 | E0171 | a function that runs in an interrupt and takes memory, waits, or calls what is not known where it is given (section 4, Interrupts) |
 | E0172 | a query that the database would refuse, or whose rows do not fit what they are read into, by the tables `[sql]` in limen.toml names (section 19, Queries checked against the tables) |
-| E0173 | the type after a variant's `->` is not the enum itself, or has a type parameter inside another type (section 4, Variants that fix a type) |
-| E0174 | a pattern for a variant that the value's type cannot have, or whose type is not known where the variant says something of it (section 4) |
-| E0177 | an effect that could outlive its `handle`: stored, returned, sent, given to a task, or used in a closure that may be kept (section 4, Effects) |
-| E0178 | a `handle` that does not answer each operation of an effect once, or answers something that is not an effect (section 4, Effects) |
-| E0179 | `return` or `?` leaving a `handle`, a `stop` outside an arm, or a variable changed on one side of a `handle` and used on the other (section 4, Effects) |
+| E0180 | the type after a variant's `->` is not the enum itself, or has a type parameter inside another type (section 4, Variants that fix a type) |
+| E0181 | a pattern for a variant that the value's type cannot have, or whose type is not known where the variant says something of it (section 4) |
+| E0182 | an effect that could outlive its `handle`: stored, returned, sent, given to a task, or used in a closure that may be kept (section 4, Effects) |
+| E0183 | a `handle` that does not answer each operation of an effect once, or answers something that is not an effect (section 4, Effects) |
+| E0184 | `return` or `?` leaving a `handle`, a `stop` outside an arm, or a variable changed on one side of a `handle` and used on the other (section 4, Effects) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
