@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "effect-finish.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "commit 1\n2\nrollback 1\n50\ncommit 7\ncommit 3\nzero\n",
+  "stderr": ""
+}

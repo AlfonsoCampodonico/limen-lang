@@ -1,0 +1,55 @@
+// `db.begin()` gives a transaction that must be committed or rolled back.
+use sql
+
+struct Account {
+    name: Str,
+    cents: Int,
+}
+
+fn pay(db: sql.Db, from: Str, to: Str, cents: Int) -> Result[Int, IoError] {
+    let tx = db.begin()?
+    errdefer tx.rollback()
+    tx.exec(sql"UPDATE accounts SET cents = cents - {cents} WHERE name = {from}")?
+    if tx.exec(sql"UPDATE accounts SET cents = cents + {cents} WHERE name = {to}")? == 0 {
+        return Err(NotFound(to))
+    }
+    let left: Option[Account] = tx.one(sql"SELECT name, cents FROM accounts WHERE name = {from}")?
+    tx.commit()?
+    Ok(left.map(|a| a.cents) ?? 0)
+}
+
+fn try_out(db: sql.Db) -> Result[Int, IoError] {
+    let tx = db.begin()?
+    defer tx.rollback()
+    tx.exec(sql"DELETE FROM accounts")?
+    let all: List[Account] = tx.all(sql"SELECT name, cents FROM accounts")?
+    Ok(all.len())
+}
+
+fn accounts(db: sql.Db) -> Result[List[Account], IoError] {
+    db.all(sql"SELECT name, cents FROM accounts ORDER BY name")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let db = sql.memory()?
+    db.exec(sql"CREATE TABLE accounts (name TEXT PRIMARY KEY, cents INTEGER NOT NULL CHECK (cents >= 0))")?
+    db.exec(sql"INSERT INTO accounts VALUES ('ana', 100), ('bo', 0)")?
+    out.print("{pay(db, "ana", "bo", 30)} {accounts(db)?}")
+    out.print("{pay(db, "ana", "cy", 30)} {accounts(db)?}")
+    out.print("{pay(db, "ana", "bo", 300)} {accounts(db)?}")
+    out.print("{try_out(db)} {accounts(db)?}")
+    // one at a time on a connection
+    let tx = db.begin()?
+    out.print("{db.begin().map(|t| t.rollback().is_ok())}")
+    out.print("{db.transaction(|| Ok(1))}")
+    out.print("{tx.rollback()}")
+    // a COMMIT that fails leaves none open
+    db.exec(sql"PRAGMA foreign_keys = ON; CREATE TABLE cards (owner TEXT REFERENCES accounts(name) DEFERRABLE INITIALLY DEFERRED)")?
+    let tx = db.begin()?
+    errdefer tx.rollback()
+    tx.exec(sql"INSERT INTO cards VALUES ('nobody')")?
+    out.print("{tx.commit()}")
+    out.print("{db.begin().flat_map(|t| t.commit())}")
+    db.close()
+}

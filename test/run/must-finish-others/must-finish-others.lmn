@@ -1,0 +1,172 @@
+// `@must_finish` values with the rest of the language.
+use lease
+
+interface Sink {
+    fn put(self, l: lease.Lease) -> Int
+}
+
+struct Bin {
+    size: Int,
+}
+
+fn put(self: Bin, l: lease.Lease) -> Int { l.keep(self.size) }
+
+fn into(s: dyn Sink, l: lease.Lease) -> Int { s.put(l) }
+
+fn into_any[S: Sink](s: S, l: lease.Lease) -> Int { s.put(l) }
+
+// generic in something else
+fn beside[T](x: T, l: lease.Lease) -> (T, Str) {
+    let name = l.name
+    l.drop()
+    (x, name)
+}
+
+// a function value that takes one, and one that makes one
+fn with_one(make: fn(Str) -> lease.Lease, f: fn(lease.Lease) -> Int) -> Int {
+    f(make("w"))
+}
+
+fn lend(mut l: lease.Lease, f: fn(mut lease.Lease)) {
+    f(mut l)
+    l.bump()
+}
+
+fn size(l: lease.Lease, by: Int = 2) -> Int { l.keep(by) * 2 }
+
+// Two of them, each changed in place.
+@must_finish
+struct Pair {
+    left: lease.Lease,
+    right: Option[lease.Lease],
+}
+
+fn loud(mut self: Pair) { self.left.bump() }
+
+fn end(self: Pair) -> Str {
+    let Pair { left: l, right } = self
+    let name = l.name
+    l.drop()
+    match right {
+        Some(r) => name + "+{r.keep(1)}",
+        None => name,
+    }
+}
+
+@must_finish
+struct Box[T] {
+    item: T,
+}
+
+fn open[T](self: Box[T]) -> T {
+    let Box { item } = self
+    item
+}
+
+fn or_else(a: Option[lease.Lease], n: Int) -> Int {
+    let l = a ?? lease.take("else")
+    l.keep(n)
+}
+
+fn swapped(n: Int) -> (lease.Lease, lease.Lease) {
+    let pair = (lease.take("x{n}"), lease.take("y{n}"))
+    let (a, b) = pair
+    (b, a)
+}
+
+fn nested(n: Int) -> Int {
+    let ((a, k), b) = ((lease.take("a"), n), lease.take("b"))
+    let sum = a.keep(k) + b.keep(1)
+    sum
+}
+
+fn reused(n: Int) -> Int {
+    let mut l = lease.take("first")
+    let a = l.keep(n)
+    l = lease.take("second")
+    a + l.keep(n)
+}
+
+fn find(n: Int) -> Int {
+    let mut at = 0
+    rows: for i in 0..<5 {
+        let l = lease.take("row {i}")
+        defer l.drop()
+        for j in 0..<5 {
+            if i * j == n {
+                at = i * 10 + j
+                break rows
+            }
+            if j > i {
+                continue rows
+            }
+        }
+    }
+    at
+}
+
+fn waits(c: Chan[Int], clock: Clock) -> Int {
+    let l = lease.take("w")
+    select {
+        n = c.recv() => l.keep(n ?? 0),
+        clock.after(1min) => l.keep(-1),
+    }
+}
+
+fn grouped(n: Int) -> List[Int] {
+    let l = lease.take("g")
+    let out = group g {
+        for i in 0..<n {
+            g.go(|| lease.take("t{i}").keep(i))
+        }
+    }
+    l.drop()
+    out.sort()
+}
+
+fn depth(l: lease.Lease, n: Int) -> Int {
+    if n == 0 { l.keep(7) } else { depth(l, n - 1) }
+}
+
+fn safe(o: Option[lease.Lease]) -> Option[Int] { o?.keep(4) }
+
+fn piped(n: Int) -> Int { lease.take("p") |> size(n) }
+
+// what its values come from: each is the reader's to finish
+test "a lease in a test" {
+    let l = lease.take("t")
+    defer l.drop()
+    assert_eq(l.name, "t")
+}
+
+test "rows" for (n, want) in [(1, 2), (2, 4)] {
+    let l = lease.take("t")
+    errdefer l.drop()
+    assert_eq(l.keep(n) * 2, want)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{into(Bin { size: 3 }, lease.take("a"))} {into_any(Bin { size: 4 }, lease.take("a"))}")
+    out.print("{beside(5, lease.take("five"))}")
+    out.print("{with_one(lease.take, |l| l.keep(6))} {with_one(|s| lease.take(s + s), lease.keep_two)}")
+    let mut l = lease.take("lent")
+    lend(mut l, |mut x: lease.Lease| x.bump())
+    out.print("{l.name} {l}")
+    out.print("{size(l)} {size(lease.take("z"), by: 5)}")
+    let mut p = Pair { left: lease.take("p"), right: Some(lease.take("q")) }
+    p.loud()
+    p.left.bump()
+    out.print("{p.left.name} {p.end()}")
+    out.print("{Box { item: 3 }.open()}")
+    out.print("{or_else(None, 1)} {or_else(Some(lease.take("a")), 2)}")
+    let (a, b) = swapped(1)
+    out.print("{a.name} {b.name}")
+    a.drop()
+    b.drop()
+    out.print("{nested(4)} {reused(5)} {find(6)} {find(4)}")
+    let c: Chan[Int] = channel(1)
+    c.send(8)
+    out.print("{waits(c, root.clock)} {grouped(3)}")
+    out.print("{depth(lease.take("d"), 3)} {safe(None)} {safe(Some(lease.take("s")))} {piped(9)}")
+}

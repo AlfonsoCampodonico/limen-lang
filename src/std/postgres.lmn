@@ -535,7 +535,7 @@ pub fn transaction[T](self: Db, body: fn() -> Result[T, IoError]) -> Result[T, I
     settled = true
     match r {
         Ok(Ok(v)) => {
-            self.exec(raw("COMMIT"))?
+            self.commit_open()?
             Ok(v)
         },
         Ok(Err(e)) => {
@@ -547,6 +547,59 @@ pub fn transaction[T](self: Db, body: fn() -> Result[T, IoError]) -> Result[T, I
             panic(p)
         },
     }
+}
+
+// An open transaction, from `db.begin()`: a `Db` to run statements on, which
+// must be finished, with `commit` or `rollback`, or the program does not
+// compile.
+@must_finish
+pub struct Tx {
+    pub Db,
+    // private, so that only `begin` makes one
+    begun: (),
+}
+
+// Start a transaction that `commit` or `rollback` ends, for when the steps do
+// not fit in the closure `transaction` takes. They do not
+// nest.
+pub fn begin(self: Db) -> Result[Tx, IoError] {
+    // Postgres would go on with the one that is open
+    if (self.state)() == in_transaction() {
+        return Err(Failed("postgres: a transaction is already open on this connection"))
+    }
+    // whatever ends this early, a cancellation while it runs too, no
+    // transaction is left open
+    errdefer self.exec(raw("ROLLBACK"))
+    self.exec(raw("BEGIN"))?
+    Ok(Tx { Db: self, begun: () })
+}
+
+// Keep what the transaction did. An `Err` says that it was not kept: it is
+// rolled back then, so the transaction is over either way.
+pub fn commit(self: Tx) -> Result[(), IoError] {
+    let Tx { Db: db, .. } = self
+    errdefer db.exec(raw("ROLLBACK"))
+    db.commit_open()
+}
+
+// Undo what the transaction did.
+pub fn rollback(self: Tx) -> Result[(), IoError] {
+    let Tx { Db: db, .. } = self
+    db.exec(raw("ROLLBACK"))?
+    Ok(())
+}
+
+// COMMIT. Once a statement in the transaction has failed, Postgres rolls it
+// back instead, and says so only in the name of what it did.
+fn commit_open(self: Db) -> Result[(), IoError] {
+    let mut a = self.ask("COMMIT", [], false)?
+    while a.step()? {}
+    let undone = a.undone
+    let _ = a.end()?
+    if undone {
+        return Err(Failed("postgres: the transaction was rolled back, not committed, since a statement in it had failed"))
+    }
+    Ok(())
 }
 
 // Send a statement; its answer is then read a row at a time. Without
@@ -681,6 +734,8 @@ struct Answer {
     // whether the server told the shape in this answer
     told: Bool,
     changed: Int,
+    // whether the last statement was a ROLLBACK, by what the server says
+    undone: Bool,
     failed: Option[IoError],
 }
 
@@ -718,6 +773,7 @@ fn answer(db: Db, shape: Shape, fields: List[Str], text: Str, sent: Sent) -> Ans
         copy: no_copy(),
         told: false,
         changed: 0,
+        undone: false,
         failed: None,
     }
 }
@@ -759,6 +815,7 @@ fn step(mut self: Answer) -> Result[Bool, IoError] {
             // 'C': a statement finished, `INSERT 0 3`, `UPDATE 2`, `SELECT 5`
             67 => {
                 let tag = self.r.buf.slice(self.r.from, self.r.at - 1).to_str()
+                self.undone = tag == "ROLLBACK"
                 self.changed = tag.split(" ").last().map(|n| n.parse_int() ?? 0) ?? 0
             },
             // 'E': an error; the server still sends 'Z' after it

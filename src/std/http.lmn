@@ -1835,7 +1835,10 @@ pub struct Client {
     // an idle connection to a server, and one put back
     take: fn(Str) -> Option[Conn],
     give: fn(Str, Conn),
-    watch: Option[Watch],
+    // Makes the tries of a request to a server (`Watch.ask`), for a guarded
+    // client. It is a function and not the Watch, which holds a Clock: what
+    // takes a Client, a `kube.Client` too, would need that in its `caps`.
+    guard: Option[fn(Str, Str, Bool, fn(fn()) -> Result[Response, IoError]) -> Result[Response, IoError]],
 }
 
 // How many idle connections a client keeps.
@@ -1875,7 +1878,7 @@ pub fn client(net: Net, through: Option[Proxy] = None) -> Client {
             None
         },
         give,
-        watch: None,
+        guard: None,
     }
 }
 
@@ -1886,21 +1889,21 @@ pub fn client(net: Net, through: Option[Proxy] = None) -> Client {
 pub fn request(self: Client, method: Str, url: Str, headers: List[Header] = [], body: Str = "") -> Result[Response, IoError] {
     let (u, text) = written(method, url, encodings(headers), body, true)?
     let server = if u.tls { "https://" + u.addr } else { u.addr }
-    let r = match self.watch {
-        None => self.ask(u, server, method, text, atomic(0))?,
-        Some(w) => {
+    let r = match self.guard {
+        None => self.ask(u, server, method, text, || ())?,
+        Some(guard) => {
             let twice = !["POST", "PATCH"].contains(method) || find_header(headers, "Idempotency-Key").is_some()
-            w.ask(server, method, twice, |sent| self.ask(u, server, method, text, sent))?
+            guard(server, method, twice, |leaves| self.ask(u, server, method, text, leaves))?
         },
     }
     decoded(r)
 }
 
-// Sends the request `text` and reads the response. `sent` is 1 once some of
-// it may have left.
-fn ask(self: Client, u: Target, server: Str, method: Str, text: Str, sent: Atomic) -> Result[Response, IoError] {
+// Sends the request `text` and reads the response. `leaves` is called
+// before any of it may leave.
+fn ask(self: Client, u: Target, server: Str, method: Str, text: Str, leaves: fn()) -> Result[Response, IoError] {
     if let Some(c) = (self.take)(server) {
-        sent.set(1)
+        leaves()
         match self.exchange(c, server, method, text, true)? {
             Some(r) => { return Ok(r) },
             None => if ["POST", "PATCH"].contains(method) {
@@ -1909,7 +1912,7 @@ fn ask(self: Client, u: Target, server: Str, method: Str, text: Str, sent: Atomi
         }
     }
     let c = dial(self.net, u, self.through)?
-    sent.set(1)
+    leaves()
     match self.exchange(c, server, method, text, false)? {
         Some(r) => Ok(r),
         None => Err(cut("connection closed before the response")),
@@ -2046,7 +2049,8 @@ pub fn guarded(self: Client, g: Guard) -> Client {
     }
     let servers: Shared[Map[Str, Health]] = shared(map())
     let count = atomic(0)
-    { self with watch: Some(Watch { g, known: || servers.get(), change: |f| servers.update(f), next: || count.add(1) }) }
+    let w = Watch { g, known: || servers.get(), change: |f| servers.update(f), next: || count.add(1) }
+    { self with guard: Some(|server, method, twice, ask| w.ask(server, method, twice, ask)) }
 }
 
 // A guard at work.
@@ -2075,10 +2079,10 @@ fn max_watched() -> Int {
     1024
 }
 
-// The answer of `ask`, which is called for each try, with an Atomic that it
-// sets to 1 before it sends anything. `twice` is whether the server may be
+// The answer of `ask`, which is called for each try, with a function that it
+// calls before it sends anything. `twice` is whether the server may be
 // sent the request twice.
-fn ask(self: Watch, server: Str, method: Str, twice: Bool, ask: fn(Atomic) -> Result[Response, IoError]) -> Result[Response, IoError] {
+fn ask(self: Watch, server: Str, method: Str, twice: Bool, ask: fn(fn()) -> Result[Response, IoError]) -> Result[Response, IoError] {
     let g = self.g
     let start = g.clock.now_ms()
     let mut last: Option[Result[Response, IoError]] = None
@@ -2089,9 +2093,10 @@ fn ask(self: Watch, server: Str, method: Str, twice: Bool, ask: fn(Atomic) -> Re
             Err(e) => { return last ?? Err(e) },
         }
         let sent = atomic(0)
+        let leaves = || sent.set(1)
         let left = g.all_ms - (g.clock.now_ms() - start)
         let limit = if g.all_ms == 0ms { g.try_ms } else if g.try_ms == 0ms { left } else { left.min(g.try_ms) }
-        let r = if g.all_ms == 0ms && g.try_ms == 0ms { ask(sent) } else { time.within(g.clock, limit, || ask(sent)) }
+        let r = if g.all_ms == 0ms && g.try_ms == 0ms { ask(leaves) } else { time.within(g.clock, limit, || ask(leaves)) }
         let (failed, again) = match r {
             // the program may not reach it: no try of the server
             Err(Denied(_)) => { return r },

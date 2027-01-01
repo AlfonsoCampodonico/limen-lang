@@ -1,0 +1,241 @@
+// The lines that say BAD claim what does not follow: each must be an error
+// with `--prove` (bad.sh), and the others no more than that. What they claim is often true, or looks as if it followed.
+fn yes(b: Bool)
+    requires b
+{}
+
+interface Src {
+    fn next(self) -> Int
+}
+
+struct R {
+    rand: Rand,
+}
+
+fn next(self: R) -> Int { self.rand.int(0, 100) }
+
+fn gen1[S: Src](s: S) {
+    if s.next() > 50 { yes(s.next() > 50) }  // BAD
+}
+
+fn dyn1(s: dyn Src) {
+    if s.next() > 50 { yes(s.next() > 50) }  // BAD
+}
+
+fn roll(r: Rand) -> Int { r.int(0, 9) }
+
+fn cap1(r: Rand) {
+    if roll(r) == 3 { yes(roll(r) == 3) }  // BAD
+}
+
+fn nan(x: Float) {
+    yes(x == x)  // BAD
+    if x < 0.5 { yes(!(x >= 0.5)) } else {
+        yes(x >= 0.5)  // BAD
+    }
+}
+
+fn clo(f: fn(Int) -> Int) {
+    if f(1) == 2 { yes(f(1) == 2) }  // BAD
+}
+
+fn sh(a: Atomic) {
+    if a.get() == 2 { yes(a.get() == 2) }  // BAD
+}
+
+fn shadow(mut x: Int) -> Int
+    ensures x == old(x)
+{
+    // BAD, two lines up
+    defer x = 5
+    if x > 3 {
+        let x = 3
+        return x
+    }
+    0
+}
+
+fn maps(mut m: Map[Str, Int], k: Str, j: Str) {
+    m[k] = 1
+    yes(m.contains(k))
+    let _ = m.remove(j)
+    yes(m.contains(k))  // BAD
+}
+
+fn u64(a: UInt64, b: UInt64) {
+    if a > b { yes(a.to_int() > b.to_int()) }  // BAD
+}
+
+fn wrap(a: UInt8) {
+    yes((a +% 1).to_int() > 0)  // BAD
+    yes((a +% 1).to_int() == a.to_int() + 1)  // BAD
+}
+
+fn conv(a: Int) {
+    yes(a.to_uint8().to_int() == a)  // BAD
+}
+
+fn index_order(mut xs: List[Int], mut i: Int) {
+    if i < 0 || i >= xs.len() { return }
+    xs[i] = step(mut i)
+    yes(i < xs.len())  // BAD
+}
+
+fn step(mut i: Int) -> Int
+    ensures i == old(i) + 1
+{
+    i = i + 1
+    i
+}
+
+fn twice_eval(mut xs: List[Int], mut i: Int) {
+    if i < 0 || i > 100 { return }
+    let was = i
+    if xs.len() > 200 {
+        xs[step(mut i)] = 3
+        yes(i == was + 2)  // BAD
+    }
+}
+
+fn two_places(mut xs: List[Int], mut i: Int) {
+    if i < 0 || i >= xs.len() { return }
+    swapish(mut i, mut xs[i])
+    yes(i < xs.len())  // BAD
+}
+
+fn swapish(mut i: Int, mut x: Int) {
+    i = i + 1000
+    x = 0
+}
+
+fn loopy(n: Int) {
+    let mut i = 0
+    while i != n { i = i + 2 }
+    yes(i == n)
+    yes(n % 2 == 0)  // BAD
+}
+
+fn brk(xs: List[Int]) {
+    let mut i = 0
+    while i < xs.len() {
+        if xs[i] == 0 { break }
+        i = i + 1
+    }
+    yes(i == xs.len())  // BAD
+}
+
+fn cont(n: Int) {
+    let mut i = 0
+    let mut j = 0
+    while i < n {
+        i = i + 1
+        if i == 3 { continue }
+        j = j + 1
+    }
+    yes(i == j)  // BAD
+}
+
+fn floats() {
+    yes(0.1 + 0.2 == 0.3)  // BAD
+    yes(0.1234567890 == 0.1234567891)  // BAD
+}
+
+fn divs(a: Int) {
+    yes(a / 2 * 2 == a)  // BAD
+    yes(a / -3 <= 0)  // BAD
+    yes(a % 3 >= 0)  // BAD
+}
+
+fn shifted(a: Int) {
+    yes(a >> 1 == a / 2)  // BAD
+}
+
+fn res(a: Result[Int, Str]) {
+    if a.is_ok() { yes((a ?? 1) == (a ?? 2)) }
+    yes((a ?? 1) == (a ?? 2))  // BAD
+}
+
+fn grp(xs: List[Int]) {
+    let mut n = 0
+    group g { n = 1 }
+    yes(n == 1)  // BAD
+}
+
+fn rec(n: Int) -> Int
+    ensures result == n
+{
+    // BAD, two lines up
+    if n > 0 { rec(n - 1) } else { n }
+}
+
+fn strs(s: Str) {
+    yes(s.slice(1, 3).len() == 2)  // BAD
+    yes(s.trim() == s)  // BAD
+    if let Some(i) = s.index_of("ab") {
+        yes(i + 2 <= s.len())
+
+        yes(i + 2 < s.len())  // BAD
+    }
+}
+
+fn over(a: Int, b: Int) {
+    yes(a * b >= a)  // BAD
+    if a > 0 && b > 0 { yes(a * b >= a) }
+}
+
+fn fixed(a: Int8, b: Int16) {
+    if a.to_int() == 20 { yes((b * b).to_int() <= 127) }  // BAD
+    let c = a.to_int16()
+    if a > 11 {
+        yes((c * c).to_int() > 127)
+
+        yes((c * c).to_int() <= 127)  // BAD
+    }
+    if a < 11 && a > 2 {
+        let d = a * a
+        yes(d > 5)
+    }
+}
+
+fn sel(a: Chan[Int], b: Chan[Int]) {
+    let mut w = 0
+    select {
+        a.recv() => { w = 1 },
+        b.recv() => { w = 2 },
+    }
+    yes(w == 1)  // BAD
+}
+
+fn pops(mut xs: List[Int]) {
+    let n = xs.len()
+    let _ = xs.pop()
+    yes(xs.len() == n - 1)  // BAD
+    yes(xs.len() <= n)
+}
+
+fn cap2(r: Rand, xs: List[Int]) {
+    let c = |n: Int| r.int(0, n)
+    if xs.map(c) == [1] { yes(xs.map(c) == [1]) }  // BAD
+}
+
+fn iters(it: Iter[Int]) {
+    if it.count(|x| x > 0) == 2 { yes(it.count(|x| x > 0) == 2) }  // BAD
+}
+
+fn rest(mut it: Iter[Int]) {
+    if it.next() == Some(1) { yes(it.next() == Some(1)) }  // BAD
+}
+
+fn parts(b: Bytes) {
+    let n = 7
+    match b {
+        bytes[n, m: u16_be, ..] => {
+            yes(n == 7)  // BAD
+            yes(m < 65535)  // BAD
+        },
+        _ => yes(b.len() == 0),  // BAD
+    }
+    yes(n == 7)
+}
+
+fn main() {}

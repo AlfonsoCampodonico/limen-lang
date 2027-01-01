@@ -1,0 +1,234 @@
+use lease
+
+fn num(s: Str) -> Result[Int, Str] {
+    match s.parse_int() {
+        Some(n) => Ok(n),
+        None => Err(s),
+    }
+}
+
+// ---------- E0173: left unfinished ----------
+
+fn never(n: Int) {
+    let l = lease.take("a")
+}
+
+fn param(l: lease.Lease) {}
+
+fn on_error(n: Str) -> Result[Int, Str] {
+    let l = lease.take("a")
+    let m = num(n)?
+    let k = num(n)?
+    Ok(l.keep(m + k))
+}
+
+fn on_return(n: Int) -> Int {
+    let l = lease.take("a")
+    if n == 1 {
+        return 0
+    }
+    l.keep(n)
+}
+
+fn on_break(n: Int) {
+    for i in 0..<n {
+        let l = lease.take("a")
+        if i == 1 {
+            break
+        }
+        if i == 2 {
+            continue
+        }
+        l.drop()
+    }
+}
+
+fn one_branch(n: Int) {
+    let l = lease.take("a")
+    if n == 1 {
+        l.drop()
+    }
+}
+
+fn one_arm(n: Int) {
+    let l = lease.take("a")
+    match n {
+        1 => l.drop(),
+        2 => {},
+        _ => l.drop(),
+    }
+}
+
+fn nowhere() {
+    lease.take("a")
+    let _ = lease.take("b")
+}
+
+fn temporary() -> Str {
+    lease.take("a").name
+}
+
+fn replaced() {
+    let mut l = lease.take("a")
+    l = lease.take("b")
+    l.drop()
+}
+
+fn undone_only(n: Str) -> Result[Int, Str] {
+    let l = lease.take("a")
+    errdefer l.drop()
+    num(n)
+}
+
+fn block_end(n: Str) -> Result[Int, Str] {
+    if n != "" {
+        let l = lease.take("a")
+        errdefer l.drop()
+    }
+    Ok(1)
+}
+
+fn wild(o: Option[lease.Lease], p: (lease.Lease, Int)) {
+    match o {
+        Some(_) => {},
+        None => {},
+    }
+    let (_, n) = p
+}
+
+fn other_arm(o: Option[lease.Lease]) {
+    match o {
+        None => {},
+        _ => {},
+    }
+}
+
+fn waiting(n: Str) -> Result[Int, Str] {
+    Ok(lease.take("a").keep(num(n)?))
+}
+
+fn values() -> Iter[Int] {
+    let l = lease.take("a")
+    yield 1
+    l.drop()
+}
+
+fn on_jump(n: Int) {
+    outer: for i in 0..<n {
+        let l = lease.take("a")
+        for j in 0..<n {
+            if j == 1 {
+                break outer
+            }
+            if j == 2 {
+                continue outer
+            }
+        }
+        l.drop()
+    }
+}
+
+// ---------- E0174: finished already ----------
+
+fn twice(l: lease.Lease) {
+    l.drop()
+    l.drop()
+}
+
+fn read_after(l: lease.Lease) -> Str {
+    l.drop()
+    l.name
+}
+
+fn in_a_loop(l: lease.Lease, n: Int) {
+    for i in 0..<n {
+        l.drop()
+    }
+}
+
+fn lent(mut l: lease.Lease) {
+    l.drop()
+}
+
+fn cleanup_reads(l: lease.Lease, out: Stdout) {
+    defer out.print(l.name)
+    l.drop()
+}
+
+fn two_cleanups(l: lease.Lease) {
+    defer l.drop()
+    defer l.drop()
+}
+
+fn two_in_one(a: lease.Lease, b: lease.Lease) {
+    defer {
+        a.drop()
+        b.drop()
+    }
+}
+
+fn maybe_done(l: lease.Lease, n: Int) -> Str {
+    defer l.drop()
+    if n == 1 {
+        l.drop()
+    }
+    l.name
+}
+
+// ---------- E0177: where it could be copied or lost ----------
+
+struct Plain {
+    l: lease.Lease,
+}
+
+enum Either {
+    Left(lease.Lease),
+    Right,
+}
+
+@must_finish
+@derive(eq)
+struct Derived {
+    n: Int,
+}
+
+fn in_list(ls: List[lease.Lease]) {}
+
+fn makes_list(l: lease.Lease) -> Int {
+    let ls = [l]
+    ls.len()
+}
+
+fn in_map() -> Map[Str, lease.Lease] { map() }
+
+fn captured(l: lease.Lease) {
+    let f = || l.keep(1)
+    let _ = f()
+}
+
+fn any[T](x: T) {}
+
+fn to_any(l: lease.Lease) {
+    any(l)
+}
+
+fn unwrapped(o: Option[lease.Lease]) {
+    let s = lease.Lease { name: "x" } == lease.Lease { name: "y" }
+    if let Some(l) = o {
+        l.drop()
+    }
+}
+
+fn taken_apart(l: lease.Lease, s: lease.Slot) {
+    let lease.Lease { name } = l
+    match s {
+        Full(l) => l.drop(),
+        Empty => {},
+    }
+}
+
+fn copied(p: (lease.Lease, Int)) {
+    p.0.drop()
+}
+
+fn main(root: Root) {}

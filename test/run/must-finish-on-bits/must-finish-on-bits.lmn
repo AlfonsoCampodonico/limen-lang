@@ -1,0 +1,4 @@
+@must_finish
+bits Ctrl: UInt8 { on: Bool at 0 }
+
+fn main() {}

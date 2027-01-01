@@ -1,0 +1,32 @@
+@must_finish
+pub struct Lease {
+    pub name: Str,
+}
+
+pub fn take(name: Str) -> Lease { Lease { name } }
+
+pub fn drop(self: Lease) {
+    let Lease { .. } = self
+}
+
+pub fn keep(self: Lease, n: Int) -> Int {
+    let Lease { .. } = self
+    n
+}
+
+pub fn bump(mut self: Lease) {
+    self.name = self.name + "!"
+}
+
+@must_finish
+pub enum Slot {
+    Full(Lease),
+    Empty,
+}
+
+pub fn close(self: Slot) {
+    match self {
+        Full(l) => l.drop(),
+        Empty => {},
+    }
+}

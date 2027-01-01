@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "must-finish-says.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0173",
+  "says": "`errdefer tx.rollback()` after line 24 finishes it whenever this function fails"
+}

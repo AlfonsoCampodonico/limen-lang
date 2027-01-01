@@ -1,0 +1,15 @@
+// The constants of a contract are as far apart as an Int's can be.
+fn below(i: Int) -> Int
+    requires i < 9223372036854775807
+{
+    i
+}
+
+fn go(i: Int) -> Int {
+    if i < 9223372036854775807 { return below(i) }
+    below(-5)
+}
+
+fn main(root: Root) {
+    root.stdout.print("{go(1)} {go(9223372036854775807)} {below(-9223372036854775807)}")
+}

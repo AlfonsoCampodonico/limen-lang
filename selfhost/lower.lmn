@@ -24,8 +24,10 @@ use hash
 use ir
 use naming
 use prelude
+use prove
 use types
 use walk
+use wrapping
 
 // What lowering reads and never changes: the checked program.
 pub struct Ro {
@@ -62,6 +64,9 @@ pub struct Ro {
     pub refines: Map[Str, ast.Refine],
     // the values of the `@const` functions the compiler has run, by name
     pub consts: Map[Str, eval_value.Value],
+    // what proofs read of the program (selfhost/prove.lmn), when it has
+    // contracts and this is not a development build
+    pub proving: Option[prove.World],
 }
 
 // A `defer` or `errdefer` being lowered: when it runs, its body, the names in
@@ -148,6 +153,10 @@ pub struct Lx {
     // the C name of the function being lowered: its closures and lifted
     // functions are named after it
     pub job: Str,
+    // the function itself, and what is shown of the contracts in the ones
+    // that were asked about, by name
+    pub decl: Option[ast.FnDecl],
+    pub proofs: Map[Str, prove.Proof],
     // the instances' C names
     pub used: Map[Str, Bool],
     // the last variable and guard numbers given
@@ -341,16 +350,6 @@ fn min_int() -> Int {
     -9223372036854775807 - 1
 }
 
-// Checked 64-bit arithmetic on the constants of facts: None on overflow.
-fn add64(a: Int, b: Int) -> Option[Int] {
-    let s = a + b
-    if (a >= 0) == (b >= 0) && (s >= 0) != (a >= 0) { None } else { Some(s) }
-}
-
-fn sub64(a: Int, b: Int) -> Option[Int] {
-    if b == min_int() { None } else { add64(a, -b) }
-}
-
 // `e` as a term or a constant, its parameters read as `env` says: the
 // arguments of a call, for a callee's conditions.
 fn side(self: Lx, env: List[(Str, ast.Expr)], e: ast.Expr) -> Option[(Option[Term], Int)] {
@@ -385,8 +384,8 @@ fn compare_facts(op: ast.BinOp, a: (Option[Term], Int), b: (Option[Term], Int)) 
     let (ta, ca) = a
     let (tb, cb) = b
     // p - n <= hi - lo + d
-    let le = |p: Option[Term], n: Option[Term], hi: Int, lo: Int, d: Int| match sub64(hi, lo) {
-        Some(k) => add64(k, d).map(|k| Fact { pos: p, neg: n, k }),
+    let le = |p: Option[Term], n: Option[Term], hi: Int, lo: Int, d: Int| match wrapping.difference(hi, lo) {
+        Some(k) => wrapping.sum(k, d).map(|k| Fact { pos: p, neg: n, k }),
         None => None,
     }
     let all = match op {
@@ -1553,11 +1552,11 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
             if no_local {
                 match self.ro.fns.get(n) {
                     Some(d) if d.foreign.is_some() => {
-                        return self.lower_foreign(d, args, ty, sp)
+                        return self.lower_foreign(e.id, d, args, ty, sp)
                     },
                     Some(_) => {
                         let targs = self.inst_of(callee)
-                        return self.checked_call(n, targs, args, sp, ty)
+                        return self.checked_call(e.id, n, targs, args, sp, ty)
                     },
                     None => {},
                 }
@@ -1589,7 +1588,7 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
 // its message unless that is "", then `key$post`. The check is left out
 // when what is known here shows every condition. A function with a `mut`
 // parameter is called as it is and checks on entry.
-fn checked_call(mut self: Lx, key: Str, targs: List[(Str, types.Ty)], args: List[ast.Expr], sp: ast.Span, ty: types.Ty) -> ir.Atom {
+fn checked_call(mut self: Lx, id: Int, key: Str, targs: List[(Str, types.Ty)], args: List[ast.Expr], sp: ast.Span, ty: types.Ty) -> ir.Atom {
     let d = self.ro.fns[key]
     match self.ro.fns.get(key + "$requires") {
         Some(rd) if !d.params.any(|p| p.mutable) && rd.params.len() == args.len() => {
@@ -1597,7 +1596,7 @@ fn checked_call(mut self: Lx, key: Str, targs: List[(Str, types.Ty)], args: List
             let facts = self.cur.facts
             // a development build (`lines`) skips proving: the check is
             // always made, which the program cannot tell from a proof
-            let shown = !self.ro.lines && requires_conds(rd).all(|c| self.holds(facts, env, c))
+            let shown = !self.ro.lines && (requires_conds(rd).all(|c| self.holds(facts, env, c)) || self.shown(id))
             let xs = self.lower_args(args)
             if !shown {
                 let rc = self.instance(key + "$requires", targs.filter(|t| rd.generics.contains(t.0)))
@@ -1608,6 +1607,12 @@ fn checked_call(mut self: Lx, key: Str, targs: List[(Str, types.Ty)], args: List
             }
             let post = self.instance(key + "$post", targs)
             self.tmp(ty, Call(post, xs))
+        },
+        // one that changes an argument checks as it starts, unless its
+        // contract is shown to hold
+        Some(_) if d.params.any(|p| p.mutable) && self.shown(id) => {
+            let c = self.instance(key + "$post", targs)
+            self.call(c, args, ty)
         },
         _ => {
             let c = self.instance(key, targs)
@@ -1824,7 +1829,7 @@ fn call_value(mut self: Lx, callee: ast.Expr, args: List[ast.Expr], ty: types.Ty
 // A call of a foreign C function. A callback is a top-level function (the
 // checker made sure): C calls its compiled code through a wrapper, so it
 // is not lowered as a value.
-fn lower_foreign(mut self: Lx, d: ast.FnDecl, args: List[ast.Expr], ty: types.Ty, sp: ast.Span) -> ir.Atom {
+fn lower_foreign(mut self: Lx, id: Int, d: ast.FnDecl, args: List[ast.Expr], ty: types.Ty, sp: ast.Span) -> ir.Atom {
     let cs = match ffi.of_decl(d, self.ro.structs) {
         Ok(cs) => cs,
         Err(_) => panic("lower: foreign signature"),
@@ -1882,7 +1887,7 @@ fn lower_foreign(mut self: Lx, d: ast.FnDecl, args: List[ast.Expr], ty: types.Ty
             _ => k.1,
         }))
         let facts = self.cur.facts
-        if self.ro.lines || !requires_conds(rd).all(|c| self.holds(facts, env, c)) {
+        if self.ro.lines || !requires_conds(rd).all(|c| self.holds(facts, env, c)) && !self.shown(id) {
             self.contract_check(d.name + "$requires", kept, [], sp)
         }
     }
@@ -3830,7 +3835,7 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
         let gen = self.ro.iface_gen.get(i) ?? []
         let bargs = bargs.map(|b| self.ro.subst.zonk(self.cur.genv, b))
         let targs = [("Self", rt)] + (if gen.len() == bargs.len() { gen.zip(bargs) } else { [] })
-        return self.checked_call(i + "$" + name + "$via", targs, [recv] + args, e.span, ty)
+        return self.checked_call(e.id, i + "$" + name + "$via", targs, [recv] + args, e.span, ty)
     }
     if let TDyn(i, targs) = rt {
         // through the vtable
@@ -3884,7 +3889,7 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
         // reached through an interface bound, the checker only knew a
         // type parameter: read the instantiation off the actual types
         let targs = if d.generics.all(|g| env.any(|p| p.0 == g)) { env } else { derive_targs(d, ([recv] + args).map(|x| self.tyof(x)), self.ro.refined) }
-        return self.checked_call(key, targs, [recv] + args, e.span, ty)
+        return self.checked_call(e.id, key, targs, [recv] + args, e.span, ty)
     }
     let sp = e.span
     match (rt, name, args) {
@@ -4613,6 +4618,45 @@ fn is_range(e: ast.Expr) -> Bool {
 
 // ---------- functions and the program ----------
 
+// What prove.lmn shows of `d`.
+fn proof(mut self: Lx, d: ast.FnDecl) -> prove.Proof {
+    if let Some(p) = self.proofs.get(d.name) {
+        return p
+    }
+    let p = match self.ro.proving {
+        Some(w) if !prove.wraps(w.fns, d.name) => prove.function(w, d),
+        _ => prove.nothing(),
+    }
+    self.proofs[d.name] = p
+    p
+}
+
+// Whether the contract of the call `id`, in the function being lowered, is
+// shown to hold.
+fn shown(mut self: Lx, id: Int) -> Bool {
+    match self.decl {
+        Some(d) if self.ro.proving.is_some() => self.proof(d).calls.contains(id),
+        _ => false,
+    }
+}
+
+// The body of `d` without its check, when `d` only checks the `ensures` of
+// `f$body` (loader.contracts) and they are shown to hold: the call alone.
+fn unchecked(mut self: Lx, d: ast.FnDecl) -> Option[ast.Block] {
+    let w = self.ro.proving?
+    let f = if d.name.ends_with("$post") { d.name.slice(0, d.name.len() - 5) } else { d.name }
+    let own = w.fns.get(f + "$body")?
+    if d.name == f && w.fns.contains(f + "$post") || !self.proof(own).ensures {
+        return None
+    }
+    for s in d.body.stmts {
+        if let SLet(_, "result", _, _, e) = s.desc {
+            return Some({ d.body with stmts: [], tail: Some(e) })
+        }
+    }
+    None
+}
+
 fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
     let d = job.decl
     let env = job.targs
@@ -4625,6 +4669,7 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
         let x = ir.Var { id: 1, name: "", ty: ret, by_ref: false }
         return ir.Fn { fname: job.cname, params: [], captures: [], is_closure: false, borrowed: [], views: [], ret, body: [Let(x, Static(ret, v)), Return(V(x))] }
     }
+    self.decl = Some(d)
     self.cur = new_frame(env, ret, Some(ast.Expr { desc: EBlock(d.body), span: d.body.span, id: -1 }))
     self.parents = []
     let mut params: List[ir.Var] = []
@@ -4650,7 +4695,8 @@ fn lower_fn(mut self: Lx, job: Job) -> ir.Fn {
             self.cur.facts = self.cur.facts + requires_conds(rd).flat_map(|c| self.facts_of([], c))
         }
     }
-    let a = self.lower_block_inner(d.body)
+    let b = self.unchecked(d) ?? d.body
+    let a = self.lower_block_inner(b)
     self.emit(Return(a))
     let f = ir.Fn { fname: job.cname, params, captures: [], is_closure: false, borrowed: [], views: [], ret, body: self.cur.buf }
     self.cur = new_frame([], TUnit)
@@ -4728,7 +4774,12 @@ pub fn declare(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: 
             ctors[v] = first_owner[v]
         }
     }
-    let ro = Ro { lines, points: lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, vias: st.vias, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines, consts: st.consts }
+    let has = (checked_prelude + user_items).any(|i| match i {
+        IFn(d) => prove.helper(d.name),
+        _ => false,
+    })
+    let proving = if has && !lines { Some(prove.world(checked_prelude + user_items, cx, st)) } else { None }
+    let ro = Ro { lines, points: lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, vias: st.vias, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines, consts: st.consts, proving }
     let mut prelude_fns: Map[Str, Bool] = map()
     for i in checked_prelude {
         if let IFn(d) = i {
@@ -4794,7 +4845,7 @@ pub fn lacks(self: Decls, roots: Option[List[Str]]) -> Bool {
 pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None, exports: List[Str] = [], copies: Bool = false, one: Option[(Str, Groups)] = None) -> (ir.Program, Ro, Uses) {
     let ro = { ds.ro with points: tests || ds.ro.points }
     let prelude_fns = ds.prelude_fns
-    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, windows: map(), only: None, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), one, requests: [], copies }
+    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", decl: None, proofs: map(), used: map(), vars: 0, guards: 0, windows: map(), only: None, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), one, requests: [], copies }
     let field = |d: ast.FnDecl, p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => if d.virtual.contains("Fs") { "virtual fs" } else { "fs" },
         TyName("Rand", _) => "rand",

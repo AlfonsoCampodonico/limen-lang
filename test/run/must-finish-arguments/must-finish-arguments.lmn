@@ -1,0 +1,4 @@
+@must_finish("rollback")
+struct Tx { n: Int }
+
+fn main() {}

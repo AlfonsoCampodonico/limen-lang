@@ -13,12 +13,14 @@ use diag
 use env
 use exports
 use ffi
+use finish
 use loader
 use naming
 use par
 use phases
 use platforms
 use prelude
+use prove
 use regex
 use release
 use types
@@ -44,6 +46,9 @@ pub struct Checked {
     // the items every program gets (selfhost/prelude.lmn), rewritten: the
     // backend compiles those the program uses
     pub prelude: List[ast.Item],
+    // the functions whose contracts prove.lmn looked at, by place, each with
+    // how many conditions it has or meets; what was not shown is in `diags`
+    pub shown: List[(Str, Int)],
     // for `How.declared`
     pub declared: Declared,
 }
@@ -349,10 +354,14 @@ pub struct How {
     // with `owners`, checks those too, and the short bodies: a release build
     // has copies of them in each module that calls them
     pub copies: Bool,
+    // `limen check --prove`: every contract the program's own functions have
+    // or meet must be shown to hold, as if each were `@proven`. The
+    // modules of the standard library and of packages are left out.
+    pub prove: Bool,
 }
 
 pub fn everything() -> How {
-    How { tm: None, tasks: false, only: None, skip: map(), used: [], written: false, declared: None, kept: map(), owners: None, copies: false }
+    How { tm: None, tasks: false, only: None, skip: map(), used: [], written: false, declared: None, kept: map(), owners: None, copies: false, prove: false }
 }
 
 // Checks the loaded program `p`. `methods` is the text of
@@ -377,7 +386,12 @@ pub fn check(p: loader.Program, methods: Str, how: How) -> Checked {
     // the bodies; the built-in methods written in Limen only when called,
     // with those they call
     let builtin = |f: Fn| f.decl.span.file == methods_file
-    let wanted = |f: Fn| match how.only {
+    // and a contract's conditions always, where there is something to show
+    let proving = how.copies || how.prove || loaded.any(|i| match i {
+        IFn(d) => d.proven.is_some(),
+        _ => false,
+    })
+    let wanted = |f: Fn| proving && prove.helper(f.decl.name) || match how.only {
         Some(k) => f.decl.span.file == k,
         None if owners.is_some() && !how.copies => !skip.contains(f.decl.span.file),
         None => !skip.contains(f.decl.span.file) || !f.decl.generics.is_empty() || ast.short(f.decl.body.span),
@@ -514,15 +528,19 @@ pub fn check(p: loader.Program, methods: Str, how: How) -> Checked {
         }
     }
     let lent = if brief { [] } else { lent_caps(cx, st, p.packages, limited) }
-    let rw = st.rewrites
+    let rw = Forms { exprs: with_ends(st), guards: st.guards }
     // a check of one file rewrote only its bodies
     let rewrite = |i: ast.Item| match how.only {
+        _ if proving && is_helper(i) => rewritten_item(rw, i),
         Some(k) if item_file(i) != k => i,
         // a body left unchecked is left as it is
         None if !skip.is_empty() && skip.contains(item_file(i)) && !always_checked(i) => i,
         _ => rewritten_item(rw, i),
     }
-    let done = Checked { items: par.map(loaded, rewrite, how.tasks), diags: in_order(cx, st.diags), state: st, parts, infos, lent, cx, prelude: pre.map(|i| rewritten_item(rw, i)), declared: d }
+    let items = par.map(loaded, rewrite, how.tasks)
+    let pre = pre.map(|i| rewritten_item(rw, i))
+    let shown = if proving && !how.written && st.error_count() == 0 { proofs(cx, mut st, p, pre + items, how) } else { [] }
+    let done = Checked { shown, items, diags: in_order(cx, st.diags), state: st, parts, infos, lent, cx, prelude: pre, declared: d }
     let _ = phases.mark(tm, name + ": summary", t0)
     done
 }
@@ -561,6 +579,9 @@ fn declared(p: loader.Program, methods: Str, how: How, files: List[diag.Source])
             IFn(d) => deprecate(mut cx, d.name, d.deprecated),
             IStruct(s) => {
                 deprecate(mut cx, s.name, s.deprecated)
+                if s.must.is_some() {
+                    cx.must[s.name] = true
+                }
                 platformed(mut cx, s.name, s.plat)
                 for f in s.fields {
                     deprecate(mut cx, s.name + "." + f.name, f.deprecated)
@@ -568,6 +589,9 @@ fn declared(p: loader.Program, methods: Str, how: How, files: List[diag.Source])
             },
             IEnum(e) => {
                 deprecate(mut cx, e.name, e.deprecated)
+                if e.must.is_some() {
+                    cx.must[e.name] = true
+                }
                 platformed(mut cx, e.name, e.plat)
                 for v in e.variants {
                     deprecate(mut cx, e.name + "." + v.name, v.deprecated)
@@ -614,6 +638,10 @@ fn declared(p: loader.Program, methods: Str, how: How, files: List[diag.Source])
     authority(cx, mut st, all)
     derives(cx, mut st, all, items, grows)
     let sigs = signatures(mut cx, mut st, mut ds, all)
+    finish.declarations(cx, mut st, all)
+    for f in sigs {
+        finish.signature(cx, mut st, f.decl, f.sig)
+    }
     by_suffixes(mut cx)
     // the bounds of the types written in declarations
     check_deferred(cx, mut st, mut ds)
@@ -3028,6 +3056,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
             st.report(diag.error("E0134", sp, "a generator's body has no value, but this has type `{st.show(bt)}`").note("hand it out with `yield`"))
         }
         check_pending(cx, mut st, mut ds)
+        finish.body(cx, mut st, d, s)
         out_of_fn(mut st)
         return
     }
@@ -3035,6 +3064,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         // the body's value becomes `dyn` or an error set, branch by branch
         checker.expect_block(mut st, cx, fx, d.body, s.ret)
         check_pending(cx, mut st, mut ds)
+        finish.body(cx, mut st, d, s)
         out_of_fn(mut st)
         return
     }
@@ -3062,6 +3092,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         // a closure in the body's value takes its types from the return type
         checker.expect_block(mut st, cx, fx, d.body, s.ret)
         check_pending(cx, mut st, mut ds)
+        finish.body(cx, mut st, d, s)
         out_of_fn(mut st)
         return
     }
@@ -3087,6 +3118,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         st.report(problem)
     }
     check_pending(cx, mut st, mut ds)
+    finish.body(cx, mut st, d, s)
     out_of_fn(mut st)
 }
 
@@ -3291,12 +3323,12 @@ fn enclosing_fn(ds: Decls, sp: ast.Span) -> Int {
 pub fn rewrite_items(st: env.State, items: List[ast.Item]) -> List[ast.Item] {
     // only the rewrites are passed down: a copy of the whole State for
     // each expression of the tree costs more than the rebuilding
-    let rw = st.rewrites
-    items.map(|i| rewritten_item(rw, i))
+    rewrite_with(st.rewrites, items)
 }
 
 // `items` with the expressions `rw` names given new forms.
 pub fn rewrite_with(rw: Map[Int, ast.ExprDesc], items: List[ast.Item]) -> List[ast.Item] {
+    let rw = Forms { exprs: rw, guards: map() }
     items.map(|i| rewritten_item(rw, i))
 }
 
@@ -3332,6 +3364,81 @@ fn builtin_calls(items: List[ast.Item]) -> Map[Int, ast.ExprDesc] {
 
 // Whether an item's body is checked even in a file left unchecked: another
 // module's code may have it in it (an instance, a copy of a short one).
+fn is_helper(i: ast.Item) -> Bool {
+    match i {
+        IFn(d) => prove.helper(d.name),
+        _ => false,
+    }
+}
+
+// E0175 and E0176: the contracts that an `@proven` function has or meets, or
+// with `--prove` any function of the program's own, and that prove.lmn does
+// not show to hold.
+//
+// Each function shown, by its place, with the number of conditions.
+fn proofs(cx: env.Cx, mut st: env.State, p: loader.Program, items: List[ast.Item], how: How) -> List[(Str, Int)] {
+    let own = |n: Str| !p.std_modules.any(|x| x.0 == n) && !p.packages.any(|x| x.0 == n)
+    let asked = |d: ast.FnDecl| d.foreign.is_none() && !d.name.contains("$via") && d.test.is_none() && !how.skip.contains(d.span.file) && (how.only ?? d.span.file) == d.span.file && d.span.file < p.files.len() && (d.proven.is_some() || how.prove && own(naming.module_of(d.name)))
+    let mut fns: List[ast.FnDecl] = []
+    for i in items {
+        if let IFn(d) = i && asked(d) {
+            fns.push(d)
+        }
+    }
+    if fns.is_empty() {
+        return []
+    }
+    let w = prove.world(items, cx, st)
+    let fns = fns.filter(|d| !prove.wraps(w.fns, d.name))
+    let found = par.tasks(fns, |d| prove.function(w, d), how.tasks)
+    let mut out: List[(Str, Int)] = []
+    for (d, p) in fns.zip(found) {
+        if p.asked > 0 {
+            out.push((cx.files[d.span.file].path + ":{d.span.lo}", p.asked))
+        }
+        let name = env.short(prove.owner(w.fns, d.name))
+        if p.gave_up {
+            st.report(diag.error("E0175", d.proven ?? d.span, "the contracts of `{name}` are not shown to hold: it is too long to follow").note("the compiler stops after a fixed amount of work, the same on every machine; split the function, and give the parts contracts of their own"))
+            continue
+        }
+        for m in p.misses {
+            st.report(unproven(cx, name, d, m))
+        }
+    }
+    out
+}
+
+fn unproven(cx: env.Cx, name: Str, d: ast.FnDecl, m: prove.Miss) -> diag.Diag {
+    let cond = "`{cx.files[m.cond.file].text.slice(m.cond.lo, m.cond.hi)}`"
+    let at = |sp: ast.Span| {
+        let (line, col) = diag.line_col(cx.files, sp.file, sp.lo)
+        "{diag.path_of(cx.files, sp.file)}:{line}:{col}"
+    }
+    let e = match m.callee {
+        Some(f) => {
+            let what = env.short(f.replace("$via", ""))
+            let said = if m.broken { "this call breaks `{what}`'s contract: {cond} does not hold" } else { "this call is not shown to keep `{what}`'s contract: {cond}" }
+            diag.error("E0175", m.at, said).note("`{what}` requires it at {at(m.cond)}")
+        },
+        None => {
+            let said = if m.broken { "`{name}` breaks its contract: {cond} does not hold" } else { "`{name}` is not shown to keep its contract: {cond}" }
+            let e = diag.error("E0176", m.at, said)
+            match m.leaving {
+                Some(r) => e.note("where it returns at {at(r)}"),
+                None => e,
+            }
+        },
+    }
+    let e = if m.known.is_empty() { e } else { e.note("what is known there: " + m.known.map(|k| "`{k}`").join(", ")) }
+    if m.broken {
+        e
+    } else if d.proven.is_some() {
+        e.note("`{name}` is `@proven`: test what is missing with an `if` or an `assert` before it, ask for it with a `requires`, or leave `@proven` out to have the contract checked as the program runs")
+    } else {
+        e.note("without `--prove` the contract is checked as the program runs")
+    }
+}
+
 fn always_checked(i: ast.Item) -> Bool {
     generic_fn(i) || match i {
         IFn(d) => ast.short(d.body.span),
@@ -3346,7 +3453,22 @@ fn generic_fn(i: ast.Item) -> Bool {
     }
 }
 
-fn rewritten_item(rw: Map[Int, ast.ExprDesc], i: ast.Item) -> ast.Item {
+// What the rewritten tree gets: expressions' new forms, by id, and the
+// guards of cleanups (selfhost/finish.lmn).
+struct Forms {
+    exprs: Map[Int, ast.ExprDesc],
+    guards: Map[Str, env.Guard],
+}
+
+fn with_ends(st: env.State) -> Map[Int, ast.ExprDesc] {
+    let mut rw = st.rewrites
+    for (id, x) in st.ends.entries() {
+        rw[id] = x
+    }
+    rw
+}
+
+fn rewritten_item(rw: Forms, i: ast.Item) -> ast.Item {
     match i {
         IFn(d) => {
             let table = d.table.map(|t| { t with cases: expr(rw, t.cases) })
@@ -3356,11 +3478,29 @@ fn rewritten_item(rw: Map[Int, ast.ExprDesc], i: ast.Item) -> ast.Item {
     }
 }
 
-fn block(rw: Map[Int, ast.ExprDesc], b: ast.Block) -> ast.Block {
-    { b with stmts: b.stmts.map(|s| stmt(rw, s)), tail: b.tail.map(|e| expr(rw, e)) }
+fn block(rw: Forms, b: ast.Block) -> ast.Block {
+    { b with stmts: if rw.guards.len() == 0 { b.stmts.map(|s| stmt(rw, s)) } else { b.stmts.flat_map(|s| guarded(rw, s)) }, tail: b.tail.map(|e| expr(rw, e)) }
 }
 
-fn stmt(rw: Map[Int, ast.ExprDesc], s: ast.Stmt) -> ast.Stmt {
+// A cleanup that runs only while its value is unfinished (finish.lmn), and
+// the variable that says so before it.
+fn guarded(rw: Forms, s: ast.Stmt) -> List[ast.Stmt] {
+    let s = stmt(rw, s)
+    match s.desc {
+        SDefer(when, b) => match rw.guards.get(env.guard_key(s.span)) {
+            Some(g) => {
+                let all = b.stmts + (b.tail.map(|x| [ast.Stmt { desc: SExpr(x), span: x.span }]) ?? [])
+                let body = ast.Block { stmts: all, tail: None, span: b.span }
+                let check = { g.whole with desc: EIf(g.cond, body, None) }
+                [ast.Stmt { desc: SLet(true, g.flag, s.span, None, g.first), span: s.span }, { s with desc: SDefer(when, ast.Block { stmts: [ast.Stmt { desc: SExpr(check), span: s.span }], tail: None, span: b.span }) }]
+            },
+            None => [s],
+        },
+        _ => [s],
+    }
+}
+
+fn stmt(rw: Forms, s: ast.Stmt) -> ast.Stmt {
     let x = |e: ast.Expr| expr(rw, e)
     let desc = match s.desc {
         SLet(m, n, nsp, t, e) => SLet(m, n, nsp, t, x(e)),
@@ -3380,10 +3520,10 @@ fn stmt(rw: Map[Int, ast.ExprDesc], s: ast.Stmt) -> ast.Stmt {
     { s with desc }
 }
 
-fn expr(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> ast.Expr {
+fn expr(rw: Forms, e: ast.Expr) -> ast.Expr {
     let x = |e: ast.Expr| expr(rw, e)
     let inits = |fs: List[ast.FieldInit]| fs.map(|f| { f with value: x(f.value) })
-    let form = rw.get(e.id) ?? e.desc
+    let form = rw.exprs.get(e.id) ?? e.desc
     let desc = match form {
         EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => form,
         EMeasure(a, u) => EMeasure(x(a), u),

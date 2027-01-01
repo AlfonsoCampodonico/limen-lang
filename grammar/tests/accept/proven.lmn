@@ -1,0 +1,13 @@
+@proven
+fn half(n: Int) -> Int
+    requires n >= 0
+    ensures result <= n
+{
+    n / 2
+}
+
+struct Row { width: Int }
+
+@proven
+@deprecated("use half")
+pub fn room(self: Row) -> Int ensures result == self.width { self.width }

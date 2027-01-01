@@ -719,6 +719,9 @@ fn struct_type(mut self: Both, name: Str, a: ast.StructDecl, c: ast.StructDecl) 
             self.breaks(here("`{name}` has a private field now, so other modules cannot convert it to JSON and the like: give it `@encode` and `@decode`"))
         }
     }
+    if c.must.is_some() && a.must.is_none() {
+        self.breaks(here("`{name}` must be finished now, so code that forgets one does not compile"))
+    }
     for w in ["default", "shape"] {
         if ast.derived(a.derive).any(|d| d.0 == w) && !ast.derived(c.derive).any(|d| d.0 == w) {
             self.breaks(here("`{name}` no longer derives `{w}`"))
@@ -776,6 +779,9 @@ fn enum_type(mut self: Both, name: Str, a: ast.EnumDecl, c: ast.EnumDecl) {
     }
     if c.grows.is_some() && a.grows.is_none() {
         self.breaks(here("`{name}` ends with `..` now, so a `match` on it needs an arm for the others"))
+    }
+    if c.must.is_some() && a.must.is_none() {
+        self.breaks(here("`{name}` must be finished now, so code that forgets one does not compile"))
     }
     for w in ["default", "shape"] {
         if ast.derived(a.derive).any(|d| d.0 == w) && !ast.derived(c.derive).any(|d| d.0 == w) {

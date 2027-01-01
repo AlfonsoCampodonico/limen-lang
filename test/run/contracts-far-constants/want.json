@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "contracts-far-constants.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "1 -5 -9223372036854775807\n",
+  "stderr": "",
+  "exit": 0
+}

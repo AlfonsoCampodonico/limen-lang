@@ -1,0 +1,66 @@
+// A value that must be finished, where a `stop` may unwind it.
+@must_finish
+struct Tx {
+    n: Int,
+}
+
+fn commit(self: Tx, out: Stdout) {
+    let Tx { n } = self
+    out.print("commit {n}")
+}
+
+fn rollback(self: Tx, out: Stdout) {
+    let Tx { n } = self
+    out.print("rollback {n}")
+}
+
+effect Ask {
+    fn ask(self, n: Int) -> Int
+}
+
+effect Begin {
+    fn begin(self, n: Int) -> Tx
+}
+
+fn work(a: Ask, out: Stdout) -> Int {
+    let tx = Tx { n: 1 }
+    errdefer tx.rollback(out)
+    let k = a.ask(tx.n)
+    tx.commit(out)
+    k
+}
+
+fn opens(b: Begin, out: Stdout) {
+    let t = b.begin(7)
+    t.commit(out)
+}
+
+@proven
+fn div(a: Int, b: Int) -> Int
+    requires b != 0
+{ a / b }
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{(handle a: Ask { ask(n) => n + 1 } in work(a, out))}")
+    out.print("{(handle a: Ask { ask(n) => stop 50 } in work(a, out))}")
+    handle b: Begin { begin(n) => Tx { n } } in opens(b, out)
+    handle b: Begin {
+        begin(n) => {
+            if n == 7 { stop () }
+            Tx { n }
+        },
+    } in opens(b, out)
+    let t = handle a: Ask { ask(n) => n } in Tx { n: a.ask(3) }
+    t.commit(out)
+    let mut d = 3
+    handle a: Ask {
+        ask(n) => {
+            d = n
+            1
+        },
+    } in {
+        let _ = a.ask(0)
+    }
+    if d != 0 { out.print("{div(6, d)}") } else { out.print("zero") }
+}

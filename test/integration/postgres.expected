@@ -14,4 +14,10 @@ a digit after a value refused: true
 columns Ok(Some(5)) Ok(Some(5)), kept Ok(true)
 one more: Ok(Some(6)) Ok(Some(6))
 discarded: Ok(Some(6)) Ok(Some(6)), kept Ok(false)
+Ok(Some(Some("one"))) Ok(Some(Some("one")))
+false Ok(Some(Some("one")))
+false Ok(Some(Some("one")))
+Err(Failed("postgres: the transaction was rolled back, not committed, since a statement in it had failed"))
+Err(Failed("postgres: the transaction was rolled back, not committed, since a statement in it had failed"))
+Err(Failed("postgres: a transaction is already open on this connection")) Ok(())
 pool 20 of 20

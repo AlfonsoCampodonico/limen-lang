@@ -427,7 +427,7 @@ fn lanes_of(env: List[(Str, types.Ty)], n: ast.TyExpr) -> Option[types.Ty] {
 }
 
 fn fn_item(g: Gen, name: Str, params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None, proven: None })
 }
 
 fn param(g: Gen, n: Str, t: ast.TyExpr) -> ast.Param {
@@ -439,7 +439,7 @@ fn value_ty(g: Gen) -> types.Ty {
 }
 
 fn fn_gen(g: Gen, name: Str, generics: List[Str], params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None, proven: None })
 }
 
 // What a type holds, for `cyclic`: nothing for a type converted by a
@@ -2832,7 +2832,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
         if at == own_uses {
             before = (diags, rdiags)
         }
-        match e.desc {
+        match through_field(c, e) {
             // `shape.of()`: pointed at the function of the type expected
             // there, `shape$User`, or at one written here that makes the
             // shape from those, `shape.of$1` for a `List[User]`
@@ -2870,7 +2870,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                                     let name = "{q}.of${tag(g, key, [t])}"
                                     shape_fns[key] = name
                                     let ret = ast.TyExpr { desc: TyName("{q}.Of", [as_written(g, e.span, t)]), span: e.span }
-                                    shape_out.push(IFn(ast.FnDecl { name, span: e.span, generics: [], params: [], ret: Some(ret), body: ast.Block { stmts: [], tail: Some(made), span: e.span }, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None }))
+                                    shape_out.push(IFn(ast.FnDecl { name, span: e.span, generics: [], params: [], ret: Some(ret), body: ast.Block { stmts: [], tail: Some(made), span: e.span }, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None, proven: None }))
                                     name
                                 },
                             }
@@ -3045,7 +3045,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     }
     let mut made: Map[Str, Use] = map()
     for (at, e) in uses.with_index() {
-        let (w, form, on) = match (rewrites.get(e.id), e.desc) {
+        let (w, form, on) = match (rewrites.get(e.id), through_field(c, e)) {
             (Some(EVar(w)), EVar(n)) => (w, n, None),
             (Some(ECall(ast.Expr { desc: EVar(w), .. }, _)), EMethod(recv, m, _, _)) => (w, m, c.state.types.get(recv.id).map(|t| deep(c.state.subst, t))),
             _ => {
@@ -3101,6 +3101,19 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
         changed[typecheck.item_file(i)] = true
     }
     Some(Expanded { items: items + more, changed, diags: diags + rdiags.flat_map(|d| d), next_id: next, uses: made.values() })
+}
+
+// `e` as it is written, but for a method of an embedded struct, as
+// `tx.all(q)` for a `Tx` that holds a `Db`: that is `tx.Db.all(q)`, as the
+// checker wrote it.
+fn through_field(c: typecheck.Checked, e: ast.Expr) -> ast.ExprDesc {
+    match (e.desc, env.form(c.state.rewrites, e)) {
+        (EMethod(r, m, ..), EMethod(x, n, sp, args)) if m == n && x.id != r.id => match x.desc {
+            EField(..) => EMethod(x, n, sp, args),
+            _ => e.desc,
+        },
+        _ => e.desc,
+    }
 }
 
 // When the checker made `e` a method value, `{ let $recv = x; |a|

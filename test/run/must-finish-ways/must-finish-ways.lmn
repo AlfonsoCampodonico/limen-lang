@@ -1,0 +1,277 @@
+// The ways a `@must_finish` value can go that finish it.
+struct Db {
+    name: Str,
+    out: Stdout,
+}
+
+fn say(self: Db, s: Str) { self.out.print("  {s}") }
+
+fn exec(self: Db, q: Str) -> Result[Int, Str] {
+    self.say(q)
+    if q == "bad" { Err("bad query") } else { Ok(q.len()) }
+}
+
+fn begin(self: Db) -> Result[Tx, Str] {
+    if self.name == "down" {
+        return Err("no connection")
+    }
+    self.say("begin")
+    Ok(Tx { Db: self, steps: 0 })
+}
+
+// An open transaction.
+@must_finish
+pub struct Tx {
+    Db,
+    steps: Int,
+}
+
+fn commit(self: Tx) -> Result[(), Str] {
+    let Tx { Db: db, .. } = self
+    db.say("commit")
+    if db.name == "broken" { Err("commit failed") } else { Ok(()) }
+}
+
+fn rollback(self: Tx) -> Result[(), Str] {
+    self.say("rollback after {self.steps}")
+    let Tx { .. } = self
+    Ok(())
+}
+
+// lent: the caller still has it
+fn step(mut self: Tx, q: Str) -> Result[(), Str] {
+    self.steps = self.steps + 1
+    self.exec(q)?
+    Ok(())
+}
+
+fn two(mut tx: Tx) -> Result[(), Str] {
+    tx.step("one")?
+    tx.step("two")
+}
+
+// taken and given back
+fn renamed(tx: Tx, steps: Int) -> Tx {
+    { tx with steps: steps }
+}
+
+fn pay(db: Db, q: Str) -> Result[(), Str] {
+    let mut tx = db.begin()?
+    errdefer tx.rollback()
+    two(mut tx)?
+    tx.step(q)?
+    tx.commit()
+}
+
+fn unless(db: Db, go: Bool) -> Result[Int, Str] {
+    let tx = db.begin()?
+    defer tx.rollback()
+    let n = tx.exec("one")?
+    if go {
+        tx.commit()?
+    }
+    Ok(n)
+}
+
+fn branches(db: Db, n: Int) -> Result[Str, Str] {
+    let tx = db.begin()?
+    if n == 0 {
+        tx.rollback()?
+        return Err("nothing to do")
+    }
+    match n {
+        1 => tx.commit()?,
+        2 => {
+            let tx = renamed(tx, 40)
+            tx.rollback()?
+        },
+        _ => if n > 5 {
+            return tx.commit().map(|_| "big")
+        } else {
+            tx.rollback()?
+        },
+    }
+    Ok("done {n}")
+}
+
+fn rounds(db: Db, qs: List[Str]) -> Int {
+    let mut ok = 0
+    for q in qs {
+        let tx = match db.begin() {
+            Ok(t) => t,
+            Err(_) => { continue },
+        }
+        if tx.exec(q).is_err() {
+            let _ = tx.rollback()
+            continue
+        }
+        if q == "stop" {
+            let _ = tx.commit()
+            break
+        }
+        let _ = tx.commit()
+        ok = ok + 1
+    }
+    ok
+}
+
+fn handed(db: Db) -> Result[(Tx, Int), Str] {
+    let tx = db.begin()?
+    errdefer tx.rollback()
+    let n = tx.exec("first")?
+    Ok((tx, n))
+}
+
+fn outer(db: Db) -> Result[Int, Str] {
+    let (tx, n) = handed(db)?
+    tx.commit()?
+    Ok(n)
+}
+
+fn lets(db: Db) -> Str {
+    let Ok(tx) = db.begin() else {
+        return "no transaction"
+    }
+    if let Ok(n) = tx.exec("n") && n > 0 {
+        return if tx.commit().is_ok() { "committed {n}" } else { "failed" }
+    }
+    let _ = tx.rollback()
+    "rolled back"
+}
+
+fn maybe(db: Db, want: Bool) -> Option[Tx] {
+    if want { db.begin().ok() } else { None }
+}
+
+// until it is finished in the loop
+fn again(db: Db) -> Result[Int, Str] {
+    let mut tx = db.begin()?
+    errdefer tx.rollback()
+    let mut n = 0
+    while true {
+        n = n + 1
+        if n == 3 {
+            tx.commit()?
+            break
+        }
+        tx.step("try {n}")?
+    }
+    Ok(n)
+}
+
+// Two at once, one in the other.
+@must_finish
+struct Pair {
+    a: Tx,
+    b: Tx,
+    note: Str,
+}
+
+fn close(self: Pair) -> Result[(), Str] {
+    let Pair { a, b, note } = self
+    a.say(note)
+    let first = a.commit()
+    let second = b.rollback()
+    first?
+    second
+}
+
+// An enum, taken apart by `match`.
+@must_finish
+enum Ticket {
+    Held(Int),
+    Inside(Tx),
+    Gone,
+}
+
+fn redeem(self: Ticket) -> Result[Int, Str] {
+    match self {
+        Held(n) => Ok(n),
+        Inside(tx) => {
+            tx.commit()?
+            Ok(-1)
+        },
+        Gone => Ok(0),
+    }
+}
+
+fn checked(tx: Tx, n: Int) -> Result[(), Str]
+    requires n > 0
+    ensures result.is_ok()
+{
+    tx.say("checked {n}")
+    tx.commit()
+}
+
+fn stops(tx: Tx, n: Int) -> Int {
+    if n < 0 {
+        panic("never")
+    }
+    let _ = tx.commit()
+    n
+}
+
+// A jump out of two loops, and the next round of the outer one.
+fn jumps(db: Db, qs: List[Str]) -> Result[Int, Str] {
+    let mut n = 0
+    outer: for i in 0..<4 {
+        let tx = db.begin()?
+        for q in qs {
+            for c in q.chars() {
+                if c == "s" && i == 2 {
+                    let _ = tx.commit()
+                    break outer
+                }
+                if c == "a" && i != 1 {
+                    let _ = tx.rollback()
+                    continue outer
+                }
+            }
+            n = n + 1
+        }
+        let _ = tx.commit()
+    }
+    Ok(n)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let db = Db { name: "db", out: out }
+    let broken = Db { name: "broken", out: out }
+    let down = Db { name: "down", out: out }
+    out.print("{pay(db, "three")}")
+    out.print("{pay(db, "bad")}")
+    out.print("{pay(broken, "three")}")
+    out.print("{pay(down, "three")}")
+    for d in [db, broken] {
+        out.print("{unless(d, true)}")
+        out.print("{unless(d, false)}")
+    }
+    for n in [0, 1, 2, 3, 6] {
+        out.print("{branches(db, n)}")
+    }
+    out.print("{rounds(db, ["a", "bad", "b", "stop", "c"])} {rounds(down, ["a"])}")
+    out.print("{outer(db)}")
+    out.print("{lets(db)} {lets(down)}")
+    if let Some(tx) = maybe(db, true) {
+        out.print("{tx.commit()}")
+    }
+    match maybe(db, false) {
+        Some(tx) => out.print("{tx.commit()}"),
+        None => out.print("none"),
+    }
+    out.print("{again(db)}")
+    if let Ok(a) = db.begin() {
+        if let Ok(b) = db.begin() {
+            out.print("{Pair { a, b, note: "both" }.close()}")
+        } else {
+            out.print("{a.rollback()}")
+        }
+    }
+    out.print("{db.begin().map(|tx| checked(tx, 1))}")
+    out.print("{db.begin().flat_map(|tx| Ticket.Inside(tx).redeem())}")
+    out.print("{db.begin().map(|tx| stops(tx, 7))}")
+    out.print("{Ticket.Held(3).redeem()} {Ticket.Gone.redeem()}")
+    out.print("{jumps(db, ["x", "ya"])}")
+    out.print("{jumps(db, ["x", "ys"])}")
+}

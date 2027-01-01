@@ -1,0 +1,13 @@
+{
+  "kind": "errs",
+  "file": "effect-finish-wrong.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0177",
+    "E0173",
+    "E0177",
+    "E0173",
+    "E0173"
+  ]
+}

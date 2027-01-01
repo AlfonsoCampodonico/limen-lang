@@ -1,0 +1,10 @@
+@must_finish
+pub struct Tx { pub Db, steps: Int }
+
+@must_finish @deprecated("use Tx")
+enum Ticket { Held(Int), Gone }
+
+@os("linux")
+@deprecated("use Tx")
+@must_finish
+struct Lease { name: Str }

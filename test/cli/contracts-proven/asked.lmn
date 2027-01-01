@@ -1,0 +1,20 @@
+fn at(xs: List[Int], i: Int) -> Int
+    requires 0 <= i && i < xs.len()
+{
+    xs[i]
+}
+
+@proven
+fn last(xs: List[Int]) -> Int
+    ensures result >= 0
+{
+    at(xs, xs.len() - 1)
+}
+
+fn loose(xs: List[Int]) -> Int {
+    at(xs, 7)
+}
+
+fn main() {
+    let _ = loose([])
+}
