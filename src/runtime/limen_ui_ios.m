@@ -2535,7 +2535,6 @@ static char **ui_args(int *argc, char **argv) {
   return ui_app_args(ui_app_grants() ?: @[], home, argc, argv);
 }
 static void ui_connect(int sandboxed) { (void)sandboxed; }
-static void ui_nothing(void) {}
 static void ui_no_files(const char *(*picked)(const char *token, const char *dir), int far, bool recent) { (void)far; (void)recent; ui_folder_picked = picked; }
 static void ui_help(const char *name, void (*allow)(const char *dir)) { (void)name; (void)allow; }
 static jmp_buf ui_out;

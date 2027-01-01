@@ -1,30 +1,21 @@
 # Roadmap
 
-Where Limen goes from 0.3.3 to 1.0, one release at a time. Each release has
-one goal and a test for when it's done; the items under it are what stands
-between here and that test. There are no dates: this is a one-person
+Where Limen goes to 1.0, and what it did on the way there from 0.3.3. Each
+release had one goal and a test for when it's done; the items under it are
+what stood between here and that test. There are no dates: this is a one-person
 project, and the order matters more than the calendar.
 
 The short version: a Limen server is safe to run on the internet, and the
 language is less tedious to write, pleasant to debug and hardened. Left
 before the promise not to break it: what is listed first below.
 
-This file is the plan. The design doc keeps the reasons and the history of
-what was done; its older lists of what was missing point here.
-
-Updated 2027-01-01, after 0.9.32.
+Updated 2027-01-01, after 0.9.33.
 
 ## What is next
 
 Chosen on 2026-12-30 and 2027-01-01. The goal it is ranked by: the best
 language for web, Kubernetes and small APIs. The sections after this one
 keep what was done and why, release by release.
-
-### Under way
-
-The language, the library and the tools:
-
-- Distinct types that need no range (`type UserId = Int` is an alias today).
 
 ### Waiting
 
@@ -51,10 +42,10 @@ out on iOS.
 
 ### Done since 2026-12-30
 
-- After 0.9.32: a client for NATS and JetStream (`nats`), and one for Kafka
+- 0.9.33: a client for NATS and JetStream (`nats`), and one for Kafka
   (`kafka`), which shares a topic with a group's other consumers, Java's and
   Go's among them.
-- After 0.9.32: SQL checked against the database's tables when the program
+- 0.9.33: SQL checked against the database's tables when the program
   builds (`[sql]` in limen.toml), TOML read in one pass, into structs more
   than twice as fast, children added to a supervisor while it runs,
   `limen audit`, which finds packages with known security problems,
@@ -66,11 +57,11 @@ out on iOS.
   A Kubernetes operator builds again in 0.2 to 0.5 s after most edits, where
   it took 1.6 to 3 s. `xs.par_map(f)` is a `map` on every core, and tests can
   try every order of their tasks (`for all orders`).
-- After 0.9.32 too: `todo()` for code still to be written. The program builds,
+- 0.9.33 too: `todo()` for code still to be written. The program builds,
   and a warning says what type goes there.
-- After 0.9.32, for operators: a CustomResourceDefinition written from its
+- 0.9.33, for operators: a CustomResourceDefinition written from its
   Limen types (`limen gen app.lmn -o crd.yaml`).
-- After 0.9.32: unions, `Card | Transfer` and `Int | Str`: what error sets
+- 0.9.33: unions, `Card | Transfer` and `Int | Str`: what error sets
   were, for any struct, enum, number, `Bool`, `Str` or `Bytes`. And variants
   that fix a type, `Num(Int) -> Expr[Int]` (GADTs). And effects: a function
   asks (`effect Confirm`), and whoever called it answers or stops the work
@@ -82,7 +73,7 @@ out on iOS.
   Helm charts from `limen deploy`, `[modules]` limits for a program's own
   modules, proxies, programs that are a virtual machine's kernel, and faster
   builds after an edit to a type.
-- On main, for the next release: more lazy methods on `Iter` (`skip`,
+- More lazy methods on `Iter` (`skip`,
   `flat_map`, `chunks`, ...), and the ones that read it to an answer (`fold`,
   `find`, `group_by`, ...).
 - `edit`, `image`, `mcp`, `pdf`, `solid` and `workflow` through `limen add`.
@@ -1309,38 +1300,11 @@ frames can hang or crash the program, and the debug backend does better.
 
 ## Smaller, whenever
 
-- Grant ports are parsed differently by the two backends (done: both
-  accept only a decimal port from 0 to 65535 in a `net` or `listen` grant,
-  refuse anything else before the program runs, from the CLI, a built
-  program and `limen.toml`, and grant nothing for it in `only`).
-- The interpreter starts a thread per blocking C call instead of using a
-  pool (done: blocking calls share a pool of up to
-  `LIMEN_BLOCKING_THREADS` threads, as they do natively).
-- A program cut into pieces calls its own functions across pieces as
-  ordinary external calls, so the C compiler can't change how they are
-  called. One piece keeps everything static; a large program could keep
-  static what no other piece calls (done: a function no other piece, the
-  header or the variables name stays `static` in its piece).
-- No cancellation checkpoints inside a single built-in operation (a sort) or
-  in the fast path of fill loops (done: a cancelled sort leaves the list as
-  it was, in both backends).
-- `Fs` can't set the executable bit or file times, or read a link, so the
-  build cache still runs `cp`, `touch` and `readlink` through `Exec` (done:
-  `Fs.copy`, `touch`, `set_executable` and `read_link`, and the build cache
-  no longer runs `cp` or `touch`. Decided: the self-hosted compiler keeps
-  running `readlink` for Xcode's link, `/var/db/xcode_select_link`, when
-  `DEVELOPER_DIR` is unset; reading it through `Fs` would need a grant on
-  `/var/db` for every build, and an `Fs` holds one directory).
-
-- A REPL (done: `limen repl` keeps variables and declarations between
-  entries and runs each once, in the evaluator `limen eval` has, with
-  files, the environment, programs and plain TCP and HTTP behind the same
-  grants as `limen run`). Not there: tasks and channels, C calls, TLS and
+- What `limen repl` leaves out: tasks and channels, C calls, TLS and
   `Listen`, and stopping an entry that runs without ending the session.
 
 ## Before any change
 
 `sh bootstrap/build.sh`, `python3 test/run.py --limen _build/limen` and
 `sh selfhost/check.sh` must pass, and CI with them (the language server,
-MCP, sandbox, package and grammar checks). There is one compiler,
-`selfhost/`; the OCaml one is retired.
+MCP, sandbox, package and grammar checks).

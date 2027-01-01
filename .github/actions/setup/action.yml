@@ -1,6 +1,6 @@
 # What every job that runs limen starts with: the system packages, and
-# Limen's build cache from the newest run main saved. No OCaml: limen comes
-# from the build job (bootstrap/build.sh, from the C seed).
+# Limen's build cache from the newest run main saved. limen comes from the
+# build job (bootstrap/build.sh, from the C seed).
 name: setup
 description: Packages, the Limen cache and limen
 inputs:

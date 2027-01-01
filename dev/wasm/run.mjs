@@ -24,7 +24,7 @@ const module = new WebAssembly.Module(readFileSync(join(here, '../../_build/wasm
 
 // DIR's files by path relative to it, without what a build or a checkout
 // keeps beside the sources
-const skip = new Set(['.git', '_build', 'node_modules', '_opam']);
+const skip = new Set(['.git', '_build', 'node_modules']);
 function walk(dir, rel = '', files = new Map(), above = []) {
   const real = realpathSync(dir);
   // a link to a directory it is in would never end: leave it out

@@ -2,7 +2,6 @@
 # on Apple silicon. limen is built from the C seed with nothing but a C
 # compiler (bootstrap/build.sh), then tested with what it shows: the
 # program tests, the tools over stdio, the grammar, and short fuzz runs.
-# No OCaml.
 name: ci
 
 # A change to documents alone (Markdown other than SPEC.md, which `limen
@@ -30,8 +29,7 @@ on:
 # machine per job and the queue keeps moving; every commit to main runs on
 # all three (x86-64 and arm64 Linux, macOS on Apple silicon), so a break on
 # one of the others shows on main's run (and a run started by hand runs
-# them all too). No Intel macOS: those runners are being retired (see
-# ROADMAP.md, 0.9).
+# them all too). No Intel macOS: those runners are being retired.
 #
 # A newer push to a pull request cancels its older run, and a newer commit
 # to main cancels main's: runners, macOS's above all, are few, and the

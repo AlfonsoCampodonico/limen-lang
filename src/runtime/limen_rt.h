@@ -1891,7 +1891,6 @@ W_RT void w_sig_putu(uint64_t v);
 #define W_ALTSTACK_BYTES (64 * 1024)
 W_RT void w_altstack(void);
 W_RT void w_stack_fault_install(void);
-W_RT WWorker *w_worker_new(void);
 W_RT void *w_worker_thread(void *arg);
 
 extern pthread_once_t w_pool_once;
@@ -2042,7 +2041,6 @@ W_RT int64_t w_fuzz(int64_t what, WStr *b);
 W_RT WStr *w_fuzz_bytes(int64_t what, int64_t i);
 W_RT int64_t w_mono_ns(void);
 W_RT int64_t w_deadline_ms(int64_t ms);
-W_RT void *w_timer_thread(void *arg);
 W_RT void w_tm_add(WTimer *t);
 W_RT int w_tm_advance(void);
 W_RT void w_tm_remove(WTimer *t);
