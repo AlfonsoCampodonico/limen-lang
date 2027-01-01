@@ -2484,7 +2484,7 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
             st.set_inst(callee, [("$default", t)])
             return t
         },
-        EVar("#cell" | "#none" | "#get" | "#clear" | "#put" | "#stop" | "#try" | "#never") => {
+        EVar("#cell" | "#none" | "#peek" | "#clear" | "#put" | "#stop" | "#try" | "#never") => {
             return cell_call(mut st, cx, fx, callee, args)
         },
         EVar(n) => if let Some(done) = builtin_call(mut st, cx, fx, n, args, sp, want) {
@@ -6788,7 +6788,7 @@ fn cell_node(mut st: env.State, name: Str, cell: Str, t: types.Ty, args: List[as
 
 // The value in `cell`; with `out`, which is then empty.
 fn taken(mut st: env.State, cell: Str, t: types.Ty, out: Bool, sp: ast.Span) -> ast.Expr {
-    let got = cell_node(mut st, "#get", cell, t, [], types.opt(t), sp)
+    let got = cell_node(mut st, "#peek", cell, t, [], types.opt(t), sp)
     let v = typed(mut st, EVar("v$"), t, sp)
     let found = if out {
         let clear = cell_node(mut st, "#clear", cell, t, [], TUnit, sp)
@@ -6894,10 +6894,10 @@ fn cell_call(mut st: env.State, cx: env.Cx, fx: env.Fx, callee: ast.Expr, args: 
             TShared(types.opt(t))
         },
         ("#none", _) => TShared(types.opt(v)),
-        ("#get" | "#clear" | "#stop", [c]) => {
+        ("#peek" | "#clear" | "#stop", [c]) => {
             expect(mut st, cx, fx, c, TShared(types.opt(v)))
             match name {
-                "#get" => types.opt(v),
+                "#peek" => types.opt(v),
                 "#clear" => TUnit,
                 _ => {
                     let t = st.fresh()
