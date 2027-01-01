@@ -1,0 +1,13 @@
+struct Lost {
+    n: Int,
+}
+
+fn message(self: Lost) -> Str { "lost {self.n}" }
+
+fn f() -> Result[Int, Lost | Int] { Err(3) }
+
+fn g() -> Result[Int, dyn Error] { Ok(f()?) }
+
+fn main(root: Root) {
+    root.stdout.print("{g().is_ok()}")
+}

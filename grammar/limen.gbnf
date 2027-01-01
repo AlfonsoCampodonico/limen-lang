@@ -177,7 +177,7 @@ dname    ::= "eq" | "ord" | "hash" | "show" | "default" | "shape"
 asep     ::= sp1 | sp "\n" ws
 
 # ---------- types ----------
-# `A | B` is an error set, with the first `|` on the line of the type before it
+# `A | B` is a union, with the first `|` on the line of the type before it
 type    ::= type1 (sp "|" ws type1)*
 type1   ::= "dyn" sp1 bound | numty sp "[" sp units sp "]" | ident ("." ident)? (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")? | "(" ws ")" | "(" ws type (isep type)* (ws ",")? ws ")" | "fn" sp "(" ws (ptype (isep ptype)* (ws ",")?)? ws ")" (sp "->" sp type)?
 # between a closure's bars, where `|` ends the parameters: a set needs parentheses

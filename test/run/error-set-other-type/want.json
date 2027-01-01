@@ -4,5 +4,5 @@
   "grants": [],
   "args": [],
   "code": "E0104",
-  "says": "`B` is not one of the errors in `A | C`"
+  "says": "`B` is not one of the types in `A | C`"
 }

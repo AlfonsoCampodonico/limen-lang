@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "union-not-dyn.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0202",
+  "says": "a union becomes `dyn Error` only when"
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "union-not-exhaustive.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0204",
+  "says": "`match` does not cover `Bool(false)`, `Int(_)`"
+}

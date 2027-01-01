@@ -1,0 +1,15 @@
+struct Lost {
+    n: Int,
+}
+
+fn message(self: Lost) -> Str { "lost {self.n}" }
+
+struct Plain {
+    n: Int,
+}
+
+fn f() -> Lost | Plain { Lost { n: 1 } }
+
+fn main(root: Root) {
+    root.stdout.print(f().message())
+}

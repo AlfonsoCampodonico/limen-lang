@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "union-list-member.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0168",
+  "says": "put `List[Int]` in a struct"
+}

@@ -1520,8 +1520,14 @@ pub fn satisfies(mut st: env.State, cx: env.Cx, file: Int, t: types.Ty, b: env.B
     let t = st.subst.repr(t)
     let name = st.show_bound(b)
     match t {
-        // each error of a set has a message
-        TNamed(n, _) if ast.is_errors_name(n) && b.iface == "Error" => {
+        // a union is an `Error` when each of its members is
+        TNamed(n, us) if ast.is_errors_name(n) && b.iface == "Error" => {
+            for u in us {
+                let why = satisfies(mut st, cx, file, u, b)
+                if why.is_some() {
+                    return why
+                }
+            }
             return None
         },
         TDyn(j, ja) if j == b.iface => {
@@ -3385,6 +3391,11 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
     // the message and the cause of an error in a set are the error's own
     if let TNamed(n, _) = rt && ast.is_errors_name(n) && ["message", "cause"].contains(name) {
         let error = env.Bound { iface: "Error", args: [] }
+        if let Some(why) = satisfies(mut st, cx, nsp.file, rt, error) {
+            st.report(diag.error("E0105", nsp, "`{st.show(rt)}` has no method `{name}`").note(why).note("a union has `message` and `cause` when each of its members satisfies `Error`; `match` on it to use one of them"))
+            check_args(mut st, cx, fx, args)
+            return TErr
+        }
         box(mut st, recv, error)
         return bound_method(mut st, cx, fx, e, recv, TDyn("Error", []), name, nsp, args)
     }
@@ -3654,7 +3665,7 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
                     d = d.note("`clock.after(ms)` is a timeout: use it as a `select` arm, `clock.after(ms) => ...`, or as a group deadline, `group g until clock.after(ms) \{ ... }`").note("to wait, call `clock.sleep(ms)`")
                 },
                 TNamed(n, _) if ast.is_errors_name(n) => {
-                    d = d.note("an error set has `message` and `cause`; `match` on it to use one of its errors")
+                    d = d.note("a union has no methods but `message` and `cause`, when each of its members is an error; `match` on it to use one of them")
                 },
                 TNamed(n, _) if ms.is_empty() => match user_methods(cx, n) {
                     [] => {
@@ -4551,6 +4562,8 @@ fn check_try_ok(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context:
                         if let Some(why) = why {
                             let hint = if st.held(e).is_some() || st.subst.has_fn(e) || st.subst.has_chan(e) {
                                 "an error cannot carry authority: keep capabilities, functions and channels out of the error type"
+                            } else if errsets.members(st.subst, e).is_some() {
+                                "a union becomes `dyn Error` only when each of its members has a `message` method"
                             } else {
                                 "give it a method `fn message(self: " + st.show(e) + ") -> Str`"
                             }
@@ -5907,9 +5920,9 @@ fn type_named(cx: env.Cx, v: Str, file: Int) -> Option[Str] {
 // The pattern `v(...)` for the type `n`, where the value is of type `t`.
 fn not_member(st: env.State, n: Str, v: Str, sp: ast.Span, t: types.Ty) -> diag.Diag {
     match errsets.members(st.subst, t) {
-        Some(_) => diag.error("E0104", sp, "`{v}` is not one of the errors in `{st.show(t)}`"),
+        Some(_) => diag.error("E0104", sp, "`{v}` is not one of the types in `{st.show(t)}`"),
         None => {
-            let d = diag.error("E0104", sp, "`{v}` is a type, not a variant: only an error in a set is matched by its type's name")
+            let d = diag.error("E0104", sp, "`{v}` is a type, not a variant: only a member of a union is matched by its type's name")
             match t {
                 TNamed(m, _) if m == n => d.note("the value is always `{v}` here, so a name is enough"),
                 _ => d,

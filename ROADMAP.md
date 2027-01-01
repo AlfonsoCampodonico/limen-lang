@@ -72,6 +72,8 @@ out on iOS.
   `limen audit`, which finds packages with known security problems, and
   requests to an API that are carried out once however often they are sent
   (`once` in `api`, and `idempotency`).
+- After 0.9.32: unions, `Card | Transfer` and `Int | Str`: what error sets
+  were, for any struct, enum, number, `Bool`, `Str` or `Bytes`.
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
   WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
   `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,

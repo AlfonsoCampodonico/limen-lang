@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "union-message.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0105",
+  "says": "`Plain` has no method `message`"
+}

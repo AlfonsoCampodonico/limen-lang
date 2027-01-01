@@ -303,7 +303,7 @@ pub fn field_ty(env: List[(Str, types.Ty)], t: ast.TyExpr) -> Result[types.Ty, S
         TyName("Map", [k, v]) => Ok(TMap(field_ty(env, k)?, field_ty(env, v)?)),
         TyName("Simd", [l, n]) if lanes_of(env, n).is_some() => Ok(TSimd(field_ty(env, l)?, lanes_of(env, n) ?? TErr)),
         TyName(n, _) if builtins.cap_names().contains(n) => Err("`{n}`"),
-        TyName("#errors", _) => Err("an error set"),
+        TyName("#errors", _) => Err("a union"),
         TyName(n, _) if ["Array", "dyn", "Chan", "Atomic", "Shared", "Group"].contains(n) => Err("`{n}`"),
         TyName(n, args) => {
             let mut out: List[types.Ty] = []

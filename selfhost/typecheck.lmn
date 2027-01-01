@@ -2460,7 +2460,7 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
     let builtin = |n: Str| ["Option", "Result", "IoError", "ProcessOutput", "HttpResponse", "Handle"].contains(n)
     match t0 {
         TNamed(n, _) if ast.is_errors_name(n) => {
-            st.report(diag.error("E0110", p.span, "an error set, `{st.show(t0)}`, cannot have methods of its own").note("write a plain function that takes the value instead, and rename the parameter"))
+            st.report(diag.error("E0110", p.span, "a union, `{st.show(t0)}`, cannot have methods of its own").note("write a plain function that takes the value instead, and rename the parameter"))
         },
         TNamed(n, _) if (cx.structs.contains(n) || cx.enums.contains(n)) && !builtin(n) => {},
         TErr => {},
@@ -2985,9 +2985,7 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
     // `[X: Error]` is wanted. No error is ever made there, so any type does
     for p in ps {
         if let (TVar(_), "Error") = (st.subst.repr(p.ty), p.bound.iface) {
-            if p.param != "#errors" {
-                let _ = st.unify(p.ty, TStr)
-            }
+            let _ = st.unify(p.ty, TStr)
         }
     }
     for p in ps {
@@ -3036,10 +3034,7 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
             } else {
                 "`{shown}` does not satisfy interface `{st.show_bound(p.bound)}`, required of `{p.param}`"
             }
-            let mut d = match p.param {
-                "#errors" => diag.error("E0168", p.span, "`{shown}` cannot be in an error set").note(why),
-                _ => diag.error("E0111", p.span, message).note(why),
-            }
+            let mut d = diag.error("E0111", p.span, message).note(why)
             if let TParam(g) = st.subst.repr(p.ty) && builtins.bounds().contains(i) {
                 d = d.note("add the bound: `[{g}: {i}]`")
             }
