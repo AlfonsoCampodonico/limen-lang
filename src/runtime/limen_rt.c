@@ -8130,9 +8130,10 @@ static void w_fd_claim(int fd, int readable, int writable, int ended, WFiber **w
   if (!st) return;
   w_fd_lock(st);
   if (ended) __atomic_store_n(&st->ended, 1, __ATOMIC_RELEASE);
-  /* a waiter whose token was claimed by its cancellation removes itself */
-  if (readable) { if (st->r) { if (w_tok_claim(st->rt, 0)) *wr = st->r; st->r = NULL; st->rt = NULL; } else st->rready = 1; }
-  if (writable) { if (st->w) { if (w_tok_claim(st->wt, 0)) *ww = st->w; st->w = NULL; st->wt = NULL; } else st->wready = 1; }
+  /* a waiter whose token was claimed by its cancellation or its time does not
+     read: what came is for who waits next, as the poller tells of it once */
+  if (readable) { if (st->r && w_tok_claim(st->rt, 0)) *wr = st->r; else st->rready = 1; st->r = NULL; st->rt = NULL; }
+  if (writable) { if (st->w && w_tok_claim(st->wt, 0)) *ww = st->w; else st->wready = 1; st->w = NULL; st->wt = NULL; }
   w_fd_unlock(st);
 }
 W_RT void w_fd_event(int fd, int readable, int writable) {
