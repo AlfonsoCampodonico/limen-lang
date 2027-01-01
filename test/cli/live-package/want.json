@@ -1,0 +1,53 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "live-package-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/live/check.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "5 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "live-package-patch-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/live/patch.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "live-package-codec-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/live/codec.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed"
+      ]
+    },
+    {
+      "name": "live-package-example-tests",
+      "run": [
+        "limen",
+        "test",
+        "@TEST@/../packages/live/example.lmn"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "1 test, 0 failed"
+      ]
+    }
+  ]
+}

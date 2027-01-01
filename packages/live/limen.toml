@@ -1,0 +1,5 @@
+[package]
+name = "live"
+description = "Live pages: drawn on the server, updated over a WebSocket, with no JavaScript to write"
+limen = "0.9.31"
+

@@ -1,0 +1,178 @@
+// What changed between two versions of a page, as pieces to keep, drop and
+// add, for the browser to make the new one from the old one it has.
+
+// `keep` bytes of the old text stay, the next `drop` go, and `add` come.
+pub struct Op {
+    pub keep: Int,
+    pub drop: Int,
+    pub add: Int,
+}
+
+// A change, as ranges of both texts.
+struct Change {
+    a: Int,
+    a_end: Int,
+    b: Int,
+    b_end: Int,
+}
+
+// How far ahead two texts are searched for where they go on alike, in
+// pieces; what differs for longer is sent whole.
+fn window() -> Int {
+    48
+}
+
+// What makes `b` of `a`, and the bytes that are new, one after another. What
+// is after the last op stays.
+pub fn diff(a: Bytes, b: Bytes) -> (List[Op], Bytes) {
+    let mut ops: List[Op] = []
+    let mut fresh = bytes([])
+    let mut at = 0
+    for c in changes(a, b) {
+        ops.push(Op { keep: c.a - at, drop: c.a_end - c.a, add: c.b_end - c.b })
+        fresh.push_all(b.slice(c.b, c.b_end))
+        at = c.a_end
+    }
+    (ops, fresh)
+}
+
+// `b`, made of `a`: what the browser does.
+pub fn apply(a: Bytes, ops: List[Op], fresh: Bytes) -> Bytes {
+    let mut out = bytes([])
+    let mut from = 0
+    let mut at = 0
+    for o in ops {
+        out.push_all(a.slice(from, from + o.keep))
+        out.push_all(fresh.slice(at, at + o.add))
+        from = from + o.keep + o.drop
+        at = at + o.add
+    }
+    out.push_all(a.slice(from, a.len()))
+    out
+}
+
+fn changes(a: Bytes, b: Bytes) -> List[Change] {
+    let all = trim(a, b, Change { a: 0, a_end: a.len(), b: 0, b_end: b.len() })
+    if all.a == all.a_end && all.b == all.b_end {
+        return []
+    }
+    // one end of a change that is all new or all gone is already exact
+    if all.a == all.a_end || all.b == all.b_end {
+        return [all]
+    }
+    let xs = pieces(a, all.a, all.a_end)
+    let ys = pieces(b, all.b, all.b_end)
+    let n = xs.len() - 1
+    let m = ys.len() - 1
+    let same = |i: Int, j: Int| {
+        let len = xs[i + 1] - xs[i]
+        len == ys[j + 1] - ys[j] && alike(a, xs[i], b, ys[j], len) == len
+    }
+    let mut out: List[Change] = []
+    let mut i = 0
+    let mut j = 0
+    while i < n || j < m {
+        if i < n && j < m && same(i, j) {
+            i = i + 1
+            j = j + 1
+            continue
+        }
+        let (di, dj) = meet(n - i, m - j, |x, y| same(i + x, j + y))
+        let c = trim(a, b, Change { a: xs[i], a_end: xs[i + di], b: ys[j], b_end: ys[j + dj] })
+        // a few bytes between two changes cost less than another op
+        if let Some(last) = out.last() && c.a - last.a_end < 12 && c.a - last.a_end == c.b - last.b_end {
+            let _ = out.pop()
+            out.push(Change { a: last.a, a_end: c.a_end, b: last.b, b_end: c.b_end })
+        } else {
+            out.push(c)
+        }
+        i = i + di
+        j = j + dj
+    }
+    out
+}
+
+// The nearest place ahead where both texts go on alike for two pieces, or to
+// the end; the end of both when that is too far.
+fn meet(n: Int, m: Int, same: fn(Int, Int) -> Bool) -> (Int, Int) {
+    for far in 1..<window() + 1 {
+        for x in 0..<far + 1 {
+            let y = far - x
+            if x < n && y < m && same(x, y) && (x + 1 < n && y + 1 < m && same(x + 1, y + 1) || x + 1 == n && y + 1 == m) {
+                return (x, y)
+            }
+        }
+    }
+    (n, m)
+}
+
+// `c` without what both texts have alike at its ends.
+fn trim(a: Bytes, b: Bytes, c: Change) -> Change {
+    let most = (c.a_end - c.a).min(c.b_end - c.b)
+    let front = alike(a, c.a, b, c.b, most)
+    let mut back = 0
+    while back < most - front && a[c.a_end - back - 1] == b[c.b_end - back - 1] {
+        back = back + 1
+    }
+    Change { a: c.a + front, a_end: c.a_end - back, b: c.b + front, b_end: c.b_end - back }
+}
+
+// How many bytes from `i` in `a` and `j` in `b` are alike, `most` at most.
+fn alike(a: Bytes, i: Int, b: Bytes, j: Int, most: Int) -> Int {
+    let mut n = 0
+    while n + 8 <= most && a.i64_le(i + n) == b.i64_le(j + n) {
+        n = n + 8
+    }
+    while n < most && a[i + n] == b[j + n] {
+        n = n + 1
+    }
+    n
+}
+
+// Where the pieces of `s` from `at` to `end` start, and the end: a tag or the
+// text after one is a piece.
+fn pieces(s: Bytes, at: Int, end: Int) -> List[Int] {
+    let mut out = [at]
+    for i in at + 1..<end {
+        if s[i] == 60 || s[i - 1] == 62 {
+            out.push(i)
+        }
+    }
+    out.push(end)
+    out
+}
+
+fn many(s: Str, n: Int) -> Str {
+    (0..<n).map(|_| s).join("")
+}
+
+fn check(a: Str, b: Str) -> Int {
+    let (ops, fresh) = diff(a.to_bytes(), b.to_bytes())
+    assert_eq(apply(a.to_bytes(), ops, fresh).to_str(), b)
+    fresh.len()
+}
+
+test "only what changed is sent" {
+    assert_eq(check("<p>a</p>", "<p>a</p>"), 0)
+    assert_eq(check("", "<p>a</p>"), 8)
+    assert_eq(check("<p>a</p>", ""), 0)
+    let row = |i: Int, n: Int| "<tr><td>row {i}</td><td>{n}</td></tr>"
+    let table = |f: fn(Int) -> Int, count: Int| "<h1>{count} rows</h1><table>" + (0..<count).map(|i| row(i, f(i))).join("") + "</table>"
+    // a count in every row
+    assert(check(table(|_| 1000, 100), table(|i| 2000 + i, 100)) < 500)
+    // a count at the top and a new row at the end, or at the start
+    assert(check(table(|i| i, 100), table(|i| i, 101)) < 60)
+    assert(check("<b>1</b>" + row(1, 1) + row(2, 2), "<b>2</b>" + row(0, 0) + row(1, 1) + row(2, 2)) < 60)
+    // a text that grows
+    let long = "<p>" + many("word ", 1000)
+    assert_eq(check("<b>1</b>" + long + "</p><i>x</i>", "<b>2</b>" + long + "more</p><i>y</i>"), 13)
+    // nothing alike
+    assert(check(many("<a>", 500), many("<b>", 700)) <= 2100)
+}
+
+test "the new text comes out" for all (a: List[Int], b: List[Int], c: List[Int]) {
+    let text = |xs: List[Int]| xs.map(|x| ["<p>", "</p>", "a", "<", ">", "é", "long text"][(x % 7 + 7) % 7]).join("")
+    let _ = check(text(a) + text(b) + text(c), text(c) + text(b) + text(a))
+    let _ = check(text(a) + text(b) + text(c), text(a) + text(c))
+    let _ = check(text(a) + text(c), text(a) + text(b) + text(c))
+}

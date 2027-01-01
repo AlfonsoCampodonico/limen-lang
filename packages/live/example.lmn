@@ -1,0 +1,155 @@
+// A shopping list that everyone who has it open sees change:
+//
+//     limen run example.lmn --grant listen=127.0.0.1:8080
+//
+// and open http://127.0.0.1:8080 in two windows.
+use html
+use http
+use live
+use shape
+
+@derive(shape)
+enum Msg {
+    Typed,
+    Add,
+    Tick(Int),
+    Remove(Int),
+    Show(Str),
+    // from another page, or this one: the list is another
+    Changed,
+}
+
+struct Item {
+    id: Int,
+    text: Str,
+    done: Bool,
+}
+
+struct Shop {
+    items: List[Item],
+    // all, open or done
+    show: Str,
+    draft: Str,
+    trouble: Str,
+}
+
+// The list, which a real program has in a database.
+struct Store {
+    all: fn() -> List[Item],
+    change: fn(fn(List[Item]) -> List[Item]),
+}
+
+fn store(news: live.Hub[()]) -> Store {
+    let items: Shared[List[Item]] = shared([])
+    Store {
+        all: || items.get(),
+        change: |f| {
+            let _ = items.update(f)
+            let _ = news.tell("items", ())
+        },
+    }
+}
+
+fn title(s: Shop) -> Str {
+    "{s.items.count(|i| !i.done)} to buy"
+}
+
+fn wrong(text: Str) -> Str {
+    if text.len() > 40 { "That is too long." } else { "" }
+}
+
+fn step(mut s: Shop, m: Msg, tab: live.Tab[Msg], db: Store) {
+    match m {
+        Typed => {
+            s.draft = tab.form.get("text") ?? ""
+            s.trouble = wrong(s.draft)
+        },
+        Add => {
+            let text = (tab.form.get("text") ?? "").trim()
+            s.trouble = if text == "" { "Write what to buy." } else { wrong(text) }
+            if s.trouble == "" {
+                (db.change)(|items| items + [Item { id: items.fold(0, |n, i| n.max(i.id)) + 1, text, done: false }])
+                s.draft = ""
+                tab.clear("new")
+            }
+        },
+        Tick(id) => (db.change)(|items| items.map(|i| if i.id == id { { i with done: !i.done } } else { i })),
+        Remove(id) => (db.change)(|items| items.filter(|i| i.id != id)),
+        Show(what) => { s.show = what },
+        Changed => {
+            s.items = (db.all)()
+            tab.title(title(s))
+        },
+    }
+}
+
+fn view(s: Shop, on: live.On[Msg]) -> html.Html {
+    let shown = s.items.filter(|i| s.show == "all" || i.done == (s.show == "done"))
+    let rows = html.join(shown.map(|i| {
+        let ticked = if i.done { html" checked" } else { html"" }
+        html"""
+            <li id="item-{i.id}">
+            <label><input type="checkbox"{on.click(Tick(i.id))}{ticked}> {i.text}</label>
+            <button{on.click(Remove(i.id), ask: "Remove {i.text}?")} aria-label="Remove {i.text}">×</button>
+            </li>
+            """
+    }))
+    let tab = |what: Str| {
+        let here = if s.show == what { html" aria-current=\"true\"" } else { html"" }
+        html"<a{on.link("/?show={what}")}{here}>{what}</a> "
+    }
+    html"""
+        <h1>{title(s)}</h1>
+        <form id="new"{on.submit(Add)}{on.change(Typed)}>
+        <input id="text" name="text" value="{s.draft}" aria-label="What to buy" autocomplete="off" autofocus>
+        <button>Add</button>
+        <p role="alert">{s.trouble}</p>
+        </form>
+        <nav>{tab("all")}{tab("open")}{tab("done")}</nav>
+        <ul>{rows}</ul>
+        """
+}
+
+fn frame(title: Str, body: html.Html) -> html.Html {
+    html"""
+        <!doctype html>
+        <html lang="en">
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>{title}</title>
+        <style>{html.trusted(embed("example.css"))}</style>
+        <body>{body}</body>
+        </html>
+        """
+}
+
+fn shop(db: Store, news: live.Hub[()]) -> live.Page {
+    live.page("/", shape.of(), start: |visit, tab| {
+        // first listen, then look: no change falls in between
+        news.listen(tab, "items", |_| Changed)
+        tab.on_move(|v| Show(v.get("show") ?? "all"))
+        let s = Shop { items: (db.all)(), show: visit.get("show") ?? "all", draft: "", trouble: "" }
+        tab.title(title(s))
+        Ok(s)
+    }, step: |mut s: Shop, m: Msg, tab| step(mut s, m, tab, db), view: view, frame: Some(frame))
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let news = live.hub()
+    let site = live.site(root.clock, [shop(store(news), news)])
+    let stop = root.signals.stop_requested()
+    let l = root.listen.on("127.0.0.1:8080")?
+    root.stdout.print("http://127.0.0.1:8080")
+    site.server(http.server(root.clock), stop).serve_until(l, stop, |r| site.answer(r) ?? http.text(404, "not here\n"))?
+    Ok(())
+}
+
+test "what is typed is checked, and added once it is right" (clock: Clock) {
+    let db = store(live.hub())
+    let mut s = Shop { items: [], show: "all", draft: "", trouble: "" }
+    step(mut s, Add, live.test_tab(clock, form: [("text", " ")]), db)
+    assert_eq(s.trouble, "Write what to buy.")
+    step(mut s, Add, live.test_tab(clock, form: [("text", "milk & honey")]), db)
+    step(mut s, Changed, live.test_tab(clock), db)
+    assert_eq((s.trouble, s.items.map(|i| i.text)), ("", ["milk & honey"]))
+}

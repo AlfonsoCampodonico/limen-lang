@@ -1,0 +1,169 @@
+// Values to and from JSON text through their shape, for the messages a page holds.
+use base64
+use json
+use shape
+
+pub fn encode[T](s: shape.Of[T], x: T) -> Str {
+    json.stringify(to_json(s.ty, (s.to)(x), map()))
+}
+
+// The `T` that the JSON text holds, or what is wrong with it.
+pub fn decode[T](s: shape.Of[T], text: Str) -> Result[T, Str] {
+    (s.from)(from_json(s.ty, json.parse(text)?, map())?)
+}
+
+// The types around a value, by name, for one that holds itself.
+type Around = Map[Str, shape.Type]
+
+fn within(t: shape.Type, around: Around) -> Around {
+    match t {
+        shape.Struct(n, _) | shape.Enum(n, _) => around.merge(map([(n, t)])),
+        _ => around,
+    }
+}
+
+// A struct is an object by its fields' keys; a variant its name, or an
+// object with the name and what it holds; a map a list of pairs, since its
+// keys can be anything.
+fn to_json(t: shape.Type, v: shape.Value, outer: Around) -> json.Value {
+    let around = within(t, outer)
+    match (t, v) {
+        (shape.Again(n), x) => to_json(around[n], x, around),
+        (_, Null) => json.Null,
+        (_, Bool(b)) => json.Bool(b),
+        (_, Int(n)) => json.Int(n),
+        // JSON has no NaN and no infinity
+        (_, Float(x)) => if x - x == 0.0 { json.Num(x) } else {
+            json.Str(if x > 0.0 { "inf" } else if x < 0.0 { "-inf" } else { "nan" })
+        },
+        (_, Str(s)) => json.Str(s),
+        (_, Bytes(b)) => json.Str(base64.encode(b)),
+        (shape.Option(ts), x) => to_json(ts[0], x, around),
+        (shape.List(ts) | shape.Simd(ts, _), Items(xs)) => json.Arr(xs.map(|x| to_json(ts[0], x, around))),
+        (shape.Map(ts), Items(xs)) => json.Arr(xs.map(|x| to_json(shape.Tuple(ts), x, around))),
+        (shape.Tuple(ts), Items(xs) | Fields(xs)) => json.Arr(ts.zip(xs).map(|p| to_json(p.0, p.1, around))),
+        (shape.Struct(_, fs), Fields(xs)) => json.Obj(fs.zip(xs).map(|p| json.field(p.0.key, to_json(p.0.ty, p.1, around)))),
+        (shape.Enum(_, cases), Variant(i, [])) => json.Str(cases[i].name),
+        (shape.Enum(_, cases), Variant(i, xs)) => json.Obj([json.field(cases[i].name, to_json(shape.Tuple(cases[i].payload), shape.Fields(xs), around))]),
+        (t, _) => panic("live: a message can't hold a {shape.name(t)}"),
+    }
+}
+
+fn from_json(t: shape.Type, v: json.Value, outer: Around) -> Result[shape.Value, Str] {
+    let around = within(t, outer)
+    match (t, v) {
+        (shape.Again(n), x) => from_json(around[n], x, around),
+        (shape.Refined(_, ts, _), x) => from_json(ts[0], x, around),
+        (shape.Option(_), Null) => Ok(shape.Null),
+        (shape.Option(ts), x) => from_json(ts[0], x, around),
+        (shape.StrType, Str(s)) => Ok(shape.Str(s)),
+        (shape.BoolType, Bool(b)) => Ok(shape.Bool(b)),
+        (shape.IntType | shape.Fixed(_), x) => match x.as_int() {
+            Some(n) => Ok(shape.Int(n)),
+            None => Err("must be a whole number"),
+        },
+        (shape.FloatType | shape.Float32Type, Str(s)) => match s {
+            "inf" => Ok(shape.Float(1.0 / 0.0)),
+            "-inf" => Ok(shape.Float(-1.0 / 0.0)),
+            "nan" => Ok(shape.Float(0.0 / 0.0)),
+            _ => Err("must be a number"),
+        },
+        (shape.FloatType | shape.Float32Type, x) => match x.as_num() {
+            Some(n) => Ok(shape.Float(n)),
+            None => Err("must be a number"),
+        },
+        (shape.BytesType, Str(s)) => match base64.decode(s) {
+            Ok(b) => Ok(shape.Bytes(b)),
+            Err(why) => Err("{why}"),
+        },
+        (shape.List(ts) | shape.Simd(ts, _), Arr(xs)) => {
+            let mut out: List[shape.Value] = []
+            for x in xs {
+                out.push(from_json(ts[0], x, around)?)
+            }
+            Ok(shape.Items(out))
+        },
+        (shape.Map(ts), Arr(xs)) => {
+            let mut out: List[shape.Value] = []
+            for x in xs {
+                match from_json(shape.Tuple(ts), x, around)? {
+                    Fields(pair) => out.push(shape.Items(pair)),
+                    _ => { return Err("must be pairs") },
+                }
+            }
+            Ok(shape.Items(out))
+        },
+        (shape.Tuple(ts), Arr(xs)) => {
+            if xs.len() != ts.len() {
+                return Err("must hold {ts.len()} values, not {xs.len()}")
+            }
+            let mut out: List[shape.Value] = []
+            for (u, x) in ts.zip(xs) {
+                out.push(from_json(u, x, around)?)
+            }
+            Ok(shape.Fields(out))
+        },
+        (shape.Struct(_, fs), Obj(_)) => {
+            let mut out: List[shape.Value] = []
+            for f in fs {
+                out.push(match from_json(f.ty, v.get(f.key) ?? json.Null, around) {
+                    Ok(x) => x,
+                    Err(why) => { return Err("`{f.key}` {why}") },
+                })
+            }
+            Ok(shape.Fields(out))
+        },
+        (shape.Enum(_, cases), Str(s)) => variant(cases, s, json.Arr([]), around),
+        (shape.Enum(_, cases), Obj([f])) => variant(cases, f.key, f.value, around),
+        (t, _) => Err("must be a {shape.name(t)}"),
+    }
+}
+
+fn variant(cases: List[shape.Case], name: Str, holds: json.Value, around: Around) -> Result[shape.Value, Str] {
+    for (i, c) in cases.with_index() {
+        if c.name == name {
+            return match from_json(shape.Tuple(c.payload), holds, around)? {
+                Fields(xs) => Ok(shape.Variant(i, xs)),
+                _ => Err("must be a {name}"),
+            }
+        }
+    }
+    Err("must be one of {cases.map(|c| c.name).join(", ")}, not {name}")
+}
+
+@derive(shape)
+enum Part {
+    Nothing,
+    Of(Int, Str),
+    Both(List[Part]),
+}
+
+@derive(shape)
+struct Thing {
+    id: Int @key("number"),
+    part: Part,
+    sizes: Map[Int, Float],
+    raw: Bytes,
+    note: Option[(Str, Bool)],
+}
+
+test "values come back from their JSON" {
+    let t = Thing {
+        id: 1,
+        part: Both([Nothing, Of(2, "x"), Both([])]),
+        sizes: map([(1, 0.1), (2, 1.0e300)]),
+        raw: bytes([0, 255]),
+        note: Some(("a", true)),
+    }
+    assert_eq(decode(shape.of(), encode(shape.of(), t)), Ok(t))
+    let u = { t with note: None }
+    assert_eq(decode(shape.of(), encode(shape.of(), u)), Ok(u))
+    assert_eq(decode(shape.float(), encode(shape.float(), 1.0 / 0.0)), Ok(1.0 / 0.0))
+    let bad: Result[Thing, Str] = decode(shape.of(), `{"id": 1}`)
+    assert_eq(bad, Err("`number` must be a whole number"))
+}
+
+test "any value comes back" for all (x: (Int, Str, List[Option[Int]])) {
+    let s = shape.tuple3(shape.int(), shape.str(), shape.list(shape.option(shape.int())))
+    assert_eq(decode(s, encode(s, x)), Ok(x))
+}

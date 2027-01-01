@@ -26,7 +26,6 @@ For web services and small APIs:
 
 - Clients for NATS and Kafka.
 - SQL checked against the database's schema when the program builds.
-- Live pages: HTML that the server changes while it is open.
 
 For Kubernetes:
 
@@ -722,6 +721,11 @@ of it breaks code, so it can land in a 1.x.
   font, Arabic and Hebrew, pictures, links, and tags for screen readers. Left
   for later: the scripts of India, Burmese and Khmer, and PDF/A with an
   electronic invoice inside.
+- Live pages, done: the package `live` (`packages/live`) draws pages on the
+  server and changes them over a WebSocket while people look at them, as
+  Phoenix's LiveView does: a state, messages of the program's own type, and
+  a view in HTML, of which only what changed is sent. Left for later: file
+  uploads, and going from one live page to another without loading it.
 - 3D models from code, done: the package `solid` (`packages/solid`)
   describes parts to print or show on a page, in pure Limen: shapes,
   outlines pulled up or turned, `+` and `-` between solids, and STL and GLB

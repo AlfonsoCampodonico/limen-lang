@@ -1,0 +1,730 @@
+// Live pages: drawn on the server, and changed by it while people look at
+// them, over a WebSocket. There is no JavaScript to write.
+//
+//   @derive(shape)
+//   enum Msg { More, Less }
+//
+//   fn counter() -> live.Page {
+//       live.page("/counter", shape.of(),
+//           start: |_, _| Ok(0),
+//           step: |mut n: Int, m: Msg, _| match m {
+//               More => { n = n + 1 },
+//               Less => { n = n - 1 },
+//           },
+//           view: |n, on| html"<button{on.click(Less)}>-</button> {n} <button{on.click(More)}>+</button>",
+//       )
+//   }
+//
+//   let site = live.site(root.clock, [counter()])
+//   let stop = root.signals.stop_requested()
+//   let server = site.server(http.server(root.clock), stop)
+//   server.serve_until(listener, stop, |r| site.answer(r) ?? http.route(r, routes))?
+//
+// A page is a state and three functions. `start` makes the state when
+// somebody opens the page, `step` changes it for a message, and `view` says
+// what it looks like, in HTML whose elements carry the messages they send.
+// After each step the page is drawn again, and what changed is sent.
+//
+// A page is drawn twice when it is opened: once as plain HTML, the answer to
+// the request, and once when the browser's WebSocket is there, on which it
+// lives from then on. Both are requests to the page's own address with the
+// visitor's cookies, so `start` asks who it is in the same way in both.
+//
+// A message comes from the browser, where anyone can send any message that
+// the type allows, also one that the page does not show a button for. So
+// `step` asks whether this visitor may do it, as a form's handler does.
+use codec
+use hash
+use html
+use http
+use json
+use patch
+use shape
+use url
+use websocket
+
+// Who opens a page, and with what address.
+pub struct Visit {
+    pub request: http.Request,
+    // the parts of the address that the pattern names, as `:id` does
+    parts: List[(Str, Str)],
+}
+
+// The part of the address that the pattern calls `name`, or else the first
+// field of that name after the `?`.
+pub fn get(self: Visit, name: Str) -> Option[Str] {
+    match self.parts.find(|p| p.0 == name) {
+        Some(p) => Some(p.1),
+        None => self.request.query().get(name),
+    }
+}
+
+// The same, if it is a whole number.
+pub fn int(self: Visit, name: Str) -> Option[Int] {
+    self.get(name).flat_map(|s| s.parse_int())
+}
+
+// ---------- what a view writes ----------
+
+// Makes the attributes that send messages. A `view` puts them in a tag:
+// `html"<button{on.click(Save)}>Save</button>"`.
+pub struct On[M] {
+    text: fn(M) -> Str,
+}
+
+fn bind[M](self: On[M], event: Str, m: M, more: html.Html) -> html.Html {
+    let name = html.trusted(event)
+    html" {name}=\"{(self.text)(m)}\"{more}"
+}
+
+// Sends `m` when the element is clicked, or pressed with the keyboard if it
+// is a button. With `ask` the browser first asks that, with a Cancel. What
+// the element holds, if it is a field or a button with a name, comes along
+// in `tab.form`.
+pub fn click[M](self: On[M], m: M, ask: Str = "") -> html.Html {
+    self.bind("live-click", m, asking(ask))
+}
+
+// On a form: sends `m` in place of the form, whose fields are in `tab.form`.
+pub fn submit[M](self: On[M], m: M, ask: Str = "") -> html.Html {
+    self.bind("live-submit", m, asking(ask))
+}
+
+fn asking(ask: Str) -> html.Html {
+    if ask == "" { html"" } else { html" live-ask=\"{ask}\"" }
+}
+
+// On a form or a field: sends `m` with each change to it, as it is typed,
+// with the fields in `tab.form`. `wait` is how long the typing must rest
+// first.
+pub fn change[M](self: On[M], m: M, wait: Int[ms] = 0ms) -> html.Html {
+    self.bind("live-change", m, if wait > 0ms { html" live-wait=\"{wait.value()}\"" } else { html"" })
+}
+
+// Sends `m` when one of `keys` is pressed in the element, by their names in
+// JavaScript (`"Enter"`, `"Escape"`, `"ArrowDown"`), and the key then does
+// nothing else. Without `keys` any key does, and keeps its meaning. Which one
+// it was is in `tab.key`.
+pub fn key[M](self: On[M], m: M, keys: List[Str] = []) -> html.Html {
+    self.bind("live-key-down", m, if keys.is_empty() { html"" } else { html" live-keys=\"{keys.join(",")}\"" })
+}
+
+// On an `<a>`: an address of the same page, which is gone to without loading
+// it. It is for a page that asked `tab.on_move`.
+pub fn link[M](self: On[M], to: Str) -> html.Html {
+    html" href=\"{to}\" live-link=\"\""
+}
+
+// ---------- the browser's tab ----------
+
+// The tab a page is open in, for `start` and `step`.
+pub struct Tab[M] {
+    // false while the page is drawn for the first time, as plain HTML: what
+    // is asked of the tab then does nothing, and `start` can leave out work
+    // that the second drawing does again
+    pub live: Bool,
+    // the fields that came with the message; none when it is not from a form
+    // or a field
+    pub form: http.Params,
+    // the key that was pressed, for `on.key`
+    pub key: Str,
+    hand: fn(M) -> Bool,
+    work: fn(fn()),
+    idle: fn() -> Bool,
+    clock: Clock,
+    tell: fn(List[json.Value]),
+    ending: fn(fn()),
+    name: fn(Str),
+    moving: fn(fn(Visit) -> M),
+}
+
+// Hands `m` to the page's `step`, from any task, and does not wait for it.
+// A page that is a thousand messages behind is closed, and starts anew when
+// its browser comes back.
+pub fn send[M](self: Tab[M], m: M) {
+    let _ = (self.hand)(m)
+}
+
+// Runs `f` as a task of the page's own, which ends when the page is closed.
+// It does not hold the page up: when it has something to show, it sends a
+// message.
+//
+//   tab.run(|| tab.send(Found(search(words))))
+pub fn run[M](self: Tab[M], f: fn()) {
+    (self.work)(f)
+}
+
+// Sends `m` again and again, each time after `pause`. A page that is still
+// busy with what came before is not given another.
+pub fn every[M](self: Tab[M], pause: Int[ms], m: M) {
+    (self.work)(|| {
+        while true {
+            self.clock.sleep(pause)
+            if (self.idle)() {
+                let _ = (self.hand)(m)
+            }
+        }
+    })
+}
+
+// Runs `f` once the page is closed, however that happens. It should not
+// wait.
+pub fn at_end[M](self: Tab[M], f: fn()) {
+    (self.ending)(f)
+}
+
+// What the tab is called from now on: the `title` that the frame gets in
+// `start`.
+pub fn title[M](self: Tab[M], text: Str) {
+    (self.name)(text)
+}
+
+// Hands `step` the message that `f` makes when the tab's address changes to
+// another one of this page, by an `on.link` or by going back. Without it such
+// an address is loaded as any other.
+//
+//   tab.on_move(|visit| Show(visit.get("list") ?? "all"))     // in `start`
+pub fn on_move[M](self: Tab[M], f: fn(Visit) -> M) {
+    (self.moving)(f)
+}
+
+// Goes to another address, as a link does.
+pub fn go_to[M](self: Tab[M], address: Str) {
+    (self.tell)([json.Str("go"), json.Str(address)])
+}
+
+// Changes the address the tab shows to another of the same page, so that
+// loading it again, or a reconnect, comes back to where it was. `on_move` does
+// not hear of it.
+pub fn address[M](self: Tab[M], to: Str) {
+    (self.tell)([json.Str("at"), json.Str(to)])
+}
+
+// Empties the form with this id, back to what the view gave its fields: after
+// its message was done. What people typed is otherwise left alone.
+pub fn clear[M](self: Tab[M], id: Str) {
+    (self.tell)([json.Str("clear"), json.Str(id)])
+}
+
+// Puts the cursor in the field with this id.
+pub fn focus[M](self: Tab[M], id: Str) {
+    (self.tell)([json.Str("focus"), json.Str(id)])
+}
+
+// For a script of the program's own: the browser's `window` gets an event
+// `live:name`, with `detail`.
+pub fn event[M](self: Tab[M], name: Str, detail: Str = "") {
+    (self.tell)([json.Str("event"), json.Str(name), json.Str(detail)])
+}
+
+// A tab for the program's own tests of a `step`, with what a form sent.
+// Nothing comes of what is asked of it.
+pub fn test_tab[M](clock: Clock, form: List[(Str, Str)] = [], key: Str = "") -> Tab[M] {
+    Tab {
+        live: false,
+        form: params(form.map(|f| "{url.encode(f.0)}={url.encode(f.1)}").join("&")),
+        key,
+        hand: |_| false,
+        work: |_| (),
+        idle: || false,
+        clock,
+        tell: |_| (),
+        ending: |_| (),
+        name: |_| (),
+        moving: |_| (),
+    }
+}
+
+fn params(form: Str) -> http.Params {
+    http.new_request("GET", "/?" + form).query()
+}
+
+// ---------- telling pages ----------
+
+// Tells open pages what happened, whichever visitor or task did it:
+//
+//   let news: live.Hub[Str] = live.hub()
+//   news.listen(tab, "room-7", |text| Said(text))     // in `start`
+//   news.tell("room-7", "hello")                      // anywhere
+//
+// It reaches the pages of this program. With several copies of it, each
+// copy's hub hears of what the others did from a database: see the README.
+pub struct Hub[T] {
+    join: fn(Str, fn(T) -> Bool) -> Int,
+    leave: fn(Str, Int),
+    say: fn(Str, T) -> Int,
+}
+
+pub fn hub[T]() -> Hub[T] {
+    let all: Shared[Map[Str, Map[Int, fn(T) -> Bool]]] = shared(map())
+    let ids = atomic(0)
+    Hub {
+        join: |topic, hear| {
+            let id = ids.add(1)
+            all.update(|m| {
+                let mut m = m
+                let mut those = m.get(topic) ?? map()
+                those[id] = hear
+                m[topic] = those
+                m
+            })
+            id
+        },
+        leave: |topic, id| {
+            all.update(|m| {
+                let mut m = m
+                let those = (m.get(topic) ?? map()).filter(|k, _| k != id)
+                if those.is_empty() {
+                    m.remove(topic)
+                } else {
+                    m[topic] = those
+                }
+                m
+            })
+            ()
+        },
+        say: |topic, x| (all.get().get(topic) ?? map()).values().count(|hear| hear(x)),
+    }
+}
+
+// The page gets a message for everything told of `topic` from now on, until
+// it is closed. In `start`, listen before reading what the page shows, so
+// that no change falls in between.
+pub fn listen[T, M](self: Hub[T], tab: Tab[M], topic: Str, message: fn(T) -> M) {
+    if tab.live {
+        let id = (self.join)(topic, |x| (tab.hand)(message(x)))
+        tab.at_end(|| (self.leave)(topic, id))
+    }
+}
+
+// Tells the pages that listen to `topic`, without waiting for them, and gives
+// how many there are.
+pub fn tell[T](self: Hub[T], topic: Str, x: T) -> Int {
+    (self.say)(topic, x)
+}
+
+// ---------- a page ----------
+
+// One page of a site, whatever its state and its messages are.
+pub struct Page {
+    pattern: List[Str],
+    draw: fn(Visit, Clock) -> http.Response,
+    // the last waits until the server stops
+    live: fn(Visit, Clock, websocket.Socket, fn()),
+}
+
+// The page at `pattern`, a path in which `:name` is any one part and a last
+// `*name` is the rest. `messages` is the shape of its message type, which
+// derives `shape`.
+//
+// `start` makes the state for a visit, or gives the answer to send in its
+// place, such as `Err(http.redirect("/login"))`. `frame` is the document
+// around the page, from its title and its body, and is drawn once; without
+// one it is `plain_frame`.
+pub fn page[S, M](
+    pattern: Str,
+    messages: shape.Of[M],
+    start: fn(Visit, Tab[M]) -> Result[S, http.Response],
+    step: fn(mut S, M, Tab[M]),
+    view: fn(S, On[M]) -> html.Html,
+    frame: Option[fn(Str, html.Html) -> html.Html] = None,
+) -> Page {
+    if !pattern.starts_with("/") {
+        panic("live.page: the pattern `{pattern}` does not start with `/`")
+    }
+    let on: On[M] = On { text: |m| codec.encode(messages, m) }
+    let parts = pattern.split("/").filter(|s| s != "")
+    let frame = frame ?? plain_frame
+    let doing = Doing { parts, messages, start, step, look: |s| view(s, on) }
+    Page {
+        pattern: parts,
+        draw: |visit, clock| {
+            let title = shared("")
+            match start(visit, { test_tab(clock) with name: |t| title.set(t) }) {
+                Err(r) => r,
+                Ok(s) => {
+                    let body = html"<div live-page=\"{version()}\">{view(s, on)}</div><script src=\"{script_path()}\" defer></script>"
+                    let r = http.html(200, frame(title.get(), body).to_str())
+                    // going back shows it as it is now
+                    { r with headers: r.headers + [http.Header { name: "Cache-Control", value: "no-store" }] }
+                },
+            }
+        },
+        live: |visit, clock, ws, stopped| doing.live(visit, clock, ws, stopped),
+    }
+}
+
+// The document around a page that says nothing else.
+pub fn plain_frame(title: Str, body: html.Html) -> html.Html {
+    html"""
+        <!doctype html>
+        <html lang="en">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>{title}</title>
+        </head>
+        <body>{body}</body>
+        </html>
+        """
+}
+
+// The parts of the address that `pattern` names, if it matches.
+fn matches(pattern: List[Str], path: Str) -> Option[List[(Str, Str)]] {
+    let mut at: List[Str] = []
+    for s in path.split("?")[0].split("/") {
+        if s != "" {
+            match url.decode(s) {
+                Ok(d) => at.push(d),
+                Err(_) => { return None },
+            }
+        }
+    }
+    let mut out: List[(Str, Str)] = []
+    for (i, p) in pattern.with_index() {
+        if p.starts_with("*") {
+            out.push((p.slice(1, p.len()), at.skip(i).join("/")))
+            return Some(out)
+        }
+        let here = at.get(i) ?? { return None }
+        if p.starts_with(":") {
+            out.push((p.slice(1, p.len()), here))
+        } else if p != here {
+            return None
+        }
+    }
+    if at.len() == pattern.len() { Some(out) } else { None }
+}
+
+// ---------- a page that is open ----------
+
+struct Doing[S, M] {
+    parts: List[Str],
+    messages: shape.Of[M],
+    start: fn(Visit, Tab[M]) -> Result[S, http.Response],
+    step: fn(mut S, M, Tab[M]),
+    look: fn(S) -> html.Html,
+}
+
+// What a browser sends: a message of an element with its fields and key, or
+// the address it is at now.
+struct Said {
+    n: Int,
+    m: Option[Str],
+    u: Option[Str],
+    f: Option[Str],
+    k: Option[Str],
+}
+
+// What the browser has.
+struct Shown {
+    page: Bytes,
+    title: Str,
+    n: Int,
+}
+
+// The most messages from other tasks that wait for a page.
+fn most_waiting() -> Int {
+    1000
+}
+
+// A browser sends something every 25 seconds, or once a minute when its tab
+// is in the background.
+fn silence() -> Int[ms] {
+    3min
+}
+
+fn live[S, M](self: Doing[S, M], visit: Visit, clock: Clock, ws: websocket.Socket, stopped: fn()) {
+    let said: Chan[Said] = channel(16)
+    let told: Shared[List[M]] = shared([])
+    let wake: Chan[()] = channel(1)
+    let jobs: Chan[fn()] = channel(64)
+    let asks: Shared[List[json.Value]] = shared([])
+    let endings: Shared[List[fn()]] = shared([])
+    let title = shared("")
+    let moving: Shared[Option[fn(Visit) -> M]] = shared(None)
+    let stop: Chan[()] = channel(0)
+    let heard = atomic(clock.now_ms().value())
+    // closed once, when the page ends; why, if it was by a panic
+    let over: Chan[()] = channel(0)
+    let ended = atomic(0)
+    let trouble: Shared[Option[Str]] = shared(None)
+    let end = || if ended.compare_and_set(0, 1) { over.close() }
+    let guarded = |f: fn()| if let Err(why) = catch(f) {
+        let _ = trouble.update(|t| if t.is_some() { t } else { Some(why) })
+        end()
+    }
+    let tab = Tab {
+        live: true,
+        form: params(""),
+        key: "",
+        hand: |m| {
+            let waiting = told.update(|ms| if ms.len() < most_waiting() { ms + [m] } else { ms }).len()
+            if waiting >= most_waiting() {
+                end()
+            }
+            select {
+                wake.send(()) => (),
+                _ => (),
+            }
+            ended.get() == 0
+        },
+        work: |f| jobs.send(f),
+        idle: || told.get().is_empty(),
+        clock,
+        tell: |ask| {
+            let _ = asks.update(|all| all + [json.Arr(ask)])
+        },
+        ending: |f| {
+            let _ = endings.update(|all| all + [f])
+        },
+        name: |t| title.set(t),
+        moving: |f| moving.set(Some(f)),
+    }
+    defer {
+        ws.cut()
+        for f in endings.get() {
+            f()
+        }
+    }
+    let _ = group g interleaved until over.recv() {
+        g.go(|| {
+            hear(ws, said, heard, clock)
+            end()
+        })
+        g.go(|| {
+            while clock.now_ms().value() - heard.get() < silence().value() {
+                clock.sleep(20s)
+            }
+            end()
+        })
+        g.go(|| {
+            guarded(|| self.go_on(visit, tab, ws, said, told, wake, asks, title, moving, stop))
+            // the browser answers a close that was sent
+            clock.sleep(2s)
+            end()
+        })
+        g.go(|| {
+            stopped()
+            stop.close()
+        })
+        while let Some(job) = jobs.recv() {
+            g.go(|| guarded(job))
+        }
+    }
+    // for the server to report
+    if let Some(why) = trouble.get() {
+        panic(why)
+    }
+}
+
+// Receives what the browser sends until the connection ends.
+fn hear(ws: websocket.Socket, said: Chan[Said], heard: Atomic, clock: Clock) {
+    let mut messages = websocket.messages(ws, max: 1_048_576)
+    while let Ok(Some(Text(text))) = messages.next() {
+        heard.set(clock.now_ms().value())
+        if text == "" {
+            // a beat, which is answered so that the browser knows that the
+            // server is there
+            if ws.send("").is_err() {
+                return
+            }
+            continue
+        }
+        match json.decode(text) {
+            Ok(s) => said.send(s),
+            Err(_) => {
+                let _ = ws.close(1008, "not a message of a live page")
+                return
+            },
+        }
+    }
+}
+
+// Steps and draws until the page ends.
+fn go_on[S, M](self: Doing[S, M], visit: Visit, tab: Tab[M], ws: websocket.Socket, said: Chan[Said], told: Shared[List[M]], wake: Chan[()], asks: Shared[List[json.Value]], title: Shared[Str], moving: Shared[Option[fn(Visit) -> M]], stop: Chan[()]) {
+    let mut s = match (self.start)(visit, tab) {
+        Ok(s) => s,
+        // loading the page again shows that answer
+        Err(_) => {
+            let _ = ws.send_bytes(written(0, None, true, None, [json.Arr([json.Str("load")])]))
+            return
+        },
+    }
+    let mut shown = Shown { page: bytes([]), title: "", n: 0 }
+    self.show(s, ws, mut shown, 0, asks, title, first: true) ?? { return }
+    while true {
+        let mut n = shown.n
+        select {
+            x = said.recv() => if let Some(x) = x {
+                n = x.n
+                self.take(mut s, x, visit, tab, moving)
+            },
+            wake.recv() => (),
+            stop.recv() => {
+                let _ = ws.close(1001, "going away")
+                return
+            },
+        }
+        // what else is there already is drawn together, but not for ever
+        let mut more = 100
+        while more > 0 {
+            more = more - 1
+            for m in take_all(told) {
+                (self.step)(mut s, m, tab)
+            }
+            select {
+                x = said.recv() => if let Some(x) = x {
+                    n = x.n
+                    self.take(mut s, x, visit, tab, moving)
+                },
+                _ => { more = 0 },
+            }
+        }
+        self.show(s, ws, mut shown, n, asks, title) ?? { return }
+    }
+}
+
+// Takes all out of a list that tasks add to.
+fn take_all[T](from: Shared[List[T]]) -> List[T] {
+    let all = from.get()
+    if !all.is_empty() {
+        let _ = from.update(|now| now.skip(all.len()))
+    }
+    all
+}
+
+// Does what the browser said.
+fn take[S, M](self: Doing[S, M], mut s: S, x: Said, visit: Visit, tab: Tab[M], moving: Shared[Option[fn(Visit) -> M]]) {
+    if let Some(to) = x.u {
+        let there = if to.starts_with("/") { matches(self.parts, to) } else { None }
+        match (moving.get(), there) {
+            (Some(f), Some(parts)) => (self.step)(mut s, f(Visit { request: { visit.request with path: to }, parts }), tab),
+            _ => tab.go_to(to),
+        }
+    } else if let Some(text) = x.m {
+        // one that is none of the type's is from an older version of the
+        // page, or from somebody trying
+        if let Ok(m) = codec.decode(self.messages, text) {
+            (self.step)(mut s, m, { tab with form: params(x.f ?? ""), key: x.k ?? "" })
+        }
+    }
+}
+
+// Draws the page and sends what the browser does not have of it.
+fn show[S, M](self: Doing[S, M], s: S, ws: websocket.Socket, mut shown: Shown, n: Int, asks: Shared[List[json.Value]], title: Shared[Str], first: Bool = false) -> Result[(), IoError] {
+    let page = (self.look)(s).to_str().to_bytes()
+    let title = title.get()
+    let (ops, fresh) = if first { ([], page) } else { patch.diff(shown.page, page) }
+    let new_title = if title != shown.title { Some(title) } else { None }
+    let todo = take_all(asks)
+    if first || !ops.is_empty() || new_title.is_some() || !todo.is_empty() || n != shown.n {
+        let mut out = written(n, if first { None } else { Some(ops) }, first, new_title, todo)
+        out.push_all(fresh)
+        ws.send_bytes(out)?
+    }
+    shown = Shown { page, title, n }
+    Ok(())
+}
+
+// The line before the new bytes.
+fn written(n: Int, ops: Option[List[patch.Op]], whole: Bool, title: Option[Str], todo: List[json.Value]) -> Bytes {
+    let mut fields = [json.field("n", json.Int(n))]
+    if whole {
+        fields.push(json.field("whole", json.Bool(true)))
+    }
+    if let Some(ops) = ops && !ops.is_empty() {
+        fields.push(json.field("ops", json.Arr(ops.map(|o| json.Arr([json.Int(o.keep), json.Int(o.drop), json.Int(o.add)])))))
+    }
+    if let Some(t) = title {
+        fields.push(json.field("title", json.Str(t)))
+    }
+    if !todo.is_empty() {
+        fields.push(json.field("do", json.Arr(todo)))
+    }
+    (json.stringify(json.Obj(fields)) + "\n").to_bytes()
+}
+
+// ---------- the site ----------
+
+// The live pages of a program.
+pub struct Site {
+    clock: Clock,
+    pages: List[Page],
+    trusted: List[Str],
+}
+
+// `trusted` are other origins whose pages may connect to these, such as
+// `["https://www.example.com"]` when a proxy changes the Host.
+pub fn site(clock: Clock, pages: List[Page], trusted: List[Str] = []) -> Site {
+    Site { clock, pages, trusted }
+}
+
+fn find(self: Site, r: http.Request) -> Option[(Page, Visit)] {
+    for p in self.pages {
+        if let Some(parts) = matches(p.pattern, r.path) {
+            return Some((p, Visit { request: r, parts }))
+        }
+    }
+    None
+}
+
+// The answer to a request for one of the pages, or for the script they use.
+// None for any other, which is the program's to answer.
+pub fn answer(self: Site, r: http.Request) -> Option[http.Response] {
+    if r.method != "GET" && r.method != "HEAD" {
+        return None
+    }
+    if r.path == script_path() {
+        let script = |_| http.respond(200, [
+            http.Header { name: "Content-Type", value: "text/javascript; charset=utf-8" },
+            http.Header { name: "Cache-Control", value: "public, max-age=31536000, immutable" },
+        ], script())
+        return Some(http.compressed(script)(r))
+    }
+    self.find(r).map(|f| (f.0.draw)(f.1, self.clock))
+}
+
+// `server`, also taking the WebSockets of these pages. A page stays open for
+// as long as it is looked at, so a connection has no longest time
+// (`conn_ms`); a silent one is still closed. When `stop` closes, the pages
+// are told, and their browsers come back to whoever then answers.
+pub fn server(self: Site, server: http.Server, stop: Chan[()]) -> http.Server {
+    let others = server.streams
+    { server with conn_ms: 0ms, streams: |r| {
+        if !websocket.is_upgrade(r) {
+            return others(r)
+        }
+        let Some((page, visit)) = self.find(r) else { return others(r) }
+        // a browser lets a page of any site open a WebSocket to any other,
+        // with the visitor's cookies, and asks nobody
+        if http.from_other_site({ r with method: "POST" }, self.trusted) {
+            return Some(|c| http.write_response(c, http.text(403, "this page is of another site\n")))
+        }
+        Some(|c| {
+            let ws = websocket.accept(r, c, ["live-" + version()], compress: true)?
+            if ws.protocol() == "" {
+                // the script is of another version of this package
+                ws.send_bytes(written(0, None, true, None, [json.Arr([json.Str("load")])]))?
+                return ws.close()
+            }
+            (page.live)(visit, self.clock, ws, || {
+                let _ = stop.recv()
+            })
+            Ok(())
+        })
+    } }
+}
+
+fn script() -> Str {
+    embed("live.js")
+}
+
+@const
+fn version() -> Str {
+    hash.sha256_hex(script().to_bytes()).slice(0, 12)
+}
+
+fn script_path() -> Str {
+    "/live-{version()}.js"
+}

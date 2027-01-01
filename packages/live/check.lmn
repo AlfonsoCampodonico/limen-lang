@@ -1,0 +1,292 @@
+// The package's tests, on a network in memory and virtual time.
+use hash
+use html
+use http
+use json
+use live
+use patch
+use shape
+use websocket
+
+@derive(shape)
+enum Msg {
+    More,
+    Set(Int),
+    Typed,
+    Say(Str),
+    Heard(Str),
+    Later,
+    Tick,
+    Start,
+    Went(Str),
+    Out,
+    Crash,
+}
+
+struct State {
+    n: Int,
+    user: Str,
+    lines: List[Str],
+}
+
+fn step(mut s: State, m: Msg, tab: live.Tab[Msg], news: live.Hub[Str]) {
+    match m {
+        More => {
+            s.n = s.n + 1
+            tab.title("n is {s.n}")
+        },
+        Set(n) => { s.n = n },
+        Typed => s.lines.push("{tab.form.get("a") ?? "-"} {tab.form.all("b")} {tab.key}"),
+        Say(t) => {
+            let _ = news.tell("room", t)
+        },
+        Heard(t) => s.lines.push(t),
+        Later => tab.run(|| tab.send(Heard("from a task"))),
+        Tick => { s.n = s.n + 100 },
+        Start => tab.every(1s, Tick),
+        Went(to) => s.lines.push("at {to}"),
+        Out => tab.go_to("/login"),
+        Crash => panic("oh <no>"),
+    }
+}
+
+fn room(news: live.Hub[Str], ended: Atomic) -> live.Page {
+    live.page("/room/:name", shape.of(), start: |visit, tab| {
+        let Some(user) = visit.request.cookie("user") else { return Err(http.redirect("/login")) }
+        news.listen(tab, "room", |t| Heard(t))
+        tab.on_move(|v| Went("{v.get("name")} {v.get("q")}"))
+        tab.at_end(|| {
+            let _ = ended.add(1)
+        })
+        tab.title("Room {visit.get("name") ?? ""}")
+        Ok(State { n: visit.int("n") ?? 0, user, lines: [] })
+    }, step: |mut s: State, m: Msg, tab| step(mut s, m, tab, news), view: |s, on| {
+        let lines = html.join(s.lines.map(|l| html"<li>{l}</li>"))
+        html"<p{on.click(Say("\"<&"), ask: "Sure?")}>{s.user} {s.n}</p><ul>{lines}</ul>"
+    })
+}
+
+struct Setup {
+    site: live.Site,
+    news: live.Hub[Str],
+}
+
+fn setup(clock: Clock, ended: Atomic) -> Setup {
+    let news: live.Hub[Str] = live.hub()
+    Setup { site: live.site(clock, [room(news, ended)]), news }
+}
+
+fn head(name: Str, value: Str) -> http.Header {
+    http.Header { name, value }
+}
+
+fn script(site: live.Site) -> Str {
+    let r = site.answer(http.new_request("GET", "/room/a", [head("Cookie", "user=ada")])) ?? panic("no page")
+    let at = r.body.index_of("live-page=\"") ?? panic("no mark")
+    r.body.slice(at + 11, at + 23)
+}
+
+// Runs `f` beside a server of `site`, and stops it.
+fn serving(site: live.Site, listen: Listen, clock: Clock, f: fn(Chan[()])) {
+    let l = listen.on("127.0.0.1:80") ?? panic("no listener")
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| {
+            let s = { site.server(http.server(clock), stop) with log_panics: false }
+            let _ = s.serve_until(l, stop, |r| site.answer(r) ?? http.text(404, "none"))
+        })
+        f(stop)
+    }
+}
+
+// A browser, as far as the protocol goes.
+struct Browser {
+    ws: websocket.Socket,
+    messages: websocket.Messages,
+    page: Bytes,
+    n: Int,
+    title: Str,
+    asked: Str,
+    // why the connection ended
+    code: Int,
+}
+
+fn open(net: Net, rand: Rand, path: Str, version: Str, headers: List[http.Header] = [], user: Str = "ada") -> Browser {
+    let ws = websocket.connect(net, rand, "ws://127.0.0.1:80{path}", [head("Cookie", "user={user}")] + headers, ["live-" + version], compress: true) ?? panic("no socket")
+    Browser { ws, messages: websocket.messages(ws), page: bytes([]), n: 0, title: "", asked: "", code: 0 }
+}
+
+// Takes the next update; false once the connection has ended.
+fn update(mut self: Browser) -> Bool {
+    match self.messages.next() {
+        Ok(Some(Binary(b))) => {
+            let all = b.to_str()
+            let end = all.index_of("\n") ?? panic("no line")
+            let v = json.parse(all.slice(0, end)) ?? panic("no JSON")
+            let fresh = all.slice(end + 1, all.len()).to_bytes()
+            self.n = v.get("n").flat_map(|n| n.as_int()) ?? -1
+            if v.get("whole").is_some() {
+                self.page = fresh
+            } else if let Some(ops) = v.get("ops") {
+                self.page = patch.apply(self.page, (ops.as_list() ?? []).map(|o| {
+                    let at = |i: Int| o.at(i).flat_map(|n| n.as_int()) ?? -1
+                    patch.Op { keep: at(0), drop: at(1), add: at(2) }
+                }), fresh)
+            }
+            if let Some(t) = v.get("title") {
+                self.title = t.as_str() ?? ""
+            }
+            self.asked = v.get("do").map(|d| json.stringify(d)) ?? ""
+            true
+        },
+        Ok(Some(Text(_))) => self.update(),
+        Ok(Some(Close(code, _))) => {
+            self.code = code
+            false
+        },
+        _ => false,
+    }
+}
+
+// Sends a message and takes what comes until it was read.
+fn say(mut self: Browser, m: Str, more: Str = "") -> Str {
+    let n = self.n + 1
+    let _ = self.ws.send("\{\"n\":{n},\"m\":{json.quote(m)}{more}\}")
+    while self.n < n && self.update() {}
+    self.page.to_str()
+}
+
+test "the first drawing is plain HTML" (clock: virtual Clock) {
+    let ended = atomic(0)
+    let site = setup(clock, ended).site
+    let get = |path: Str, cookie: Str| site.answer(http.new_request("GET", path, [head("Cookie", cookie)]))
+    let r = get("/room/the%20hall?n=7", "user=a<b") ?? panic("no page")
+    assert_eq((r.status, r.header("cache-control")), (200, Some("no-store")))
+    assert(r.body.contains("<title>Room the hall</title>"))
+    assert(r.body.contains("<p live-click=\"\{&quot;Say&quot;:[&quot;\\&quot;&lt;&amp;&quot;]\}\" live-ask=\"Sure?\">a&lt;b 7</p><ul></ul></div>"))
+    assert_eq(get("/room/a", "").map(|r| (r.status, r.header("location"))), Some((303, Some("/login"))))
+    assert_eq((get("/room", "user=a").is_none(), get("/room/a/b", "user=a").is_none(), get("/room/%zz", "user=a").is_none()), (true, true, true))
+    assert(site.answer(http.new_request("POST", "/room/a", [head("Cookie", "user=a")])).is_none())
+    let js = get("/live-{script(site)}.js", "") ?? panic("no script")
+    assert_eq(js.header("content-type"), Some("text/javascript; charset=utf-8"))
+    assert(script(site) == hash.sha256_hex(js.body.to_bytes()).slice(0, 12))
+}
+
+test "messages step the page, and what changed comes back" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let ended = atomic(0)
+    let t = setup(clock, ended)
+    serving(t.site, listen, clock) { |stop|
+        let v = script(t.site)
+        let mut b = open(net, rand, "/room/a?n=1", v)
+        assert(b.update())
+        assert_eq((b.title, b.page.to_str().contains(">ada 1</p>")), ("Room a", true))
+        assert(b.say("\"More\"").contains(">ada 2</p>"))
+        assert_eq(b.title, "n is 2")
+        assert(b.say("\{\"Set\":[40]\}").contains(">ada 40</p>"))
+        assert(b.say("\"Typed\"", ",\"f\":\"a=x+%26&b=1&b=2\",\"k\":\"Enter\"").contains("<li>x &amp; [&quot;1&quot;, &quot;2&quot;] Enter</li>"))
+        // nothing the type has: read, and nothing done
+        let before = b.page
+        for bad in ["\"Nothing\"", "\{\"Set\":[\"x\"]\}", "", "\{"] {
+            let _ = b.say(bad)
+            assert_eq((b.page == before, b.title), (true, "n is 2"))
+        }
+        // the address
+        let _ = b.ws.send("\{\"n\":{b.n + 1},\"u\":\"/room/b?q=1\"\}")
+        assert(b.update())
+        assert(b.page.to_str().contains("<li>at Some(&quot;b&quot;) Some(&quot;1&quot;)</li>"))
+        let _ = b.ws.send("\{\"n\":{b.n + 1},\"u\":\"/other\"\}")
+        assert(b.update())
+        assert_eq(b.asked, `[["go","/other"]]`)
+        let _ = b.say("\"Out\"")
+        assert_eq(b.asked, `[["go","/login"]]`)
+        stop.close()
+        assert_eq((b.update(), b.code), (false, 1001))
+    }
+    assert_eq(ended.get(), 1)
+}
+
+test "other tasks reach the page" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let ended = atomic(0)
+    let t = setup(clock, ended)
+    serving(t.site, listen, clock) { |stop|
+        let v = script(t.site)
+        let mut a = open(net, rand, "/room/a", v)
+        let mut b = open(net, rand, "/room/a", v)
+        assert(a.update() && b.update())
+        let _ = a.say("\{\"Say\":[\"hi\"]\}")
+        assert(b.update())
+        assert(b.page.to_str().contains("<li>hi</li>"))
+        let _ = b.say("\"Later\"")
+        while !b.page.to_str().contains("from a task") {
+            assert(b.update())
+        }
+        // a page that is closed is told nothing more
+        let _ = a.ws.close()
+        assert(!a.update())
+        clock.sleep(1s)
+        assert_eq((ended.get(), t.news.tell("room", "still here")), (1, 1))
+        assert(b.update())
+        let _ = b.say("\"Start\"")
+        let from = clock.now_ms()
+        assert(b.update() && b.update())
+        assert(b.page.to_str().contains(">ada 200</p>"))
+        assert_eq(clock.now_ms() - from, 2s)
+        // one that says nothing for long is taken to be gone
+        while b.update() {}
+        assert((clock.now_ms() - from) >= 3min && (clock.now_ms() - from) < 4min)
+        assert_eq(t.news.tell("room", "anyone?"), 0)
+        stop.close()
+    }
+}
+
+test "who may not, and what goes wrong" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let ended = atomic(0)
+    let t = setup(clock, ended)
+    serving(t.site, listen, clock) { |stop|
+        let v = script(t.site)
+        let from = |origin: Str| websocket.connect(net, rand, "ws://127.0.0.1:80/room/a", [head("Cookie", "user=a"), head("Origin", origin)], ["live-" + v]).is_ok()
+        assert_eq((from("https://evil.example"), from("http://127.0.0.1")), (false, true))
+        // a script of another version, and a visitor who has to sign in
+        let mut old = open(net, rand, "/room/a", v)
+        assert(old.update())
+        let ws = websocket.connect(net, rand, "ws://127.0.0.1:80/room/a") ?? panic("no socket")
+        let mut plain = { old with ws, messages: websocket.messages(ws) }
+        assert(plain.update())
+        assert_eq(plain.asked, `[["load"]]`)
+        // a step that panics closes its own page only
+        let mut b = open(net, rand, "/room/a", v)
+        assert(b.update())
+        let _ = b.say("\"Crash\"")
+        assert(!b.update())
+        assert(old.say("\"More\"").contains("ada 1"))
+        // something that is no message
+        let mut c = open(net, rand, "/room/a", v)
+        assert(c.update())
+        let _ = c.ws.send("[")
+        assert_eq((c.update(), c.code), (false, 1008))
+        stop.close()
+    }
+}
+
+test "a page that cannot keep up is closed, and its teller does not wait" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let ended = atomic(0)
+    let t = setup(clock, ended)
+    serving(t.site, listen, clock) { |stop|
+        let b = open(net, rand, "/room/a", script(t.site))
+        clock.sleep(1s)
+        // `b` reads nothing
+        let big = (0..<40_000).map(|i| "{i * 7919 % 99991}").join("")
+        let mut told = 0
+        while t.news.tell("room", "{told}{big}") == 1 && told < 20_000 {
+            told = told + 1
+            if told % 10 == 0 && told < 100 {
+                clock.sleep(1ms)
+            }
+        }
+        assert(told < 20_000)
+        clock.sleep(1s)
+        assert_eq(ended.get(), 1)
+        let _ = b
+        stop.close()
+    }
+}
