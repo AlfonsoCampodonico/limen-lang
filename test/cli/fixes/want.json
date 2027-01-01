@@ -205,7 +205,9 @@
     {
       "name": "match-guard-fix (fixed)",
       "fix": "match-guard-fix.lmn",
-      "codes_after": []
+      "codes_after": [
+        "W0008"
+      ]
     },
     {
       "name": "or-pattern-fix",
@@ -222,7 +224,9 @@
     {
       "name": "or-pattern-fix (fixed)",
       "fix": "or-pattern-fix.lmn",
-      "codes_after": []
+      "codes_after": [
+        "W0008"
+      ]
     },
     {
       "name": "list-pattern-fix",
@@ -239,7 +243,9 @@
     {
       "name": "list-pattern-fix (fixed)",
       "fix": "list-pattern-fix.lmn",
-      "codes_after": []
+      "codes_after": [
+        "W0008"
+      ]
     },
     {
       "name": "mut-nested-once",
