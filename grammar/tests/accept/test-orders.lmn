@@ -1,0 +1,11 @@
+test "turns" for all orders {
+    assert(true)
+}
+
+test "turns with a clock" (clock: virtual Clock, rand: Rand) for all orders {
+    clock.sleep(1h)
+}
+
+test "the words elsewhere" for (all, orders) in [(1, 2)] {
+    assert(all < orders)
+}

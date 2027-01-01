@@ -1,0 +1,5 @@
+fn main(root: Root) {
+    let s = shared([1, 2])
+    s.update(|xs| xs.par_map(|x| x + 1))
+    root.stdout.print("{s.get()}")
+}

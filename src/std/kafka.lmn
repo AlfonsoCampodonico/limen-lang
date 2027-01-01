@@ -1,0 +1,3043 @@
+// Kafka over its own protocol, written in Limen: no C library, only the
+// `Net` the program was granted.
+//
+//   let k = kafka.connect(root.net, root.rand, root.clock, "kafka.shop.svc:9092")?
+//   k.send("orders", kafka.message(json.encode(order), key: Some(order.customer)))?
+//
+//   let c = k.consumer("billing", ["orders"])
+//   c.run(root.signals.stop_requested(), |r| {
+//       let order: Order = json.decode(r.value)?
+//       bill(order)
+//   })?
+//
+// A `Client` is shared by any number of tasks and has none of its own. It
+// asks the cluster where each topic's partitions are, and opens connections
+// to the brokers as requests need them, so a program needs a `net` grant for
+// every broker, by the names the brokers give themselves
+// (`advertised.listeners`).
+//
+// `send` returns once all in-sync replicas have the message. What many tasks
+// send to one partition at the same time goes in one batch: whoever comes
+// while a batch is under way is in the next. A batch that got no answer is
+// sent again under its number, which the broker keeps, so a message is not
+// there twice because a connection was lost, and messages stay in order.
+//
+// A consumer shares a group's partitions with the group's other consumers.
+// Each partition has a task here, which gives the handler one message after
+// the other. Where the group is, is kept in Kafka once the handler has
+// returned `Ok`: every message is handled at least once.
+//
+// For Kafka 2.4 and later, and what speaks its protocol, as Redpanda does.
+use base64
+use compress
+use hash
+use secret
+use time
+
+foreign "limen" {
+    // 1 while a connection nobody is reading is open and the server has sent
+    // nothing
+    fn limen_conn_idle(c: Conn) -> Int
+    // keeps a task that is being cancelled from stopping at a checkpoint
+    // until as many -1 as 1 were given
+    fn limen_hold(n: Int)
+    // the CRC-32C of what came before and then `data`, or -1 where the
+    // processor has no instructions for it
+    fn limen_crc32c(crc: Int, data: Bytes) -> Int
+}
+
+// ---------- messages ----------
+
+// A message to send. `message` and `tombstone` make one; `{ m with ... }`
+// changes one.
+pub struct Message {
+    // None is Kafka's null: in a compacted topic, the key is forgotten
+    pub value: Option[Str],
+    // messages with one key go to one partition, and so stay in order
+    pub key: Option[Str],
+    pub headers: List[(Str, Str)],
+    // the partition, instead of the one the key gives
+    pub partition: Option[Int],
+    // when it happened, instead of now
+    pub time: Option[Int[ms]],
+    ..
+}
+
+// A message holding `value`, which may be any bytes.
+pub fn message(value: Str, key: Option[Str] = None, headers: List[(Str, Str)] = []) -> Message {
+    Message { value: Some(value), key, headers, partition: None, time: None }
+}
+
+// A message that has a compacted topic forget `key`.
+pub fn tombstone(key: Str) -> Message {
+    Message { value: None, key: Some(key), headers: [], partition: None, time: None }
+}
+
+// A message as it was read.
+pub struct Record {
+    pub topic: Str,
+    pub partition: Int,
+    pub offset: Int,
+    pub time: Int[ms],
+    pub key: Option[Str],
+    // "" when `deleted`
+    pub value: Str,
+    // it has no value: a tombstone
+    pub deleted: Bool,
+    pub headers: List[(Str, Str)],
+    ..
+}
+
+// The first header called `name`.
+pub fn header(self: Record, name: Str) -> Option[Str] {
+    self.headers.find(|h| h.0 == name).map(|h| h.1)
+}
+
+// Where a message was put.
+pub struct Sent {
+    pub partition: Int,
+    pub offset: Int,
+    ..
+}
+
+// ---------- logins ----------
+
+// How the client says who it is: `plain`, `scram_sha256`, `scram_sha512` or
+// `token`.
+pub struct Login {
+    how: How,
+    user: Str,
+    password: secret.Secret[Str],
+    token: Option[fn() -> Result[secret.Secret[Str], IoError]],
+}
+
+enum How {
+    Password,
+    Sha256,
+    Sha512,
+    Token,
+}
+
+// A user and a password that are sent as they are (SASL's PLAIN), as
+// Confluent Cloud's API keys and Azure's Event Hubs are. Only over TLS.
+pub fn plain(user: Str, password: secret.Secret[Str]) -> Login {
+    Login { how: Password, user, password, token: None }
+}
+
+// A user and a password that is proved and not sent (SCRAM).
+pub fn scram_sha256(user: Str, password: secret.Secret[Str]) -> Login {
+    Login { how: Sha256, user, password, token: None }
+}
+
+pub fn scram_sha512(user: Str, password: secret.Secret[Str]) -> Login {
+    Login { how: Sha512, user, password, token: None }
+}
+
+// A token (SASL's OAUTHBEARER), which `token` gives for each new connection:
+// keep it there and make a new one when it is about to run out. Only over
+// TLS.
+pub fn token(token: fn() -> Result[secret.Secret[Str], IoError]) -> Login {
+    Login { how: Token, user: "", password: secret.hide(""), token: Some(token) }
+}
+
+fn mechanism(h: How) -> Str {
+    match h {
+        Password => "PLAIN",
+        Sha256 => "SCRAM-SHA-256",
+        Sha512 => "SCRAM-SHA-512",
+        Token => "OAUTHBEARER",
+    }
+}
+
+// What batches are packed with before they are sent. Any way of packing that
+// Kafka has can be read.
+pub enum Packing {
+    Unpacked,
+    Gzip,
+    Zstd,
+    ..
+}
+
+// ---------- the client ----------
+
+// A topic's partition.
+type Part = (Str, Int)
+
+pub struct Client {
+    net: Net,
+    rand: Rand,
+    clock: Clock,
+    given: List[Str],
+    tls: Bool,
+    login: Option[Login],
+    packing: Packing,
+    timeout: Int[ms],
+    max_batch: Int,
+    name: Str,
+    rack: Str,
+    // what is known of the cluster, and how to change it
+    map: fn() -> Cluster,
+    learn: fn(fn(Cluster) -> Cluster) -> (),
+    // takes an idle connection to an address, and puts one back; false when
+    // there are enough
+    take_link: fn(Str) -> Option[Link],
+    put_link: fn(Str, Link) -> Bool,
+    // what a SCRAM password comes to, by the server's salt and rounds, which
+    // takes some milliseconds to work out
+    salted: fn(Str) -> Option[Bytes],
+    keep_salted: fn(Str, Bytes) -> (),
+    // puts messages in a partition's queue and sends from it: `deliver`, which
+    // the queues are captured for
+    deliver: fn(Client, Part, List[(List[Int], Int)], List[Message], Int[ms]) -> Result[List[Int], IoError],
+    // counts up by one
+    count: fn() -> Int,
+}
+
+struct Cluster {
+    brokers: Map[Int, Str],
+    // the partitions' leaders, -1 for none
+    topics: Map[Str, List[Int]],
+    // when each topic was asked for
+    asked: Map[Str, Int[ms]],
+    controller: Int,
+    // the id and the epoch batches are numbered under, once one was given
+    producer: Option[(Int, Int)],
+    closed: Bool,
+}
+
+// A connection to a broker.
+struct Link {
+    conn: Conn,
+    // the last request's number
+    number: Int,
+    // when the login ends, 0 for never
+    until: Int[ms],
+}
+
+// Connect to the cluster that `brokers` are of, `host:port` or several of
+// them with commas between (the port defaults to 9092); one that answers is
+// enough.
+//
+// `tls` connects with TLS, the brokers' certificates checked
+// (`net.trusting(ca)` for a CA of your own, `net.presenting(cert, key)` to
+// show a certificate). A login that would send the password or token where
+// others can read it is refused without TLS unless `weak_login` is true.
+//
+// A `send`, or another call, gives up after `timeout`. Batches hold at most
+// `max_batch` bytes before they are packed, which must not be more than the
+// topics' `max.message.bytes`. `name` is what the brokers' logs and quotas
+// call the program, and `rack` where it runs (an availability zone, say), for
+// consumers to read from a replica there if the brokers let them.
+pub fn connect(net: Net, rand: Rand, clock: Clock, brokers: Str, tls: Bool = false, login: Option[Login] = None, weak_login: Bool = false, packing: Option[Packing] = None, timeout: Int[ms] = 30s, max_batch: Int = 900000, name: Str = "limen", rack: Str = "") -> Result[Client, IoError] {
+    let given = brokers.split(",").map(|b| b.trim()).filter(|b| b != "").map(with_port)
+    if given.is_empty() {
+        return Err(Failed("kafka: no broker's address was given"))
+    }
+    if let Some(b) = given.find(|b| b.contains("://")) {
+        return Err(Failed("kafka: a broker's address is host:port, not `{b}`"))
+    }
+    if let Some(l) = login && !tls && !weak_login && (l.how == Password || l.how == Token) {
+        return Err(Failed("kafka: a {mechanism(l.how)} login sends what others could read without TLS; pass `tls: true`, or `weak_login: true` to allow it"))
+    }
+    let cluster: Shared[Cluster] = shared(Cluster { brokers: map(), topics: map(), asked: map(), controller: -1, producer: None, closed: false })
+    let links: Shared[Map[Str, Chan[Link]]] = shared(map())
+    let salted: Shared[Map[Str, Bytes]] = shared(map())
+    let lanes: Shared[Map[Part, (Chan[Load], Chan[Lane])]] = shared(map())
+    let turn = atomic(rand.int(0, 1000000))
+    let links_to = |address: Str| match links.get().get(address) {
+        Some(c) => c,
+        None => {
+            let fresh: Chan[Link] = channel(32)
+            let now = links.update(|m| if m.contains(address) { m } else { m.merge(map([(address, fresh)])) })
+            now[address]
+        },
+    }
+    let lanes_to = |p: Part| match lanes.get().get(p) {
+        Some(l) => l,
+        None => {
+            let queue: Chan[Load] = channel(1000)
+            let first: Chan[Lane] = channel(1)
+            first.send(Lane { producer: None, number: 0, batch: None, held: None, apart: [] })
+            let now = lanes.update(|m| if m.contains(p) { m } else { m.merge(map([(p, (queue, first))])) })
+            now[p]
+        },
+    }
+    let k = Client {
+        net,
+        rand,
+        clock,
+        given,
+        tls,
+        login,
+        packing: packing ?? Unpacked,
+        timeout,
+        max_batch: max_batch.max(1000),
+        name,
+        rack,
+        map: || cluster.get(),
+        learn: |f| {
+            let _ = cluster.update(f)
+        },
+        take_link: |address| {
+            let c = links_to(address)
+            select {
+                l = c.recv() => l,
+                _ => None,
+            }
+        },
+        put_link: |address, l| {
+            let c = links_to(address)
+            select {
+                c.send(l) => true,
+                _ => false,
+            }
+        },
+        salted: |key| salted.get().get(key),
+        keep_salted: |key, b| {
+            let _ = salted.update(|m| m.merge(map([(key, b)])))
+        },
+        deliver: |k, p, chunks, messages, until| {
+            let (queue, turn) = lanes_to(p)
+            k.deliver(p, queue, turn, chunks, messages, until)
+        },
+        count: || turn.add(1),
+    }
+    k.check_versions()?
+    k.refresh([]).map_error(|e| match e {
+        Closed(why) if login.is_none() => Closed("{why} without a word: it may want a login"),
+        e => e,
+    })?
+    Ok(k)
+}
+
+fn with_port(address: Str) -> Str {
+    if address.contains("]:") || !address.starts_with("[") && address.contains(":") { address } else { address + ":9092" }
+}
+
+// Close the client's connections. Calls under way end as they would; new
+// ones are an `Err`.
+pub fn close(self: Client) {
+    (self.learn)(|m| { m with closed: true })
+    let m = (self.map)()
+    for address in (self.given + m.brokers.values()).distinct() {
+        while let Some(l) = (self.take_link)(address) {
+            l.conn.close()
+        }
+    }
+}
+
+// ---------- requests ----------
+
+// How long a broker may take to answer, besides what it was asked to wait.
+fn patience() -> Int[ms] { 10s }
+
+// Ask the broker at `address`: the answer without its head.
+fn ask(self: Client, address: Str, api: Int, version: Int, body: Bytes, wait: Int[ms] = 0ms) -> Result[Bytes, IoError] {
+    match time.within(self.clock, patience() + wait, || self.exchange(address, api, version, body)) {
+        Err(TimedOut(_)) => Err(TimedOut("kafka: the broker {address} did not answer in time")),
+        r => r,
+    }
+}
+
+fn exchange(self: Client, address: Str, api: Int, version: Int, body: Bytes) -> Result[Bytes, IoError] {
+    if (self.map)().closed {
+        return Err(Failed("kafka: the client was closed"))
+    }
+    let mut l = match self.idle(address) {
+        Some(l) => l,
+        None => self.open(address)?,
+    }
+    let mut whole = false
+    defer if !whole || !(self.put_link)(address, l) {
+        l.conn.close()
+    }
+    let answer = l.call(self.name, api, version, body).map_error(|e| e.prefix("kafka: {address}: "))?
+    whole = true
+    Ok(answer)
+}
+
+// A connection that is open and whose login still lasts.
+fn idle(self: Client, address: Str) -> Option[Link] {
+    while let Some(l) = (self.take_link)(address) {
+        if limen_conn_idle(l.conn) == 1 && (l.until == 0ms || l.until > self.clock.now_ms()) {
+            return Some(l)
+        }
+        l.conn.close()
+    }
+    None
+}
+
+fn open(self: Client, address: Str) -> Result[Link, IoError] {
+    let conn = if self.tls { self.net.connect_tls(address) } else { self.net.connect(address) }.map_error(|e| match e {
+        Denied(why) => Denied("kafka: no grant for the broker {address}, as the cluster calls it: {why}"),
+        e => e.prefix("kafka: {address}: "),
+    })?
+    errdefer conn.close()
+    let mut l = Link { conn, number: 0, until: 0ms }
+    if let Some(login) = self.login {
+        self.log_in(mut l, login, address)?
+    }
+    Ok(l)
+}
+
+// One request and its answer.
+fn call(mut self: Link, name: Str, api: Int, version: Int, body: Bytes) -> Result[Bytes, IoError] {
+    self.number = self.number + 1
+    let mut out = bytes([])
+    out.reserve(body.len() + name.len() + 14)
+    out.add32(body.len() + name.len() + 10)
+    out.add16(api)
+    out.add16(version)
+    out.add32(self.number)
+    out.add_str(name)
+    out.push_all(body)
+    self.conn.write(out.to_str())?
+    let mut got = bytes([])
+    let mut size = 4
+    while got.len() < size {
+        let more = self.conn.read()?
+        if more == "" {
+            return Err(Closed("the broker closed the connection"))
+        }
+        if got.is_empty() {
+            got = more.to_bytes()
+        } else {
+            got.push_all(more.to_bytes())
+        }
+        if size == 4 && got.len() >= 4 {
+            let n = got.i32_be(0).to_int()
+            if n < 4 || n > 1 << 30 {
+                return Err(Failed("what answers does not speak Kafka's protocol, or speaks TLS"))
+            }
+            size = n + 4
+            got.reserve(size - got.len().min(size))
+        }
+    }
+    if got.len() != size || got.i32_be(4).to_int() != self.number {
+        return Err(Failed("the broker answered something that was not asked"))
+    }
+    Ok(got.slice(8, size))
+}
+
+// Ask whichever broker answers, the first ones given last.
+fn ask_any(self: Client, api: Int, version: Int, body: Bytes) -> Result[Bytes, IoError] {
+    let known = (self.map)().brokers.values()
+    let from = (self.count)()
+    let all = known.with_index().map(|p| known[(from + p.0) % known.len()]) + self.given
+    let mut last: Option[IoError] = None
+    for address in all.distinct() {
+        match self.ask(address, api, version, body) {
+            Ok(b) => {
+                return Ok(b)
+            },
+            Err(e) => {
+                last = Some(e)
+            },
+        }
+    }
+    Err(last ?? Failed("kafka: no broker is known"))
+}
+
+// The requests this client makes, in the versions it speaks: those that
+// Kafka 2.4 and every later one have.
+fn versions() -> List[(Int, Int, Str)] {
+    [
+        (0, 8, "Produce"),
+        (1, 11, "Fetch"),
+        (2, 2, "ListOffsets"),
+        (3, 7, "Metadata"),
+        (8, 7, "OffsetCommit"),
+        (9, 5, "OffsetFetch"),
+        (10, 2, "FindCoordinator"),
+        (11, 5, "JoinGroup"),
+        (12, 3, "Heartbeat"),
+        (13, 3, "LeaveGroup"),
+        (14, 3, "SyncGroup"),
+    ]
+}
+
+// A broker too old, or too new, is told here and not in the middle of work.
+fn check_versions(self: Client) -> Result[(), IoError] {
+    let b = self.ask_any(18, 0, bytes([])).map_error(|e| match e {
+        Closed(why) => Closed("{why} before it said anything: it may want {if self.tls { "a login, or no TLS" } else { "TLS, or a login" }}"),
+        e => e,
+    })?
+    let mut r = reading(b)
+    problem(r.int16(), "the brokers' versions")?
+    let mut has: Map[Int, (Int, Int)] = map()
+    for _ in 0..<r.count() {
+        let api = r.int16()
+        let low = r.int16()
+        has[api] = (low, r.int16())
+    }
+    r.whole()?
+    for (api, version, name) in versions() {
+        let (low, high) = has.get(api) ?? (0, -1)
+        if version < low || version > high {
+            return Err(Failed("kafka: the broker has no {name} request of version {version}, which this client needs: it is for Kafka 2.4 and later"))
+        }
+    }
+    Ok(())
+}
+
+// ---------- logging in ----------
+
+fn log_in(self: Client, mut l: Link, login: Login, address: Str) -> Result[(), IoError] {
+    let name = mechanism(login.how)
+    let at = |e: IoError| e.prefix("kafka: {address}: ")
+    let mut hello = bytes([])
+    hello.add_str(name)
+    let b = l.call(self.name, 17, 1, hello).map_error(at)?
+    let mut r = reading(b)
+    let code = r.int16()
+    let offered = r.strs()
+    if code == 33 {
+        return Err(Failed("kafka: the brokers do not take a {name} login; they take {offered.join(", ")} (error 33)"))
+    }
+    if code == 34 {
+        return Err(Failed("kafka: the broker {address} asks for no login here (error 34)"))
+    }
+    problem(code, "the login")?
+    match login.how {
+        Password => {
+            let _ = self.prove(mut l, "\0{login.user}\0{login.password.reveal()}", address)?
+        },
+        Token => {
+            let Some(make) = login.token else { return Err(Failed("kafka: a login without a token")) }
+            let t = make()?
+            let sep = 1.to_char()
+            let said = self.prove(mut l, "n,,{sep}auth=Bearer {t.reveal()}{sep}{sep}", address)?
+            if said != "" {
+                // the broker says why, and wants an answer before it refuses
+                let _ = self.prove(mut l, sep, address)?
+                return Err(Failed("kafka: the broker did not take the token: {said}"))
+            }
+        },
+        Sha256 | Sha512 => {
+            let big = login.how == Sha512
+            let nonce = base64.encode(self.rand.bytes(18))
+            let user = login.user.replace("=", "=3D").replace(",", "=2C")
+            let bare = "n={user},r={nonce}"
+            let first = self.prove(mut l, "n,,{bare}", address)?
+            let field = |text: Str, name: Str| text.split(",").find(|p| p.starts_with(name + "=")).map(|p| p.slice(2, p.len())) ?? ""
+            let theirs = field(first, "r")
+            let rounds = field(first, "i").parse_int() ?? 0
+            let salt = base64.decode(field(first, "s")) ?? bytes([])
+            if !theirs.starts_with(nonce) || theirs.len() == nonce.len() || salt.is_empty() || rounds < 4096 || rounds > 1000000 {
+                return Err(Failed("kafka: the broker's SCRAM answer makes no sense"))
+            }
+            let key = "{rounds} {field(first, "s")}"
+            let salted = match (self.salted)(key) {
+                Some(s) => s,
+                None => {
+                    let s = stretch(big, login.password.reveal().to_bytes(), salt, rounds)
+                    (self.keep_salted)(key, s)
+                    s
+                },
+            }
+            let client_key = mac(big, salted, "Client Key")
+            let stored = if big { hash.sha512(client_key) } else { hash.sha256(client_key) }
+            let final = "c=biws,r={theirs}"
+            let all = "{bare},{first},{final}"
+            let mut proof = mac(big, stored, all)
+            for i in 0..<proof.len() {
+                proof[i] = proof[i] ^ client_key[i]
+            }
+            let last = self.prove(mut l, "{final},p={base64.encode(proof)}", address)?
+            let server = mac(big, mac(big, salted, "Server Key"), all)
+            if !hash.equal(base64.decode(field(last, "v")) ?? bytes([]), server) {
+                return Err(Failed("kafka: the broker did not prove that it knows the password, so it may not be the one meant"))
+            }
+        },
+    }
+    Ok(())
+}
+
+// Send one piece of a login, and return the broker's.
+fn prove(self: Client, mut l: Link, text: Str, address: Str) -> Result[Str, IoError] {
+    let mut out = bytes([])
+    out.add_bytes(text.to_bytes())
+    let b = l.call(self.name, 36, 1, out).map_error(|e| e.prefix("kafka: {address}: "))?
+    let mut r = reading(b)
+    let code = r.int16()
+    let why = r.maybe_str()
+    let said = r.bytes().to_str()
+    let lasts = r.int64()
+    r.whole()?
+    if code != 0 {
+        return Err(Failed("kafka: the broker refused the login: {why ?? named(code)} (error {code})"))
+    }
+    if lasts > 0 && lasts < 1 << 40 {
+        // a new connection logs in again before the broker closes this one
+        l.until = self.clock.now_ms() + (lasts * 8 / 10).with_unit(ms)
+    }
+    Ok(said)
+}
+
+fn mac(big: Bool, key: Bytes, text: Str) -> Bytes {
+    if big { hash.hmac_sha512(key, text.to_bytes()) } else { hash.hmac_sha256(key, text.to_bytes()) }
+}
+
+// PBKDF2 with HMAC, one block of it.
+fn stretch(big: Bool, password: Bytes, salt: Bytes, rounds: Int) -> Bytes {
+    let first = (salt + bytes([0, 0, 0, 1])).to_str()
+    let mut u = mac(big, password, first)
+    let mut out = u
+    for _ in 1..<rounds {
+        u = mac(big, password, u.to_str())
+        for i in 0..<out.len() {
+            out[i] = out[i] ^ u[i]
+        }
+    }
+    out
+}
+
+// ---------- the cluster ----------
+
+// Ask for the brokers and for where the partitions of `topics` are.
+fn refresh(self: Client, topics: List[Str]) -> Result[(), IoError] {
+    let mut out = bytes([])
+    out.add_list(topics, |mut o: Bytes, t: Str| o.add_str(t))
+    // do not make a topic that is not there
+    out.push(0)
+    let b = self.ask_any(3, 7, out)?
+    let mut r = reading(b)
+    let _ = r.int32()
+    let mut brokers: Map[Int, Str] = map()
+    for _ in 0..<r.count() {
+        let id = r.int32()
+        let host = r.str()
+        let port = r.int32()
+        let _ = r.maybe_str()
+        brokers[id] = if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" }
+    }
+    let _ = r.maybe_str()
+    let controller = r.int32()
+    let mut leaders: Map[Str, List[Int]] = map()
+    let mut wrong: List[(Str, Int)] = []
+    for _ in 0..<r.count() {
+        let code = r.int16()
+        let name = r.str()
+        let _ = r.int8()
+        let mut places: List[(Int, Int)] = []
+        for _ in 0..<r.count() {
+            let _ = r.int16()
+            let index = r.int32()
+            places.push((index, r.int32()))
+            let _ = r.int32()
+            for _ in 0..<3 {
+                for _ in 0..<r.count() {
+                    let _ = r.int32()
+                }
+            }
+        }
+        if code == 0 {
+            leaders[name] = places.sort_by(|p| p.0).map(|p| p.1)
+        } else {
+            wrong.push((name, code))
+        }
+    }
+    r.whole()?
+    let now = self.clock.now_ms()
+    (self.learn)(|m| {
+        let kept = m.topics.filter(|t, _| !wrong.any(|w| w.0 == t && w.1 == 3))
+        { m with brokers, controller, topics: kept.merge(leaders), asked: m.asked.merge(leaders.map_values(|_| now)) }
+    })
+    for (name, code) in wrong {
+        problem(code, "topic `{name}`")?
+    }
+    Ok(())
+}
+
+// Whether trying again soon may help.
+fn passing(e: IoError) -> Bool {
+    match e {
+        Denied(_) => false,
+        _ => match error_code(e) {
+            Some(code) => [2, 3, 5, 6, 7, 8, 9, 13, 14, 15, 16, 19, 20, 27, 41, 56, 60, 72, 74, 75, 78, 80, 89].contains(code),
+            None => !e.message().contains("certificate") && !e.message().contains("the client was closed"),
+        },
+    }
+}
+
+// Runs `f` until it is done, tells why it never will be, or `timeout` has
+// passed.
+fn keep_trying[T](self: Client, f: fn() -> Result[T, IoError]) -> Result[T, IoError] {
+    let until = self.clock.now_ms() + self.timeout
+    let mut pause = 50ms
+    while true {
+        match f() {
+            Ok(x) => {
+                return Ok(x)
+            },
+            Err(e) => {
+                if !passing(e) || self.clock.now_ms() + pause > until {
+                    return Err(e)
+                }
+            },
+        }
+        self.clock.sleep(pause)
+        pause = (pause * 2).min(1s)
+    }
+    Err(Failed("kafka: unreachable"))
+}
+
+// The leaders of the topic's partitions, as known, or asked for when that was
+// long ago.
+fn leaders(self: Client, topic: Str) -> Result[List[Int], IoError] {
+    let m = (self.map)()
+    if let Some(l) = m.topics.get(topic) && (m.asked.get(topic) ?? 0ms) > self.clock.now_ms() - 5min {
+        return Ok(l)
+    }
+    // a topic just made is not known to every broker at once, so it is asked
+    // for a few times, over a second and a half
+    let tries = atomic(0)
+    let found = self.keep_trying(|| match self.refresh([topic]) {
+        Err(e) if error_code(e) == Some(3) && tries.add(1) >= 5 => Ok(None),
+        Err(e) => Err(e),
+        Ok(()) => Ok(Some((self.map)().topics.get(topic) ?? [])),
+    })?
+    match found {
+        Some(l) => Ok(l),
+        None => Err(NotFound("kafka: no such topic: `{topic}` (error 3)")),
+    }
+}
+
+// The address of the partition's leader.
+fn leader(self: Client, p: Part) -> Result[Str, IoError] {
+    let all = self.leaders(p.0)?
+    let Some(id) = all.get(p.1) else {
+        return Err(Failed("kafka: topic `{p.0}` has no partition {p.1}, only {all.len()} of them (error 37)"))
+    }
+    match (self.map)().brokers.get(id) {
+        Some(a) => Ok(a),
+        None => Err(Failed("kafka: partition {p.1} of `{p.0}` has no leader now (error 5)")),
+    }
+}
+
+// The cluster's topics, by name, without Kafka's own.
+pub fn topics(self: Client) -> Result[List[Str], IoError] {
+    let mut out = bytes([])
+    out.add32(-1)
+    out.push(0)
+    let b = self.keep_trying(|| self.ask_any(3, 7, out))?
+    let mut r = reading(b)
+    let _ = r.int32()
+    for _ in 0..<r.count() {
+        let _ = r.int32()
+        let _ = r.str()
+        let _ = r.int32()
+        let _ = r.maybe_str()
+    }
+    let _ = r.maybe_str()
+    let _ = r.int32()
+    let mut names: List[Str] = []
+    for _ in 0..<r.count() {
+        let _ = r.int16()
+        let name = r.str()
+        if r.int8() == 0 {
+            names.push(name)
+        }
+        for _ in 0..<r.count() {
+            r.skip(14)
+            for _ in 0..<3 {
+                let n = r.count()
+                r.skip(n * 4)
+            }
+        }
+    }
+    r.whole()?
+    Ok(names.sort())
+}
+
+// Make a topic. With `replicas` 0 the brokers' own number is taken, as it is
+// for `partitions` 0. `settings` are Kafka's topic settings:
+// `[("cleanup.policy", "compact")]`. One that is there already is
+// `Err(AlreadyExists(...))`.
+pub fn create_topic(self: Client, name: Str, partitions: Int = 0, replicas: Int = 0, settings: List[(Str, Str)] = []) -> Result[(), IoError] {
+    let mut out = bytes([])
+    out.add32(1)
+    out.add_str(name)
+    out.add32(if partitions < 1 { -1 } else { partitions })
+    out.add16(if replicas < 1 { -1 } else { replicas })
+    out.add32(0)
+    out.add_list(settings, |mut o: Bytes, s: (Str, Str)| {
+        o.add_str(s.0)
+        o.add_str(s.1)
+    })
+    out.add32(8000)
+    out.push(0)
+    self.keep_trying(|| {
+        let mut r = reading(self.ask_controller(19, 4, out)?)
+        let _ = r.int32()
+        for _ in 0..<r.count() {
+            let _ = r.str()
+            let code = r.int16()
+            let why = r.maybe_str() ?? ""
+            if code == 36 {
+                return Err(AlreadyExists("kafka: topic `{name}` exists already (error 36)"))
+            }
+            problem(code, "topic `{name}`", why)?
+        }
+        r.whole()
+    })
+}
+
+// Delete a topic and all that is in it.
+pub fn delete_topic(self: Client, name: Str) -> Result[(), IoError] {
+    let mut out = bytes([])
+    out.add32(1)
+    out.add_str(name)
+    out.add32(8000)
+    let there = self.keep_trying(|| {
+        let mut r = reading(self.ask_controller(20, 3, out)?)
+        let _ = r.int32()
+        for _ in 0..<r.count() {
+            let _ = r.str()
+            let code = r.int16()
+            // not an error here, where it would be tried again
+            if code == 3 {
+                return Ok(false)
+            }
+            problem(code, "topic `{name}`")?
+        }
+        r.whole()?
+        Ok(true)
+    })?
+    if !there {
+        return Err(NotFound("kafka: no such topic: `{name}` (error 3)"))
+    }
+    (self.learn)(|m| { m with topics: m.topics.filter(|t, _| t != name) })
+    Ok(())
+}
+
+fn ask_controller(self: Client, api: Int, version: Int, body: Bytes) -> Result[Bytes, IoError] {
+    self.refresh([])?
+    let m = (self.map)()
+    match m.brokers.get(m.controller) {
+        Some(a) => self.ask(a, api, version, body, 8s),
+        None => Err(Failed("kafka: the cluster has no controller now (error 41)")),
+    }
+}
+
+// ---------- sending ----------
+
+// What one call has for a partition.
+struct Load {
+    messages: List[Message],
+    size: Int,
+    until: Int[ms],
+    // tells the call the first message's offset, or why it has none
+    answer: fn(Result[Int, IoError]) -> (),
+}
+
+// What sending to a partition has come to. One task at a time has it; when it
+// is stopped midway, the next one goes on with the batch.
+struct Lane {
+    // the id and epoch its batches are numbered under, and the next number
+    producer: Option[(Int, Int)],
+    number: Int,
+    batch: Option[Batch],
+    // it did not fit in the batch
+    held: Option[Load],
+    // refused together: each goes alone, to learn which one it is
+    apart: List[Load],
+}
+
+struct Batch {
+    loads: List[Load],
+    count: Int,
+    // as it goes to the broker, once it has a number
+    data: Bytes,
+    // whether a broker may have it, an answer having been lost
+    doubt: Bool,
+    until: Int[ms],
+}
+
+// Send a message, and return where it was put once every in-sync replica has
+// it. Any number of tasks may send at once, and what goes to one partition
+// meanwhile shares a batch.
+//
+// An `Err` says that the message was refused, or that no broker said in time
+// that it has it, in which case it may be there. So may one whose task was
+// cancelled while it waited.
+pub fn send(self: Client, topic: Str, m: Message) -> Result[Sent, IoError] {
+    Ok(self.send_all(topic, [m])?[0])
+}
+
+// Send many messages, and return where each was put, in their order.
+// Messages for one partition are put there in their order, and all those
+// with one key are for one. On an `Err` some of them may be there.
+pub fn send_all(self: Client, topic: Str, messages: List[Message]) -> Result[List[Sent], IoError] {
+    if messages.is_empty() {
+        return Ok([])
+    }
+    let n = (self.leaders(topic)?).len()
+    if n == 0 {
+        return Err(Failed("kafka: topic `{topic}` has no partitions"))
+    }
+    let until = self.clock.now_ms() + self.timeout
+    // the messages of each partition, in chunks that fit in a batch
+    let mut chunks: Map[Int, List[(List[Int], Int)]] = map()
+    let mut loose = (self.count)() % n
+    let mut loose_size = 0
+    for (i, m) in messages.with_index() {
+        let size = m.size()
+        let p = match m.partition {
+            Some(p) => p,
+            None => match m.key {
+                Some(key) => key_partition(key, n),
+                None => {
+                    // those without a key go to one partition until a batch
+                    // of them is worth its while
+                    if loose_size + size > 200000 && loose_size > 0 {
+                        loose = (loose + 1) % n
+                        loose_size = 0
+                    }
+                    loose_size = loose_size + size
+                    loose
+                },
+            },
+        }
+        if p < 0 || p >= n {
+            return Err(Failed("kafka: topic `{topic}` has no partition {p}, only {n} of them (error 37)"))
+        }
+        if !chunks.contains(p) {
+            chunks[p] = []
+        }
+        let last = chunks[p].len() - 1
+        if last < 0 || chunks[p][last].1 + size > self.max_batch {
+            chunks[p].push(([i], size))
+        } else {
+            chunks[p][last].0.push(i)
+            chunks[p][last].1 = chunks[p][last].1 + size
+        }
+    }
+    let all = chunks.entries()
+    let results = if all.len() == 1 {
+        [(self.deliver)(self, (topic, all[0].0), all[0].1, messages, until)]
+    } else {
+        group g {
+            for (p, list) in all {
+                g.go(|| (self.deliver)(self, (topic, p), list, messages, until))
+            }
+        }
+    }
+    let mut sent = messages.map(|_| Sent { partition: -1, offset: -1 })
+    for (r, (p, list)) in results.zip(all) {
+        for (first, (ids, _)) in (r?).zip(list) {
+            for (d, i) in ids.with_index() {
+                sent[i] = Sent { partition: p, offset: if first < 0 { -1 } else { first + d } }
+            }
+        }
+    }
+    Ok(sent)
+}
+
+// About how many bytes the message takes in a batch.
+fn size(self: Message) -> Int {
+    let mut n = 30 + (self.key.map(|k| k.len()) ?? 0) + (self.value.map(|v| v.len()) ?? 0)
+    for (k, v) in self.headers {
+        n = n + k.len() + v.len() + 10
+    }
+    n
+}
+
+// The partition of a key, the same as Kafka's Java client gives it, so that
+// programs in both agree.
+fn key_partition(key: Str, partitions: Int) -> Int {
+    (murmur2(key.to_bytes()) & 0x7fffffff) % partitions
+}
+
+fn murmur2(data: Bytes) -> Int {
+    let m = 0x5bd1e995
+    let n = data.len()
+    let mut h = (0x9747b28c ^ n) & 0xffffffff
+    let mut i = 0
+    while i + 4 <= n {
+        let mut k = data.u32_le(i).to_int() *% m & 0xffffffff
+        k = k ^ k >> 24
+        k = k *% m & 0xffffffff
+        h = h *% m & 0xffffffff
+        h = h ^ k
+        i = i + 4
+    }
+    let left = n - i
+    if left > 2 {
+        h = h ^ data[i + 2] << 16
+    }
+    if left > 1 {
+        h = h ^ data[i + 1] << 8
+    }
+    if left > 0 {
+        h = h ^ data[i]
+        h = h *% m & 0xffffffff
+    }
+    h = h ^ h >> 13
+    h = h *% m & 0xffffffff
+    h ^ h >> 15
+}
+
+// Put the chunks in the partition's queue, and wait until each is answered,
+// sending what is in the queue whenever nobody else does: the first offset of
+// each chunk.
+fn deliver(self: Client, p: Part, queue: Chan[Load], turn: Chan[Lane], chunks: List[(List[Int], Int)], messages: List[Message], until: Int[ms]) -> Result[List[Int], IoError] {
+    let answers: List[Chan[Result[Int, IoError]]] = chunks.map(|_| channel(1))
+    let loads = chunks.zip(answers).map(|x| {
+        let (c, a) = x
+        Load { messages: if c.0.len() == messages.len() { messages } else { c.0.map(|i| messages[i]) }, size: c.1, until, answer: |r| a.send(r) }
+    })
+    let n = loads.len()
+    let mut queued = 0
+    let mut offsets: List[Int] = []
+    while offsets.len() < n {
+        let at = offsets.len()
+        select {
+            r = answers[at].recv() if at < queued => offsets.push((r ?? Err(Failed("kafka: unreachable")))?),
+            queue.send(loads[queued.min(n - 1)]) if queued < n => { queued = queued + 1 },
+            taken = turn.recv() => {
+                // nothing may stand between taking the lane and the `defer`
+                // that gives it back: the task may be cancelled at any call
+                let mut lane = taken ?? panic("kafka: unreachable")
+                defer {
+                    limen_hold(1)
+                    defer limen_hold(-1)
+                    turn.send(lane)
+                }
+                self.drive(p, queue, mut lane)
+            },
+        }
+    }
+    Ok(offsets)
+}
+
+// Send one batch of what is in the queue, or the one that was left.
+fn drive(self: Client, p: Part, queue: Chan[Load], mut lane: Lane) {
+    if lane.batch.is_none() {
+        self.gather(queue, mut lane)
+    }
+    let mut pause = 50ms
+    while let Some(b) = lane.batch {
+        match self.push(p, mut lane) {
+            Ok(first) => lane.settle(Ok(first)),
+            Err(e) => {
+                let code = error_code(e)
+                if code == Some(45) || code == Some(47) || code == Some(59) || code == Some(90) {
+                    // the broker has lost track of the numbers, or has given
+                    // the id's place to another: begin anew, unless this
+                    // batch may be there under the old ones
+                    lane.producer = None
+                    (self.learn)(|m| { m with producer: None })
+                    if lane.batch.map(|b| b.doubt) ?? false {
+                        lane.settle(Err(e))
+                    } else {
+                        lane.batch = Some({ b with data: bytes([]) })
+                    }
+                } else if !passing(e) {
+                    lane.refuse(e)
+                } else if self.clock.now_ms() + pause > b.until {
+                    lane.settle(Err(match e {
+                        TimedOut(_) => e,
+                        e => TimedOut("kafka: gave up sending to partition {p.1} of `{p.0}`: {e.message()}"),
+                    }))
+                } else {
+                    self.clock.sleep(pause)
+                    pause = (pause * 2).min(1s)
+                    // a new leader is found out about by asking
+                    let _ = self.refresh([p.0])
+                }
+            },
+        }
+    }
+}
+
+// Take what is in the queue for a batch.
+fn gather(self: Client, queue: Chan[Load], mut lane: Lane) {
+    limen_hold(1)
+    defer limen_hold(-1)
+    let now = self.clock.now_ms()
+    let mut loads: List[Load] = []
+    let mut size = 0
+    let mut count = 0
+    let mut more = true
+    while more {
+        let mut next = lane.held
+        lane.held = None
+        if next.is_none() && !lane.apart.is_empty() {
+            if loads.is_empty() {
+                next = Some(lane.apart[0])
+                lane.apart = lane.apart.skip(1)
+            }
+            more = false
+        } else if next.is_none() {
+            select {
+                l = queue.recv() => { next = l },
+                _ => { more = false },
+            }
+        }
+        if let Some(l) = next {
+            if l.until <= now {
+                (l.answer)(Err(TimedOut("kafka: the message waited for its turn until there was no time left")))
+            } else if size > 0 && size + l.size > self.max_batch {
+                lane.held = next
+                more = false
+            } else {
+                loads.push(l)
+                size = size + l.size
+                count = count + l.messages.len()
+            }
+        }
+    }
+    if !loads.is_empty() {
+        let until = loads.map(|l| l.until).max() ?? now
+        lane.batch = Some(Batch { loads, count, data: bytes([]), doubt: false, until })
+    }
+}
+
+// Answer the calls that have part of the batch, and be done with it.
+fn settle(mut self: Lane, r: Result[Int, IoError]) {
+    limen_hold(1)
+    defer limen_hold(-1)
+    let Some(b) = self.batch else { return }
+    let mut before = 0
+    for l in b.loads {
+        (l.answer)(r.map(|first| if first < 0 { -1 } else { first + before }))
+        before = before + l.messages.len()
+    }
+    self.batch = None
+    if r.is_ok() {
+        self.number = (self.number + b.count) & 0x7fffffff
+    } else if b.doubt {
+        // whether its numbers are used nobody knows
+        self.producer = None
+        self.number = -1
+    }
+}
+
+// The broker will not have the batch.
+fn refuse(mut self: Lane, e: IoError) {
+    let Some(b) = self.batch else { return }
+    if b.loads.len() > 1 && [2, 10, 32, 87].contains(error_code(e) ?? 0) {
+        limen_hold(1)
+        defer limen_hold(-1)
+        self.apart = b.loads + self.apart
+        self.batch = None
+    } else {
+        self.settle(Err(if error_code(e) == Some(10) && b.count > 1 {
+            Failed("{e.message()}; `connect` takes a smaller `max_batch`")
+        } else {
+            e
+        }))
+    }
+}
+
+// Give the batch to the partition's leader, once.
+fn push(self: Client, p: Part, mut lane: Lane) -> Result[Int, IoError] {
+    let mut b = lane.batch ?? panic("kafka: unreachable")
+    if b.data.is_empty() {
+        let (id, epoch) = match lane.producer {
+            Some(x) => x,
+            None => {
+                let x = self.producer_id(lane.number < 0)?
+                lane.producer = Some(x)
+                lane.number = 0
+                x
+            },
+        }
+        b.data = encoded(b.loads.flat_map(|l| l.messages), self.clock.now_ms(), id, epoch, lane.number, self.packing)
+        lane.batch = Some(b)
+    }
+    let address = self.leader(p)?
+    let mut out = bytes([])
+    out.reserve(b.data.len() + p.0.len() + 40)
+    out.add16(-1)
+    out.add16(-1)
+    out.add32(patience().value())
+    out.add32(1)
+    out.add_str(p.0)
+    out.add32(1)
+    out.add32(p.1)
+    out.add_bytes(b.data)
+    // until there is an answer, it may be there
+    let sure = b.doubt
+    lane.batch = Some({ b with doubt: true })
+    let mut r = reading(self.ask(address, 0, 8, out, 5s)?)
+    if r.count() != 1 {
+        return Err(strange())
+    }
+    let _ = r.str()
+    if r.count() != 1 {
+        return Err(strange())
+    }
+    let _ = r.int32()
+    let code = r.int16()
+    let first = r.int64()
+    r.skip(16)
+    for _ in 0..<r.count() {
+        let _ = r.int32()
+        let _ = r.maybe_str()
+    }
+    let why = r.maybe_str() ?? ""
+    let _ = r.int32()
+    r.whole()?
+    // after these a replica has it, and may become the leader
+    if code != 0 && code != 7 && code != 20 {
+        lane.batch = Some({ b with doubt: sure })
+    }
+    // it has the batch already, and has forgotten where
+    if code == 46 {
+        return Ok(-1)
+    }
+    problem(code, "partition {p.1} of `{p.0}`", why)?
+    Ok(first)
+}
+
+// An id to number batches under: the client's, or one of its own for a
+// partition.
+fn producer_id(self: Client, fresh: Bool) -> Result[(Int, Int), IoError] {
+    if let Some(x) = (self.map)().producer && !fresh {
+        return Ok(x)
+    }
+    let mut out = bytes([])
+    out.add16(-1)
+    out.add32(60000)
+    let mut r = reading(self.ask_any(22, 1, out)?)
+    let _ = r.int32()
+    problem(r.int16(), "a producer id")?
+    let id = r.int64()
+    let epoch = r.int16()
+    r.whole()?
+    if !fresh {
+        (self.learn)(|m| { m with producer: Some((id, epoch)) })
+    }
+    Ok((id, epoch))
+}
+
+// ---------- batches ----------
+
+// The messages as Kafka keeps them (a record batch of format 2).
+fn encoded(messages: List[Message], now: Int[ms], id: Int, epoch: Int, number: Int, packing: Packing) -> Bytes {
+    let first = (messages[0].time ?? now).value()
+    let mut last = first
+    let mut body = bytes([])
+    let mut one = bytes([])
+    for (i, m) in messages.with_index() {
+        let at = (m.time ?? now).value()
+        last = last.max(at)
+        one.clear()
+        one.push(0)
+        one.add_var(at - first)
+        one.add_var(i)
+        one.add_piece(m.key)
+        one.add_piece(m.value)
+        one.add_var(m.headers.len())
+        for (name, value) in m.headers {
+            one.add_piece(Some(name))
+            one.add_piece(Some(value))
+        }
+        body.add_var(one.len())
+        body.push_all(one)
+    }
+    let (kind, packed) = match packing {
+        Unpacked => (0, body),
+        Gzip => (1, compress.gzip(body, 6)),
+        Zstd => (4, compress.zstd(body, 3)),
+    }
+    let mut out = bytes([])
+    out.reserve(packed.len() + 61)
+    out.add64(0)
+    out.add32(packed.len() + 49)
+    out.add32(-1)
+    out.push(2)
+    // the checksum of what follows it
+    out.add32(0)
+    out.add16(kind)
+    out.add32(messages.len() - 1)
+    out.add64(first)
+    out.add64(last)
+    out.add64(id)
+    out.add16(epoch)
+    out.add32(number)
+    out.add32(messages.len())
+    out.push_all(packed)
+    out.put_u32_be(17, crc32c(out.slice(21, out.len())).to_uint32())
+    out
+}
+
+// Where the whole batches in `data` end, and the offset after them, or `from`
+// when there is none.
+fn beyond(data: Bytes, from: Int) -> (Int, Int) {
+    let mut at = 0
+    let mut next = from
+    while at + 61 <= data.len() {
+        let size = data.i32_be(at + 8).to_int()
+        if size < 49 || at + 12 + size > data.len() {
+            break
+        }
+        next = next.max(data.i64_be(at) + (if data[at + 16] == 2 { data.i32_be(at + 23).to_int() } else { 0 }) + 1)
+        at = at + 12 + size
+    }
+    (at, next)
+}
+
+// The records in the whole batches of `data`, from the offset `from` on,
+// without those of transactions that were given up (`undone`: a producer's id
+// and the transaction's first offset).
+fn records(topic: Str, partition: Int, data: Bytes, from: Int, undone: List[(Int, Int)]) -> Result[List[Record], Str] {
+    let mut out: List[Record] = []
+    let mut left = undone.sort_by(|u| u.1)
+    let mut bad: List[Int] = []
+    let mut at = 0
+    while at + 61 <= data.len() {
+        let base = data.i64_be(at)
+        let size = data.i32_be(at + 8).to_int()
+        if size < 49 || at + 12 + size > data.len() {
+            break
+        }
+        let end = at + 12 + size
+        if data[at + 16] != 2 {
+            return Err("kafka: partition {partition} of `{topic}` has messages of a format from before Kafka 0.11 at offset {base}, which this client does not read")
+        }
+        if crc32c(data.slice(at + 21, end)) != data.u32_be(at + 17).to_int() {
+            return Err("kafka: the messages at offset {base} of partition {partition} of `{topic}` are damaged: their checksum is another")
+        }
+        let kind = data.i16_be(at + 21).to_int()
+        let last = base + data.i32_be(at + 23).to_int()
+        let first_time = data.i64_be(at + 27)
+        let max_time = data.i64_be(at + 35)
+        let id = data.i64_be(at + 43)
+        let count = data.i32_be(at + 57).to_int()
+        while !left.is_empty() && left[0].1 <= last {
+            bad.push(left[0].0)
+            left = left.skip(1)
+        }
+        let body = data.slice(at + 61, end)
+        at = end
+        if kind & 32 != 0 {
+            // the end of a transaction, and not a message
+            let mut r = reading(body)
+            r.skip_var()
+            r.skip(1)
+            r.skip_var()
+            r.skip_var()
+            r.skip_var()
+            r.skip(2)
+            if r.int16() == 0 {
+                bad = bad.filter(|b| b != id)
+            }
+            continue
+        }
+        if kind & 16 != 0 && bad.contains(id) || last < from {
+            continue
+        }
+        let plain = match kind & 7 {
+            0 => body,
+            1 => compress.gunzip(body, most())?,
+            2 => unsnappy(body)?,
+            3 => unlz4(body)?,
+            4 => compress.unzstd(body, most())?,
+            k => {
+                return Err("kafka: messages packed in a way this client does not know ({k})")
+            },
+        }
+        let mut r = reading(plain)
+        for _ in 0..<count {
+            r.skip_var()
+            r.skip(1)
+            let t = r.var()
+            let offset = base + r.var()
+            let key = r.piece()
+            let value = r.piece()
+            let n = r.var()
+            let mut headers: List[(Str, Str)] = []
+            if n < 0 || n > r.left() {
+                r.bad = true
+            } else {
+                for _ in 0..<n {
+                    let name = r.piece() ?? ""
+                    headers.push((name, r.piece() ?? ""))
+                }
+            }
+            if r.bad {
+                return Err("kafka: a message in the batch at offset {base} of partition {partition} of `{topic}` makes no sense")
+            }
+            if offset >= from {
+                // bit 3: the broker's time, one for the whole batch
+                let time = if kind & 8 != 0 { max_time } else { first_time +% t }
+                out.push(Record { topic, partition, offset, time: time.with_unit(ms), key, value: value ?? "", deleted: value.is_none(), headers })
+            }
+        }
+    }
+    Ok(out)
+}
+
+// The most a batch may hold once unpacked.
+fn most() -> Int { 1 << 28 }
+
+// CRC-32C (Castagnoli), a byte at a time where the processor has no
+// instructions for it.
+fn crc32c(data: Bytes) -> Int {
+    let quick = limen_crc32c(0, data)
+    if quick >= 0 {
+        return quick
+    }
+    let table = crc_table()
+    let mut c = 0xffffffff
+    for i in 0..<data.len() {
+        c = table[(c ^ data[i]) & 255] ^ c >> 8
+    }
+    c ^ 0xffffffff
+}
+
+@const
+fn crc_table() -> List[Int] {
+    (0..<256).map(|n| {
+        let mut c = n
+        for _ in 0..<8 {
+            c = if c & 1 == 1 { c >> 1 ^ 0x82f63b78 } else { c >> 1 }
+        }
+        c
+    })
+}
+
+// Copy `n` bytes from `back` bytes before the end to the end.
+fn repeat(mut out: Bytes, back: Int, n: Int) {
+    let from = out.len() - back
+    if back >= n {
+        out.push_all(out.slice(from, from + n))
+    } else {
+        for i in 0..<n {
+            out.push(out[from + i])
+        }
+    }
+}
+
+// Snappy, bare or in the blocks Java's library writes.
+fn unsnappy(data: Bytes) -> Result[Bytes, Str] {
+    let mut out = bytes([])
+    if data.len() >= 16 && data[0] == 0x82 && data.slice(1, 8).to_str() == "SNAPPY\0" {
+        let mut at = 16
+        while at + 4 <= data.len() {
+            let n = data.i32_be(at).to_int()
+            if n < 0 || at + 4 + n > data.len() {
+                return Err(torn())
+            }
+            unsnappy_block(data.slice(at + 4, at + 4 + n), mut out)?
+            at = at + 4 + n
+        }
+    } else {
+        unsnappy_block(data, mut out)?
+    }
+    Ok(out)
+}
+
+fn torn() -> Str { "kafka: a packed batch makes no sense" }
+
+fn unsnappy_block(d: Bytes, mut out: Bytes) -> Result[(), Str] {
+    let start = out.len()
+    // the size once unpacked, seven bits at a time
+    let mut size = 0
+    let mut at = 0
+    let mut shift = 0
+    while true {
+        if at >= d.len() || shift > 28 {
+            return Err(torn())
+        }
+        let b = d[at]
+        at = at + 1
+        size = size | (b & 127) << shift
+        shift = shift + 7
+        if b < 128 {
+            break
+        }
+    }
+    if start + size > most() {
+        return Err("kafka: a packed batch holds more than {most()} bytes")
+    }
+    out.reserve(size.min(d.len() * 64))
+    while at < d.len() {
+        let tag = d[at]
+        at = at + 1
+        let extra = match tag & 3 {
+            0 => (tag >> 2).max(59) - 59,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        }
+        if at + extra > d.len() {
+            return Err(torn())
+        }
+        let mut x = 0
+        for i in 0..<extra {
+            x = x | d[at + i] << (8 * i)
+        }
+        at = at + extra
+        if tag & 3 == 0 {
+            let n = (if extra == 0 { tag >> 2 } else { x }) + 1
+            if n > d.len() - at {
+                return Err(torn())
+            }
+            out.push_all(d.slice(at, at + n))
+            at = at + n
+        } else {
+            let n = if tag & 3 == 1 { (tag >> 2 & 7) + 4 } else { (tag >> 2) + 1 }
+            let back = if tag & 3 == 1 { tag >> 5 << 8 | x } else { x }
+            if back == 0 || back > out.len() - start || out.len() + n > start + size {
+                return Err(torn())
+            }
+            repeat(mut out, back, n)
+        }
+        if out.len() > start + size {
+            return Err(torn())
+        }
+    }
+    if out.len() == start + size { Ok(()) } else { Err(torn()) }
+}
+
+// LZ4's frame format. Its checksums are not looked at: the batch has one.
+fn unlz4(d: Bytes) -> Result[Bytes, Str] {
+    let mut out = bytes([])
+    if d.len() < 7 || d.u32_le(0).to_int() != 0x184d2204 {
+        return Err(torn())
+    }
+    let flags = d[4]
+    let mut at = 7 + (if flags & 8 != 0 { 8 } else { 0 }) + if flags & 1 != 0 { 4 } else { 0 }
+    while true {
+        if at + 4 > d.len() {
+            return Err(torn())
+        }
+        let word = d.u32_le(at).to_int()
+        at = at + 4
+        if word == 0 {
+            return Ok(out)
+        }
+        let n = word & 0x7fffffff
+        if n > d.len() - at {
+            return Err(torn())
+        }
+        if word >> 31 == 1 {
+            out.push_all(d.slice(at, at + n))
+        } else {
+            unlz4_block(d, at, at + n, mut out)?
+        }
+        at = at + n + if flags & 16 != 0 { 4 } else { 0 }
+    }
+    Err(torn())
+}
+
+fn unlz4_block(d: Bytes, from: Int, end: Int, mut out: Bytes) -> Result[(), Str] {
+    let mut at = from
+    while at < end {
+        let token = d[at]
+        at = at + 1
+        let mut n = token >> 4
+        if n == 15 {
+            n = n + lz4_more(d, mut at, end)
+        }
+        if n > end - at {
+            return Err(torn())
+        }
+        out.push_all(d.slice(at, at + n))
+        at = at + n
+        if at == end {
+            // the last piece has nothing to repeat
+            return Ok(())
+        }
+        if at + 2 > end {
+            return Err(torn())
+        }
+        let back = d.u16_le(at).to_int()
+        at = at + 2
+        let mut m = token & 15
+        if m == 15 {
+            m = m + lz4_more(d, mut at, end)
+        }
+        m = m + 4
+        if back == 0 || back > out.len() {
+            return Err(torn())
+        }
+        if out.len() + m > most() {
+            return Err("kafka: a packed batch holds more than {most()} bytes")
+        }
+        repeat(mut out, back, m)
+    }
+    Ok(())
+}
+
+// The rest of a length, in bytes of 255 and a last one.
+fn lz4_more(d: Bytes, mut at: Int, end: Int) -> Int {
+    let mut n = 0
+    while at < end {
+        let b = d[at]
+        at = at + 1
+        n = n + b
+        if b < 255 {
+            break
+        }
+    }
+    n
+}
+
+// ---------- reading ----------
+
+// What a broker gave for one partition.
+struct Got {
+    part: Part,
+    code: Int,
+    // the offset after the last message that is there
+    end: Int,
+    data: Bytes,
+    undone: List[(Int, Int)],
+    // the replica to read from instead, -1 for none
+    nearer: Int,
+}
+
+// Ask the broker at `address` for what it has from each offset on. It waits
+// until it has something, at most `wait`.
+fn fetch(self: Client, address: Str, wants: List[(Part, Int)], wait: Int[ms], each: Int = 1048576) -> Result[List[Got], IoError] {
+    let mut out = bytes([])
+    out.add32(-1)
+    out.add32(wait.value())
+    out.add32(1)
+    out.add32(52428800)
+    // only what is committed
+    out.push(1)
+    // no session
+    out.add32(0)
+    out.add32(-1)
+    out.add_list(wants.group_by(|w| w.0.0).entries(), |mut o: Bytes, t: (Str, List[(Part, Int)])| {
+        o.add_str(t.0)
+        o.add_list(t.1, |mut o: Bytes, w: (Part, Int)| {
+            o.add32(w.0.1)
+            o.add32(-1)
+            o.add64(w.1)
+            o.add64(-1)
+            o.add32(each)
+        })
+    })
+    out.add32(0)
+    out.add_str(self.rack)
+    let mut r = reading(self.ask(address, 1, 11, out, wait)?)
+    let _ = r.int32()
+    problem(r.int16(), "reading")?
+    let _ = r.int32()
+    let mut got: List[Got] = []
+    for _ in 0..<r.count() {
+        let topic = r.str()
+        for _ in 0..<r.count() {
+            let partition = r.int32()
+            let code = r.int16()
+            let _ = r.int64()
+            let end = r.int64()
+            let _ = r.int64()
+            let mut undone: List[(Int, Int)] = []
+            for _ in 0..<r.count() {
+                let id = r.int64()
+                undone.push((id, r.int64()))
+            }
+            let nearer = r.int32()
+            got.push(Got { part: (topic, partition), code, end, data: r.bytes(), undone, nearer })
+        }
+    }
+    r.whole()?
+    Ok(got)
+}
+
+// Read from a partition, without a group: the messages from `offset` on, up
+// to about a megabyte of them, or none when none came within `wait`. The next
+// ones start after the last one's offset.
+pub fn read(self: Client, topic: Str, partition: Int, offset: Int, wait: Int[ms] = 500ms) -> Result[List[Record], IoError] {
+    let p = (topic, partition)
+    let mut from = offset
+    let until = self.clock.now_ms() + wait
+    while true {
+        let left = (until - self.clock.now_ms()).max(0ms)
+        let g = self.keep_trying(|| {
+            let got = self.fetch(self.leader(p)?, [(p, from)], left)?
+            let Some(g) = got.first() else { return Err(strange()) }
+            if let Err(e) = problem(g.code, "partition {partition} of `{topic}`") {
+                if passing(e) {
+                    self.refresh([topic])?
+                }
+                return Err(e)
+            }
+            Ok(g)
+        })?
+        let found = records(topic, partition, g.data, from, g.undone).map_error(|e| Failed(e))?
+        let (_, next) = beyond(g.data, from)
+        // a batch may hold nothing to give: the end of a transaction, or what
+        // a compacted topic has forgotten
+        if !found.is_empty() || next == from && self.clock.now_ms() >= until {
+            return Ok(found)
+        }
+        from = next
+    }
+    Ok([])
+}
+
+// A partition's first offset and the one its next message will have.
+pub struct Span {
+    pub partition: Int,
+    pub first: Int,
+    pub next: Int,
+    ..
+}
+
+// Where each partition of the topic begins and ends.
+pub fn spans(self: Client, topic: Str) -> Result[List[Span], IoError] {
+    let n = (self.leaders(topic)?).len()
+    let all = (0..<n).map(|p| (topic, p))
+    let first = self.offsets(all, -2)?
+    let next = self.offsets(all, -1)?
+    Ok((0..<n).map(|p| Span { partition: p, first: first[(topic, p)], next: next[(topic, p)] }))
+}
+
+// The first offset whose message is of `time` or later, in each partition of
+// the topic; the end of a partition that has none.
+pub fn offsets_at(self: Client, topic: Str, time: Int[ms]) -> Result[List[Int], IoError] {
+    let n = (self.leaders(topic)?).len()
+    let all = (0..<n).map(|p| (topic, p))
+    let found = self.offsets(all, time.value().max(0))?
+    let next = self.offsets(all, -1)?
+    Ok(all.map(|p| if found[p] < 0 { next[p] } else { found[p] }))
+}
+
+// For each partition the offset at `time`, or at the end (-1) or the start
+// (-2).
+fn offsets(self: Client, parts: List[Part], time: Int) -> Result[Map[Part, Int], IoError] {
+    self.keep_trying(|| {
+        let mut found: Map[Part, Int] = map()
+        let mut by: Map[Str, List[Part]] = map()
+        for p in parts {
+            let a = self.leader(p)?
+            by[a] = (by.get(a) ?? []) + [p]
+        }
+        for (address, those) in by.entries() {
+            let mut out = bytes([])
+            out.add32(-1)
+            out.push(1)
+            out.add_list(those.group_by(|p| p.0).entries(), |mut o: Bytes, t: (Str, List[Part])| {
+                o.add_str(t.0)
+                o.add_list(t.1, |mut o: Bytes, p: Part| {
+                    o.add32(p.1)
+                    o.add64(time)
+                })
+            })
+            let mut r = reading(self.ask(address, 2, 2, out)?)
+            let _ = r.int32()
+            for _ in 0..<r.count() {
+                let topic = r.str()
+                for _ in 0..<r.count() {
+                    let p = r.int32()
+                    let code = r.int16()
+                    let _ = r.int64()
+                    found[(topic, p)] = r.int64()
+                    if let Err(e) = problem(code, "partition {p} of `{topic}`") {
+                        if passing(e) {
+                            self.refresh([topic])?
+                        }
+                        return Err(e)
+                    }
+                }
+            }
+            r.whole()?
+        }
+        if !parts.all(|p| found.contains(p)) {
+            return Err(strange())
+        }
+        Ok(found)
+    })
+}
+
+// How many messages the group `name` still has before it in each partition
+// of the topic. A partition it has not read from counts whole.
+pub fn lag(self: Client, name: Str, topic: Str) -> Result[List[Int], IoError] {
+    let spans = self.spans(topic)?
+    let t = team(self, name)
+    let at = self.keep_trying(|| t.committed(spans.map(|s| (topic, s.partition))))?
+    Ok(spans.map(|s| (s.next - (at.get((topic, s.partition)) ?? s.first).max(s.first)).max(0)))
+}
+
+// ---------- groups ----------
+
+// Where a consumer begins in a partition its group has not read from.
+pub enum Start {
+    Earliest,
+    Latest,
+}
+
+// How a group's partitions are shared out, which its consumers must agree on.
+pub enum Sharing {
+    // evenly, and when consumers come or go only what has to move does (the
+    // `cooperative-sticky` of other clients). Java's consumer takes part with
+    // its own settings
+    Sticky,
+    // each topic's partitions in rows, all handed back whenever a consumer
+    // comes or goes (`range`): for a group with consumers that know no other
+    Range,
+}
+
+// One consumer of a group. It holds no connection until it runs.
+pub struct Consumer {
+    client: Client,
+    name: Str,
+    topics: List[Str],
+    start: Start,
+    sharing: Sharing,
+    session: Int[ms],
+    grace: Int[ms],
+    report: Option[fn(Event)],
+}
+
+// A consumer of `topics` in the group `name`.
+//
+// One that is not heard of for `session` is taken for dead, and its
+// partitions go to the others. When a partition is taken from it, or the
+// program is to stop, the handler has `grace` to end before it is cancelled.
+// `report` hears what happens, for a log.
+pub fn consumer(self: Client, name: Str, topics: List[Str], start: Option[Start] = None, sharing: Option[Sharing] = None, session: Int[ms] = 45s, grace: Int[ms] = 20s, report: Option[fn(Event)] = None) -> Consumer {
+    Consumer { client: self, name, topics: topics.distinct(), start: start ?? Earliest, sharing: sharing ?? Sticky, session, grace, report }
+}
+
+// What becomes of a consumer.
+pub enum Event {
+    // partitions it has from now on
+    Gained(List[(Str, Int)]),
+    // partitions it has no more
+    Gave(List[(Str, Int)]),
+    // the handler returned this for the message, or the first of the
+    // messages, at this topic, partition and offset, and will get it again
+    Failing(Str, Int, Int, Str),
+    // what the group had read up to is not there any more, and it goes on at
+    // this offset
+    Skipped(Str, Int, Int),
+    // the cluster: the consumer goes on trying
+    Trouble(Str),
+    ..
+}
+
+// An event as a line for a log.
+pub fn line(self: Event) -> Str {
+    let list = |ps: List[(Str, Int)]| ps.map(|p| "{p.0}/{p.1}").join(", ")
+    match self {
+        Gained(ps) => "kafka: reading {list(ps)}",
+        Gave(ps) => "kafka: no longer reading {list(ps)}",
+        Failing(topic, p, offset, why) => "kafka: {topic}/{p} at {offset} failed and will be tried again: {why}",
+        Skipped(topic, p, offset) => "kafka: {topic}/{p} no longer has what comes next, going on at {offset}",
+        Trouble(why) => why,
+    }
+}
+
+// Whether a person should look at it.
+pub fn is_failure(self: Event) -> Bool {
+    match self {
+        Gained(_) | Gave(_) => false,
+        _ => true,
+    }
+}
+
+// The group and who coordinates it.
+struct Team {
+    client: Client,
+    name: Str,
+    coordinator: fn() -> Str,
+    set_coordinator: fn(Str) -> (),
+}
+
+// This consumer in its group, as of the last time the group shared out.
+struct Member {
+    id: Str,
+    generation: Int,
+    // when it is the one who shares out: how many partitions each topic had
+    counted: Map[Str, Int],
+}
+
+fn team(client: Client, name: Str) -> Team {
+    let at = shared("")
+    Team { client, name, coordinator: || at.get(), set_coordinator: |a| at.set(a) }
+}
+
+// Ask the group's coordinator. The caller hands back the codes of the answer
+// to `heed`.
+fn ask(self: Team, api: Int, version: Int, body: Bytes, wait: Int[ms] = 0ms) -> Result[Bytes, IoError] {
+    if (self.coordinator)() == "" {
+        let mut out = bytes([])
+        out.add_str(self.name)
+        out.push(0)
+        let mut r = reading(self.client.ask_any(10, 2, out)?)
+        let _ = r.int32()
+        let code = r.int16()
+        let why = r.maybe_str() ?? ""
+        let _ = r.int32()
+        let host = r.str()
+        let port = r.int32()
+        r.whole()?
+        problem(code, "group `{self.name}`", why)?
+        (self.set_coordinator)(if host.contains(":") { "[{host}]:{port}" } else { "{host}:{port}" })
+    }
+    let r = self.client.ask((self.coordinator)(), api, version, body, wait)
+    if r.is_err() {
+        (self.set_coordinator)("")
+    }
+    r
+}
+
+fn heed(self: Team, code: Int) -> Result[(), IoError] {
+    if [14, 15, 16].contains(code) {
+        (self.set_coordinator)("")
+    }
+    problem(code, "group `{self.name}`")
+}
+
+// The offsets the group is to go on from, for the partitions that have one.
+fn committed(self: Team, parts: List[Part]) -> Result[Map[Part, Int], IoError] {
+    let mut out = bytes([])
+    out.add_str(self.name)
+    out.add_list(parts.group_by(|p| p.0).entries(), |mut o: Bytes, t: (Str, List[Part])| {
+        o.add_str(t.0)
+        o.add_list(t.1, |mut o: Bytes, p: Part| o.add32(p.1))
+    })
+    let mut r = reading(self.ask(9, 5, out)?)
+    let _ = r.int32()
+    let mut found: Map[Part, Int] = map()
+    let mut wrong = 0
+    for _ in 0..<r.count() {
+        let topic = r.str()
+        for _ in 0..<r.count() {
+            let p = r.int32()
+            let offset = r.int64()
+            let _ = r.int32()
+            let _ = r.maybe_str()
+            let code = r.int16()
+            if code != 0 {
+                wrong = code
+            } else if offset >= 0 {
+                found[(topic, p)] = offset
+            }
+        }
+    }
+    let code = r.int16()
+    r.whole()?
+    self.heed(if code != 0 { code } else { wrong })?
+    Ok(found)
+}
+
+// Keep in Kafka where the group is.
+fn commit(self: Team, m: Member, offsets: List[(Part, Int)]) -> Result[(), IoError] {
+    if offsets.is_empty() {
+        return Ok(())
+    }
+    let mut out = bytes([])
+    out.add_str(self.name)
+    out.add32(m.generation)
+    out.add_str(m.id)
+    out.add16(-1)
+    out.add_list(offsets.group_by(|o| o.0.0).entries(), |mut o: Bytes, t: (Str, List[(Part, Int)])| {
+        o.add_str(t.0)
+        o.add_list(t.1, |mut o: Bytes, x: (Part, Int)| {
+            o.add32(x.0.1)
+            o.add64(x.1)
+            o.add32(-1)
+            o.add16(-1)
+        })
+    })
+    let mut r = reading(self.ask(8, 7, out)?)
+    let _ = r.int32()
+    let mut wrong = 0
+    for _ in 0..<r.count() {
+        let _ = r.str()
+        for _ in 0..<r.count() {
+            let _ = r.int32()
+            let code = r.int16()
+            if code != 0 {
+                wrong = code
+            }
+        }
+    }
+    r.whole()?
+    self.heed(wrong)
+}
+
+fn heartbeat(self: Team, m: Member) -> Result[(), IoError] {
+    let mut out = bytes([])
+    out.add_str(self.name)
+    out.add32(m.generation)
+    out.add_str(m.id)
+    out.add16(-1)
+    let mut r = reading(self.ask(12, 3, out)?)
+    let _ = r.int32()
+    let code = r.int16()
+    r.whole()?
+    self.heed(code)
+}
+
+fn leave(self: Team, m: Member) -> Result[(), IoError] {
+    let mut out = bytes([])
+    out.add_str(self.name)
+    out.add32(1)
+    out.add_str(m.id)
+    out.add16(-1)
+    let mut r = reading(self.ask(13, 3, out)?)
+    let _ = r.int32()
+    self.heed(r.int16())
+}
+
+// One who takes part in the sharing: its topics, and what it has now.
+struct Sharer {
+    id: Str,
+    topics: List[Str],
+    has: List[Part],
+    // the group's generation in which it was given that
+    since: Int,
+}
+
+fn sharing_name(s: Sharing) -> Str {
+    match s {
+        Sticky => "cooperative-sticky",
+        Range => "range",
+    }
+}
+
+// Tell the group that this consumer is there and has `owned`, and learn which
+// partitions it is to have. Each step that moves it forward is kept with
+// `now`.
+fn join(self: Consumer, t: Team, m: Member, owned: List[Part], now: fn(Member)) -> Result[List[Part], IoError] {
+    let mut about = bytes([])
+    about.add16(2)
+    about.add_list(self.topics.sort(), |mut o: Bytes, x: Str| o.add_str(x))
+    let mut since = bytes([])
+    since.add32(m.generation)
+    about.add_bytes(since)
+    about.add_list(owned.group_by(|p| p.0).entries(), |mut o: Bytes, x: (Str, List[Part])| {
+        o.add_str(x.0)
+        o.add_list(x.1, |mut o: Bytes, p: Part| o.add32(p.1))
+    })
+    about.add32(m.generation)
+    let rebalance = self.grace + 40s
+    let mut out = bytes([])
+    out.add_str(self.name)
+    out.add32(self.session.value())
+    out.add32(rebalance.value())
+    out.add_str(m.id)
+    out.add16(-1)
+    out.add_str("consumer")
+    out.add32(1)
+    out.add_str(sharing_name(self.sharing))
+    out.add_bytes(about)
+    // the answer comes when all have joined
+    let mut r = reading(t.ask(11, 5, out, rebalance + 5s)?)
+    let _ = r.int32()
+    let code = r.int16()
+    let generation = r.int32()
+    let _ = r.str()
+    let leader = r.str()
+    let id = r.str()
+    let mut sharers: List[Sharer] = []
+    for _ in 0..<r.count() {
+        let id = r.str()
+        let _ = r.maybe_str()
+        sharers.push(sharer(id, r.bytes()))
+    }
+    r.whole()?
+    if code == 79 {
+        // the first time, the coordinator gives a name to join under
+        now({ m with id })
+        return self.join(t, { m with id }, owned, now)
+    }
+    if code == 23 {
+        return Err(Failed("kafka: the consumers of group `{self.name}` share partitions out in other ways than `{sharing_name(self.sharing)}`; pass `sharing: Some(kafka.Range)` if that is theirs (error 23)"))
+    }
+    t.heed(code)?
+    let mut me = Member { id, generation, counted: map() }
+    let mut shares: List[(Str, List[Part])] = []
+    if leader == id {
+        let names = sharers.flat_map(|s| s.topics).distinct()
+        for topic in names {
+            match self.client.leaders(topic) {
+                Ok(l) => { me.counted[topic] = l.len() },
+                // another's topic that is not there is not this one's concern
+                Err(e) => if error_code(e) != Some(3) || self.topics.contains(topic) { return Err(e) },
+            }
+        }
+        shares = match self.sharing {
+            Sticky => share_sticky(sharers, me.counted),
+            Range => share_range(sharers, me.counted),
+        }
+    }
+    let mut out = bytes([])
+    out.add_str(self.name)
+    out.add32(generation)
+    out.add_str(id)
+    out.add16(-1)
+    out.add_list(shares, |mut o: Bytes, s: (Str, List[Part])| {
+        o.add_str(s.0)
+        let mut a = bytes([])
+        a.add16(1)
+        a.add_list(s.1.group_by(|p| p.0).entries(), |mut o: Bytes, x: (Str, List[Part])| {
+            o.add_str(x.0)
+            o.add_list(x.1, |mut o: Bytes, p: Part| o.add32(p.1))
+        })
+        a.add32(-1)
+        o.add_bytes(a)
+    })
+    let mut r = reading(t.ask(14, 3, out, rebalance + 5s)?)
+    let _ = r.int32()
+    let code = r.int16()
+    let share = r.bytes()
+    r.whole()?
+    t.heed(code)?
+    now(me)
+    if share.is_empty() {
+        return Ok([])
+    }
+    let mut r = reading(share)
+    let _ = r.int16()
+    let parts = r.parts()
+    // other clients may have put more behind it
+    if r.bad { Err(strange()) } else { Ok(parts) }
+}
+
+// What a consumer says of itself when it joins.
+fn sharer(id: Str, about: Bytes) -> Sharer {
+    let mut r = reading(about)
+    let version = r.int16()
+    let topics = r.strs()
+    let note = r.bytes()
+    let has = if version >= 1 { r.parts() } else { [] }
+    let since = if version >= 2 { r.int32() } else if note.len() >= 4 { note.i32_be(note.len() - 4).to_int() } else { -1 }
+    Sharer { id, topics, has: if r.bad { [] } else { has }, since }
+}
+
+// Each consumer's partitions, by topic in rows: the first ones get one more
+// when they do not come out even.
+fn share_range(sharers: List[Sharer], counted: Map[Str, Int]) -> List[(Str, List[Part])] {
+    let mut out: Map[Str, List[Part]] = map(sharers.map(|s| (s.id, [])))
+    for (topic, n) in counted.entries() {
+        let those = sharers.filter(|s| s.topics.contains(topic)).map(|s| s.id).sort()
+        let mut from = 0
+        for (i, id) in those.with_index() {
+            let size = n / those.len() + if i < n % those.len() { 1 } else { 0 }
+            for p in from..<from + size {
+                out[id].push((topic, p))
+            }
+            from = from + size
+        }
+    }
+    out.entries()
+}
+
+// Each consumer's partitions, as evenly as their topics allow, moving as few
+// as that takes. One that is to move from a consumer that still has it is
+// given to nobody: that one lets go of it and joins again, and then it is
+// free. So no partition is read by two at a time.
+fn share_sticky(sharers: List[Sharer], counted: Map[Str, Int]) -> List[(Str, List[Part])] {
+    // who has each partition now; of two who say so, the one told so last
+    let mut holder: Map[Part, (Str, Int)] = map()
+    for s in sharers {
+        for p in s.has {
+            if p.1 >= (counted.get(p.0) ?? 0) || !s.topics.contains(p.0) {
+                continue
+            }
+            match holder.get(p) {
+                Some((_, since)) if since > s.since => (),
+                Some((_, since)) if since == s.since => { holder[p] = ("", since) },
+                _ => { holder[p] = (s.id, s.since) },
+            }
+        }
+    }
+    let mut out: Map[Str, List[Part]] = map(sharers.sort_by(|s| s.id).map(|s| (s.id, [])))
+    let mut free: List[Part] = []
+    for (topic, n) in counted.entries() {
+        for p in 0..<n {
+            match holder.get((topic, p)) {
+                Some((id, _)) if id != "" => out[id].push((topic, p)),
+                _ => free.push((topic, p)),
+            }
+        }
+    }
+    let wants = map(sharers.map(|s| (s.id, s.topics)))
+    let takers = |topic: Str| wants.keys().filter(|id| wants[id].contains(topic)).sort()
+    let of: Map[Str, List[Str]] = map(counted.keys().map(|t| (t, takers(t))))
+    // those with the fewest takers first
+    for p in free.sort_by(|p| (of[p.0].len(), p)) {
+        if let Some(id) = of[p.0].min_by(|id| out[id].len()) {
+            out[id].push(p)
+        }
+    }
+    // from those with the most to those with the least, until nobody has two
+    // more than another who could have one of them
+    let mut moving = true
+    while moving {
+        moving = false
+        search: for from in out.keys().sort_by(|id| -out[id].len()) {
+            for to in out.keys().sort_by(|id| out[id].len()) {
+                if out[to].len() > out[from].len() - 2 {
+                    break
+                }
+                if let Some(p) = out[from].reverse().find(|p| wants[to].contains(p.0)) {
+                    out[from] = out[from].filter(|x| x != p)
+                    out[to].push(p)
+                    moving = true
+                    break search
+                }
+            }
+        }
+    }
+    out.entries().map(|x| (x.0, x.1.filter(|p| match holder.get(p) {
+        Some((h, _)) => h == x.0 || h == "",
+        None => true,
+    }).sort()))
+}
+
+// ---------- running a consumer ----------
+
+// What a fetch brought for one partition, still packed.
+struct Chunk {
+    data: Bytes,
+    from: Int,
+    next: Int,
+    undone: List[(Int, Int)],
+}
+
+// A partition this consumer has.
+struct Place {
+    part: Part,
+    // the offset after the last message the handler is done with
+    done: fn() -> Int,
+    set_done: fn(Int) -> (),
+    // the offset to fetch next
+    next: fn() -> Int,
+    set_next: fn(Int) -> (),
+    // how many chunks wait for the handler, after adding so many
+    waiting: fn(Int) -> Int,
+    // takes the partition for a fetch, and lets go of it
+    take: fn() -> Bool,
+    give: fn() -> (),
+    // the broker to read from instead of the leader, -1 for none
+    nearer: fn() -> Int,
+    set_nearer: fn(Int) -> (),
+}
+
+// A place, its chunks, and channels that close: when it is to end, when it
+// has to, and when it has.
+type Seat = (Place, Chan[Chunk], Chan[()], Chan[()], Chan[()])
+
+fn seat(part: Part, from: Int) -> Seat {
+    let done = atomic(from)
+    let next = atomic(from)
+    let waiting = atomic(0)
+    let taken = atomic(0)
+    let nearer = atomic(-1)
+    let place = Place {
+        part,
+        done: || done.get(),
+        set_done: |n| done.set(n),
+        next: || next.get(),
+        set_next: |n| next.set(n),
+        waiting: |n| waiting.add(n),
+        take: || taken.compare_and_set(0, 1),
+        give: || taken.set(0),
+        nearer: || nearer.get(),
+        set_nearer: |n| nearer.set(n),
+    }
+    (place, channel(2), channel(0), channel(0), channel(0))
+}
+
+// Give `handle` the messages of this consumer's share of the partitions,
+// those of one partition one after another, until `stop` closes; then the
+// handlers under way have the consumer's `grace` to end, and the others of
+// the group take over at once.
+//
+// A message is done when `handle` returns `Ok`. After an `Err` it is given the
+// same one again, after a pause that grows from half a second to 30, and the
+// partition waits. One that can never be handled is the handler's to set
+// aside: log it or send it to another topic, and return `Ok`. What is done
+// is kept in Kafka every second and at the end, so after a crash the last
+// second's messages come again.
+//
+// `run` tries again while brokers are away. It returns an `Err` only when
+// trying again is no use, such as for a topic that does not exist or a login
+// that is refused. A panic in `handle` ends it and is passed on.
+pub fn run(self: Consumer, stop: Chan[()], handle: fn(Record) -> Result[(), dyn Error]) -> Result[(), IoError] {
+    self.go(stop, |rs, done, attempt| {
+        for r in rs {
+            if !attempt(r.offset, || handle(r)) {
+                return
+            }
+            done(r.offset + 1)
+        }
+    })
+}
+
+// As `run`, with all that has come of a partition at once, up to about a
+// megabyte: for writing many rows in one statement. After an `Err` all of
+// them are given again.
+pub fn run_batches(self: Consumer, stop: Chan[()], handle: fn(List[Record]) -> Result[(), dyn Error]) -> Result[(), IoError] {
+    self.go(stop, |rs, _done, attempt| {
+        let _ = attempt(rs[0].offset, || handle(rs))
+    })
+}
+
+// What the consumer's heart tells it.
+enum Beat {
+    // the group shares out anew
+    Again(Int),
+    // it is out of the group
+    Out(Int, Str),
+}
+
+fn tell(self: Consumer, e: Event) {
+    if let Some(f) = self.report {
+        f(e)
+    }
+}
+
+fn go(self: Consumer, stop: Chan[()], work: fn(List[Record], fn(Int), fn(Int, fn() -> Result[(), dyn Error]) -> Bool)) -> Result[(), IoError] {
+    if self.topics.is_empty() || self.name == "" {
+        return Err(Failed("kafka: a consumer needs a group's name and a topic"))
+    }
+    let k = self.client
+    let clock = k.clock
+    // how many partitions there were when it began
+    let mut counted: Map[Str, Int] = map()
+    for topic in self.topics {
+        counted[topic] = (k.leaders(topic)?).len()
+    }
+    let began = counted
+    let t = team(k, self.name)
+    let me = shared(Member { id: "", generation: -1, counted: map() })
+    let seats: Shared[List[Seat]] = shared([])
+    // closes at the end, for what then still runs
+    let down: Chan[()] = channel(0)
+    // why it cannot go on; None for a panic
+    let ended: Chan[Option[IoError]] = channel(1)
+    let beats: Chan[Beat] = channel(1)
+    let result: Shared[Result[(), IoError]] = shared(Ok(()))
+    let _ = group g interleaved until down.recv() {
+        g.go(|| self.beat(t, || me.get(), beats))
+        let mut kept: Map[Part, Int] = map()
+        let mut fetchers: List[Int] = []
+        let mut going = true
+        let mut joining = true
+        let mut pause = 100ms
+        let mut looked = clock.now_ms()
+        while going {
+            if joining {
+                if self.sharing == Range {
+                    // all is handed back before it is shared out anew
+                    self.let_go(t, me.get(), seats, |_| true, mut kept)
+                }
+                let owned = seats.get().map(|s| s.0.part)
+                let r = group j until stop.recv() {
+                    j.go(|| self.join(t, me.get(), owned, |m| me.set(m)))
+                }
+                match r.get(0) {
+                    Some(Some(Ok(parts))) => {
+                        joining = false
+                        pause = 100ms
+                        if owned.any(|p| !parts.contains(p)) {
+                            self.let_go(t, me.get(), seats, |p| !parts.contains(p), mut kept)
+                            joining = true
+                        }
+                        let fresh = parts.filter(|p| !owned.contains(p))
+                        let from = group j until stop.recv() {
+                            j.go(|| self.places(t, fresh, began))
+                        }
+                        match from.get(0) {
+                            Some(Some(Ok(from))) => {
+                                for p in fresh {
+                                    let s = seat(p, from[p].0)
+                                    if from[p].1 {
+                                        kept[p] = from[p].0
+                                    }
+                                    let _ = seats.update(|l| l + [s])
+                                    g.go(|| self.sit(s, work, ended))
+                                }
+                                if !fresh.is_empty() {
+                                    self.tell(Gained(fresh))
+                                }
+                            },
+                            Some(Some(Err(e))) => {
+                                // without them it says at the next sharing
+                                // that it has them not
+                                joining = true
+                                if passing(e) {
+                                    self.tell(Trouble(e.message()))
+                                    going = waited(clock, stop, mut pause)
+                                } else {
+                                    result.set(Err(e))
+                                    going = false
+                                }
+                            },
+                            _ => { going = false },
+                        }
+                    },
+                    Some(Some(Err(e))) => {
+                        let code = error_code(e) ?? 0
+                        if code == 25 || code == 22 {
+                            // the group does not know it any more, and others
+                            // have its partitions
+                            me.set({ me.get() with id: if code == 25 { "" } else { me.get().id }, generation: -1 })
+                            self.let_go(t, me.get(), seats, |_| true, mut kept)
+                        } else if code != 27 && passing(e) {
+                            self.tell(Trouble(e.message()))
+                        } else if code != 27 {
+                            result.set(Err(e))
+                            going = false
+                        }
+                        if going {
+                            going = waited(clock, stop, mut pause)
+                        }
+                    },
+                    _ => { going = false },
+                }
+            }
+            // a task for each broker to read from
+            let m = (k.map)()
+            for id in seats.get().map(|s| broker_of(m, s.0)).distinct() {
+                if id >= 0 && !fetchers.contains(id) {
+                    fetchers.push(id)
+                    g.go(|| self.fetching(id, seats))
+                }
+            }
+            if going && !joining {
+                select {
+                    stop.recv() => { going = false },
+                    e = ended.recv() => {
+                        if let Some(Some(e)) = e {
+                            result.set(Err(e))
+                        }
+                        going = false
+                    },
+                    b = beats.recv() => match b {
+                        Some(Again(generation)) => { joining = generation == me.get().generation },
+                        Some(Out(generation, why)) if generation == me.get().generation => {
+                            self.tell(Trouble(why))
+                            me.set({ me.get() with id: "", generation: -1 })
+                            self.let_go(t, me.get(), seats, |_| true, mut kept)
+                            joining = true
+                        },
+                        _ => (),
+                    },
+                    clock.after(1s) => (),
+                }
+                if going && !joining {
+                    self.keep(t, me.get(), seats.get(), mut kept)
+                }
+                // topics may be given more partitions, which the one who
+                // shares out looks for
+                if going && clock.now_ms() > looked + 1min {
+                    looked = clock.now_ms()
+                    let counted = me.get().counted
+                    if !counted.is_empty() && k.refresh(counted.keys()).is_ok() {
+                        let now = (k.map)().topics
+                        joining = joining || counted.entries().any(|c| (now.get(c.0) ?? []).len() > c.1)
+                    }
+                }
+            }
+        }
+        self.let_go(t, me.get(), seats, |_| true, mut kept)
+        if me.get().id != "" {
+            let _ = time.within(clock, 5s, || t.leave(me.get()))
+        }
+        down.close()
+    }
+    result.get()
+}
+
+// Wait before the next try, a little longer each time; false when the program
+// is to stop.
+fn waited(clock: Clock, stop: Chan[()], mut pause: Int[ms]) -> Bool {
+    let for_now = pause
+    pause = (pause * 2).min(5s)
+    select {
+        stop.recv() => false,
+        clock.after(for_now) => true,
+    }
+}
+
+// The broker to read a place from: a replica nearer by, or the leader.
+fn broker_of(m: Cluster, p: Place) -> Int {
+    let near = (p.nearer)()
+    if near >= 0 && m.brokers.contains(near) {
+        return near
+    }
+    m.topics.get(p.part.0).flat_map(|l| l.get(p.part.1)) ?? -1
+}
+
+// Where to begin in each partition, and whether the group says so. A partition
+// the topic did not have when the consumer `began` is read from its first
+// message: what came before the group knew of it is as new as the rest.
+fn places(self: Consumer, t: Team, parts: List[Part], began: Map[Str, Int]) -> Result[Map[Part, (Int, Bool)], IoError] {
+    if parts.is_empty() {
+        return Ok(map())
+    }
+    let at = self.client.keep_trying(|| t.committed(parts))?
+    let new = parts.filter(|p| !at.contains(p))
+    let added = new.filter(|p| p.1 >= (began.get(p.0) ?? 0))
+    let old = new.filter(|p| !added.contains(p))
+    let mut from: Map[Part, Int] = map()
+    if !old.is_empty() {
+        from = self.client.offsets(old, self.beginning())?
+    }
+    if !added.is_empty() {
+        from = from.merge(self.client.offsets(added, -2)?)
+    }
+    Ok(map(parts.map(|p| (p, match at.get(p) {
+        Some(o) => (o, true),
+        None => (from[p], false),
+    }))))
+}
+
+fn beginning(self: Consumer) -> Int {
+    match self.start {
+        Earliest => -2,
+        Latest => -1,
+    }
+}
+
+// Keep in Kafka what has been done since the last time.
+fn keep(self: Consumer, t: Team, m: Member, seats: List[Seat], mut kept: Map[Part, Int]) {
+    let new = seats.map(|s| (s.0.part, (s.0.done)())).filter(|x| kept.get(x.0) != Some(x.1))
+    if new.is_empty() || m.generation < 0 {
+        return
+    }
+    match t.commit(m, new) {
+        Ok(()) => {
+            for (p, offset) in new {
+                kept[p] = offset
+            }
+        },
+        // while the group shares out it takes none: the next time, then
+        Err(e) => if ![22, 25, 27].contains(error_code(e) ?? 0) {
+            self.tell(Trouble(e.message()))
+        },
+    }
+}
+
+// End the places whose partition `which` picks, and keep how far they came.
+fn let_go(self: Consumer, t: Team, m: Member, seats: Shared[List[Seat]], which: fn(Part) -> Bool, mut kept: Map[Part, Int]) {
+    let clock = self.client.clock
+    let those = seats.get().filter(|s| which(s.0.part))
+    if those.is_empty() {
+        return
+    }
+    for s in those {
+        s.2.close()
+    }
+    let until = clock.now_ms() + self.grace
+    for s in those {
+        select {
+            s.4.recv() => (),
+            clock.after(until - clock.now_ms()) => {
+                s.3.close()
+                s.4.recv();
+            },
+        }
+    }
+    let _ = seats.update(|l| l.filter(|s| !which(s.0.part)))
+    // a group that is sharing out again does not take it at once
+    let mut tries = 0
+    while tries < 5 && m.generation >= 0 && those.any(|s| kept.get(s.0.part) != Some((s.0.done)())) {
+        if tries > 0 {
+            clock.sleep(100ms * tries)
+        }
+        self.keep(t, m, those, mut kept)
+        tries = tries + 1
+    }
+    for s in those {
+        kept.remove(s.0.part)
+    }
+    self.tell(Gave(those.map(|s| s.0.part)))
+}
+
+// Tell the coordinator every so often that this consumer is there.
+fn beat(self: Consumer, t: Team, me: fn() -> Member, beats: Chan[Beat]) {
+    let clock = self.client.clock
+    let every = (self.session / 10).min(3s).max(100ms)
+    let mut heard = clock.now_ms()
+    while true {
+        clock.sleep(every)
+        let m = me()
+        if m.generation < 0 {
+            heard = clock.now_ms()
+            continue
+        }
+        let news = match t.heartbeat(m) {
+            Ok(()) => {
+                heard = clock.now_ms()
+                None
+            },
+            Err(e) => match error_code(e) {
+                Some(27) => {
+                    heard = clock.now_ms()
+                    Some(Again(m.generation))
+                },
+                Some(22) | Some(25) => Some(Out(m.generation, "kafka: the group `{self.name}` took this consumer for dead and gave its partitions to others")),
+                // by now the group has given them away
+                _ => if clock.now_ms() - heard > self.session {
+                    Some(Out(m.generation, "kafka: the group `{self.name}` could not be reached for {self.session.value()} ms: {e.message()}"))
+                } else {
+                    None
+                },
+            },
+        }
+        if let Some(n) = news {
+            select {
+                beats.send(n) => (),
+                _ => (),
+            }
+        }
+    }
+}
+
+// Work through a place's chunks until it is to end.
+fn sit(self: Consumer, s: Seat, work: fn(List[Record], fn(Int), fn(Int, fn() -> Result[(), dyn Error]) -> Bool), ended: Chan[Option[IoError]]) {
+    let (place, chunks, quit, kill, done) = s
+    let clock = self.client.clock
+    let mut whole = false
+    defer {
+        if !whole {
+            select {
+                ended.send(None) => (),
+                _ => (),
+            }
+        }
+        done.close()
+    }
+    let quitting = || select {
+        quit.recv() => true,
+        _ => false,
+    }
+    // calls the handler until it is content; false when the place ends first
+    let attempt = |offset: Int, f: fn() -> Result[(), dyn Error]| {
+        let mut pause = 500ms
+        while !quitting() {
+            match f() {
+                Ok(()) => {
+                    return true
+                },
+                Err(e) => self.tell(Failing(place.part.0, place.part.1, offset, e.message())),
+            }
+            select {
+                quit.recv() => (),
+                clock.after(pause) => (),
+            }
+            pause = (pause * 2).min(30s)
+        }
+        false
+    }
+    let _ = group w interleaved until kill.recv() {
+        w.go(|| {
+            let mut going = true
+            while going {
+                let c = select {
+                    quit.recv() => None,
+                    c = chunks.recv() => c,
+                }
+                let Some(c) = c else { break }
+                match records(place.part.0, place.part.1, c.data, c.from, c.undone) {
+                    Ok(rs) => {
+                        // a handler that is content has done them all
+                        let all = atomic(1)
+                        if !rs.is_empty() {
+                            work(rs, place.set_done, |offset, f| {
+                                let ok = attempt(offset, f)
+                                if !ok {
+                                    all.set(0)
+                                }
+                                ok
+                            })
+                        }
+                        if all.get() == 1 {
+                            (place.set_done)(c.next)
+                        } else {
+                            going = false
+                        }
+                    },
+                    Err(why) => {
+                        select {
+                            ended.send(Some(Failed(why))) => (),
+                            _ => (),
+                        }
+                        going = false
+                    },
+                }
+                let _ = (place.waiting)(-1)
+            }
+        })
+    }
+    whole = true
+}
+
+// Fetch from one broker what the places that are read from it have room for.
+fn fetching(self: Consumer, id: Int, seats: Shared[List[Seat]]) {
+    let k = self.client
+    let clock = k.clock
+    let mut pause = 100ms
+    while true {
+        let m = (k.map)()
+        let mine = seats.get().filter(|s| broker_of(m, s.0) == id)
+        let room = mine.filter(|s| (s.0.waiting)(0) < 2)
+        let those = room.filter(|s| (s.0.take)())
+        // let go also when the task is stopped
+        defer {
+            for s in those {
+                (s.0.give)()
+            }
+        }
+        if those.is_empty() {
+            clock.sleep(10ms)
+            continue
+        }
+        let Some(address) = m.brokers.get(id) else {
+            clock.sleep(100ms)
+            continue
+        }
+        // where one has no room now it will soon, so the others' silence must
+        // not hold it up
+        let wait = if room.len() < mine.len() { 10ms } else { 500ms }
+        match k.fetch(address, those.map(|s| (s.0.part, (s.0.next)())), wait) {
+            Err(e) => {
+                self.tell(Trouble(e.message()))
+                // a replica that is gone, or a leader
+                for s in those {
+                    (s.0.set_nearer)(-1)
+                }
+                clock.sleep(pause)
+                pause = (pause * 2).min(2s)
+                let _ = k.refresh(those.map(|s| s.0.part.0).distinct())
+            },
+            Ok(got) => {
+                pause = 100ms
+                for x in got {
+                    if let Some(s) = those.find(|s| s.0.part == x.part) {
+                        self.take_in(s, x)
+                    }
+                }
+            },
+        }
+    }
+}
+
+// Pass on what came for a place.
+fn take_in(self: Consumer, s: Seat, x: Got) {
+    let k = self.client
+    let (place, chunks, _, _, _) = s
+    let (topic, p) = place.part
+    let from = (place.next)()
+    match x.code {
+        0 => {
+            if x.nearer >= 0 {
+                (place.set_nearer)(x.nearer)
+            }
+            let (end, next) = beyond(x.data, from)
+            if next > from {
+                (place.set_next)(next)
+                let _ = (place.waiting)(1)
+                chunks.send(Chunk { data: x.data.slice(0, end), from, next, undone: x.undone })
+            }
+        },
+        // past either end
+        1 => {
+            if (place.nearer)() >= 0 {
+                // a replica may be behind: the leader knows
+                (place.set_nearer)(-1)
+                return
+            }
+            match k.offsets([place.part], self.beginning()) {
+                Ok(at) => {
+                    (place.set_next)(at[place.part])
+                    if (place.waiting)(0) == 0 {
+                        (place.set_done)(at[place.part])
+                    }
+                    self.tell(Skipped(topic, p, at[place.part]))
+                },
+                Err(e) => self.tell(Trouble(e.message())),
+            }
+        },
+        code => {
+            if let Err(e) = problem(code, "partition {p} of `{topic}`") {
+                // a leader that has moved is nothing to tell of
+                if ![5, 6, 74, 75].contains(code) {
+                    self.tell(Trouble(e.message()))
+                }
+            }
+            (place.set_nearer)(-1)
+            k.clock.sleep(100ms)
+            let _ = k.refresh([topic])
+        },
+    }
+}
+
+// ---------- errors ----------
+
+// The number of the error a broker answered with, as Kafka's protocol lists
+// them: 29 for a topic the login may not use.
+pub fn error_code(e: IoError) -> Option[Int] {
+    let text = e.message()
+    let at = text.last_index_of("(error ")?
+    if text.ends_with(")") { text.slice(at + 7, text.len() - 1).parse_int() } else { None }
+}
+
+fn problem(code: Int, what: Str, why: Str = "") -> Result[(), IoError] {
+    if code == 0 {
+        return Ok(())
+    }
+    let text = "kafka: {what}: {named(code)}{if why == "" { "" } else { ": " + why }} (error {code})"
+    Err(match code {
+        3 => NotFound(text),
+        7 => TimedOut(text),
+        _ => Failed(text),
+    })
+}
+
+fn named(code: Int) -> Str {
+    match code {
+        -1 => "the broker failed in a way it did not expect",
+        1 => "the offset is outside what the partition has",
+        2 => "the messages were damaged on the way",
+        3 => "there is no such topic or partition",
+        5 => "it has no leader now",
+        6 => "the broker is not its leader",
+        7 => "the broker's own time ran out",
+        9 => "the replica is not there now",
+        10 => "the batch is larger than the topic's max.message.bytes",
+        14 => "the group's coordinator is still loading",
+        15 => "the group has no coordinator now",
+        16 => "the broker does not coordinate the group",
+        17 => "the topic's name is not one Kafka takes",
+        19 => "fewer replicas are in sync than min.insync.replicas",
+        20 => "fewer replicas have it than min.insync.replicas",
+        22 => "the group has shared out again since",
+        23 => "the group's consumers have no way of sharing out in common",
+        24 => "the group's name is not one Kafka takes",
+        25 => "the group does not know this consumer",
+        26 => "the session's length is outside what the brokers allow",
+        27 => "the group is sharing out again",
+        29 => "the login may not use the topic",
+        30 => "the login may not use the group",
+        31 => "the login may not do this to the cluster",
+        32 => "the message's time is outside what the topic allows",
+        34 => "the broker did not expect this step of a login",
+        35 => "the broker does not have this version of the request",
+        36 => "it exists already",
+        37 => "that number of partitions is not possible",
+        38 => "there are not that many brokers for the replicas",
+        40 => "a setting is not one Kafka takes",
+        41 => "the broker is not the controller",
+        42 => "the request is not possible",
+        44 => "the brokers' rules refuse it",
+        45 => "batches came out of order",
+        47 => "another producer has taken its place",
+        53 => "the login may not use the transactional id",
+        56 => "the broker cannot use its disk",
+        58 => "the login was refused",
+        59 => "the broker does not know the producer",
+        76 => "the broker does not know the way it is packed",
+        81 => "the group has as many consumers as it may",
+        87 => "a message is not one the topic takes",
+        _ => "the broker refused it",
+    }
+}
+
+fn strange() -> IoError {
+    Failed("kafka: the broker sent an answer this client cannot read")
+}
+
+// ---------- bytes ----------
+
+fn add16(mut self: Bytes, x: Int) {
+    self.push(x >> 8 & 255)
+    self.push(x & 255)
+}
+
+fn add32(mut self: Bytes, x: Int) {
+    let at = self.len()
+    self.push_all(bytes_of(0, 4))
+    self.put_u32_be(at, x.to_uint32())
+}
+
+fn add64(mut self: Bytes, x: Int) {
+    let at = self.len()
+    self.push_all(bytes_of(0, 8))
+    self.put_i64_be(at, x)
+}
+
+fn add_str(mut self: Bytes, s: Str) {
+    self.add16(s.len())
+    self.push_all(s.to_bytes())
+}
+
+fn add_bytes(mut self: Bytes, b: Bytes) {
+    self.add32(b.len())
+    self.push_all(b)
+}
+
+fn add_list[T](mut self: Bytes, xs: List[T], f: fn(mut Bytes, T)) {
+    self.add32(xs.len())
+    for x in xs {
+        f(mut self, x)
+    }
+}
+
+// A number in as few bytes as it takes, seven bits in each, its sign in the
+// lowest.
+fn add_var(mut self: Bytes, x: Int) {
+    let mut n = x << 1 ^ x >> 63
+    while n.shift_right_unsigned(7) != 0 {
+        self.push(n & 127 | 128)
+        n = n.shift_right_unsigned(7)
+    }
+    self.push(n)
+}
+
+fn add_piece(mut self: Bytes, s: Option[Str]) {
+    match s {
+        Some(s) => {
+            self.add_var(s.len())
+            self.push_all(s.to_bytes())
+        },
+        None => self.add_var(-1),
+    }
+}
+
+// Reads an answer. Past its end everything is 0 or empty and `bad` is set,
+// which `whole` makes an error of.
+struct In {
+    data: Bytes,
+    at: Int,
+    bad: Bool,
+}
+
+fn reading(data: Bytes) -> In {
+    In { data, at: 0, bad: false }
+}
+
+fn whole(self: In) -> Result[(), IoError] {
+    if self.bad || self.at != self.data.len() { Err(strange()) } else { Ok(()) }
+}
+
+fn left(self: In) -> Int { self.data.len() - self.at }
+
+// Moves on by `n` bytes: where they start, if they are there.
+fn pass(mut self: In, n: Int) -> Option[Int] {
+    if n < 0 || n > self.data.len() - self.at {
+        self.bad = true
+        self.at = self.data.len()
+        return None
+    }
+    let at = self.at
+    self.at = at + n
+    Some(at)
+}
+
+fn skip(mut self: In, n: Int) {
+    let _ = self.pass(n)
+}
+
+fn int8(mut self: In) -> Int {
+    match self.pass(1) {
+        Some(at) => self.data[at],
+        None => 0,
+    }
+}
+
+fn int16(mut self: In) -> Int {
+    match self.pass(2) {
+        Some(at) => self.data.i16_be(at).to_int(),
+        None => 0,
+    }
+}
+
+fn int32(mut self: In) -> Int {
+    match self.pass(4) {
+        Some(at) => self.data.i32_be(at).to_int(),
+        None => 0,
+    }
+}
+
+fn int64(mut self: In) -> Int {
+    match self.pass(8) {
+        Some(at) => self.data.i64_be(at),
+        None => 0,
+    }
+}
+
+// How many items follow. Each takes a byte at least, so a number made up to
+// be large is no work.
+fn count(mut self: In) -> Int {
+    let n = self.int32()
+    if n > self.left() {
+        self.bad = true
+        return 0
+    }
+    n.max(0)
+}
+
+fn maybe_str(mut self: In) -> Option[Str] {
+    let n = self.int16()
+    if n < 0 {
+        return None
+    }
+    self.pass(n).map(|at| self.data.slice(at, at + n).to_str())
+}
+
+fn str(mut self: In) -> Str {
+    self.maybe_str() ?? ""
+}
+
+fn bytes(mut self: In) -> Bytes {
+    let n = self.int32().max(0)
+    match self.pass(n) {
+        Some(at) => self.data.slice(at, at + n),
+        None => bytes_of(0, 0),
+    }
+}
+
+fn strs(mut self: In) -> List[Str] {
+    let mut out: List[Str] = []
+    for _ in 0..<self.count() {
+        out.push(self.str())
+    }
+    out
+}
+
+// Topics, each with partitions.
+fn parts(mut self: In) -> List[Part] {
+    let mut out: List[Part] = []
+    for _ in 0..<self.count() {
+        let topic = self.str()
+        for _ in 0..<self.count() {
+            out.push((topic, self.int32()))
+        }
+    }
+    out
+}
+
+fn var(mut self: In) -> Int {
+    let mut n = 0
+    let mut shift = 0
+    while shift < 64 {
+        let b = self.int8()
+        n = n | (b & 127) << shift
+        if b < 128 {
+            return n.shift_right_unsigned(1) ^ -(n & 1)
+        }
+        shift = shift + 7
+    }
+    self.bad = true
+    0
+}
+
+fn skip_var(mut self: In) {
+    let _ = self.var()
+}
+
+fn piece(mut self: In) -> Option[Str] {
+    let n = self.var()
+    if n < 0 {
+        return None
+    }
+    self.pass(n).map(|at| self.data.slice(at, at + n).to_str())
+}

@@ -1,0 +1,52 @@
+// An operator on the cluster in memory, in every order of its tasks.
+use json
+use kube
+
+fn jobs() -> kube.Collection[json.Value] {
+    kube.collection("batch/v1", "Job", "jobs", true, "shop", |v| Ok(v), |x| x)
+}
+
+// One Job for each release: looks for it, and makes one when there is none.
+// Two replicas that look at the same moment both make one.
+fn by_looking(client: kube.Client) -> Result[(), kube.Error] {
+    let mut k = client
+    let wanted = jobs().labelled("release=v2")
+    if (k.all(wanted)?).is_empty() {
+        let job = json.parse(`{"metadata":{"generateName":"migrate-","labels":{"release":"v2"}}}`) ?? json.Null
+        let _ = k.add(jobs(), "operator", job)?
+    }
+    Ok(())
+}
+
+// The same with a name that says which release: the cluster refuses the second.
+fn by_name(client: kube.Client) -> Result[(), kube.Error] {
+    let mut k = client
+    let job = json.parse(`{"metadata":{"name":"migrate-v2","labels":{"release":"v2"}}}`) ?? json.Null
+    match k.add(jobs(), "operator", job) {
+        Err(Refused(409, _, _)) => Ok(()),
+        r => r.map(|_| ()),
+    }
+}
+
+fn two_replicas(net: Net, listen: Listen, sync: fn(kube.Client) -> Result[(), kube.Error]) {
+    kube.fake(net, listen, |k, user| {
+        let mut user = user
+        let done = group g {
+            g.go(|| sync(k))
+            g.go(|| sync(k))
+        }
+        for r in done {
+            r?
+        }
+        assert_eq((user.all(jobs())?).len(), 1)
+        Ok(())
+    })
+}
+
+test "one migration, by looking" (net: virtual Net, listen: virtual Listen) for all orders {
+    two_replicas(net, listen, by_looking)
+}
+
+test "one migration, by name" (net: virtual Net, listen: virtual Listen) for all orders {
+    two_replicas(net, listen, by_name)
+}

@@ -81,6 +81,18 @@ fn parse(src: Str, file: Int, next: Int) -> (List[ast.Item], Int) {
     }
 }
 
+// The checked prelude for a program that `limen eval` or the REPL runs, which
+// have no tasks: `par_map` is then what its first `if` holds, a `map`.
+pub fn without_tasks(items: List[ast.Item]) -> List[ast.Item] {
+    items.map(|i| match i {
+        IFn(d) if d.name == "List::par_map" => match d.body.stmts {
+            [ast.Stmt { desc: SExpr(ast.Expr { desc: EIf(_, alone, _), .. }), .. }, ..] => IFn({ d with body: alone }),
+            _ => i,
+        },
+        _ => i,
+    })
+}
+
 // A function whose first parameter is `self` is the method `Type::name`.
 fn as_method(i: ast.Item) -> ast.Item {
     match i {

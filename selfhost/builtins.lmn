@@ -401,7 +401,7 @@ pub fn bounds() -> List[Str] {
 
 // The functions every program can call without declaring them.
 pub fn functions() -> List[Str] {
-    ["panic", "channel", "atomic", "shared", "assert", "assert_eq", "map", "catch", "bytes", "bytes_of", "keep", "embed", "embed_bytes", "embed_dir", "default", "splat", "simd"]
+    ["panic", "todo", "channel", "atomic", "shared", "assert", "assert_eq", "map", "catch", "bytes", "bytes_of", "keep", "embed", "embed_bytes", "embed_dir", "default", "splat", "simd"]
 }
 
 // Built-in function `name` by the name the compiler writes it with where a

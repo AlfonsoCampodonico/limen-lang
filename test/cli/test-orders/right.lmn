@@ -1,0 +1,96 @@
+// Tests `for all orders` that no order of their tasks fails.
+
+test "add" for all orders {
+    let n = atomic(0)
+    group g {
+        for _ in 0..<3 {
+            g.go(|| {
+                n.add(1)
+                ()
+            })
+        }
+    }
+    assert_eq(n.get(), 3)
+}
+
+test "no tasks" for all orders {
+    assert_eq(1 + 1, 2)
+}
+
+// Nothing is shared, so the orders all come to the same.
+test "apart" for all orders {
+    let got = group g {
+        for i in 0..<8 {
+            g.go(|| {
+                let mine = atomic(i)
+                mine.add(1)
+                mine.get()
+            })
+        }
+    }
+    assert_eq(got, [1, 2, 3, 4, 5, 6, 7, 8])
+}
+
+test "compare and set, until it is" for all orders {
+    let n = atomic(0)
+    group g {
+        for _ in 0..<2 {
+            g.go(|| {
+                while true {
+                    let seen = n.get()
+                    if n.compare_and_set(seen, seen + 1) {
+                        break
+                    }
+                }
+            })
+        }
+    }
+    assert_eq(n.get(), 2)
+}
+
+test "workers and a queue" for all orders {
+    let jobs: Chan[Int] = channel(0)
+    let total = atomic(0)
+    group g {
+        for _ in 0..<2 {
+            g.go(|| {
+                while let Some(j) = jobs.recv() {
+                    total.add(j)
+                }
+            })
+        }
+        for j in 1..<4 {
+            jobs.send(j)
+        }
+        jobs.close()
+    }
+    assert_eq(total.get(), 6)
+}
+
+test "a timeout or an answer" (clock: virtual Clock, rand: Rand) for all orders {
+    let replies: Chan[Str] = channel(1)
+    let wait = rand.int(1, 3)
+    let got = group g {
+        g.go(|| {
+            clock.sleep(1000ms * wait)
+            replies.send("late")
+            ""
+        })
+        g.go(|| {
+            select {
+                r = replies.recv() => r ?? "closed",
+                clock.after(5s) => "timed out",
+            }
+        })
+    }
+    assert_eq(got, ["", "late"])
+}
+
+// What a test prints, it prints once.
+test "said once" (fs: virtual Fs) for all orders {
+    group g {
+        g.go(|| fs.write("a", "1") ?? panic("write"))
+        g.go(|| fs.write("a", "2") ?? panic("write"))
+    }
+    assert(["1", "2"].contains(fs.read("a") ?? ""))
+}

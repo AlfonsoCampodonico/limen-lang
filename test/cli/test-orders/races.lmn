@@ -1,0 +1,133 @@
+// Tests `for all orders` with a fault that some order of the tasks shows.
+// Run once, in the order they start, all but the deadlocks pass.
+
+test "a lost update" for all orders {
+    let n = atomic(0)
+    group g {
+        for _ in 0..<2 {
+            g.go(|| {
+                let seen = n.get()
+                n.set(seen + 1)
+            })
+        }
+    }
+    assert_eq(n.get(), 2)
+}
+
+// The last seat goes twice.
+test "check, then act" for all orders {
+    let seats = shared(1)
+    let sold = atomic(0)
+    group g {
+        for _ in 0..<2 {
+            g.go(|| {
+                if seats.get() > 0 {
+                    seats.update(|s| s - 1)
+                    let _ = sold.add(1)
+                }
+            })
+        }
+    }
+    assert_eq(sold.get(), 1)
+}
+
+// Two locks taken in opposite orders.
+test "the other way round" for all orders {
+    let a: Chan[()] = channel(1)
+    let b: Chan[()] = channel(1)
+    let both = |first: Chan[()], second: Chan[()]| {
+        first.send(())
+        second.send(())
+        let _ = second.recv()
+        let _ = first.recv()
+    }
+    let _ = group g {
+        g.go(|| both(a, b))
+        g.go(|| both(b, a))
+    }
+}
+
+test "the answer that came last" for all orders {
+    let answers: Chan[Int] = channel(2)
+    group g {
+        g.go(|| answers.send(1))
+        g.go(|| answers.send(2))
+    }
+    assert_eq(answers.recv(), Some(1))
+}
+
+test "a select with two ready" for all orders {
+    let news: Chan[Str] = channel(1)
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| news.send("one"))
+        g.go(|| stop.close())
+        g.go(|| {
+            select {
+                n = news.recv() => assert_eq(n, Some("one")),
+                stop.recv() => panic("stopped with news waiting"),
+            }
+        })
+    }
+}
+
+test "a send after the close" for all orders {
+    let jobs: Chan[Int] = channel(4)
+    let _ = group g {
+        g.go(|| jobs.send(1))
+        g.go(|| jobs.close())
+    }
+}
+
+test "two sleeps that end at once" (clock: virtual Clock) for all orders {
+    let said: Shared[Str] = shared("")
+    group g {
+        for who in ["a", "b"] {
+            g.go(|| {
+                clock.sleep(1s)
+                let _ = said.update(|s| s + who)
+            })
+        }
+    }
+    assert_eq(said.get(), "ab")
+}
+
+test "a deadline as the work ends" (clock: virtual Clock) for all orders {
+    let done = atomic(0)
+    let _ = group g until clock.after(5s) {
+        g.go(|| {
+            clock.sleep(5s)
+            done.set(1)
+        })
+    }
+    assert_eq(done.get(), 1)
+}
+
+// Both read the file before either writes it.
+test "a counter in a file" (fs: virtual Fs) for all orders {
+    fs.write("count", "0") ?? panic("write")
+    group g {
+        for _ in 0..<2 {
+            g.go(|| {
+                let n = (fs.read("count") ?? "").parse_int() ?? 0
+                fs.write("count", "{n + 1}") ?? panic("write")
+            })
+        }
+    }
+    assert_eq(fs.read("count"), Ok("2"))
+}
+
+// what was written in two goes may be read in one, or not
+test "a message in two writes" (net: virtual Net, listen: virtual Listen) for all orders {
+    let l = listen.on("a:1") ?? panic("cannot listen")
+    group g {
+        g.go(|| {
+            let c = net.connect("a:1") ?? panic("cannot connect")
+            c.write("hello ") ?? panic("cannot write")
+            c.write("world") ?? panic("cannot write")
+        })
+        let c = l.accept() ?? panic("nobody came")
+        assert_eq(c.read(), Ok("hello world"))
+    }
+    ()
+}

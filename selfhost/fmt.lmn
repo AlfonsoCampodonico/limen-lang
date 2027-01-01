@@ -1572,6 +1572,9 @@ fn test_item(mut self: F, d: ast.FnDecl, name: Str) {
             },
         }
     }
+    if d.orders {
+        self.add("for all orders ")
+    }
     if let Some(t) = d.table {
         self.add("for " + pat(self.src, t.pat) + " in ")
         self.head(0, t.cases)

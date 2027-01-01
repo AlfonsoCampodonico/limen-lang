@@ -75,8 +75,12 @@ struct Lint {
     // the functions with a `requires`: their parameters' names and the
     // conditions (L0007)
     requires: Map[Str, (List[Str], List[ast.Expr])],
-    // whether the main file has a function `panic`, which may return
-    own_panic: Bool,
+    // which of `panic` and `todo` the main file has a function of its own
+    // for, which may return
+    own: List[Str],
+    // whether the function being read has a `todo()`: what it does not use
+    // yet may be for the code still to be written
+    unfinished: Bool,
 }
 
 // The names in scope, newest first, each with its binding's index.
@@ -255,6 +259,7 @@ fn expr(mut lt: Lint, scope: Scope, e: ast.Expr) {
             // a function called is not a function used as a value
             match f.desc {
                 EVar(n) => {
+                    if n == "#todo" || n == "todo" && !lt.own.contains(n) && !scope.any(|x| x.0 == n) { lt.unfinished = true }
                     use_name(mut lt, scope, n, false)
                     broken_contract(mut lt, n, args, e.span)
                 },
@@ -781,7 +786,7 @@ fn let_else(mut lt: Lint, s: ast.Stmt, name: Str, e: ast.Expr) {
         PVariant(_, "Some" | "Ok", [q]) => !takes_apart(q),
         _ => false,
     }
-    if !gives || plain || name.contains("$") || !takes_apart(arm.pat) || arm.guard.is_some() || rest.guard.is_some() || !ast.pat_names(rest.pat).is_empty() || !checker.leaves(rest.body, lt.own_panic) || !source(lt, e.span).starts_with("match") {
+    if !gives || plain || name.contains("$") || !takes_apart(arm.pat) || arm.guard.is_some() || rest.guard.is_some() || !ast.pat_names(rest.pat).is_empty() || !checker.leaves(rest.body, lt.own) || !source(lt, e.span).starts_with("match") {
         return
     }
     let d = diag.warning("L0006", { e.span with hi: e.span.lo + 5 }, "this `match` is what `let ... else` says")
@@ -808,6 +813,7 @@ fn let_else(mut lt: Lint, s: ast.Stmt, name: Str, e: ast.Expr) {
 // never used (L0001, L0003).
 fn function(mut lt: Lint, d: ast.FnDecl, iface_methods: List[Str]) {
     lt.bindings = []
+    lt.unfinished = false
     lt.temps = map()
     lt.names = map()
     let mut scope: Scope = []
@@ -824,6 +830,9 @@ fn function(mut lt: Lint, d: ast.FnDecl, iface_methods: List[Str]) {
         scope = pat(mut lt, scope, t.pat, Other, [])
     }
     block(mut lt, scope, d.body)
+    if lt.unfinished {
+        return
+    }
     // a method an interface may ask for has the parameters the interface says
     let free = d.foreign.is_none() && d.test.is_none() && !(d.name.contains("::") && iface_methods.contains(naming.last(d.name)))
     for b in lt.bindings {
@@ -897,11 +906,11 @@ pub fn program(p: loader.Program, c: typecheck.Checked, files: List[diag.Source]
             requires[d.name.slice(0, d.name.len() - 9)] = (d.params.map(|q| q.name), conds)
         }
     }
-    let own_panic = p.items.any(|i| match i {
-        IFn(d) => d.name == "panic",
+    let hides = ["panic", "todo"].filter(|n| p.items.any(|i| match i {
+        IFn(d) => d.name == n,
         _ => false,
-    })
-    let mut lt = Lint { files, state: c.state, bindings: [], diags: [], temps: map(), names: map(), values: map(), caps: [], requires, own_panic }
+    }))
+    let mut lt = Lint { files, state: c.state, bindings: [], diags: [], temps: map(), names: map(), values: map(), caps: [], requires, own: hides, unfinished: false }
     for it in p.items {
         if let IFn(d) = it {
             if (own.get(d.span.file) ?? false) && !ast.by_compiler(d) && !p.forwarders.contains(d.name) {

@@ -1504,6 +1504,10 @@ struct Listed {
     // the real things it asks for, which [test] or a flag has to grant:
     // "", "net", "env" or "net env"
     needs: Str,
+    // whether the runner tries the orders of its tasks: "all" for a test
+    // `for all orders`, "can" for one that --orders does it to, and "" for
+    // one that takes something real, which another run would find changed
+    orders: Str,
     name: Str,
 }
 
@@ -1534,7 +1538,13 @@ fn all_tests(items: List[ast.Item]) -> List[Listed] {
                         _ => false,
                     })
                     let needs = [("Net", "net"), ("Env", "env")].filter(|c| real(c.0)).map(|c| c.1).join(" ")
-                    found.push(Listed { bench, fuzz: d.fuzz.is_some(), index: k, takes_fs: real("Fs"), needs, name })
+                    let fixed = bench || d.fuzz.is_some() || ast.takes_device(d) || d.params.any(|p| match p.ty.desc {
+                        TyName("Env" | "Rand" | "Faults", _) => false,
+                        TyName(n, _) => !ast.virtual_caps().contains(n) || real(n),
+                        _ => true,
+                    })
+                    let orders = if d.orders { "all" } else if fixed { "" } else { "can" }
+                    found.push(Listed { bench, fuzz: d.fuzz.is_some(), index: k, takes_fs: real("Fs"), needs, orders, name })
                     k = k + 1
                 }
             }
@@ -2343,20 +2353,20 @@ fn stamp_flags(m: Mode) -> List[Str] {
 
 // A listed test as the stamp keeps it, and back.
 fn listed_words(t: Listed) -> List[Str] {
-    ["{t.bench}", "{t.index}", "{t.takes_fs}", t.name, "{t.fuzz}", t.needs]
+    ["{t.bench}", "{t.index}", "{t.takes_fs}", t.name, "{t.fuzz}", t.needs, t.orders]
 }
 
 fn listed_of(words: List[Str]) -> Option[List[Listed]] {
     let mut out: List[Listed] = []
     let mut i = 0
-    while i + 5 < words.len() {
+    while i + 6 < words.len() {
         match words[i + 1].parse_int() {
-            Some(index) => out.push(Listed { bench: words[i] == "true", fuzz: words[i + 4] == "true", index, takes_fs: words[i + 2] == "true", needs: words[i + 5], name: words[i + 3] }),
+            Some(index) => out.push(Listed { bench: words[i] == "true", fuzz: words[i + 4] == "true", index, takes_fs: words[i + 2] == "true", needs: words[i + 5], orders: words[i + 6], name: words[i + 3] }),
             None => {
                 return None
             },
         }
-        i = i + 6
+        i = i + 7
     }
     if i == words.len() { Some(out) } else { None }
 }
@@ -2941,7 +2951,7 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
         cx.err.print("error: no `main` function")
         return 1
     }
-    let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, false, true, false)
+    let (prog, ro) = lower.lower_program(prelude.without_tasks(c.prelude), c.items, c.cx, c.state, false, true, false)
     // no tasks: the playground runs this in WebAssembly, which has none
     let prog = own.program(pure.cse(prog, false), false, pieces: false)
     if let Some(m) = eval.refusal(prog, f.files) {
@@ -3818,7 +3828,7 @@ fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stam
 }
 
 fn test_words(t: Listed) -> List[Str] {
-    ["{t.bench}", "{t.index}", "{t.takes_fs}", "{t.fuzz}", t.needs, t.name]
+    ["{t.bench}", "{t.index}", "{t.takes_fs}", "{t.fuzz}", t.needs, t.orders, t.name]
 }
 
 // What a build had of a group of the shared part (lower.Groups): what it was
@@ -3979,7 +3989,7 @@ fn whole_of(text: Str) -> Option[Whole] {
                 w.linked = e
             },
             ("J ", [l]) => w.libs.push(l),
-            ("T ", [bench, index, takes_fs, fuzz, needs, name]) => w.tests.push(Listed { bench: bench == "true", fuzz: fuzz == "true", index: index.parse_int()?, takes_fs: takes_fs == "true", needs, name }),
+            ("T ", [bench, index, takes_fs, fuzz, needs, orders, name]) => w.tests.push(Listed { bench: bench == "true", fuzz: fuzz == "true", index: index.parse_int()?, takes_fs: takes_fs == "true", needs, orders, name }),
             _ => {},
         }
     }
@@ -5559,6 +5569,9 @@ struct TestOpts {
     bench: Option[(Int, Int)],
     // the same for each fuzz test, with --fuzz
     fuzz: Option[(Int, Int)],
+    // the same for the orders of each test's tasks, with --orders; (0, 0) is
+    // as many as a test `for all orders` tries
+    orders: Option[(Int, Int)],
     pattern: Option[Str],
     json: Bool,
     coverage: Bool,
@@ -5605,7 +5618,7 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let err = cx.err
     let mut file: Option[Str] = None
     let mut on: Option[Str] = None
-    let mut o = TestOpts { on: None, bench: None, fuzz: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false, grants: [], flags: [], all: false }
+    let mut o = TestOpts { on: None, bench: None, fuzz: None, orders: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false, grants: [], flags: [], all: false }
     let mut i = 0
     while i < args.len() {
         let a = args[i]
@@ -5627,6 +5640,16 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
             o.fuzz = Some(o.fuzz ?? (10000000000, 0))
         } else if a == "--fuzz-time" && more {
             o.fuzz = match parse_time(a, args[i + 1]) {
+                Ok(b) => Some(b),
+                Err(m) => {
+                    return die_usage(err, m)
+                },
+            }
+            i = i + 1
+        } else if a == "--orders" {
+            o.orders = Some(o.orders ?? (0, 0))
+        } else if a == "--orders-time" && more {
+            o.orders = match parse_time(a, args[i + 1]) {
                 Ok(b) => Some(b),
                 Err(m) => {
                     return die_usage(err, m)
@@ -5678,8 +5701,8 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
                 },
             }
             i = i + 1
-        } else if a == "--bench-time" || a == "--fuzz-time" || a == "--run" || a == "--seed" || a == "--grant" || a == "--limit" || a == "--target" {
-            return die_usage(err, "--bench-time, --fuzz-time, --run, --seed, --grant, --limit and --target need a value")
+        } else if a == "--bench-time" || a == "--fuzz-time" || a == "--orders-time" || a == "--run" || a == "--seed" || a == "--grant" || a == "--limit" || a == "--target" {
+            return die_usage(err, "--bench-time, --fuzz-time, --orders-time, --run, --seed, --grant, --limit and --target need a value")
         } else if a.len() > 1 && a.starts_with("-") {
             return die_usage(err, "unknown test option " + a)
         } else if file.is_none() {
@@ -5706,6 +5729,9 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
         }
         if o.bench.is_some() || o.fuzz.is_some() {
             return die_usage(err, "--target runs tests only: how long something takes in an emulator says nothing of the board, and fuzzing needs files")
+        }
+        if o.orders.is_some() {
+            return die_usage(err, "--target runs each test once: leave out --orders, and try the orders of its tasks on this computer")
         }
         if let Some(m) = no_emulator(root, t) {
             err.print(m)
@@ -5808,7 +5834,7 @@ fn earlier(cx: Ctx, root: Root, file: Str, o: TestOpts, mut asked: Map[Str, Bool
 fn kept_how(cx: Ctx, root: Root, n: native.Setting, o: TestOpts) -> List[Str] {
     let (os, arch) = (cx.platform)(None)
     let vars = ["CC", "LIMEN_BACKEND", "LIMEN_LINK", "LIMEN_OPENSSL", "LIMEN_UNITS"] + native.key_vars()
-    [os, arch, "{o.seed}"] + o.flags + vars.map(|v| v + "=" + n.var(v)) + [root.env.get("LIMEN_STACK_KB") ?? ""]
+    [os, arch, "{o.seed}", o.orders.map(|t| "orders {t.0} {t.1}") ?? ""] + o.flags + vars.map(|v| v + "=" + n.var(v)) + [root.env.get("LIMEN_STACK_KB") ?? ""]
 }
 
 // What the tests of `file` are granted.
@@ -5908,7 +5934,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
     // in file order, each file that does not check, or has something selected
     let mut broken: List[(Str, List[diag.Diag], List[diag.Source])] = []
     let mut order: List[(Str, Bool)] = []
-    let mut tests: List[(Str, (Str, Result[(), (Str, Str)], Int))] = []
+    let mut tests: List[(Str, (Str, Result[Orders, (Str, Str)], Int))] = []
     let mut benches: List[(Str, (Str, Result[BenchResult, (Str, Str)]))] = []
     let mut fuzzed: List[(Str, Fuzzed)] = []
     for file in files {
@@ -6024,15 +6050,53 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
     if failed == 0 { 0 } else { 1 }
 }
 
+// The orders of its tasks a test passed in: how many, and whether those are
+// all there are. None are counted for a test run once.
+struct Orders {
+    count: Int,
+    all: Bool,
+}
+
+fn one_order() -> Orders {
+    Orders { count: 0, all: false }
+}
+
+// What the test binary says at the end: `limen-orders: 24 all`.
+fn orders_tried(text: Str) -> Orders {
+    let p = "limen-orders: "
+    let said = text.split("\n").find(|l| l.starts_with(p)).map(|l| l.slice(p.len(), l.len()).split(" ")) ?? []
+    match said {
+        [n, which] => Orders { count: n.parse_int() ?? 0, all: which == "all" },
+        _ => one_order(),
+    }
+}
+
+fn orders_note(r: Orders) -> Str {
+    if r.count == 0 { "" } else if r.count == 1 && r.all { "1 order, " } else if r.all { "all {r.count} orders, " } else { "{r.count} orders, not all, " }
+}
+
 // How a test or benchmark ended: its message and where, from the panic it
-// printed.
+// printed. With the orders of its tasks, the lines after that are the order
+// it failed in, and stay with where.
 fn failure(text: Str) -> (Str, Str) {
     let lines = text.split("\n")
     let first = lines.get(0) ?? ""
     let msg = if first.starts_with("panic: ") { first.slice(7, first.len()) } else if first != "" { first } else { "crashed" }
     let second = (lines.get(1) ?? "").trim()
     let at = if second.starts_with("-->") { second.slice(3, second.len()).trim() } else { "" }
-    (msg, at)
+    let order = if (lines.get(2) ?? "").starts_with(in_order()) { lines.skip(2).filter(|l| l.trim() != "").join("\n") } else { "" }
+    (msg, if order == "" { at } else { at + "\n" + order })
+}
+
+// How the lines of a failing order start (limen_orders.h).
+fn in_order() -> Str {
+    "  in order "
+}
+
+// Where a test failed, and the lines of its order.
+fn where_and_order(at: Str) -> (Str, List[Str]) {
+    let lines = at.split("\n")
+    (lines[0], lines.skip(1))
 }
 
 struct BenchResult {
@@ -6133,13 +6197,14 @@ fn count_of(n: Int, what: Str) -> Str {
 
 // A test's result as JSON; `file` is its file in a run of the whole
 // project, else "".
-fn test_json(file: Str, t: (Str, Result[(), (Str, Str)], Int)) -> Str {
+fn test_json(file: Str, t: (Str, Result[Orders, (Str, Str)], Int)) -> Str {
     let secs = |ms: Int| "{ms.to_float() / 1000.0}"
     if let Some((n, plat)) = skipped_test(t.0) {
         return "\{" + file_field(file) + "\"name\":{diag.jstr(n)},\"ok\":true,\"skipped\":true,{if plat.starts_with(no_grant()) { "\"needs\":" + diag.jstr(plat.slice(no_grant().len(), plat.len())) } else if plat.starts_with(no_such()) { "\"reason\":" + diag.jstr(plat.slice(no_such().len(), plat.len())) } else { "\"platforms\":" + diag.jstr(plat) }},\"seconds\":0}"
     }
     "\{" + file_field(file) + "\"name\":{diag.jstr(t.0)}" + match t.1 {
-        Ok(_) => if t.2 == unchanged_ms() { ",\"ok\":true,\"unchanged\":true" } else { ",\"ok\":true" },
+        Ok(_) if t.2 == unchanged_ms() => ",\"ok\":true,\"unchanged\":true",
+        Ok(r) => ",\"ok\":true" + if r.count == 0 { "" } else { ",\"orders\":{r.count},\"all_orders\":{r.all}" },
         Err(e) => fail_json(e),
     } + ",\"seconds\":{secs(t.2.max(0))}}"
 }
@@ -6156,7 +6221,8 @@ fn file_field(file: Str) -> Str {
 }
 
 fn fail_json(e: (Str, Str)) -> Str {
-    ",\"ok\":false,\"message\":{diag.jstr(e.0)}" + if e.1 == "" { "" } else { ",\"where\":{diag.jstr(e.1)}" }
+    let (at, order) = where_and_order(e.1)
+    ",\"ok\":false,\"message\":{diag.jstr(e.0)}" + (if at == "" { "" } else { ",\"where\":{diag.jstr(at)}" }) + if order.is_empty() { "" } else { ",\"order\":[{order.skip(1).map(|l| diag.jstr(l.trim())).join(",")}]" }
 }
 
 // A test's line of the report, its name after `file: ` in a run of the
@@ -6192,12 +6258,12 @@ fn unchanged_ms() -> Int {
 }
 
 // ", 3 unchanged" after the count of tests, when some did not run.
-fn unchanged_note(tests: List[(Str, Result[(), (Str, Str)], Int)]) -> Str {
+fn unchanged_note(tests: List[(Str, Result[Orders, (Str, Str)], Int)]) -> Str {
     let n = tests.count(|t| t.2 == unchanged_ms() && skipped_test(t.0).is_none())
     if n == 0 { "" } else { ", {n} unchanged" }
 }
 
-fn say_test(out: Stdout, file: Str, t: (Str, Result[(), (Str, Str)], Int)) {
+fn say_test(out: Stdout, file: Str, t: (Str, Result[Orders, (Str, Str)], Int)) {
     let (name, r, ms) = t
     let name = if file == "" { name } else { file + ": " + name }
     if let Some((n, plat)) = skipped_test(name) {
@@ -6206,7 +6272,7 @@ fn say_test(out: Stdout, file: Str, t: (Str, Result[(), (Str, Str)], Int)) {
         return
     }
     match r {
-        Ok(_) => out.write("ok    {name} ({if ms == unchanged_ms() { "unchanged" } else { fmt_ms(ms) }})\n"),
+        Ok(r) => out.write("ok    {name} ({if ms == unchanged_ms() { "unchanged" } else { orders_note(r) + fmt_ms(ms) }})\n"),
         Err(e) => say_fail(out, name, e),
     }
 }
@@ -6222,8 +6288,12 @@ fn say_bench(out: Stdout, width: Int, file: Str, t: (Str, Result[BenchResult, (S
 
 fn say_fail(out: Stdout, name: Str, e: (Str, Str)) {
     out.write("FAIL  {name}\n      {e.0}\n")
-    if e.1 != "" {
-        out.write("      --> {e.1}\n")
+    let (at, order) = where_and_order(e.1)
+    if at != "" {
+        out.write("      --> {at}\n")
+    }
+    for l in order {
+        out.write("    {l}\n")
     }
 }
 
@@ -6480,34 +6550,39 @@ fn fuzz_field(o: TestOpts, fuzzed: List[(Str, Fuzzed)]) -> Str {
 // process of its own: each test's name, result and milliseconds, and each
 // benchmark's name and result. With --fuzz, then fuzz each fuzz test that
 // passed as a test.
-fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut past: Past, mut ran: Map[Str, Bool]) -> (List[(Str, Result[(), (Str, Str)], Int)], List[(Str, Result[BenchResult, (Str, Str)])], List[Fuzzed]) {
+fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut past: Past, mut ran: Map[Str, Bool]) -> (List[(Str, Result[Orders, (Str, Str)], Int)], List[(Str, Result[BenchResult, (Str, Str)])], List[Fuzzed]) {
     let clock = root.clock
     let o = { o with grants: granted_tests(cx, file, o) }
     // what a test asks for and nothing grants
     let lacks = |t: Listed| lacking(t, o.grants)
-    let mut tests: List[(Str, Result[(), (Str, Str)], Int)] = []
+    let mut tests: List[(Str, Result[Orders, (Str, Str)], Int)] = []
     for t in b.listed.filter(|t| !t.bench || !lacks(t).is_empty()) {
         if let Some(on) = o.on && (t.takes_fs || t.needs != "") {
             let what = (if t.takes_fs { ["fs"] } else { [] }) + t.needs.split(" ").filter(|k| k != "")
-            tests.push((t.name + "\t" + no_such() + "{on.name} has no " + what.map(bare.lacks).join(" and no "), Ok(()), 0))
+            tests.push((t.name + "\t" + no_such() + "{on.name} has no " + what.map(bare.lacks).join(" and no "), Ok(one_order()), 0))
             continue
         }
         if !lacks(t).is_empty() {
-            tests.push((t.name + "\t" + no_grant() + lacks(t).join(" "), Ok(()), 0))
+            tests.push((t.name + "\t" + no_grant() + lacks(t).join(" "), Ok(one_order()), 0))
             continue
         }
         if past.unchanged(t) {
-            tests.push((t.name, Ok(()), unchanged_ms()))
+            tests.push((t.name, Ok(one_order()), unchanged_ms()))
             continue
         }
         let t0 = clocks.now_ms(clock)
         let mut quiet = true
         let r = if t.fuzz {
-            run_fuzz_test(cx, root, o, file, b.path, t, mut ran)
+            run_fuzz_test(cx, root, o, file, b.path, t, mut ran).map(|_| one_order())
         } else {
-            let (code, text) = run_binary(cx, root, b.path, if past.at.is_some() { ["alone", "{t.index}"] } else { ["{t.index}"] }, t.takes_fs, o, mut ran, mut quiet)
+            let all = o.on.is_none() && (t.orders == "all" || t.orders == "can" && o.orders.is_some())
+            let (budget, fixed) = o.orders ?? (0, 0)
+            let args = if all { ["orders", "{t.index}", "{fixed}", "{budget}"] } else { ["{t.index}"] }
+            let (code, text) = run_binary(cx, root, b.path, if past.at.is_some() { ["alone"] + args } else { args }, t.takes_fs, o, mut ran, mut quiet)
             past.ran(t, code == 0 && quiet && text.split("\n").contains("limen: alone"))
-            if code == 0 { Ok(()) } else { Err(failure(text)) }
+            if code == 0 {
+                Ok(if all { orders_tried(text) } else { one_order() })
+            } else { Err(failure(text)) }
         }
         tests.push((t.name, r, clocks.now_ms(clock) - t0))
     }

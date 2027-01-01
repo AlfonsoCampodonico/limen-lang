@@ -1,0 +1,104 @@
+// What kafka.sh runs: `topic` makes the topic, `logins` tries each login,
+// `send SECONDS` sends, `eat` consumes and `all` prints what the topic holds.
+use base64
+use kafka
+use secret
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let out = root.stdout
+    let clock = root.clock
+    let args = root.args()
+    if args[0] == "logins" {
+        return logins(root)
+    }
+    let k = kafka.connect(root.net, root.rand, clock, "127.0.0.1:21092,127.0.0.1:22092,127.0.0.1:23092", packing: Some(kafka.Zstd))?
+    match args[0] {
+        "topic" => {
+            k.create_topic("killed", partitions: 6)?
+            k.create_topic("logins")?
+        },
+        "send" => {
+            let until = clock.now_ms() + ((args[1].parse_int() ?? 30) * 1000).with_unit(ms)
+            let sent = group g {
+                for t in 0..<40 {
+                    g.go(|| {
+                        let mut n = 0
+                        while clock.now_ms() < until {
+                            k.send("killed", kafka.message("{n}", key: Some("t{t}")))?
+                            n = n + 1
+                            clock.sleep(10ms)
+                        }
+                        Ok(n)
+                    })
+                }
+            }
+            let mut n = 0
+            for s in sent {
+                n = n + s?
+            }
+            out.print("sent {n}")
+        },
+        "eat" => {
+            let c = k.consumer("eaters", ["killed"], session: 8s, report: Some(|e: kafka.Event| root.stderr.print(e.line())))
+            c.run(root.signals.stop_requested(), |r| {
+                out.print("{r.partition} {r.offset} {r.key ?? ""} {r.value}")
+                Ok(())
+            })?
+        },
+        _ => {
+            for s in k.spans("killed")? {
+                let mut from = s.first
+                while from < s.next {
+                    for r in k.read("killed", s.partition, from)? {
+                        out.print("{r.partition} {r.offset} {r.key ?? ""} {r.value}")
+                        from = r.offset + 1
+                    }
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+fn logins(root: Root) -> Result[(), dyn Error] {
+    let out = root.stdout
+    let clock = root.clock
+    let trusting = root.net.trusting(root.fs.read("ca.pem")?)?
+    let pw = |s: Str| secret.hide(s)
+    // a token without a signature, which these brokers take
+    let token = |lasts: Int| {
+        let now = clock.now_ms() / 1s
+        let part = |s: Str| base64.encode(s.to_bytes()).replace("+", "-").replace("/", "_").replace("=", "")
+        part("\{\"alg\":\"none\"}") + "." + part("\{\"sub\":\"dee\",\"iat\":{now},\"exp\":{now + lasts}}") + "."
+    }
+    let all = [
+        ("plain", kafka.plain("ana", pw("pw1"))),
+        ("sha256", kafka.scram_sha256("bo", pw("pw2"))),
+        ("sha512", kafka.scram_sha512("cy", pw("pw3"))),
+        ("token", kafka.token(|| Ok(pw(token(100))))),
+        ("wrong plain", kafka.plain("ana", pw("x"))),
+        ("wrong sha256", kafka.scram_sha256("bo", pw("x"))),
+        ("wrong sha512", kafka.scram_sha512("nobody", pw("pw3"))),
+        ("old token", kafka.token(|| Ok(pw(token(-100))))),
+    ]
+    for tls in [false, true] {
+        for (name, login) in all {
+            let at = if tls { "localhost:21094" } else { "localhost:21093" }
+            let r = kafka.connect(trusting, root.rand, clock, at, tls: tls, login: Some(login), weak_login: !tls).flat_map(|k| k.send("logins", kafka.message(name)))
+            out.print("{name}{if tls { " with TLS" } else { "" }}: {match r { Ok(_) => "ok", Err(e) => "error {kafka.error_code(e) ?? 0}" }}")
+        }
+    }
+    let strange = kafka.connect(root.net, root.rand, clock, "localhost:21094", tls: true, login: Some(all[0].1))
+    out.print("a CA not trusted: {strange.is_err()}")
+    // logins end after six seconds
+    let k = kafka.connect(trusting, root.rand, clock, "localhost:21094", tls: true, login: Some(all[2].1))?
+    let until = clock.now_ms() + 15s
+    while clock.now_ms() < until {
+        k.send("logins", kafka.message("again"))?
+        clock.sleep(20ms)
+    }
+    clock.sleep(7s)
+    k.send("logins", kafka.message("after a pause"))?
+    out.print("logged in again: ok")
+    Ok(())
+}

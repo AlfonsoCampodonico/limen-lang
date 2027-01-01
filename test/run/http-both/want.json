@@ -1,0 +1,13 @@
+{
+  "kind": "out",
+  "file": "http-both.lmn",
+  "grants": [
+    "net=127.0.0.1",
+    "listen=127.0.0.1:0"
+  ],
+  "args": [],
+  "stdout": "HTTP/1.1\n  seen    Ok(\"200 GET HTTP/1.1 shop.example 1 Some(0) \")\n  shout   Ok(\"200 ABCDEF \")\n  refuse  Ok(\"200  \")\n  head    Ok(\"200  \")\n  large   Ok(\"200 4000000 bytes \")\n  count   Ok(\"200 3000000 \")\n  fails   Ok(\"500 internal error \")\n  panics  Ok(\"500 internal error \")\n  late    true\n  path    true\n  many    0 wrong\nHTTP/2\n  seen    Ok(\"200 GET HTTP/2 shop.example 1 Some(0) \")\n  shout   Ok(\"200 ABCDEF x-sum=x-crc=7\")\n  refuse  Ok(\"200  \")\n  head    Ok(\"200  \")\n  large   Ok(\"200 4000000 bytes \")\n  count   Ok(\"200 3000000 \")\n  fails   Ok(\"500 internal error \")\n  panics  Ok(\"500 internal error \")\n  late    true\n  path    true\n  many    0 wrong\n  take    Ok(\"501 http: the connection is shared with other requests \")\n  wait    Ok(\"started\")\n  then    Some(\"gone\")\n  both    [0, 2000000]\n  late    Err(TimedOut(\"http2: timed out\"))\n  then    Some(\"gone\")\n  again   Ok(\"200  \")\nstopped\n",
+  "stderr": "http: GET /panics: handler panicked: on purpose\nhttp: GET /panics: handler panicked: on purpose\n",
+  "exit": 0,
+  "native_only": true
+}

@@ -1,0 +1,9 @@
+use time
+
+test "the real clock" (clock: Clock) for all orders {
+    clock.sleep(1ms)
+}
+
+test "the real files" (fs: Fs) for all orders {
+    let _ = fs.read("x")
+}

@@ -3,7 +3,7 @@
   "file": "h2-ws-serve-until.lmn",
   "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
   "args": [],
-  "stdout": "ws: the server's socket ended after 1 messages\nserved Ok(())\nslow 200 hi /slow\nlate refused true, new connection refused true\ncut: served Ok(())\ncut: request failed true\nws: served Ok(())\nws: the client saw Ok(Ok([\"echo hi\", \"close 1001 going away\"]))\n",
+  "stdout": "ws: the server's socket ended after 1 messages\nserved Ok(())\nslow 200 hi /slow\nlate refused true, new connection refused true\ncut: served Ok(())\ncut: request failed true\nwarned: served Ok(())\nwarned: the client saw Ok(Ok([\"answer 0\", \"answer 1\", \"goaway 0 1\", \"goaway 127 255\"]))\nws: served Ok(())\nws: the client saw Ok(Ok([\"echo hi\", \"close 1001 going away\"]))\n",
   "stderr": "",
   "exit": 0
 }

@@ -1,0 +1,12 @@
+// a module with code still to be written
+pub fn rate(km: Int) -> Int {
+    km + todo("the fuel")
+}
+
+fn inner() -> Int {
+    1
+}
+
+pub fn plain() -> Int {
+    inner()
+}

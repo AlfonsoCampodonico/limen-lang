@@ -1,0 +1,13 @@
+fn load(fs: Fs, name: Str) -> Str {
+    let path = "data/" + name
+    todo("read the file")
+}
+
+fn done(fs: Fs, name: Str) -> Str {
+    let path = "data/" + name
+    name
+}
+
+fn main(root: Root) {
+    root.stdout.print(load(root.fs, "a") + done(root.fs, "b"))
+}

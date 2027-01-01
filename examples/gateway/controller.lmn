@@ -20,6 +20,7 @@ pub struct Settings {
     pub clock: Clock,
     pub rand: Rand,
     pub listen: Listen,          // to try certificates with
+    pub net: Net,                // and those to trust
     pub log: fn(Str),
     pub image: Str,
     pub service_type: Str,
@@ -37,6 +38,7 @@ fn label() -> Str {
 
 pub fn run(k: kube.Client, s: Settings, lease: kube.Lease, stop: Chan[()], leading: fn(Bool)) -> Result[(), IoError] {
     let ns = s.namespace
+    let trust = serve.authorities(s.net)
     let written: Shared[Map[Str, (Str, Str)]] = shared(map())
     let own = [
         kube.watch(api.gatewayclasses()).cached(),
@@ -44,7 +46,7 @@ pub fn run(k: kube.Client, s: Settings, lease: kube.Lease, stop: Chan[()], leadi
         kube.watch(k8s.deployments(ns)).cached(),
         kube.watch(k8s.serviceaccounts(ns)).cached(),
     ]
-    passes.follow(k, serve.watches() + own, s.clock, s.rand, stop, s.log, 100ms, |k| pass(k, s, |key, now| {
+    passes.follow(k, serve.watches() + own, s.clock, s.rand, stop, s.log, 100ms, |k| pass(k, s, trust, |key, now| {
         // whether this is what was written last, on what is still there as it was left
         written.get().get(key) == Some(now)
     }, |key, now| {
@@ -56,9 +58,9 @@ pub fn run(k: kube.Client, s: Settings, lease: kube.Lease, stop: Chan[()], leadi
     }), lease: Some(lease), leading: Some(leading))
 }
 
-fn pass(k: kube.Client, s: Settings, same: fn(Str, (Str, Str)) -> Bool, wrote: fn(Str, (Str, Str))) -> Result[(), dyn Error] {
+fn pass(k: kube.Client, s: Settings, trust: serve.Authorities, same: fn(Str, (Str, Str)) -> Bool, wrote: fn(Str, (Str, Str))) -> Result[(), dyn Error] {
     let mut k = k
-    let w = serve.world(k)?
+    let w = serve.world(k, trust)?
     let mut ours: Map[Str, Bool] = map()
     for c in k.all(api.gatewayclasses())? {
         if c.spec.controller_name == api.controller_name() {
@@ -73,7 +75,13 @@ fn pass(k: kube.Client, s: Settings, same: fn(Str, (Str, Str)) -> Bool, wrote: f
         if let Err(e) = gateway(mut k, s, w, g, same, wrote) { failed.push("Gateway {api.key_of(g.metadata)}: {e.message()}") }
     }
     for r in w.routes {
-        if let Err(e) = route_status(mut k, s, w, r, gateways) { failed.push("HTTPRoute {api.key_of(r.metadata)}: {e.message()}") }
+        if let Err(e) = route_status(mut k, s, w, r, gateways) { failed.push("{api.kind_of(r)} {api.key_of(r.metadata)}: {e.message()}") }
+    }
+    if !w.policies.is_empty() {
+        let used = gateways.map(|g| (g, build.services(w, w.routes.filter(|r| build.attach(w, r, g).any(|a| a.refused.is_none())))))
+        for p in w.policies {
+            if let Err(e) = policy_status(mut k, s, w, p, used) { failed.push("BackendTLSPolicy {api.key_of(p.metadata)}: {e.message()}") }
+        }
     }
     let names = gateways.map(proxy_name)
     for a in k.all(k8s.serviceaccounts(s.namespace))? {
@@ -135,13 +143,19 @@ fn class_status(mut k: kube.Client, s: Settings, c: api.GatewayClass) -> Result[
 // tests, in the order of the alphabet.
 pub fn features() -> List[Str] {
     [
+        "BackendTLSPolicy",
+        "GRPCRoute",
+        "GRPCRouteNamedRouteRule",
+        "GRPCRouteRequestHeaderModifier",
         "Gateway",
         "GatewayHTTPListenerIsolation",
         "GatewayPort8080",
+        "GatewayRouteHostnameIntersectionPrecedence",
         "HTTPRoute",
         "HTTPRoute303RedirectStatusCode",
         "HTTPRoute307RedirectStatusCode",
         "HTTPRoute308RedirectStatusCode",
+        "HTTPRouteBackendProtocolH2C",
         "HTTPRouteBackendProtocolWebSocket",
         "HTTPRouteBackendRequestHeaderModification",
         "HTTPRouteBackendTimeout",
@@ -191,11 +205,44 @@ fn route_status(mut k: kube.Client, s: Settings, w: build.World, r: api.HTTPRout
         }
     })
     if others + mine == old { return Ok(()) }
-    match k.put_status(api.httproutes(), manager(), { r with status: Some(api.RouteStatus { parents: others + mine }) }) {
-        // it was deleted meanwhile
+    let status = Some(api.RouteStatus { parents: others + mine })
+    unless_gone(if api.kind_of(r) == "GRPCRoute" {
+        // only its name and its status are written
+        k.put_status(api.grpcroutes(), manager(), api.GRPCRoute { api_version: None, kind: None, metadata: r.metadata, spec: api.GRPCRouteSpec { parent_refs: None, hostnames: None, rules: None }, status })
+    } else {
+        k.put_status(api.httproutes(), manager(), { r with status: status })
+    })
+}
+
+// Of what was deleted meanwhile there is nothing to say.
+fn unless_gone(r: Result[(), kube.Error]) -> Result[(), kube.Error] {
+    match r {
         Err(kube.Refused(404, _, _)) => Ok(()),
         x => x,
     }
+}
+
+// What has become of a BackendTLSPolicy, at each Gateway with a route to one of
+// its services. `used` has the services of each.
+fn policy_status(mut k: kube.Client, s: Settings, w: build.World, p: api.BackendTLSPolicy, used: List[(api.Gateway, Map[Str, Bool])]) -> Result[(), kube.Error] {
+    let old = p.status?.ancestors ?? []
+    let others = old.filter(|a| a.controller_name != api.controller_name())
+    let own = api.namespace_of(p.metadata)
+    // what an object can hold
+    let at = used.filter(|u| p.spec.target_refs.any(|t| t.kind == "Service" && u.1.get("{own}/{t.name}").is_some())).map(|u| u.0).take((16 - others.len()).max(0))
+    if at.is_empty() && others.len() == old.len() { return Ok(()) }
+    let v = build.verdict(w, p)
+    let mine = at.map(|g| {
+        let to = api.ParentRef { api_group: Some(api.api_group()), kind: Some("Gateway"), namespace: Some(api.namespace_of(g.metadata)), name: api.name_of(g.metadata), section_name: None, port: None }
+        let before = old.find(|a| a.controller_name == api.controller_name() && a.ancestor_ref == to)
+        api.AncestorStatus {
+            ancestor_ref: to,
+            controller_name: api.controller_name(),
+            conditions: Some(conditions(before?.conditions ?? [], [unless("Accepted", v.accepted), unless("ResolvedRefs", v.resolved)], p.metadata?.generation, s.clock.now_ms())),
+        }
+    })
+    if others + mine == old { return Ok(()) }
+    unless_gone(k.put_status(api.backendtlspolicies(), manager(), { p with status: Some(api.PolicyStatus { ancestors: others + mine }) }))
 }
 
 // ---------- gateways ----------

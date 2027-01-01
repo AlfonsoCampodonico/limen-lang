@@ -1,0 +1,6 @@
+// A panic in the function goes on from `par_map`, with its own place, and
+// the first in the list's order when there are several.
+fn main(root: Root) {
+    let xs = (0..<1000).par_map(|i| if i % 400 == 399 { panic("item {i}") } else { i })
+    root.stdout.print("{xs.len()}")
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "list-par-map.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[] [111] [0, 1, 7, 111]\n[Row { id: 10, name: \"row 1\" }, Row { id: 20, name: \"row 2\" }, Row { id: 30, name: \"row 3\" }]\nrow 1, row 2, row 3\n[Ok(1), Err(\"3 is odd\"), Ok(2)]\n[[1, 1], [2, 2]]\nat 0\nat 100\nat 200\n300\n[\"a\", \"b\", \"c\"] [\"aa\", \"bb\"]\n",
+  "stderr": "",
+  "exit": 0
+}

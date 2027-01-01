@@ -1,0 +1,18 @@
+plain: ok
+sha256: ok
+sha512: ok
+token: ok
+wrong plain: error 58
+wrong sha256: error 58
+wrong sha512: error 58
+old token: error 58
+plain with TLS: ok
+sha256 with TLS: ok
+sha512 with TLS: ok
+token with TLS: ok
+wrong plain with TLS: error 58
+wrong sha256 with TLS: error 58
+wrong sha512 with TLS: error 58
+old token with TLS: error 58
+a CA not trusted: true
+logged in again: ok

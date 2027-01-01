@@ -1,0 +1,108 @@
+use kafka
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let out = root.stdout
+    let clock = root.clock
+    let k = kafka.connect(root.net, root.rand, clock, "127.0.0.1:{root.args()[0]}", timeout: 5s)?
+
+    out.print("{k.topics()?}")
+    out.print("{k.create_topic("made", partitions: 2)} {k.create_topic("made").is_err()} {k.delete_topic("made")}")
+    out.print("{k.delete_topic("made")}")
+
+    // the partitions are those Java's client gives these keys
+    let sent = k.send_all("plain", ["a", "b", "key3", "key40", "key500", ""].map(|key| kafka.message("v" + key, key: Some(key), headers: [("h", key)])))?
+    out.print("{sent.map(|s| (s.partition, s.offset))}")
+    k.send("plain", { kafka.tombstone("a") with partition: Some(2), time: Some(1000ms) })?
+    let last = k.spans("plain")?[2].next - 1
+    out.print("{k.read("plain", 2, last)?}")
+    for p in k.spans("plain")? {
+        for r in k.read("plain", p.partition, p.first)? {
+            out.print("{p.partition} {r.offset} {r.key} {r.value} {r.header("h")} {r.deleted}")
+        }
+    }
+
+    // a batch whose answer was lost is not there twice, and one goes again
+    // when the partition's leader has moved
+    for t in ["lost", "moved"] {
+        let s = (0..<3).map(|i| k.send(t, kafka.message("{i}")).map(|s| s.offset))
+        out.print("{t}: {s} {(k.read(t, 0, 0)?).map(|r| r.value)}")
+    }
+
+    // one message too large spoils none of those sent with it
+    let big = (0..<600).map(|_| "x").join("")
+    let sent = group g {
+        for i in 0..<20 {
+            g.go(|| k.send("small", kafka.message(if i == 7 { big } else { "{i}" })).is_ok())
+        }
+    }
+    out.print("small: {sent.count(|ok| ok)} sent, {(k.spans("small")?)[0].next} there")
+    out.print("{k.send("small", kafka.message(big))}")
+    out.print("{k.send("refused", kafka.message(""))}")
+    out.print("{k.send("none", kafka.message(""))}")
+
+    // what Java's client packed
+    let mut from = 0
+    let mut good = 0
+    while from < 80 {
+        for r in k.read("packed", 0, from)? {
+            let i = from % 20
+            if r.offset == from && r.key == Some("k{i}") && r.value == "the same words again and again, the same words again and again {i}" {
+                good = good + 1
+            }
+            from = from + 1
+        }
+    }
+    out.print("packed: {good}")
+
+    // two consumers share a topic, and then one has it all
+    let zip = kafka.connect(root.net, root.rand, clock, "127.0.0.1:{root.args()[0]}", packing: Some(kafka.Gzip))?
+    let _ = zip.send_all("work", (0..<100).map(|i| kafka.message("{i}", key: Some("key{i}"))))?
+    let seen: Shared[Map[Str, Int]] = shared(map())
+    let gone: Chan[()] = channel(0)
+    let stop: Chan[()] = channel(0)
+    let gained = shared([0, 0])
+    let failed = atomic(0)
+    let handle: fn(kafka.Record) -> Result[(), dyn Error] = |r| {
+        // the first try of this one fails, so it comes again
+        if r.value == "42" && failed.add(1) == 0 {
+            return Err(Failed("not now"))
+        }
+        let _ = seen.update(|m| m.merge(map([(r.value, (m.get(r.value) ?? 0) + 1)])))
+        Ok(())
+    }
+    let eat = |i: Int, stop: Chan[()]| k.consumer("eaters", ["work"], report: Some(|e: kafka.Event| match e {
+        Gained(ps) => {
+            let _ = gained.update(|l| [l[0] + if i == 0 { ps.len() } else { 0 }, l[1] + if i == 1 { ps.len() } else { 0 }])
+        },
+        Gave(ps) => {
+            let _ = gained.update(|l| [l[0] - if i == 0 { ps.len() } else { 0 }, l[1] - if i == 1 { ps.len() } else { 0 }])
+        },
+        Failing(topic, _, _, why) => out.print("{topic}: {why}"),
+        _ => (),
+    })).run(stop, handle)
+    let until = |f: fn() -> Bool| {
+        let end = clock.now_ms() + 20s
+        while !f() && clock.now_ms() < end {
+            clock.sleep(20ms)
+        }
+    }
+    group g {
+        g.go(|| eat(0, gone))
+        g.go(|| eat(1, stop))
+        g.go(|| {
+            until(|| gained.get() == [2, 2] && seen.get().len() == 100)
+            out.print("{gained.get()} {seen.get().len()}")
+            gone.close()
+            until(|| gained.get() == [0, 4])
+            out.print("{gained.get()}")
+            let _ = k.send("work", kafka.message("more"))
+            until(|| seen.get().contains("more"))
+            stop.close()
+            Ok(())
+        })
+    }
+    out.print("{seen.get().len()} twice: {seen.get().values().count(|n| n > 1)}, left: {k.lag("eaters", "work")?}")
+    k.close()
+    out.print("{k.topics()}")
+    Ok(())
+}

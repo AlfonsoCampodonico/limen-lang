@@ -1,0 +1,7 @@
+{
+  "kind": "panics",
+  "file": "list-par-map-panics.lmn",
+  "grants": [],
+  "args": [],
+  "stderr_prefix": "panic: item 399\n  --> list-par-map-panics.lmn:4:57\n"
+}

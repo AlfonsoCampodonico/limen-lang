@@ -1,0 +1,3 @@
+bench "no orders" for all orders {
+    let _ = 1
+}

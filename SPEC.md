@@ -1102,6 +1102,21 @@ let report = read_orders(text)
 
 `f(a, b)` calls a function or closure. The number of arguments must match (E0107). `panic(msg: Str)` aborts the program with a message and source location; it can be used where any type is expected.
 
+**Code still to be written.** `todo()`, or `todo(msg: Str)` to say what is missing, stands for it. Like `panic` it can be used where any type is expected, and as the `else` of a `let`, so the rest of the program is checked around the gap, built and run:
+
+```
+fn charge(order: Order, db: postgres.Db) -> Result[Receipt, Str] {
+    let total = order.total()
+    todo("charge the card")
+}
+```
+
+- Each one is warning W0008, which says what goes there and what it could be made from: "this is not written yet: a value of type `Result[Receipt, Str]` goes here", with the note "in scope: `order: Order`, `db: postgres.Db`, `total: Int`" (the 8 bound nearest to it, when there are more; names that start with `_` are left out). Where no value is needed, as in a statement, it says only that the code is not written yet.
+- When the program reaches it, it panics (section 15) with `not written yet: charge the card`, or `not written yet` without a message.
+- `limen check --strict` fails while one is left, as it does on every warning. The lints for what a function never uses (L0001, L0003) wait until its `todo`s are gone.
+- A `@const` function that reaches one does not build (E0163), since the compiler runs it.
+- It is a built-in function and no keyword, so its parentheses are needed: a variable or function of the program's own named `todo` is the one meant where it is in scope.
+
 Evaluation order is left to right: the callee (or a method's receiver), then the arguments in the order they are written. For assignment, the right-hand side is evaluated first, then the target's indexes and keys left to right, each exactly once; a variable used as an index is read where it is written, and the root variable is written as it is after them.
 
 **`mut` arguments.** `f(mut place)` passes a place to a `mut` parameter (section 4), and the callee changes that place. The place's indexes are evaluated where the argument is written, left to right, as written; a plain argument holds the value it had where it is written. A named argument can be `mut` too: `bump(n: mut k)`. It is the same for every callee with `mut` parameters: a function or method, an interface method called on a bounded or `dyn` value, a closure or function value, whose type marks them (`fn(mut Int)`), and a foreign function (section 9). A message about a closure or function value names it as the call writes it ("`g` changes its first parameter").
@@ -1786,6 +1801,20 @@ let results = group g {
 - If every task is waiting and nothing can wake one (no socket and no timer can), the program panics with `all tasks are blocked (deadlock)` instead of hanging.
 - A panic in a task ends only that task. The group still waits for the others, then passes the first panic on (section 15).
 
+### par_map
+
+```
+let sums = files.par_map(|f| checksum(f))
+```
+
+`xs.par_map(f)` is `xs.map(f)` run by tasks on every core: a list of `f(x)` for each item, in the order of `xs`. It is a `group` written for you, so the rules above hold: `f` shares data by value, it may wait, what it prints comes out in the order of the items, and a panic in `f` goes on from `par_map` once every task has finished, the first one in the order of the items when there are several. To stop at a deadline, write the group yourself.
+
+- Each item has a task of its own in a list of up to 256. A longer list is cut into 256 runs of neighbors, one task each, whose items are done one after another: at most 256 calls of `f` are under way at once.
+- It pays when `f` takes a few microseconds or more. For less work than that, `map` is often faster, as starting and ending the tasks costs more than they save.
+- `f` runs on a task's stack (8 MB), not on `main`'s, and a list of one item or none is mapped where it is.
+- It waits, so a closure given to `Shared.update` may not call it (E0312), and a function that calls it is not pure (section 9).
+- In `limen eval` and the REPL, which have no tasks, and on a WebAssembly program's or a microcontroller's one thread, it gives the same list without being faster.
+
 ### Output order
 
 What a group's tasks print does not depend on how they are scheduled: the group's output reads as if its body ran first and then each task, one after another, in the order they were started.
@@ -2187,6 +2216,7 @@ A read or a `put_` that does not fit inside the bytes panics with `4 bytes at of
 | `reverse()`, `take(n)`, `skip(n)` | `List[T]`; `take` and `skip` clamp out-of-range counts |
 | `sort()` | `List[T]`, stable, in the order of `<`; `T` must be ordered (section 5) |
 | `map(f)`, `filter(p)` | `List[U]`, `List[T]` |
+| `par_map(f)` | `List[U]`, what `map(f)` gives, worked out by tasks on every core (section 10, `par_map`) |
 | `fold(init, f)` | `U`, with `f: fn(U, T) -> U` |
 | `join(sep)` | `Str`; `List[Str]` only (for other items, `xs.map(\|x\| "{x}").join(sep)`) |
 | `sum()` | `Int`; `List[Int]` only |
@@ -2342,6 +2372,7 @@ A sum or a minimum is in a fixed lane order, so it gives the same result everywh
 | Function | Meaning |
 | --- | --- |
 | `panic(msg)` | stop with a message and source location (section 15) |
+| `todo()`, `todo(msg)` | code still to be written: of any type, warning W0008 when checked, a panic when reached (section 5, Calls) |
 | `catch(f)` | `Result[T, Str]`: run `f: fn() -> T`; `Err(message)` if it panicked (section 15) |
 | `channel(n)` | a new `Chan[T]` with capacity `n` |
 | `atomic(n)` | a new `Atomic` holding `n` |
@@ -2526,11 +2557,53 @@ test "gives up after five seconds" (clock: virtual Clock) {
 - `limen test FILE` runs every test, each isolated, and prints `ok` (with the time it took) or `FAIL` with the panic message and location; it exits with status 1 if any test fails. The tests run as native code, built without optimisation (section 17); `--native`, the default, is still accepted.
 - `--limit KIND=VALUE` holds each test's process to a limit (section 9, Limits): a test that goes over it fails, `limen test --limit memory=256MB --limit time=10s`. `--no-sandbox` runs the tests without the operating-system sandbox, for debugging.
 - **Unchanged tests.** A test that passed is not run again while nothing it can reach has changed: `ok    add (unchanged)`, and the summary counts them, `15 tests, 0 failed, 11 unchanged (68ms)`. What a test reaches is its own body and every declaration its names lead to, with the bodies, in any file and in the packages used, along with what those files embed, `limen.toml` and `limen.lock`. A comment or a blank line is no change, and neither is an edit to a function that the test cannot reach.
-  - **What always runs.** A test whose result something outside the program had a part in when it last ran: the real `Fs`, `Clock`, `Net`, `Listen` or `Env`, tasks on real threads (without a `virtual Clock`), random bytes of the system's, its time zones, TLS, SQLite, or the process's own statistics. So does a test that can reach a C function of a package's or the program's own, one that printed something, and one that failed. `virtual` capabilities, `Rand` and `for all` inputs come from the seed and the program, and do not count.
-  - **`--all`** runs every test. So do `--bench`, `--fuzz`, `--coverage` and `--target`, and `LIMEN_STAMP=off` or `LIMEN_CACHE=off` in the environment. Another `--seed`, `--limit`, compiler or environment variable of the build's starts afresh. The record is in the build cache, `tests/` beside `front/` (section 17), and when no test has to run the program is not built either.
-- `--run TEXT` runs only the tests (and benchmarks) whose name contains `TEXT`. `--json` prints one JSON object instead, for tools and agents: `{"tests": [{"name", "ok", "unchanged"?, "message"?, "where"?, "seconds"}], "benches": [...], "passed", "failed", "seconds"}`; a test's own output is left out of it.
+  - **What always runs.** A test whose result something outside the program had a part in when it last ran: the real `Fs`, `Clock`, `Net`, `Listen` or `Env`, tasks on real threads (without a `virtual Clock`), random bytes of the system's, its time zones, TLS, SQLite, or the process's own statistics. So does a test that can reach a C function of a package's or the program's own, one that printed something, one that `--orders-time 30s` stopped before it had tried every order, and one that failed. `virtual` capabilities, `Rand` and `for all` inputs come from the seed and the program, and do not count.
+  - **`--all`** runs every test. So do `--bench`, `--fuzz`, `--coverage` and `--target`, and `LIMEN_STAMP=off` or `LIMEN_CACHE=off` in the environment. Another `--seed`, `--limit`, `--orders`, compiler or environment variable of the build's starts afresh. The record is in the build cache, `tests/` beside `front/` (section 17), and when no test has to run the program is not built either.
+- `--run TEXT` runs only the tests (and benchmarks) whose name contains `TEXT`. `--json` prints one JSON object instead, for tools and agents: `{"tests": [{"name", "ok", "unchanged"?, "message"?, "where"?, "seconds"}], "benches": [...], "passed", "failed", "seconds"}`; a test's own output is left out of it, and one that ran in many orders has `"orders"`, `"all_orders"` and, when it failed, `"order"` (below).
 - Test names must be unique (E0106). Tests are type-checked by `limen check` and ignored by `limen run` and `limen build`.
 - **The whole project.** `limen test` with no FILE tests every `.lmn` file under the directory of the nearest limen.toml at or above the working directory: every subdirectory, except those whose names start with `.` and those holding a limen.toml of their own (another package), links not followed, in sorted order. Each file is built and tested as `limen test FILE` would, as its own program, so a module's tests run too (when a file is loaded as another's module, its tests are left out). A test is named by its file, as the working directory reaches it, and its name: `ok    util/more.lmn: bang (2ms)`; one summary closes the report, `5 tests in 3 files, 1 failed (1.20s)`, and the status is 1 if anything failed. A file that does not check counts as one failure, `FAIL  examples/broken.lmn` with its count of errors, its diagnostics on stderr, and the other files are still tested; a diagnostic two files share, in a module both use, is said once. `--run`, `--json` and `--bench` work across the project: with `--json` each test and benchmark has a `"file"`, and `"errors"` lists the files that do not check, `{"file", "diagnostics"}` as `limen check --json` gives them. `--coverage` takes a FILE.
+
+### Every order of the tasks
+
+```
+test "two workers, one total" for all orders {
+    let total = atomic(0)
+    group g {
+        for _ in 0..<2 {
+            g.go(|| {
+                let seen = total.get()
+                total.set(seen + 1)           // another task may have added to it since
+            })
+        }
+    }
+    assert_eq(total.get(), 2)
+}
+```
+
+```
+FAIL  two workers, one total
+      assertion failed: 1 != 2
+      --> total.lmn:11:5
+      in order 2 of its tasks:
+        the test starts task 1                total.lmn:5:13
+        the test starts task 2                total.lmn:5:13
+        task 1   reads an Atomic              total.lmn:6:28
+        task 2   reads an Atomic              total.lmn:6:28
+        task 2   sets an Atomic               total.lmn:7:17
+        task 1   sets an Atomic               total.lmn:7:17
+        the test reads an Atomic              total.lmn:11:15
+```
+
+- `for all orders`, after the name and the capabilities, runs the body again and again in one process, each time with its tasks taking turns in another order, until it has tried every order that can make a difference, or a run fails. `orders` is a word only there. It is for tests: a bench (E0003), a fuzz test and a property test or a test with a table of cases cannot have it.
+- A task can lose its turn just before it starts a task; sends to, receives from or closes a channel; selects; uses an `Atomic` or a `Shared`; or uses the files or the network in memory; and wherever it waits. Values are never shared in any other way, so between two such places what a task does is its own, and the order there cannot matter.
+- Two orders that differ only in steps that do not affect each other (two tasks that read one `Atomic`, or use two different ones) count as one, and only one of them is run. So the number of orders says how much the tasks depend on each other, and is often small: three tasks that each `add` to one `Atomic` have 6.
+- The test runs on virtual time. Time moves when every task is waiting, and timers due at the same instant ring in every order. On the network in memory, a read that finds the bytes of several writes is also tried with only the first of them there.
+- It fails as any test does, by a panic or `assert` in some order, and when every task of some order waits for ever: `all tasks are blocked (deadlock)`, with what each was waiting for. The steps that led there are printed, after the order has been made as plain as it gets: with as few turns taken from a task as still fail. A step on the network in memory shows the first line sent (`sends: POST /apis/batch/v1/namespaces/shop/jobs HTTP/1.1`), and steps inside the standard library that say nothing are only counted. `--json` gives them as `"order"`, a list of strings.
+- The body starts afresh each time, so a test cannot take the real `Fs`, `Clock` or `Net`, or a device (E0306); their `virtual` ones, `Faults`, `Rand` (the same numbers in every order) and `Env` are fine. What it prints is shown once.
+- It has to be the same test each time. A body that does something else in another run with the same order (one that keeps a count in a C library, say) fails with a message that says so.
+- It gives up after 10,000 orders, or 5 million steps in all: the first half looks for every order in turn, and the second tries orders at random, which finds a bug far from the first ones sooner. Then the line reads `ok    transfer (10000 orders, not all, 950ms)`, in place of `(all 24 orders, 8ms)`; `--json` has `"orders": 10000, "all_orders": false`. `--seed` changes the random ones.
+- `limen test --orders` does this to every test that could be written so, without changing it; the others run once, as usual. `--orders-time 30s`, or `--orders-time 100000x` for a count, sets how long it goes on for each test, `for all orders` ones too.
+- On a board (`--target`) such a test runs once, in the order its scheduler takes.
 
 ### A network in memory
 
@@ -2816,6 +2889,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | W0003 | a use of a `@deprecated` item from another file |
 | W0006 | a file's own method on a built-in type that hides a built-in method added later (section 20) |
 | W0007 | a tagged query that `[sql]` in limen.toml asks to check and that the check cannot read (section 19, Queries checked against the tables) |
+| W0008 | a `todo()`: code still to be written, with the type of what goes there |
 | L0001-L0007 | `limen lint` (section 17) and `limen check --strict`, never plain `limen check`: a variable never used, a `Result` never used, a capability parameter never used, a `match` that `?` would say, a name that shadows another and is not made from it, a `match` that `if let` or `let ... else` would say, a call whose literal arguments make its `requires` false |
 | E0001-E0011 | lexing and parsing: bad character, unclosed string, unexpected token, missing newline, integer too large, bad escape, empty interpolation, untyped parameter, misshapen multi-line string, nested more than 256 deep (brackets, blocks, arguments, unary operators, interpolations, type arguments and sub-patterns inside one another; a chain such as `a + b + c`, `x.f().g()`, `x \|> f` or an `else if` ladder is not nesting), a chain of more than 50,000 links |
 | E0101 | unknown name (with a suggestion) |
@@ -2892,7 +2966,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0303 | bad `main` signature |
 | E0304 | no longer reported: functions can be stored in fields (section 4) |
 | E0305 | channel, `Atomic` or `Shared` stored in a field, or in a type argument of a struct or enum |
-| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net`, `listen: virtual Listen`, `faults: Faults`, `net: Net`, `env: Env` or a virtual device (section 4, Devices); the real `Net` in a test on virtual time; the real clock beside a virtual network; `faults: Faults` with nothing in memory to break; or a bench that takes something `virtual` |
+| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net`, `listen: virtual Listen`, `faults: Faults`, `net: Net`, `env: Env` or a virtual device (section 4, Devices); the real `Net` in a test on virtual time; the real clock beside a virtual network; `faults: Faults` with nothing in memory to break; a bench that takes something `virtual`; or a test `for all orders` that takes the real `Fs`, `Clock` or `Net`, or a device |
 | E0310 | misuse of a group handle |
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |
@@ -2916,7 +2990,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0405 | an embedded file outside its package (and, for the program's own files, its embed roots), missing, or not UTF-8 for `embed` |
 | E0406 | a literal of another module's struct that may gain fields |
 
-A **panic** (integer overflow, division by zero, a negative shift count, index out of range, a missing map key, `panic(...)`, no matching arm) stops the code that hit it:
+A **panic** (integer overflow, division by zero, a negative shift count, index out of range, a missing map key, `panic(...)`, `todo()`, no matching arm) stops the code that hit it:
 
 - Inside `catch(|| ...)`, the panic ends the closure and `catch` returns `Err(message)`. Otherwise it returns `Ok(value)`.
 - Inside a task, the panic ends only that task; the other tasks of its group run to completion. When the group finishes, it passes the first panic (in the order the tasks were started) on to the code that ran the group, where a `catch` can handle it.
@@ -2952,7 +3026,7 @@ range      = bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) boun
 bound      = [ "-" ] INT ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
-test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" | forall ] block ;
+test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" | forall | "for" "all" "orders" ] block ;
 forall     = "for" "all" "(" param { "," param } [ "," ] ")" ;
 fuzz       = "fuzz" STRING [ "(" [ tparams ] ")" ] forall [ "from" "[" expr { "," expr } [ "," ] "]" ] block ;
 bench      = "bench" STRING [ "(" [ params ] ")" ] block ;
@@ -3707,6 +3781,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `kube` | `net`, `listen` (`kube.fake` in tests, no other call), `fs` (the service account directory or the kubeconfig's), `env` (the API server's address), and `exec` and `clock` (a kubeconfig's exec plugin, and when its credential expires; `clock` and `rand` also for how long `keep_following` waits before it tries again, and `rand` for the WebSockets of `exec`, `start`, `connect` and `forward`); trusted with the runtime's own helpers that write a line to stderr and say where a caught panic happened, for a sync that panicked |
 | `redis` | `net` |
 | `nats` | `net`, `rand` (the subject answers come to, and how long it waits before it connects again) and `clock` (deadlines); trusted with the runtime's own helpers that put off a cancellation while tasks change what they share, and let another task go first |
+| `kafka` | `net`, `clock` (timeouts, pauses and the time of messages) and `rand` (a login's nonce, and the partition it starts with); trusted with the runtime's own helpers, for a connection's state and CRC-32C |
 | `stream` | `fs` |
 | `websocket` | `net` and `rand` (a client's masking keys) |
 | `http2` | `net`, `listen` (the server) and `clock` (`request_within`'s deadline and `Server`'s limits); trusted with the same stderr helper as `http` |
@@ -3731,7 +3806,7 @@ A module missing from the list may take nothing. `limen caps FILE --all` shows w
 - The built-in methods of the capabilities themselves (`Net.get`, `Fs.read`, `Listen.on`, ...), written in C in the native runtime. They are where the grants are enforced (host allowlists, the fs root, read-only), so there is nothing below them to check them against; they are covered by the tests.
 - The built-in methods of plain values (`Str`, `List`, `Map`, channels, ...). They take no capability, so they cannot do I/O.
 - The std modules' source. It is embedded in the compiler, not fetched, so it is as trustworthy as the compiler binary; the manifest check makes sure that what it can do stays what it declares.
-- The C libraries that std modules trusted in the manifest's `[trust]` declare in `foreign` blocks (SQLite for `sql`). Their calls need no `Foreign`, and the declarations are private to the module; the module wraps every call and keeps SQLite inside the `Fs` grant (see `sql` below). A standard library module that is not trusted cannot call C. Trusted modules may also declare the runtime's own helper library, `foreign "limen"`, which no other code may: `limen_copy(p, n)` copies C memory into `Bytes`, and a handle table (`limen_handle_new`, `_acquire`, `_release`, `_close`) keeps C pointers out of Limen values. `limen_eprint(s)` writes `s` and a newline to stderr, as `Stderr.print` does; Stderr is always granted, so it gives a module nothing a program lacks, and `http` uses it for what a server cannot return, a handler's panic. `limen_hold(1)` keeps a task that is being cancelled from stopping at a checkpoint, though not at a wait, until `limen_hold(-1)`: for changes to state that tasks share, which must not stop halfway. `limen_hash_blocks` and `limen_crc32` do the inner loops of SHA-256, SHA-1 and CRC-32 with the processor's own instructions, for `hash` and `compress`; where a processor has none they say so, and the module's own functions give the same answer. `limen_big_mul` and `limen_big_div` do the same for the products and quotients of `bigint`. A trusted module's values hold a random id from that table instead of a `Handle`, since any code can write `Handle { addr: ... }` but no code can turn an id into a pointer; an unknown or closed id is an error, and a pointer is freed only once no use of it is in progress.
+- The C libraries that std modules trusted in the manifest's `[trust]` declare in `foreign` blocks (SQLite for `sql`). Their calls need no `Foreign`, and the declarations are private to the module; the module wraps every call and keeps SQLite inside the `Fs` grant (see `sql` below). A standard library module that is not trusted cannot call C. Trusted modules may also declare the runtime's own helper library, `foreign "limen"`, which no other code may: `limen_copy(p, n)` copies C memory into `Bytes`, and a handle table (`limen_handle_new`, `_acquire`, `_release`, `_close`) keeps C pointers out of Limen values. `limen_eprint(s)` writes `s` and a newline to stderr, as `Stderr.print` does; Stderr is always granted, so it gives a module nothing a program lacks, and `http` uses it for what a server cannot return, a handler's panic. `limen_hold(1)` keeps a task that is being cancelled from stopping at a checkpoint, though not at a wait, until `limen_hold(-1)`: for changes to state that tasks share, which must not stop halfway. `limen_hash_blocks`, `limen_crc32` and `limen_crc32c` do the inner loops of SHA-256, SHA-1, CRC-32 and CRC-32C with the processor's own instructions, for `hash`, `compress` and `kafka`; where a processor has none they say so, and the module's own functions give the same answer. `limen_big_mul` and `limen_big_div` do the same for the products and quotients of `bigint`. A trusted module's values hold a random id from that table instead of a `Handle`, since any code can write `Handle { addr: ... }` but no code can turn an id into a pointer; an unknown or closed id is an error, and a pointer is freed only once no use of it is in progress.
 - Callbacks. `http.serve(l, n, handler)` calls `handler` inside std code; the handler carries only the capabilities its closure captured from your code, which appear in your signatures, not std's.
 
 ### errors
@@ -4137,10 +4212,12 @@ let files = http.upstream(root.net, "http://files:8080")?
 http.server(root.clock).serve_calls_until(l, stop, |mut c: http.Call| pass(files, mut c))?
 ```
 
-- A `Call` has the `request`, with an empty `body`; `client`, the address of who asks; and `body`, an `http.Body` as above. `c.whole()` reads the body and gives the request with it, for a handler that takes one (`c.respond(app(c.whole()?))`); one that is too large it answers itself. `c.send_head(status, headers, length)` starts the answer, `c.send(data)` sends a piece and `c.finish()` ends it; without a `length` the answer is chunked. The head leaves with the first piece, or by `c.flush()`. `c.respond(response)` answers with a whole response. The server writes Connection, Date and the length itself, and refuses headers that would say the length another way.
+- A `Call` has the `request`, with an empty `body`; `client`, the address of who asks; and `body`, an `http.Body` as above. `c.whole()` reads the body and gives the request with it, for a handler that takes one (`c.respond(app(c.whole()?))`); one that is too large it answers itself. `c.send_head(status, headers, length)` starts the answer, `c.send(data)` sends a piece and `c.finish()` ends it; without a `length` the answer is chunked. The head leaves with the first piece, or by `c.flush()`. `c.respond(response)` answers with a whole response. The server writes Connection, Date and the length itself, and refuses headers that would say the length another way. `c.body.arrived()` says whether the next piece of the body, or its end, would come without a wait.
 - A handler that panics or returns an error before its answer began has 500 sent for it. After that the connection is cut, which tells the client that the answer is not whole. `body_ms` and `write_ms` limit each wait, `conn_ms` the whole connection.
 - `c.take() -> Result[(Conn, Str), IoError]` gives the connection, and what the client sent after its request, for a protocol that goes on in place of HTTP, such as after a 101. The server closes the connection when the handler returns.
 - An `Upstream` is one server, with up to `idle` connections kept open for the next requests. `up.open` sends a request; one with a body gives its `length` or `chunked: true`, and then `x.send(data)` and `x.finish()`. `x.head()` waits for the status and headers, `x.read()` gives the next piece of the answer and `""` at its end, `x.arrived()` says whether that would come without a wait, and `x.end()` is called when done: it keeps the connection if the exchange was complete, and closes it otherwise. After a 101, `x.take()` is as for a `Call`.
+- Both ends also work over HTTP/2, with the same handler: `http2`'s `serve_both_until` gives it a `Call`, and `http2.upstream` an `Upstream` (section on `http2`). There `c.body.trailers()` and `x.trailers()` are the header fields that came after the body, once it was read to its end, `c.finish(trailers)` and `x.finish(trailers)` send some (HTTP/1.1 leaves them out), `c.request.version` is `"HTTP/2"`, and `take` is an error, as is a 101. `c.wait_gone()` returns once an HTTP/2 client wants no answer any more, for a task beside the one that answers; over HTTP/1.1 it waits until it is cancelled.
+- For a module that speaks another version of HTTP, as `http2` does: `http.upstream_by(net, url, by)` is an `Upstream` whose requests go by the `http.Carrier` that `by` gives, `s.answer_by(c, request, length, wire, handler)` answers a request that came over an `http.Wire`, and `s.serve_calls_after(c, text, told, handler)` is `serve_calls` once `text` was read from the connection.
 - `until: Some((clock, moment))` is when the exchange must be over, and `x.until` changes it. Past it every wait is an error that starts with `timed out after`.
 - One task may send while another reads, each with a copy of the `Exchange`. The answer can be there before the sending task has seen that its last piece left, so wait for that task a moment before you cancel it: `c.body` goes on to the next request only if the task that read it to the end gives it back. A kept connection that the server closed as the request left is replaced by a new one, if the request has no body and is not a POST or PATCH.
 - `multipart` writes a form as `form` reads it. Names may hold anything: `"` and the ends of lines are written `%22`, `%0D` and `%0A`, as browsers do, and read back.
@@ -4788,7 +4865,7 @@ k.watch("/apis/limen.dev/v1/staticsites", version, |line| ...)?
   - `.indexed(index)` on a watch keeps its objects in memory, as `.cached()` does, and the index with them, by its `name`. A watch may have several of different names. An index of another kind than the watch, or a name twice, is a panic.
   - Without that, as from `k.live()` or outside `operate`, `all_by` reads the whole collection of the index and picks, so the answer is the same.
   - An object that does not decode as a `T` is in no index, and makes each `all_by` of it a `Mismatch` rather than be missing without a word.
-- **Only the metadata.** `kube.metadata(c)` is the collection `c` as `kube.Meta`: `name`, `namespace` (`""` for a kind in none), `uid`, `labels`, `annotations`, `finalizers`, `created` (RFC 3339) and `deleting`. The API server then sends no more than the metadata, for `k.read`, `k.all`, `k.send_keys` and the watches of `operate`, which with `.cached()` keep no more either:
+- **Only the metadata.** `kube.metadata(c)` is the collection `c` as `kube.Meta`: `name`, `namespace` (`""` for a kind in none), `uid`, `labels`, `annotations`, `finalizers`, `created` (RFC 3339), `deleting` and `version` (its `resourceVersion`). The API server then sends no more than the metadata, for `k.read`, `k.all`, `k.send_keys` and the watches of `operate`, which with `.cached()` keep no more either:
 
   ```
   let watches = [kube.watch(site.sites()).cached(), kube.owned(kube.metadata(k8s.deployments()), "Site").cached()]
@@ -4908,7 +4985,7 @@ match cache.get("todo:1")? {
 
 ### nats
 
-NATS and JetStream through their own protocol, written in Limen: no C library, and nothing to grant but the servers' hosts, `rand` and `clock`.
+NATS and JetStream through their own protocol, written in Limen: no C library, and nothing to grant but the servers' hosts, `rand` and `clock`. While it is new it is **experimental**: outside the promise of section 20.
 
 ```
 use nats
@@ -4947,6 +5024,39 @@ billing.run(root.signals.stop_requested(), |m| Ok(bill(db, json.decode(m.data)?)
 - `js.bucket(name, history = 0, ttl = 0ms, max_bytes = 0, storage = "", replicas = 0, more = [])` makes or changes a bucket of keys and values. `get(key)` is an `Option[nats.Entry]` (`key`, `value`, `revision`, `at`, `deleted`); `put`, `create` (the key must have no value) and `update(key, value, revision)` (the revision must be its last) give the new revision, and the last two `Err(AlreadyExists(...))` when that is not so; `delete`, `purge`, `keys(filter = ">")`, `history(key)`, and `js.delete_bucket(name)`. `watch(filter = ">")` gives the value of every key and then each change: `next()`, `next_within(time)`, `caught_up()`, whether the values of the start are through, and `stop()`.
 
 It is written for servers from 2.10 on. Not here: consumers that push or that are ordered (a durable one or `watch` does), object stores, and NATS over WebSocket.
+
+### kafka
+
+Kafka through its own protocol, written in Limen: no C library, and nothing to grant but the brokers' hosts. For Kafka 2.4 and later and for what speaks its protocol; tested against Kafka 4.1 and 3.9 and Redpanda, and in one group with Java's client and Go's franz-go. It is new, and outside the promise of section 20 for now.
+
+```
+use kafka
+
+let k = kafka.connect(root.net, root.rand, root.clock, "kafka.shop.svc:9092")?
+k.send("orders", kafka.message(json.encode(order), key: Some(order.customer)))?
+
+let c = k.consumer("billing", ["orders"], report: Some(|e: kafka.Event| root.stderr.print(e.line())))
+c.run(root.signals.stop_requested(), |r| {
+    let order: Order = json.decode(r.value)?
+    bill(order)
+})?
+```
+
+- `kafka.connect(net, rand, clock, brokers, tls = false, login = None, weak_login = false, packing = None, timeout = 30s, max_batch = 900000, name = "limen", rack = "")` asks the cluster who its brokers are through one of `brokers`, `host:port` or several with commas between (the port defaults to 9092), and checks that they have the requests it makes. The program needs a `net` grant for every broker, by the names the brokers give themselves (`advertised.listeners`). `tls` connects with TLS, certificates checked; `net.trusting(ca)` and `net.presenting(cert, key)` bring a CA or a certificate of your own. Any number of tasks may use a `Client` at once. `k.close()` closes its connections.
+- Logins (SASL): `kafka.plain(user, password)`, `kafka.scram_sha256(user, password)`, `kafka.scram_sha512(user, password)`, with a `secret.Secret[Str]`, and `kafka.token(|| ...)` (OAUTHBEARER), whose function gives the token for each new connection. `plain` and `token` send what others could read, so without `tls` they are an `Err` unless `weak_login` is `true`. A login that the brokers let last only so long is made anew before it ends. There is nothing that makes the tokens of a cloud's IAM (Amazon MSK's, say): the function has to.
+- `k.send(topic, m) -> Result[Sent, IoError]` returns the message's `partition` and `offset` once every in-sync replica has it (`acks=all`). `k.send_all(topic, messages)` sends many at once and returns where each was put. What tasks send to one partition at the same time shares a batch, so many tasks sending one message each are quick too. A batch whose answer was lost goes again under its number (Kafka's idempotent producer), so it is there once and in order. An `Err` after `timeout`, or a cancelled task, leaves open whether the message is there. `packing` is how batches are packed: `Some(kafka.Zstd)` or `Some(kafka.Gzip)`. `max_batch` must not be more than the topics' `max.message.bytes`.
+- `kafka.message(value, key = None, headers = [])` makes a message; values and keys may hold any bytes. Messages with one key go to one partition, the same one as with Java's client; those without go to the partitions in turn. `{ m with partition: Some(3) }` and `{ m with time: Some(t) }` set what else there is. `kafka.tombstone(key)` has a compacted topic forget the key.
+- `k.consumer(name, topics, start = None, sharing = None, session = 45s, grace = 20s, report = None)` is a consumer of the group `name`, and `c.run(stop, |r| ...)` gives the handler one `Record` after the other until `stop` closes. Each partition has a task of its own, so messages of one partition are handled in order and those of several at once. `c.run_batches(stop, |rs| ...)` gives all that has come of a partition, up to about a megabyte, in one call.
+  - A message is done when the handler returns `Ok`. What is done is kept in Kafka every second, when a partition goes to another consumer, and at the end. So every message is handled at least once: after a crash the last second's messages come again.
+  - After an `Err` the handler gets the same message again, after half a second at first and 30 at most, and the partition waits for it. To set aside a message that can never be handled, send it to another topic or log it, and return `Ok`. A panic ends `run` and is passed on.
+  - When `stop` closes, or a partition is taken away, the handler at work has `grace` to end, and is then cancelled. A consumer that is not heard of for `session` loses its partitions.
+  - `start` is where a partition begins that the group has not read from: `Some(kafka.Latest)`, or from its first message. A partition added to the topic while the consumer runs is read from its first message in either case.
+  - `sharing` is how the group shares out partitions: `Sticky`, unless given, moves only those that have to move, and is the `cooperative-sticky` of other clients, which Java's has on by default; `Some(kafka.Range)` is for a group whose other consumers know only `range`.
+  - `run` goes on trying while brokers are away, and returns an `Err` only for what trying does not help: a topic that does not exist, a login that is refused. `report` hears of everything else, as an `Event` (`Gained`, `Gave`, `Failing`, `Skipped`, `Trouble`, and more may come): `e.line()` is its line for a log, and `e.is_failure()` whether a person should look at it.
+- A `Record` has `topic`, `partition`, `offset`, `time`, `key`, `value`, `deleted` (a tombstone, whose `value` is `""`) and `headers`; `r.header(name)` finds one. Every way of packing that Kafka has can be read (gzip, Snappy, LZ4, Zstandard), each batch's checksum is checked, and messages of transactions that were given up are left out. With `rack`, a consumer reads from a replica in its own zone where the brokers allow it (`replica.selector.class`).
+- Without a group: `k.read(topic, partition, offset, wait = 500ms)` returns messages from `offset` on, `[]` when none came within `wait`; `k.spans(topic)` is each partition's `first` and `next` offset, and `k.offsets_at(topic, time)` the first offset of that time or later.
+- `k.topics()`, `k.create_topic(name, partitions = 0, replicas = 0, settings = [])` (0 is the brokers' default; a topic that exists is `Err(AlreadyExists(...))`), `k.delete_topic(name)`, and `k.lag(name, topic)`, how many messages a group has before it in each partition. `kafka.error_code(e)` is the number of Kafka's error in an `IoError`, if it has one.
+- Not supported: sending in transactions, the newer group protocol of KIP-848 (`group.protocol=consumer`), and static membership (`group.instance.id`).
 
 ### stream
 
@@ -4989,7 +5099,8 @@ c.close()
 - `c.open(method, path, headers) -> Result[Exchange, IoError]` starts a request whose body is sent, and whose response is read, as they go, on a stream of its own; the headers are checked as for `request`. `x.send(data)` sends a piece of the body as the windows allow, `x.close_send()` ends it, `x.head()` waits for the response's status and headers, `x.read()` is the next piece of the response's body as it came (`None` at its end), and `x.trailers()` the fields after it once `read` gave `None`. `x.end()` forgets the stream, resetting it (CANCEL) if the server is still sending; call it once done, however the exchange went. `c.open_within(clock, ms, method, path, headers)` ends every wait of the exchange `ms` from when it opened, with `Err(TimedOut("http2: timed out after MS ms"))`. What arrives is held until it is read, at most 64 MB at a time on a stream.
 - `c.usable(clock) -> Bool` is whether new requests can be made on the connection: it reads what the server has sent by now, without waiting, so it knows of a GOAWAY or a closed connection that came while no request was under way. `http2.unprocessed(e) -> Bool` is whether the error of a request says that the server did nothing with it (REFUSED_STREAM, or a GOAWAY that leaves it out), so that it is safe to make again elsewhere. `x.ready()` is whether an exchange's `read` has something without waiting.
 - `c.close()` sends GOAWAY and closes the connection.
-- Not supported: server push (turned off), priorities (ignored), the server's `SETTINGS_MAX_CONCURRENT_STREAMS` (a request past it is one the server refuses), and h2c upgrade.
+- Not supported: server push (turned off), priorities (ignored), and h2c upgrade. Nor does a request wait when as many run as the server takes at once (`SETTINGS_MAX_CONCURRENT_STREAMS`): it is an error that `http2.unprocessed` knows.
+- `http2.upstream(net, clock, url, name = "") -> Result[http.Upstream, IoError]` is the server of `url` for requests whose bodies, and whose answers', go through in pieces, as `http.upstream` is over HTTP/1.1. An `http://` server must be known to speak HTTP/2. Requests share a connection, and another one is opened when the server takes no more on those there are. An answer is taken from the server as it is read, at most 256 KB ahead. A request without a body goes out again, once, when its connection ends before the answer begins, unless it is a POST or a PATCH, or when the server says that it did nothing with it. `name` is as for `http.upstream`.
 
 The server answers each request in a task of its own:
 
@@ -5000,11 +5111,12 @@ let l = (root.listen.offering(["h2"])?).on_tls("127.0.0.1:8443", cert, key)?
 let e = http2.server(root.clock).serve_forever(l, |r| http2.text(200, "hello {r.path}"))
 ```
 
-- `http2.server(clock) -> Server` holds a connection's limits: `idle_ms` (60 s) with no request on it, `wait_ms` (30 s) for one wait on the client (more of a body, room to send, a write), `max_streams` (128) requests at once, and `max_body` (64 MB) for a body read whole, and `log_panics` (`true`) for the line a handler that panics writes to stderr. Change them with `with`; `0` turns a time limit off. `s.serve_conn(c, handler)`, `s.serve_calls(c, handler)` and `s.serve_forever(l, handler)` serve within them; the functions of the same names have no time limits, so use a `Server` for anything that listens on a network.
-- Stopping cleanly: `s.serve_until(listener, stop, handler) -> Result[(), IoError]` and `s.serve_calls_until(listener, stop, handler)` are `serve_forever` and `serve_calls` until `stop: Chan[()]` closes or gives a value (`root.signals.stop_requested()`, say), through `http.accept_until`: the listener is closed, so new connections are refused, and each connection sends GOAWAY with NO_ERROR naming the last stream it took, refuses streams that start after it (REFUSED_STREAM, which a client may send again on another connection), lets the requests under way finish, and closes once the last has ended. What is still running `stop_ms` (a `Server` field, 25 s) after the stop is cancelled; `0` waits for ever. Each returns once every connection has ended: `Ok(())`, or the error that stopped accepting. A `serve_calls_until` handler whose stream has no end of its own (a subscription) captures `stop` too and finishes there, or is cut off after `stop_ms`. The `http2` client reports a request refused this way as `Err(Failed("http2: the server is going away (NO_ERROR): no new requests"))`.
+- `http2.server(clock) -> Server` holds a connection's limits: `idle_ms` (60 s) with no request on it, `wait_ms` (30 s) for one wait on the client (more of a body, room to send, a write), `max_streams` (128) requests at once, and `max_body` (64 MB) for a body read whole, `window` (65,535 bytes) for how much of each body may come before it is read, and `log_panics` (`true`) for the line a handler that panics writes to stderr. Change them with `with`; `0` turns a time limit off. `s.serve_conn(c, handler)`, `s.serve_calls(c, handler)` and `s.serve_forever(l, handler)` serve within them; the functions of the same names have no time limits, so use a `Server` for anything that listens on a network.
+- Stopping cleanly: `s.serve_until(listener, stop, handler) -> Result[(), IoError]` and `s.serve_calls_until(listener, stop, handler)` are `serve_forever` and `serve_calls` until `stop: Chan[()]` closes or gives a value (`root.signals.stop_requested()`, say), through `http.accept_until`: the listener is closed, so new connections are refused, and each connection tells its client to start no more requests: GOAWAY with NO_ERROR and a PING. Requests that were on their way are still taken. Once the client has answered the PING, the connection sends a GOAWAY naming the last stream it took, refuses streams that start after it (REFUSED_STREAM, which a client may send again on another connection), lets the requests under way finish, and closes once the last has ended. What is still running `stop_ms` (a `Server` field, 25 s) after the stop is cancelled; `0` waits for ever. Each returns once every connection has ended: `Ok(())`, or the error that stopped accepting. A `serve_calls_until` handler whose stream has no end of its own (a subscription) captures `stop` too and finishes there, or is cut off after `stop_ms`. The `http2` client reports a request refused this way as `Err(Failed("http2: the server is going away (NO_ERROR): no new requests"))`.
+- HTTP/1.1 and HTTP/2 on one port, with one handler: `s.serve_both_until(listener, stop, one, handler)` serves each connection in the version its client speaks. That is HTTP/2 when the two agreed on it (`root.listen.offering(["h2", "http/1.1"])`), or when its first bytes are HTTP/2's, and HTTP/1.1 otherwise. `handler` takes an `http.Call`, as `http.serve_calls` has it. `s` has the limits of an HTTP/2 connection, and `one`, an `http.Server`, those of an HTTP/1.1 one and the `max_body` of `c.whole()` for both. `s.serve_both(c, one, handler)` is for one connection.
 - `http2.serve_conn(c, handler: fn(Request) -> Response) -> Int` serves one connection until the client closes it, reading each request whole, and returns how many requests it answered. The connection is one that agreed to `h2` (`Listen.offering`) or a plain one whose client speaks HTTP/2 from its first byte. `http2.serve_forever(l, handler)` does it for each connection a listener accepts and returns the error that stopped it. A handler that panics, or whose response HTTP/2 has no place for (a `Connection` header, a line break in a value), is a 500; a body over `max_body` is a 413. A handler that panics, here or in `serve_calls`, writes `http.panic_line` to stderr, as in `http`, unless the `Server`'s `log_panics` (`true` by default) is `false`.
 - `http2.Request` has `method`, `path`, `scheme`, `authority`, `headers` (lower-case names, the pseudo-headers left out, `cookie` fields joined), `body` and `trailers`; `r.header(name)` finds one. `http2.respond(status, headers, body, trailers = [])` and `http2.text(status, body)` make a `Response`, with `content-length` added when it is not given, and `http2.new_request(method, path, headers, body)` a `Request` to call a handler with, in a test say; both types may gain fields. No body is sent for HEAD, 204 or 304.
-- `http2.serve_calls(c, handler: fn(Call) -> Result[(), IoError])` is for handlers that read and write as they go. `call.request` is the head; `call.read()` is the next piece of the body, `None` at its end, and gives the client room to send more; `call.body()` is the rest of it whole, and `call.trailers()` what came after it. `call.send_head(status, headers = [])`, then `call.send(data)` as often as wanted, waiting for the client's windows, then `call.finish(trailers = [])`. One task may read while another sends. A handler that returns an `Err`, panics or does not finish resets the stream (INTERNAL_ERROR). `call.wait_gone()` waits until the client has given the call up, or its connection ended: for an answer that goes on for as long as the client wants it, in a task beside the one that sends.
+- `http2.serve_calls(c, handler: fn(Call) -> Result[(), IoError])` is for handlers that read and write as they go. `call.request` is the head; `call.read()` is the next piece of the body, `None` at its end, and gives the client room to send more; `call.body()` is the rest of it whole, and `call.trailers()` what came after it; `call.ready()` says whether `read` would give something without a wait. `call.send_head(status, headers = [])`, then `call.send(data)` as often as wanted, waiting for the client's windows, then `call.finish(trailers = [])`. One task may read while another sends. A handler that returns an `Err`, panics or does not finish resets the stream (INTERNAL_ERROR). `call.wait_gone()` waits until the client has given the call up, or its connection ended: for an answer that goes on for as long as the client wants it, in a task beside the one that sends.
 - `http2.serve_raw(l, handler: fn(Raw, mut Reply))`, for servers that must be as fast as they can be, answers a connection's requests in the task that reads it, one after another in the order they came, where the functions above start a task for each: a handler that waits holds up the requests behind it on its connection. The answers to all that one read brought go out in one write. `r.method()`, `r.path()`, `r.authority()`, `r.headers()` and `r.header(name) -> Option[Str]` are the request, and `r.body` its body, a `Str`, whole. The handler answers once, with `out.send(status, content_type, body, trailers = [])` or `out.send_with(status, headers, body, trailers = [])`; the server adds content-length when there are no trailers. A handler that sends nothing, or something HTTP/2 has no place for, or that panics (as it does when it sends twice), is a 500. `http2.serve_raw_conn(c, handler) -> Int` serves one connection, and `s.serve_raw`, `s.serve_raw_conn` and `s.serve_raw_until(l, stop, handler)` serve within the limits of the `Server` `s`. Requests are read as strictly as by `serve_conn`. The same handler does for `http3.serve_raw`.
 - `http2.raw(r: Request) -> Raw` makes a request for a raw handler by hand, and `http2.ask(raw, handler) -> Reply` is what the handler answers to it, with no connection, as a test may want: `reply.answer() -> Response` is that answer as a client would have it, without the content-length the server adds, and `reply.parts()` its `(status, content type, headers, body, trailers)`.
 - A malformed request (pseudo-headers missing, repeated or out of place, upper-case or connection-specific names, a body that is not as long as its `content-length`) resets its stream; a request past `max_streams` is refused (REFUSED_STREAM, safe to send again). A frame the protocol does not allow ends the connection with GOAWAY, as do a header block over 64 KB and a client that resets 1000 more requests than it lets be answered. A connection with no request on it for `idle_ms` gets GOAWAY and is closed, whatever PINGs it sends. The server never panics on what a client sends.
@@ -5150,12 +5262,13 @@ Binary data as text of 64 characters, four for every three bytes (RFC 4648). The
 
 ### hash
 
-Cryptographic hashes of `Bytes`: SHA-256 (FIPS 180-4) and HMAC-SHA-256 (RFC 2104) for checksums, signatures and keys, and SHA-1 and MD5 only for formats that still name them (git object ids, TOTP, ETags), since both are broken for security. Digests are `Bytes`; the `_hex` functions give lowercase hex, as `shasum` prints it. Pure functions, written in Limen with 32-bit words in `Int`s; natively SHA-256 runs at about 200 MB/s.
+Cryptographic hashes of `Bytes`: SHA-256 and SHA-512 (FIPS 180-4) and HMAC (RFC 2104) with them for checksums, signatures and keys, and SHA-1 and MD5 only for formats that still name them (git object ids, TOTP, ETags), since both are broken for security. Digests are `Bytes`; the `_hex` functions give lowercase hex, as `shasum` prints it. Pure functions, written in Limen with 32-bit words in `Int`s; natively SHA-256 runs at about 200 MB/s.
 
 | Item | Meaning |
 | --- | --- |
 | `sha256(data) -> Bytes`, `sha256_hex(data) -> Str` | the 32-byte digest: `sha256_hex("abc".to_bytes())` is `"ba7816bf...f20015ad"` |
 | `hmac_sha256(key, data) -> Bytes`, `hmac_sha256_hex(key, data)` | the MAC of `data` under `key`, any length of key (one over 64 bytes is hashed first, as the RFC says) |
+| `sha512(data) -> Bytes`, `sha512_hex(data)`, `hmac_sha512(key, data)` | SHA-512: 64 bytes, all at once only |
 | `sha1(data)`, `sha1_hex(data)`, `hmac_sha1(key, data)` | SHA-1: 20 bytes |
 | `md5(data)`, `md5_hex(data)` | MD5 (RFC 1321): 16 bytes |
 | `blake2b256(data)`, `blake2b256_hex(data)` | BLAKE2b with a 32-byte digest and no key (RFC 7693), what limen.lock records of a dependency's files: `blake2b256_hex("abc".to_bytes())` is `"bddd813c...68d52319"` |
@@ -6662,7 +6775,7 @@ Only the latest minor release gets patch releases, security fixes included. A fi
 - The environment variables that tune the runtime, such as `LIMEN_THREADS`, `LIMEN_BLOCKING_THREADS`, `LIMEN_STACK_KB`, `LIMEN_URING` and `LIMEN_LEAKCHECK`. A release may ignore one or give it another default; a program behaves the same without them.
 - `limen eval`, `limen repl` and the playground, which run a subset of the language and may change what they refuse, and what the REPL prints.
 - Which platforms releases are built for (section 21).
-- What is marked experimental: the `ui` module on iOS and `--target ios-simulator`, film and sound in `ui`, and what is new there: `Dark`, `hovers`, `spoken` and `print`; and the `quic` module (section 19).
+- What is marked experimental: the `ui` module on iOS and `--target ios-simulator`, film and sound in `ui`, and what is new there: `Dark`, `hovers`, `spoken` and `print`; the `quic` module; and, while they are new, the `nats` and `kafka` modules (section 19).
 - How a window of the `ui` module looks: the platform's widgets, their sizes, spaces, colours and pictures, and what a newer macOS or GTK makes of them. What a view shows, the messages it sends and when, and what each grant lets the program do are covered. Where section 19 says that a platform lacks something, a release may add it.
 - `limen build --quick` (section 17), experimental too: which programs it takes, and whether the flag stays.
 - Microcontrollers, which have run in emulators and not on a real board: `device`, `chip`, `Addr` and `root.chip` (section 4, Devices), the `mmio` module (section 19), and in sections 17 and 18 the `--target` names of chips, boards and QEMU, `[board.NAME]`, `limen flash` and `limen gen` from an SVD file.

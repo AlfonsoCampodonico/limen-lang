@@ -1,0 +1,8 @@
+// a module with a `todo` of its own
+fn todo() -> Int {
+    5
+}
+
+pub fn five() -> Int {
+    todo()
+}

@@ -1,0 +1,205 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "each one is warned of once, with its type",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "shop.lmn"
+      ],
+      "exit": 0,
+      "codes": [
+        "W0008",
+        "W0008",
+        "W0008",
+        "W0008",
+        "W0008",
+        "W0008",
+        "W0008",
+        "W0008",
+        "W0008"
+      ],
+      "diags_say": [
+        "this is not written yet: a value of type `Int` goes here",
+        "this is not written yet: a value of type `Result[Str, IoError]` goes here",
+        "this is not written yet: a value of type `Map[Str, Int]` goes here",
+        "this is not written yet: a value of type `Option[T]` goes here",
+        "this is not written yet: a value of type `Str` goes here",
+        "this is not written yet: a value of type `Bool` goes here",
+        "in scope: `order: Order`, `clock: Clock`, `sum: Int`",
+        "in scope: `c: Int`, `d: Int`, `e: Int`, `f: Int`, `g: Int`, `h: Int`, `i: Int`, `j: Int`, and 2 more",
+        "in scope: `xs: List[T]`"
+      ]
+    },
+    {
+      "name": "a program with gaps builds",
+      "run": [
+        "limen",
+        "build",
+        "shop.lmn",
+        "-o",
+        "shop"
+      ],
+      "exit": 0,
+      "stderr_has": [
+        "\n9 warnings\n"
+      ]
+    },
+    {
+      "name": "and runs up to one",
+      "run": [
+        "./shop"
+      ],
+      "exit": 1,
+      "stdout": "small\nErr(\"not written yet: add up the prices\")\nErr(\"not written yet\")\nErr(\"not written yet: a title of order 7\") Err(\"not written yet\")\nErr(\"not written yet\") Err(\"not written yet\")\n",
+      "stderr_has": [
+        "panic: not written yet: send the bill\n"
+      ]
+    },
+    {
+      "name": "run says it where it is reached only",
+      "run": [
+        "limen",
+        "run",
+        "shop.lmn"
+      ],
+      "exit": 1,
+      "stdout": "small\nErr(\"not written yet: add up the prices\")\nErr(\"not written yet\")\nErr(\"not written yet: a title of order 7\") Err(\"not written yet\")\nErr(\"not written yet\") Err(\"not written yet\")\n",
+      "stderr_has": [
+        "panic: not written yet: send the bill\n"
+      ],
+      "stderr_lacks": [
+        "W0008"
+      ]
+    },
+    {
+      "name": "eval",
+      "run": [
+        "limen",
+        "eval",
+        "shop.lmn"
+      ],
+      "exit": 1,
+      "stdout": "small\nErr(\"not written yet: add up the prices\")\nErr(\"not written yet\")\nErr(\"not written yet: a title of order 7\") Err(\"not written yet\")\nErr(\"not written yet\") Err(\"not written yet\")\n",
+      "stderr_has": [
+        "panic: not written yet: send the bill\n"
+      ]
+    },
+    {
+      "name": "--strict fails",
+      "run": [
+        "limen",
+        "check",
+        "--strict",
+        "shop.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "9 warnings in 1 of 1 file"
+      ]
+    },
+    {
+      "name": "what is not used yet is not linted beside a todo",
+      "run": [
+        "limen",
+        "lint",
+        "--json",
+        "lint.lmn"
+      ],
+      "exit": 1,
+      "codes": [
+        "W0008",
+        "L0003",
+        "L0001"
+      ]
+    },
+    {
+      "name": "a name of the program's own comes first",
+      "run": [
+        "limen",
+        "check",
+        "--strict",
+        "own.lmn"
+      ],
+      "exit": 0,
+      "stderr": ""
+    },
+    {
+      "run": [
+        "limen",
+        "run",
+        "own.lmn"
+      ],
+      "exit": 0,
+      "stdout": "2 3\n"
+    },
+    {
+      "name": "modules",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "whole.lmn"
+      ],
+      "exit": 0,
+      "codes": [
+        "W0008"
+      ],
+      "diags_say": [
+        "in scope: `km: Int`"
+      ]
+    },
+    {
+      "name": "a module's own todo and the built-in",
+      "run": [
+        "limen",
+        "run",
+        "whole.lmn"
+      ],
+      "exit": 1,
+      "stdout": "8\n",
+      "stderr_has": [
+        "panic: not written yet: the fuel\n"
+      ]
+    },
+    {
+      "name": "mistakes",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "wrong.lmn"
+      ],
+      "exit": 1,
+      "codes": [
+        "E0201",
+        "E0107",
+        "E0201",
+        "E0101",
+        "W0008",
+        "W0008",
+        "W0008"
+      ],
+      "diags_say": [
+        "`todo` takes at most 1 argument",
+        "unknown name `todo`"
+      ]
+    },
+    {
+      "name": "the compiler runs a @const",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "const.lmn"
+      ],
+      "exit": 1,
+      "codes": [
+        "E0163",
+        "W0008"
+      ]
+    }
+  ]
+}

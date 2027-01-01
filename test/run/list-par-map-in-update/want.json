@@ -1,0 +1,6 @@
+{
+  "kind": "says",
+  "file": "list-par-map-in-update.lmn",
+  "code": "E0312",
+  "says": "the function given to `update` must not wait: `par_map` waits for its tasks"
+}

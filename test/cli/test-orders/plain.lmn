@@ -1,0 +1,16 @@
+test "not asked to" {
+    let n = atomic(0)
+    group g {
+        for _ in 0..<2 {
+            g.go(|| {
+                let seen = n.get()
+                n.set(seen + 1)
+            })
+        }
+    }
+    assert_eq(n.get(), 2)
+}
+
+test "on real files" (fs: Fs) {
+    assert(fs.read("nowhere.txt").is_err())
+}

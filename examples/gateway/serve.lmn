@@ -4,6 +4,7 @@ use api
 use base64
 use build
 use http
+use http2
 use json
 use k8s
 use kube
@@ -36,15 +37,59 @@ pub fn admin_port() -> Int {
     60999
 }
 
+// The certificates to trust that BackendTLSPolicies name. Only which version of
+// a ConfigMap there is, is watched: what is in it is read when a policy needs
+// it, and kept until there is another version.
+pub struct Authorities {
+    get: fn(kube.Client, Str, Str) -> Result[Option[Str], kube.Error],
+    problem: fn(Str) -> Str,
+}
+
+pub fn authorities(net: Net) -> Authorities {
+    let texts: Shared[Map[Str, (Str, Option[Str])]] = shared(map())
+    let problems: Shared[Map[Str, Str]] = shared(map())
+    Authorities {
+        get: |k, ns, name| {
+            let mut k = k
+            let key = "{ns}/{name}"
+            let now = (k.read(kube.metadata(k8s.configmaps(ns)), name)?)?.version ?? { return Ok(None) }
+            if let Some((was, text)) = texts.get().get(key) && was == now { return Ok(text) }
+            let mut live = k.live()
+            let Some(c) = live.read(k8s.configmaps(ns), name)? else { return Ok(None) }
+            let text = (c.data ?? map()).get("ca.crt")
+            let _ = texts.update(|m| {
+                let mut m = m
+                m[key] = (now, text)
+                m
+            })
+            Ok(text)
+        },
+        problem: |pem| {
+            if let Some(known) = problems.get().get(pem) { return known }
+            let why = match net.trusting(pem) {
+                Ok(_) => "",
+                Err(e) => e.message(),
+            }
+            let _ = problems.update(|m| {
+                let mut m = if m.len() < 1000 { m } else { map() }
+                m[pem] = why
+                m
+            })
+            why
+        },
+    }
+}
+
 // The world as kept in memory by `watches`.
-pub fn world(k: kube.Client) -> Result[build.World, kube.Error] {
+pub fn world(k: kube.Client, trust: Authorities) -> Result[build.World, kube.Error] {
     let mut k = k
     let mut namespaces: Map[Str, Map[Str, Str]] = map()
     for n in k.all(kube.metadata(k8s.namespaces()))? { namespaces[n.name] = n.labels }
     let one = k
     let ok = |r: Result[Option[k8s.Service], kube.Error]| r ?? None
     Ok(build.World {
-        routes: k.all(api.httproutes())?,
+        routes: k.all(api.httproutes())? + (k.all(api.grpcroutes())?).map(api.as_http),
+        policies: k.all(api.backendtlspolicies())?,
         grants: k.all(api.referencegrants())?,
         namespaces,
         service: |ns, name| {
@@ -60,6 +105,13 @@ pub fn world(k: kube.Client) -> Result[build.World, kube.Error] {
             let mut k = one
             k.read(api.signins(ns), name) ?? None
         },
+        // not knowing is not the same as there being none: the pass ends here,
+        // and is tried again
+        authority: |ns, name| match (trust.get)(one, ns, name) {
+            Ok(x) => x,
+            Err(e) => panic("the ConfigMap {ns}/{name}: {e.message()}"),
+        },
+        certificates_problem: trust.problem,
     })
 }
 
@@ -67,6 +119,9 @@ pub fn watches() -> List[kube.Watched] {
     [
         kube.watch(api.gateways()).cached(),
         kube.watch(api.httproutes()).cached(),
+        kube.watch(api.grpcroutes()).cached(),
+        kube.watch(api.backendtlspolicies()).cached(),
+        kube.watch(kube.metadata(k8s.configmaps())).cached(),
         kube.watch(api.referencegrants()).cached(),
         kube.watch(kube.metadata(k8s.namespaces())).cached(),
         kube.watch(k8s.services()).cached(),
@@ -103,6 +158,7 @@ pub fn run(k: kube.Client, s: Settings, reg: metrics.Registry, stop: Chan[()], r
         log: s.log,
     }
     let make = maker(s, reg)
+    let trust = authorities(s.net)
     // the ports the Gateway asks for, by whether they end TLS, and the
     // certificates of each; `changed` when there is news of either
     let wanted: Shared[Map[Int, Bool]] = shared(map())
@@ -113,6 +169,8 @@ pub fn run(k: kube.Client, s: Settings, reg: metrics.Registry, stop: Chan[()], r
         _ => (),
     }
     let answers = { http.server(clock) with conn_ms: 24h, body_ms: 5min, write_ms: 1min, idle_ms: 2min, stop_ms: 25s }
+    // the same for HTTP/2, where a wait is for each request by itself
+    let two = { http2.server(clock) with idle_ms: 2min, wait_ms: 1min, stop_ms: 25s, window: 256KiB }
     let closing: Chan[()] = channel(0)
     let failed: Chan[()] = channel(0)
     let ended: Shared[Result[(), IoError]] = shared(Ok(()))
@@ -163,7 +221,7 @@ pub fn run(k: kube.Client, s: Settings, reg: metrics.Registry, stop: Chan[()], r
                     let mut k = one
                     k.all_by(by_service(), "{ns}/{name}") ?? []
                 }
-                current.set(build.routing({ world(k)? with slices: slices }, g, make.service, make.plan))
+                current.set(build.routing({ world(k, trust)? with slices: slices }, g, make.service, make.plan))
                 (make.sweep)()
                 let mut now: Map[Int, Bool] = map()
                 for l in build.served(g) { now[l.port] = l.protocol == "HTTPS" }
@@ -211,7 +269,7 @@ pub fn run(k: kube.Client, s: Settings, reg: metrics.Registry, stop: Chan[()], r
                 open[port] = Open { tls, close: || shut.close(), certify }
                 (s.log)("port {port}: open{if tls { ", with TLS" } else { "" }}")
                 g.go(|| {
-                    if let Err(e) = answers.serve_calls_until(l, shut, |mut c: http.Call| proxy.answer(p, port, tls, mut c)) {
+                    if let Err(e) = two.serve_both_until(l, shut, answers, |mut c: http.Call| proxy.answer(p, port, tls, mut c)) {
                         (s.log)("port {port}: {e.message()}")
                     }
                 })
@@ -233,7 +291,7 @@ fn is_closed(c: Chan[()]) -> Bool {
 
 fn listen(on: Listen, port: Int, certificate: Option[Str]) -> Result[Listener, IoError] {
     let open = |addr: Str| match certificate {
-        Some(pem) => on.on_tls(addr, pem, pem),
+        Some(pem) => (on.offering(["h2", "http/1.1"])?).on_tls(addr, pem, pem),
         None => on.on(addr),
     }
     // both kinds of address, or IPv4 alone where there is no IPv6
@@ -259,7 +317,7 @@ fn bundles(secret: json.Value) -> Map[Int, List[Str]] {
 // ---------- what outlives a change of routes ----------
 
 struct Maker {
-    service: fn(Str, List[Str]) -> proxy.Service,
+    service: fn(Str, List[Str], build.Way) -> proxy.Service,
     plan: fn(build.Rule[proxy.Service]) -> proxy.Plan,
     // forgets the servers no route has used since the last time
     sweep: fn(),
@@ -290,16 +348,21 @@ fn maker(s: Settings, reg: metrics.Registry) -> Maker {
     let answers = reg.counter_vec("gateway_requests_total", "Requests answered, by route and status", ["route", "code"])
     let seconds = reg.histogram_vec("gateway_request_seconds", "Time from a request's head to the end of its answer", ["route"], metrics.default_buckets())
     Maker {
-        service: |name, addresses| {
+        service: |name, addresses, way| {
             let mut mine: List[proxy.Server] = []
-            for a in addresses {
+            // the same address may be spoken to in several ways
+            let how = if way.tls.is_some() || way.two { " {way}" } else { "" }
+            let mut net = Ok(s.net)
+            if let Some(build.Trust { authority: Some(pem), .. }) = way.tls && addresses.any(|a| servers.get().get(a + how).is_none()) { net = s.net.trusting(pem) }
+            for addr in addresses {
+                let a = addr + how
                 if let Some(x) = used.get().get(a) {
                     mine.push(x)
                     continue
                 }
                 let one = match servers.get().get(a) {
                     Some(x) => Ok(x),
-                    None => proxy.server(s.net, a, s.clock),
+                    None => net.flat_map(|n| proxy.server(n, addr, way, s.clock)),
                 }
                 match one {
                     Ok(x) => {
@@ -310,10 +373,10 @@ fn maker(s: Settings, reg: metrics.Registry) -> Maker {
                             m
                         })
                     },
-                    Err(e) => (s.log)("{name}: {a}: {e.message()}"),
+                    Err(e) => (s.log)("{name}: {addr}: {e.message()}"),
                 }
             }
-            proxy.service(name, mine)
+            proxy.service(name, mine, way.two)
         },
         plan: |r| {
             let time = seconds.labels([r.route])

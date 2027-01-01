@@ -64,6 +64,69 @@ fn h2_cut(root: Root) -> Result[List[Str], IoError] {
     Ok(rs)
 }
 
+// http2: a request on its way when the server is told to stop is answered,
+// not turned away: the client is warned first, and its answer to the PING
+// says that it knows
+fn h2_warned(root: Root) -> Result[List[Str], IoError] {
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0")?
+    let addr = "127.0.0.1:{l.port()}"
+    let stop: Chan[()] = channel(0)
+    let get = bytes([0, 0, 3, 1, 5, 0, 0, 0])
+    let block = bytes([130, 132, 134])
+    let rs = group g {
+        g.go(|| "warned: served {http2.server(clock).serve_until(l, stop, |r| http2.text(200, "hi"))}")
+        g.go(|| {
+            let r = catch(|| {
+                let c = root.net.connect(addr)?
+                c.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, bytes([])).to_str())?
+                let mut seen: List[Str] = []
+                let mut text = bytes([])
+                while true {
+                    let got = c.read()?
+                    if got == "" {
+                        break
+                    }
+                    text = text + got.to_bytes()
+                    while text.len() >= 9 && text.len() >= 9 + text[1] * 256 + text[2] {
+                        let n = 9 + text[1] * 256 + text[2]
+                        let kind = text[3]
+                        let p = text.slice(9, n)
+                        if kind == 4 && text[4] == 0 {
+                            stop.close()
+                        }
+                        if kind == 7 {
+                            seen.push("goaway {p[0]} {p[3]}")
+                        }
+                        if kind == 6 {
+                            // sent before the answer to the PING: taken
+                            c.write((get + bytes([1]) + block).to_str())?
+                            c.write(frame(6, 1, p).to_str())?
+                            // and after it: refused or not read at all
+                            let _ = c.write((get + bytes([3]) + block).to_str())
+                        }
+                        if (kind == 1 || kind == 0) && text[8] == 1 {
+                            seen.push("answer {kind}")
+                        }
+                        if text[8] == 3 && kind != 3 {
+                            seen.push("answered after the stop")
+                        }
+                        text = text.slice(n, text.len())
+                    }
+                }
+                // the answer may come before the second GOAWAY or after it
+                Ok(seen.sort())
+            })
+            "warned: the client saw {r}"
+        })
+    }
+    Ok(rs)
+}
+
+fn frame(kind: Int, flags: Int, p: Bytes) -> Bytes {
+    bytes([0, 0, p.len(), kind, flags, 0, 0, 0, 0]) + p
+}
+
 // websocket: told to stop, the server says 1001 and the client answers
 fn ws(root: Root) -> Result[List[Str], IoError] {
     let clock = root.clock
@@ -107,7 +170,7 @@ fn ws(root: Root) -> Result[List[Str], IoError] {
 }
 
 fn main(root: Root) -> Result[(), IoError] {
-    for line in h2(root)? + h2_cut(root)? + ws(root)? {
+    for line in h2(root)? + h2_cut(root)? + h2_warned(root)? + ws(root)? {
         root.stdout.print(line)
     }
     Ok(())

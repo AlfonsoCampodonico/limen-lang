@@ -22,20 +22,11 @@ keep what was done and why, release by release.
 
 ### Under way
 
-For web services and small APIs:
-
-- A client for Kafka.
-
-For Kubernetes:
-
-- In the API gateway: HTTP/2 to clients, gRPC, and TLS to the services.
-
 The language, the library and the tools:
 
 - Contracts proven when the program builds, where they are mostly checked
   when it runs today.
 - Distinct types that need no range (`type UserId = Int` is an alias today).
-- Tests that try every order of a program's tasks.
 
 ### Waiting
 
@@ -62,16 +53,21 @@ out on iOS.
 
 ### Done since 2026-12-30
 
-- After 0.9.32: a client for NATS and JetStream (`nats`).
+- After 0.9.32: a client for NATS and JetStream (`nats`), and one for Kafka
+  (`kafka`), which shares a topic with a group's other consumers, Java's and
+  Go's among them.
 - After 0.9.32: SQL checked against the database's tables when the program
   builds (`[sql]` in limen.toml), TOML read in one pass, into structs more
   than twice as fast, children added to a supervisor while it runs,
   `limen audit`, which finds packages with known security problems,
   requests to an API that are carried out once however often they are sent
-  (`once` in `api`, and `idempotency`), and an `http` client that asks a
+  (`once` in `api`, and `idempotency`), an `http` client that asks a
   failing server again and leaves one alone that keeps failing (`http.guard`).
   A Kubernetes operator builds again in 0.2 to 0.5 s after most edits, where
-  it took 1.6 to 3 s.
+  it took 1.6 to 3 s. `xs.par_map(f)` is a `map` on every core, and tests can
+  try every order of their tasks (`for all orders`).
+- After 0.9.32 too: `todo()` for code still to be written. The program builds,
+  and a warning says what type goes there.
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
   WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
   `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,
@@ -443,12 +439,13 @@ kubeconfig.
   whole new database, from there. It moves the rows to more or fewer shards
   while they are written. Open in it: a chosen moment between two backups,
   TLS inside the cluster, and more than one cell.
-- An API gateway, `examples/gateway` (done): the Gateway API's HTTP routes,
-  with sign-in and rate limits, as a controller and the proxies it makes. All
-  72 conformance tests of v1.7.1 for the features it has pass on k3s. For it
-  `http` got requests and answers in pieces on both sides (`serve_calls`,
-  `upstream`), and a listener several certificates. Open in it: HTTP/2 to
-  clients, gRPC, TLS to the services, and ListenerSets.
+- An API gateway, `examples/gateway` (done): the Gateway API's HTTP and
+  gRPC routes, with sign-in and rate limits, as a controller and the proxies
+  it makes. It speaks HTTP/1.1 and HTTP/2 to clients and to services, and TLS
+  to both. All 99 conformance tests of v1.7.1 for the features it has pass on
+  k3s. For it `http` got requests and answers in pieces on both sides
+  (`serve_calls`, `upstream`), which work over HTTP/2 too, and a listener
+  several certificates. Open in it: ListenerSets.
 - A collector of logs and metrics, `examples/node_collector` (done): one
   program on each node that reads the log files and the kernel's numbers and
   sends them as OTLP, without any access to the API server. It takes about
@@ -993,6 +990,13 @@ of it breaks code, so it can land in a 1.x.
   failing input and saves it in `testdata/fuzz`, where `limen test` tries
   it again. `fuzz/readers.lmn` is written this way; the other fuzzers in
   `fuzz/` are still programs of their own.
+- Every order of a test's tasks, as OCaml's `dscheck` and Blood's model
+  checker try them: a race or a deadlock that one run in a thousand hits
+  is found each time. Done: `test "transfer" for all orders { ... }` runs
+  its body in each order of its tasks that can make a difference (SPEC.md
+  section 12), on virtual time, with files, network and a `kube.fake`
+  cluster in memory, and prints the shortest one that fails, step by
+  step; `limen test --orders` does it to tests already written.
 - Code from a schema: a command that writes typed Limen structs from a
   CustomResourceDefinition or an OpenAPI description, as the `k8s`
   package was generated from Kubernetes's. An operator's own resources
