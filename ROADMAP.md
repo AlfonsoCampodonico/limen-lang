@@ -27,7 +27,6 @@ The language, the library and the tools:
 - Contracts proven when the program builds, where they are mostly checked
   when it runs today.
 - Distinct types that need no range (`type UserId = Int` is an alias today).
-- Tests that try every order of a program's tasks.
 
 ### Waiting
 
@@ -62,11 +61,11 @@ out on iOS.
   than twice as fast, children added to a supervisor while it runs,
   `limen audit`, which finds packages with known security problems,
   requests to an API that are carried out once however often they are sent
-  (`once` in `api`, and `idempotency`), and an `http` client that asks a
+  (`once` in `api`, and `idempotency`), an `http` client that asks a
   failing server again and leaves one alone that keeps failing (`http.guard`).
   A Kubernetes operator builds again in 0.2 to 0.5 s after most edits, where
-  it took 1.6 to 3 s.
-  `xs.par_map(f)` is a `map` on every core.
+  it took 1.6 to 3 s. `xs.par_map(f)` is a `map` on every core, and tests can
+  try every order of their tasks (`for all orders`).
 - After 0.9.32 too: `todo()` for code still to be written. The program builds,
   and a warning says what type goes there.
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
@@ -989,6 +988,13 @@ of it breaks code, so it can land in a 1.x.
   failing input and saves it in `testdata/fuzz`, where `limen test` tries
   it again. `fuzz/readers.lmn` is written this way; the other fuzzers in
   `fuzz/` are still programs of their own.
+- Every order of a test's tasks, as OCaml's `dscheck` and Blood's model
+  checker try them: a race or a deadlock that one run in a thousand hits
+  is found each time. Done: `test "transfer" for all orders { ... }` runs
+  its body in each order of its tasks that can make a difference (SPEC.md
+  section 12), on virtual time, with files, network and a `kube.fake`
+  cluster in memory, and prints the shortest one that fails, step by
+  step; `limen test --orders` does it to tests already written.
 - Code from a schema: a command that writes typed Limen structs from a
   CustomResourceDefinition or an OpenAPI description, as the `k8s`
   package was generated from Kubernetes's. An operator's own resources

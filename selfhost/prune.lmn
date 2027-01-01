@@ -57,7 +57,7 @@ pub fn for_platform(items: List[ast.Item], os: Str, arch: Str, next_id: Int) -> 
                 let name = d.test ?? ""
                 tests.push(name)
                 let plat = ast.plat_text(ast.plat_of(d.plat))
-                kept.push(IFn({ d with test: Some(name + "\t" + plat), fuzz: None, body: ast.Block { stmts: [], tail: None, span: d.body.span }, table: None, forall: [], params: [], virtual: [], plat: None }))
+                kept.push(IFn({ d with test: Some(name + "\t" + plat), fuzz: None, body: ast.Block { stmts: [], tail: None, span: d.body.span }, table: None, orders: false, forall: [], params: [], virtual: [], plat: None }))
             }
         }
     }

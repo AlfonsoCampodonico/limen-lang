@@ -234,7 +234,7 @@ pub fn is_public(i: ast.Item) -> Bool {
 
 // A function written in loading, by name, before it exists.
 fn stub(name: Str, span: ast.Span, public: Bool) -> ast.Item {
-    IFn(ast.FnDecl { name, span, generics: [], params: [], ret: None, body: ast.Block { stmts: [], tail: None, span }, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
+    IFn(ast.FnDecl { name, span, generics: [], params: [], ret: None, body: ast.Block { stmts: [], tail: None, span }, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
 }
 
 // A module's items by name, methods left out; a later one wins.

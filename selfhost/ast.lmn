@@ -429,6 +429,8 @@ pub struct FnDecl {
     // and `Fs`, `Net`, `Listen`
     pub virtual: List[Str],
     pub table: Option[Table],
+    // `for all orders`: the runner tries the orders its tasks can run in
+    pub orders: Bool,
     // a property test, `for all (xs: List[Int], n: Int)`: its inputs, which
     // the runner makes up; the loader writes it as a call of `prop.check`
     pub forall: List[Param],
@@ -1304,9 +1306,19 @@ pub fn virtual_caps() -> List[Str] {
     ["Clock", "Fs", "Net", "Listen"]
 }
 
-// Does this test run on virtual time? A `virtual Fs` alone does not ask for it.
+// Does this test run on virtual time? A `virtual Fs` alone does not ask for
+// it; trying the orders of its tasks does.
 pub fn on_virtual_time(d: FnDecl) -> Bool {
-    ["Clock", "Net", "Listen"].any(|t| d.virtual.contains(t))
+    d.orders || ["Clock", "Net", "Listen"].any(|t| d.virtual.contains(t))
+}
+
+// Whether a test takes a virtual device, which the loader makes the body's
+// first statements.
+pub fn takes_device(d: FnDecl) -> Bool {
+    d.body.stmts.any(|s| match s.desc {
+        SLet(_, _, _, _, Expr { desc: ECall(Expr { desc: EVar("#device"), .. }, _), .. }) => true,
+        _ => false,
+    })
 }
 
 // The word a test is written with.

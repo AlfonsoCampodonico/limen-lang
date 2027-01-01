@@ -1,0 +1,17 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "orders-races", "run": ["limen", "test", "races.lmn"], "exit": 1, "stdout_has": ["10 tests, 10 failed", "assertion failed: 1 != 2", "assertion failed: 2 != 1", "all tasks are blocked (deadlock)", "assertion failed: Some(2) != Some(1)", "stopped with news waiting", "send on a closed channel", "assertion failed: \"ba\" != \"ab\"", "assertion failed: 0 != 1", "assertion failed: Ok(\"1\") != Ok(\"2\")", "assertion failed: Ok(\"hello \") != Ok(\"hello world\")", "of its tasks:", "the test starts task 1", "reads an Atomic"], "stdout_lacks": ["ok    "]},
+    {"name": "orders-right", "run": ["limen", "test", "right.lmn"], "exit": 0, "stdout_has": ["7 tests, 0 failed", "ok    add (all 6 orders, ", "ok    no tasks (1 order, ", "ok    workers and a queue (all 36 orders, "], "stdout_lacks": ["FAIL", "not all"]},
+    {"name": "orders-operator", "run": ["limen", "test", "operator.lmn"], "exit": 1, "stdout_has": ["FAIL  one migration, by looking", "assertion failed: 2 != 1", "sends: POST /apis/batch/v1/namespaces/shop/jobs", "steps inside the standard library)", "ok    one migration, by name (all ", "2 tests, 1 failed"]},
+    {"name": "orders-limit", "run": ["limen", "test", "--orders-time", "50x", "operator.lmn"], "exit": 1, "stdout_has": ["ok    one migration, by name (50 orders, not all, "]},
+    {"name": "orders-not-asked", "run": ["limen", "test", "plain.lmn"], "exit": 0, "stdout_has": ["2 tests, 0 failed"], "stdout_lacks": ["order"]},
+    {"name": "orders-flag", "run": ["limen", "test", "--orders", "plain.lmn"], "exit": 1, "stdout_has": ["FAIL  not asked to", "in order 2 of its tasks:", "ok    on real files (", "2 tests, 1 failed"]},
+    {"name": "orders-json", "run": ["limen", "test", "--json", "right.lmn"], "exit": 0, "stdout_has": ["\"orders\":6", "\"all_orders\":true"]},
+    {"name": "orders-json-failed", "run": ["limen", "test", "--json", "--orders", "plain.lmn"], "exit": 1, "stdout_has": ["\"order\":[\"the test starts task 1"]},
+    {"name": "orders-kept", "run": ["sh", "-c", "limen test right.lmn > /dev/null && limen test right.lmn && limen test --orders right.lmn"], "env": {"LIMEN_STAMP": "", "LIMEN_CACHE": "@CASE@/own-cache"}, "exit": 0, "stdout_has": ["ok    add (unchanged)", "7 tests, 0 failed, 7 unchanged", "ok    add (all 6 orders, "]},
+    {"name": "orders-wrong", "run": ["limen", "check", "--json", "wrong.lmn"], "exit": 1, "codes": ["E0306", "E0306"], "diags_say": ["cannot take the real `Clock`", "cannot take the real `Fs`"]},
+    {"name": "orders-bench", "run": ["limen", "check", "--json", "bench.lmn"], "exit": 1, "codes": ["E0003"], "diags_say": ["a bench cannot run `for all orders`"]},
+    {"name": "orders-fmt", "run": ["limen", "fmt", "--check", "races.lmn", "right.lmn", "operator.lmn", "wrong.lmn", "plain.lmn"], "exit": 0}
+  ]
+}

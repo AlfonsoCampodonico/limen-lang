@@ -2630,7 +2630,8 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         return Err(error("E0003", p.span(), "a fuzz test names the inputs the runner makes up, as in `fuzz \"{name}\" for all (s: Str) \{ ... }`"))
     }
     let (fuzz, p) = if kind == "fuzz" { parse_seeds(p, forall)? } else { (None, p) }
-    let (table, p) = if kind == "test" && forall.is_empty() && p.is_kw("for") { parse_table(p)? } else { (None, p) }
+    let (orders, p) = parse_orders(p, kind)?
+    let (table, p) = if kind == "test" && !orders && forall.is_empty() && p.is_kw("for") { parse_table(p)? } else { (None, p) }
     let (body, p) = parse_block(p)?
     let d = ast.FnDecl {
         name: "{kind}#{number}",
@@ -2644,6 +2645,7 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         fuzz,
         virtual: params.flat_map(|x| x.virtual),
         table,
+        orders,
         forall,
         contracts: [],
         public: false,
@@ -2678,6 +2680,17 @@ fn is_ident(k: lexer.Kind, s: Str) -> Bool {
         Ident(w) => w == s,
         _ => false,
     }
+}
+
+// `for all orders`: the runner tries every order the test's tasks can run in.
+fn parse_orders(p: Parser, kind: Str) -> Parsed[Bool] {
+    if !(p.is_kw("for") && is_ident(p.next_kind(), "all") && is_ident(p.kind_at(p.pos + 2), "orders")) {
+        return Ok((false, p))
+    }
+    if kind == "bench" {
+        return Err(error("E0003", p.span(), "a bench cannot run `for all orders`: its body is one operation, timed"))
+    }
+    Ok((true, p.skip().skip().skip()))
 }
 
 // A property test's inputs: `for all (xs: List[Int], n: Int)`.
@@ -2800,6 +2813,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
         fuzz: None,
         virtual: [],
         table: None,
+        orders: false,
         forall: [],
         contracts,
         public: false,
@@ -3333,6 +3347,7 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
         fuzz: None,
         virtual: [],
         table: None,
+        orders: false,
         forall: [],
         contracts,
         public,

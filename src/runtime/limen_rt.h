@@ -1679,6 +1679,9 @@ struct WFiber {
   int bare;                             /* its stack's guard is protected only while it runs (WStackSlab) */
   struct WStackSlab *slab;                   /* where its stack is from, if from one */
   struct WCap *cb_foreign;              /* in a foreign call: its Foreign, for callbacks that take one */
+#ifndef LIMEN_ONE
+  void *ord;                            /* what limen_orders.h knows of it, in a test run in every order */
+#endif
 #ifdef LIMEN_WASM
   WCl *cl;                              /* its innermost WCl while it is switched out */
   struct { char *cur, *end; } saved;    /* what a switched-out fiber keeps of its wasm frames (w_one_resume) */
@@ -1738,6 +1741,7 @@ typedef struct WTimer {
   WFiber *f; struct WSel *sel; int idx; /* claim sel (fired = idx), then wake f */
   bool quiet;                           /* not what keeps a program alive (w_tm_pending): the wait it limits is */
   void (*fire)(void *); void *arg;      /* or call fire(arg) */
+  uint64_t ord;                         /* its name in every order (limen_orders.h) */
 } WTimer;
 /* A heap of timers, the earliest first. Each worker has one, for what its
    tasks set, and rings them itself; the monitor does it for a worker that
@@ -1901,7 +1905,7 @@ W_RT W_Unit w_main_error(WStr *text);
    runs on the timer thread with the timer lock held; removing the timer
    under that lock is therefore enough to know it will not run. */
 
-typedef struct WSel { int done; int fired; } WSel;
+typedef struct WSel { int done; int fired; uint64_t ord; } WSel;   /* ord: whose wait it is, for limen_orders.h (0: nobody's) */
 #define W_CANCEL (-2)                   /* fired: the task was cancelled */
 
 /* ---- cancellation ----
@@ -2001,12 +2005,6 @@ static inline L_Int *L_Int_sort(L_Int *l) {
   return c;
 }
 LIMEN_LIST_SORT(L_Str, WStr *, Str, 0, L_Str_by, 0)
-static inline int w_tok_claim(WSel *tok, int idx) {
-  int zero = 0;
-  if (!__atomic_compare_exchange_n(&tok->done, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
-  __atomic_store_n(&tok->fired, idx, __ATOMIC_RELEASE);
-  return 1;
-}
 static inline int w_tok_fired(WSel *tok) { return __atomic_load_n(&tok->fired, __ATOMIC_ACQUIRE); }
 
 extern WTimers w_tm_main;  /* those set outside the workers, and all of them on virtual time and in the builds with one thread */
@@ -2022,6 +2020,16 @@ W_RT int w_tm_advance(void);
 W_RT void w_tm_remove(WTimer *t);
 W_RT int w_nap(int64_t ms);
 W_RT void Cap_sleep(int64_t ms);
+
+/* ---------- a test in every order of its tasks (limen_orders.h) ----------
+   Code built for `limen test` and for quick runs calls w_ord_at before each
+   operation that another task can see: what it works on (NULL where the
+   runtime tells that itself), which operation, and where it is written. It
+   does nothing unless w_orders runs the test. */
+enum { W_OP_RECV = 1, W_OP_SEND, W_OP_CLOSE, W_OP_SELECT, W_OP_SPAWN, W_OP_GET, W_OP_SET, W_OP_ADD, W_OP_SWAP, W_OP_CAS,
+  W_OP_SHARED_GET, W_OP_SHARED_SET, W_OP_UPDATE, W_OP_FILES, W_OP_NET, W_OP_FAULT, W_OP_JOIN };   /* lower.lmn numbers them too */
+W_RT void w_ord_at(const void *obj, int64_t op, const char *where);
+W_RT void w_orders(void (*run)(void), int64_t runs, int64_t ns);
 
 /* ---------- group / go ---------- */
 
@@ -2054,6 +2062,9 @@ struct WTask {
   void (*call)(WClo *, void *);         /* of w_spawn_as: what calls fn, and its result's type */
   const WElem *of;
   WOut out;                             /* its output, in an ordered group */
+#ifndef LIMEN_ONE
+  void *ord;                            /* as in WFiber */
+#endif
   max_align_t slot[];
 };
 /* A waiting task. A `select` puts one on every channel it waits on, all
@@ -2086,6 +2097,9 @@ struct WGroup {
   int body_done;                        /* the body has ended, so the first task writes through */
   WOut *first, *last;                   /* the tasks not released yet, in start order */
   WGroup *live_next, *live_prev; int live;   /* in w_live_groups */
+#ifndef LIMEN_ONE
+  uint64_t ord; bool ord_stops;         /* its name in every order, and whether anything may cancel it (limen_orders.h) */
+#endif
 };
 
 /* ---------- output in start order ----------

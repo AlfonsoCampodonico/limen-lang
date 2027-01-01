@@ -4214,6 +4214,7 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
             let e = self.elem(el)
             plan("w_shared_write", [look(s), PutAt(own(x), el), PutSym(e), PutWhere(sp)], false)
         },
+        Prim("atomic_point", _, [on, AInt(op)], sp) => plan("w_ord_at", [look(on), PutNum(op), PutWhere(sp)], false),
         Prim("shared_update", TShared(el), [s, f], sp) => {
             let e = self.elem(el)
             let k = self.glue_sym(el, 13)

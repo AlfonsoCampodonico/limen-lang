@@ -2344,6 +2344,10 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
             self.line(ind, "w_atomic_set({arg(0)}, {arg(1)});")
             self.set(ind, dst, "0")
         },
+        ("atomic_point", _) => {
+            self.line(ind, "w_ord_at((const void*)({arg(0)}), {arg(1)}, {self.where(sp)});")
+            self.set(ind, dst, "0")
+        },
         ("atomic_add", _) => self.set(ind, dst, "w_atomic_add({arg(0)}, {arg(1)})"),
         ("atomic_swap", _) => self.set(ind, dst, "w_atomic_swap({arg(0)}, {arg(1)})"),
         ("atomic_compare_and_set", _) => self.set(ind, dst, "w_atomic_cas({arg(0)}, {arg(1)}, {arg(2)})"),
@@ -5445,7 +5449,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             // the budget
             m = m + ["static void wbench_loop_(void (*body)(void)) \{", "  int64_t n = wbench_fixed_ > 0 ? wbench_fixed_ : 1;", "  for (;;) \{", "    int64_t a0 = w_allocs();", "    int64_t t0 = w_mono_ns();", "    for (int64_t i = 0; i < n; i++) body();", "    int64_t ns = w_mono_ns() - t0;", "    int64_t al = w_allocs() - a0;", "    if (wbench_fixed_ > 0 || ns >= wbench_budget_ || n >= 1000000000) \{", "      fflush(stdout);", "      fprintf(stderr, \"limen-bench: %lld %lld %lld\\n\", (long long)n, (long long)ns, (long long)al);", "      return;", "    }", "    int64_t next = ns > 0 ? (int64_t)(1.2 * (double)wbench_budget_ * (double)n / (double)ns) : n * 100;", "    if (next > n * 100) next = n * 100;", "    if (next <= n) next = n + 1;", "    if (next > 1000000000) next = 1000000000;", "    n = next;", "  }", "}"]
         }
-        m = m + ["static void wtest_entry_(void* a) \{", "  (void)a;", "  if (!wtest_bench_) switch (wtest_index_) \{"]
+        m = m + ["static int64_t wtest_orders_ = -1;", "static int64_t wtest_orders_ns_;", "static void wtest_entry_(void* a);", "static void wtest_once_(void) \{ wtest_entry_(NULL); }", "static void wtest_entry_(void* a) \{", "  (void)a;", "  if (!wtest_bench_) switch (wtest_index_) \{"]
         for (i, t) in prog.tests.with_index() {
             m.push("    case {i}: {t.cname}({cap_args(t.fields)}); break;")
         }
@@ -5465,7 +5469,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             }
             m.push("  }")
         }
-        m = m + ["  w_main_finished();", "}", "int main(int argc, char** argv) \{"]
+        m = m + ["}", "static void wtest_start_(void* a) \{", "  if (wtest_orders_ >= 0) w_orders(wtest_once_, wtest_orders_, wtest_orders_ns_); else wtest_entry_(a);", "  w_main_finished();", "}", "int main(int argc, char** argv) \{"]
         if self.coverage {
             // the places, as (file number, offset); the files in the order
             // they come
@@ -5489,7 +5493,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             m.push("  static const int32_t at_[{(2 * at.len()).max(2)}] = \{ {ats} };")
             m.push("  w_cov_start(files_, at_, w_cov_, {at.len()});")
         }
-        m = m + ["  int fuzz_ = 1;", "  if (w_alone_arg(argc, argv)) \{ argc--; argv++; }", "  if (argc < 2) return 2;", "  if (strcmp(argv[1], \"bench\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_bench_ = 1;", "    wtest_index_ = atoi(argv[2]);", "    wbench_budget_ = atoll(argv[3]);", "    wbench_fixed_ = atoll(argv[4]);", "    w_init(argc - 4, argv + 4);   /* then `--grant fs=DIR` for a bench that takes Fs */", "  } else if (strcmp(argv[1], \"fuzz\") == 0) \{", "    if (argc < 8) return 2;", "    wtest_index_ = atoi(argv[2]);", "    w_fuzz_start(argv[3], argv[4], atoll(argv[5]), atoll(argv[6]), argv[7]);", "    fuzz_ = 7;", "  } else \{", "    wtest_index_ = atoi(argv[1]);", "  }", "  if (!wtest_bench_) \{"]
+        m = m + ["  int fuzz_ = 1;", "  if (w_alone_arg(argc, argv)) \{ argc--; argv++; }", "  if (argc < 2) return 2;", "  if (strcmp(argv[1], \"bench\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_bench_ = 1;", "    wtest_index_ = atoi(argv[2]);", "    wbench_budget_ = atoll(argv[3]);", "    wbench_fixed_ = atoll(argv[4]);", "    w_init(argc - 4, argv + 4);   /* then `--grant fs=DIR` for a bench that takes Fs */", "  } else if (strcmp(argv[1], \"fuzz\") == 0) \{", "    if (argc < 8) return 2;", "    wtest_index_ = atoi(argv[2]);", "    w_fuzz_start(argv[3], argv[4], atoll(argv[5]), atoll(argv[6]), argv[7]);", "    fuzz_ = 7;", "  } else if (strcmp(argv[1], \"orders\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_index_ = atoi(argv[2]);", "    wtest_orders_ = atoll(argv[3]);", "    wtest_orders_ns_ = atoll(argv[4]);", "    fuzz_ = 4;", "  } else \{", "    wtest_index_ = atoi(argv[1]);", "  }", "  if (!wtest_bench_) \{"]
         // a test that takes `clock: virtual Clock`, or a network of its own,
         // runs on virtual time,
         // from before any thread starts
@@ -5498,9 +5502,10 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             t.virtual
         }).map(|q| "case {q.0}:")
         if !virtual.is_empty() {
-            m.push("    switch (wtest_index_) \{ {virtual.join(" ")} w_virtual_start(); }")
+            m.push("    switch (wtest_orders_ < 0 ? wtest_index_ : -1) \{ {virtual.join(" ")} w_virtual_start(); }")
         }
-        m = m + ["    w_init(argc - fuzz_, argv + fuzz_);   /* `--grant fs=DIR` for a test that takes Fs */", "  }", "  w_run(wtest_entry_, NULL);", "  fflush(stdout);", "  w_alone_say();", "  w_leakcheck();", "  return 0;", "}"]
+        m.push("    if (wtest_orders_ >= 0) w_virtual_start();")
+        m = m + ["    w_init(argc - fuzz_, argv + fuzz_);   /* `--grant fs=DIR` for a test that takes Fs */", "  }", "  w_run(wtest_start_, NULL);", "  fflush(stdout);", "  w_alone_say();", "  w_leakcheck();", "  return 0;", "}"]
     } else {
         // main runs as the main fiber, so it can wait on groups, channels
         // and sockets

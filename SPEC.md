@@ -2557,11 +2557,53 @@ test "gives up after five seconds" (clock: virtual Clock) {
 - `limen test FILE` runs every test, each isolated, and prints `ok` (with the time it took) or `FAIL` with the panic message and location; it exits with status 1 if any test fails. The tests run as native code, built without optimisation (section 17); `--native`, the default, is still accepted.
 - `--limit KIND=VALUE` holds each test's process to a limit (section 9, Limits): a test that goes over it fails, `limen test --limit memory=256MB --limit time=10s`. `--no-sandbox` runs the tests without the operating-system sandbox, for debugging.
 - **Unchanged tests.** A test that passed is not run again while nothing it can reach has changed: `ok    add (unchanged)`, and the summary counts them, `15 tests, 0 failed, 11 unchanged (68ms)`. What a test reaches is its own body and every declaration its names lead to, with the bodies, in any file and in the packages used, along with what those files embed, `limen.toml` and `limen.lock`. A comment or a blank line is no change, and neither is an edit to a function that the test cannot reach.
-  - **What always runs.** A test whose result something outside the program had a part in when it last ran: the real `Fs`, `Clock`, `Net`, `Listen` or `Env`, tasks on real threads (without a `virtual Clock`), random bytes of the system's, its time zones, TLS, SQLite, or the process's own statistics. So does a test that can reach a C function of a package's or the program's own, one that printed something, and one that failed. `virtual` capabilities, `Rand` and `for all` inputs come from the seed and the program, and do not count.
-  - **`--all`** runs every test. So do `--bench`, `--fuzz`, `--coverage` and `--target`, and `LIMEN_STAMP=off` or `LIMEN_CACHE=off` in the environment. Another `--seed`, `--limit`, compiler or environment variable of the build's starts afresh. The record is in the build cache, `tests/` beside `front/` (section 17), and when no test has to run the program is not built either.
-- `--run TEXT` runs only the tests (and benchmarks) whose name contains `TEXT`. `--json` prints one JSON object instead, for tools and agents: `{"tests": [{"name", "ok", "unchanged"?, "message"?, "where"?, "seconds"}], "benches": [...], "passed", "failed", "seconds"}`; a test's own output is left out of it.
+  - **What always runs.** A test whose result something outside the program had a part in when it last ran: the real `Fs`, `Clock`, `Net`, `Listen` or `Env`, tasks on real threads (without a `virtual Clock`), random bytes of the system's, its time zones, TLS, SQLite, or the process's own statistics. So does a test that can reach a C function of a package's or the program's own, one that printed something, one that `--orders-time 30s` stopped before it had tried every order, and one that failed. `virtual` capabilities, `Rand` and `for all` inputs come from the seed and the program, and do not count.
+  - **`--all`** runs every test. So do `--bench`, `--fuzz`, `--coverage` and `--target`, and `LIMEN_STAMP=off` or `LIMEN_CACHE=off` in the environment. Another `--seed`, `--limit`, `--orders`, compiler or environment variable of the build's starts afresh. The record is in the build cache, `tests/` beside `front/` (section 17), and when no test has to run the program is not built either.
+- `--run TEXT` runs only the tests (and benchmarks) whose name contains `TEXT`. `--json` prints one JSON object instead, for tools and agents: `{"tests": [{"name", "ok", "unchanged"?, "message"?, "where"?, "seconds"}], "benches": [...], "passed", "failed", "seconds"}`; a test's own output is left out of it, and one that ran in many orders has `"orders"`, `"all_orders"` and, when it failed, `"order"` (below).
 - Test names must be unique (E0106). Tests are type-checked by `limen check` and ignored by `limen run` and `limen build`.
 - **The whole project.** `limen test` with no FILE tests every `.lmn` file under the directory of the nearest limen.toml at or above the working directory: every subdirectory, except those whose names start with `.` and those holding a limen.toml of their own (another package), links not followed, in sorted order. Each file is built and tested as `limen test FILE` would, as its own program, so a module's tests run too (when a file is loaded as another's module, its tests are left out). A test is named by its file, as the working directory reaches it, and its name: `ok    util/more.lmn: bang (2ms)`; one summary closes the report, `5 tests in 3 files, 1 failed (1.20s)`, and the status is 1 if anything failed. A file that does not check counts as one failure, `FAIL  examples/broken.lmn` with its count of errors, its diagnostics on stderr, and the other files are still tested; a diagnostic two files share, in a module both use, is said once. `--run`, `--json` and `--bench` work across the project: with `--json` each test and benchmark has a `"file"`, and `"errors"` lists the files that do not check, `{"file", "diagnostics"}` as `limen check --json` gives them. `--coverage` takes a FILE.
+
+### Every order of the tasks
+
+```
+test "two workers, one total" for all orders {
+    let total = atomic(0)
+    group g {
+        for _ in 0..<2 {
+            g.go(|| {
+                let seen = total.get()
+                total.set(seen + 1)           // another task may have added to it since
+            })
+        }
+    }
+    assert_eq(total.get(), 2)
+}
+```
+
+```
+FAIL  two workers, one total
+      assertion failed: 1 != 2
+      --> total.lmn:11:5
+      in order 2 of its tasks:
+        the test starts task 1                total.lmn:5:13
+        the test starts task 2                total.lmn:5:13
+        task 1   reads an Atomic              total.lmn:6:28
+        task 2   reads an Atomic              total.lmn:6:28
+        task 2   sets an Atomic               total.lmn:7:17
+        task 1   sets an Atomic               total.lmn:7:17
+        the test reads an Atomic              total.lmn:11:15
+```
+
+- `for all orders`, after the name and the capabilities, runs the body again and again in one process, each time with its tasks taking turns in another order, until it has tried every order that can make a difference, or a run fails. `orders` is a word only there. It is for tests: a bench (E0003), a fuzz test and a property test or a test with a table of cases cannot have it.
+- A task can lose its turn just before it starts a task; sends to, receives from or closes a channel; selects; uses an `Atomic` or a `Shared`; or uses the files or the network in memory; and wherever it waits. Values are never shared in any other way, so between two such places what a task does is its own, and the order there cannot matter.
+- Two orders that differ only in steps that do not affect each other (two tasks that read one `Atomic`, or use two different ones) count as one, and only one of them is run. So the number of orders says how much the tasks depend on each other, and is often small: three tasks that each `add` to one `Atomic` have 6.
+- The test runs on virtual time. Time moves when every task is waiting, and timers due at the same instant ring in every order. On the network in memory, a read that finds the bytes of several writes is also tried with only the first of them there.
+- It fails as any test does, by a panic or `assert` in some order, and when every task of some order waits for ever: `all tasks are blocked (deadlock)`, with what each was waiting for. The steps that led there are printed, after the order has been made as plain as it gets: with as few turns taken from a task as still fail. A step on the network in memory shows the first line sent (`sends: POST /apis/batch/v1/namespaces/shop/jobs HTTP/1.1`), and steps inside the standard library that say nothing are only counted. `--json` gives them as `"order"`, a list of strings.
+- The body starts afresh each time, so a test cannot take the real `Fs`, `Clock` or `Net`, or a device (E0306); their `virtual` ones, `Faults`, `Rand` (the same numbers in every order) and `Env` are fine. What it prints is shown once.
+- It has to be the same test each time. A body that does something else in another run with the same order (one that keeps a count in a C library, say) fails with a message that says so.
+- It gives up after 10,000 orders, or 5 million steps in all: the first half looks for every order in turn, and the second tries orders at random, which finds a bug far from the first ones sooner. Then the line reads `ok    transfer (10000 orders, not all, 950ms)`, in place of `(all 24 orders, 8ms)`; `--json` has `"orders": 10000, "all_orders": false`. `--seed` changes the random ones.
+- `limen test --orders` does this to every test that could be written so, without changing it; the others run once, as usual. `--orders-time 30s`, or `--orders-time 100000x` for a count, sets how long it goes on for each test, `for all orders` ones too.
+- On a board (`--target`) such a test runs once, in the order its scheduler takes.
 
 ### A network in memory
 
@@ -2924,7 +2966,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0303 | bad `main` signature |
 | E0304 | no longer reported: functions can be stored in fields (section 4) |
 | E0305 | channel, `Atomic` or `Shared` stored in a field, or in a type argument of a struct or enum |
-| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net`, `listen: virtual Listen`, `faults: Faults`, `net: Net`, `env: Env` or a virtual device (section 4, Devices); the real `Net` in a test on virtual time; the real clock beside a virtual network; `faults: Faults` with nothing in memory to break; or a bench that takes something `virtual` |
+| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net`, `listen: virtual Listen`, `faults: Faults`, `net: Net`, `env: Env` or a virtual device (section 4, Devices); the real `Net` in a test on virtual time; the real clock beside a virtual network; `faults: Faults` with nothing in memory to break; a bench that takes something `virtual`; or a test `for all orders` that takes the real `Fs`, `Clock` or `Net`, or a device |
 | E0310 | misuse of a group handle |
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |
@@ -2984,7 +3026,7 @@ range      = bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) boun
 bound      = [ "-" ] INT ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
-test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" | forall ] block ;
+test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" | forall | "for" "all" "orders" ] block ;
 forall     = "for" "all" "(" param { "," param } [ "," ] ")" ;
 fuzz       = "fuzz" STRING [ "(" [ tparams ] ")" ] forall [ "from" "[" expr { "," expr } [ "," ] "]" ] block ;
 bench      = "bench" STRING [ "(" [ params ] ")" ] block ;

@@ -1674,6 +1674,8 @@ fn prim(mut self: Ev, name: Str, rt: types.Ty, t: types.Ty, args: List[eval_valu
             self.cells[n] = args[1]
             Ok(VUnit)
         },
+        // one task: no other can go first
+        "atomic_point" => Ok(VUnit),
         "atomic_add" => {
             let (n, v) = self.cell(args[0])
             let x = VInt(wrapping.add(eval_value.int_of(v), eval_value.int_of(args[1])))

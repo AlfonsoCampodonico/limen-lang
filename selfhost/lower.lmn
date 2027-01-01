@@ -32,6 +32,9 @@ pub struct Ro {
     // whether to mark where each Limen statement starts (ir.Line), for
     // `#line` in the C of a development build
     pub lines: Bool,
+    // whether to mark where a task can lose its turn (`point`): in a
+    // development build, whose modules its tests share, and in a test build
+    pub points: Bool,
     // `--profile`: count calls and sample the CPU, function by function
     pub profile: Bool,
     pub fns: Map[Str, ast.FnDecl],
@@ -1296,6 +1299,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
                 Some(URecv(ch)) => Some(GRecv(self.lower(ch))),
                 None => None,
             }
+            if let Some(GRecv(_)) = dl { self.point(1, AInt(0), e.span) }
             let g = self.fresh_var(name, TGroup(t))
             self.emit(Let(g, GroupNew(dl, interleaved)))
             self.push_scope()
@@ -1378,6 +1382,7 @@ fn lower_method_expr(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args:
             TGroup(t) if keep => t,
             _ => TUnit,
         }
+        self.point(5, AInt(0), e.span)
         let _ = self.tmp(TUnit, Spawn(g, c, t, keep))
         return AUnit
     }
@@ -1388,6 +1393,7 @@ fn lower_method_expr(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args:
     if name == "send" && one && chan {
         let c = self.lower_arg(recv, args)
         let x = self.lower(args[0])
+        self.point(2, AInt(0), e.span)
         let _ = self.tmp(TUnit, ChanSend(c, x, e.span))
         return AUnit
     }
@@ -2321,6 +2327,7 @@ fn lower_select(mut self: Lx, e: ast.Expr, arms: List[ast.SelArm], ty: types.Ty)
         }
     }
     let has_default = arms.any(|a| is_default(a.op))
+    self.point(4, AInt(0), e.span)
     let k = self.tmp(TInt, Select(id, ops, has_default, e.span))
     let r = self.fresh_var("$s", ty)
     self.emit(Decl(r))
@@ -3854,8 +3861,42 @@ fn lower_method(mut self: Lx, e: ast.Expr, recv: ast.Expr, name: Str, args: List
                 TCap(_) => "cap_",
                 _ => panic("method on " + show(rt)),
             }
+            match point_of(rt, name) {
+                0 => {},
+                op => self.point(op, if op > 5 && op < 14 { xs[0] } else { AInt(0) }, sp),
+            }
             self.tmp(ty, Prim(prefix + name, rt, xs, sp))
         },
+    }
+}
+
+// Mark a place where `limen test` can let another task go first: what the
+// task is about to do (W_OP_ in limen_rt.h), and the Atomic or Shared it does
+// it to, or 0.
+fn point(mut self: Lx, op: Int, on: ir.Atom, sp: ast.Span) {
+    if self.ro.points {
+        let _ = self.tmp(TUnit, Prim("atomic_point", TAtomic, [on, AInt(op)], sp))
+    }
+}
+
+// The number of what the built-in method `name` of `t` does that another
+// task can see; 0 for nothing.
+fn point_of(t: types.Ty, name: Str) -> Int {
+    match (t, name) {
+        (TChan(_), "recv") => 1,
+        (TChan(_), "close") => 3,
+        (TAtomic, "get") => 6,
+        (TAtomic, "set") => 7,
+        (TAtomic, "add") => 8,
+        (TAtomic, "swap") => 9,
+        (TAtomic, "compare_and_set") => 10,
+        (TShared(_), "get") => 11,
+        (TShared(_), "set") => 12,
+        (TShared(_), "update") => 13,
+        (TCap("Fs"), _) => 14,
+        (TCap("Net" | "Listen" | "Listener" | "Conn"), _) => 15,
+        (TCap("Faults"), _) => 16,
+        _ => 0,
     }
 }
 
@@ -4588,7 +4629,7 @@ pub fn declare(checked_prelude: List[ast.Item], user_items: List[ast.Item], cx: 
             ctors[v] = first_owner[v]
         }
     }
-    let ro = Ro { lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, vias: st.vias, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines, consts: st.consts }
+    let ro = Ro { lines, points: lines, profile, fns, structs, enums, ctors, types: st.types, insts: st.insts, defaults: st.defaults, vias: st.vias, nested: st.nested, subst: st.subst, ifaces: cx.ifaces, iface_gen: cx.iface_gen, refined, refines, consts: st.consts }
     let mut prelude_fns: Map[Str, Bool] = map()
     for i in checked_prelude {
         if let IFn(d) = i {
@@ -4652,7 +4693,7 @@ pub fn lacks(self: Decls, roots: Option[List[Str]]) -> Bool {
 // With `copies`, a unit of a release build, which asks nothing of a shared
 // part (Lx.copies).
 pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None, exports: List[Str] = [], copies: Bool = false, one: Option[(Str, Groups)] = None) -> (ir.Program, Ro, Uses) {
-    let ro = ds.ro
+    let ro = { ds.ro with points: tests || ds.ro.points }
     let prelude_fns = ds.prelude_fns
     let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, windows: map(), only: None, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), one, requests: [], copies }
     let field = |d: ast.FnDecl, p: ast.Param| match p.ty.desc {

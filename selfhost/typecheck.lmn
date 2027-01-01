@@ -2631,6 +2631,11 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
                     _ => false,
                 }
                 match t {
+                    // its tasks run on virtual time, over and over
+                    TCap("Fs" | "Clock" | "Net") if d.orders && !virtual && !seen.contains(t) => {
+                        seen.push(t)
+                        st.report(diag.error("E0306", p.span, "a test `for all orders` cannot take the real `{st.show(t)}`").note("its body runs again for each order, so what it uses has to start afresh each time; write `{p.name}: virtual {st.show(t)}`"))
+                    },
                     // on a network of its own a test runs on virtual time
                     TCap("Clock") if !virtual && !seen.contains(t) && ast.on_virtual_time(d) => {
                         seen.push(t)
@@ -2666,6 +2671,9 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
                     },
                 }
             }
+        }
+        if d.orders && ast.takes_device(d) {
+            st.report(diag.error("E0306", d.span, "a test `for all orders` cannot take a device").note("the order its registers are read and written in is not one it knows how to change; put a fake behind an interface"))
         }
         // a bench measures real time
         if d.bench && !d.virtual.is_empty() {
