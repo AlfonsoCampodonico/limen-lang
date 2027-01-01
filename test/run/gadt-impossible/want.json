@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "gadt-impossible.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0174",
+  "says": "`Flag` makes `Expr[Bool]`, and this value is `Expr[Int]`"
+}

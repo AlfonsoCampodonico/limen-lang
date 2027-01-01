@@ -46,6 +46,7 @@ fn own() -> List[(Str, Bytes)] {
         ("emit.lmn", embed_bytes("emit.lmn")),
         ("env.lmn", embed_bytes("env.lmn")),
         ("errsets.lmn", embed_bytes("errsets.lmn")),
+        ("narrow.lmn", embed_bytes("narrow.lmn")),
         ("eval.lmn", embed_bytes("eval.lmn")),
         ("eval_host.lmn", embed_bytes("eval_host.lmn")),
         ("eval_prims.lmn", embed_bytes("eval_prims.lmn")),

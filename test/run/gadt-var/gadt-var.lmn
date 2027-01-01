@@ -1,0 +1,17 @@
+enum Expr[T] {
+    Num(Int) -> Expr[Int],
+    Flag(Bool) -> Expr[Bool],
+    Add(Expr[Int], Expr[Int]) -> Expr[Int],
+    If(Expr[Bool], Expr[T], Expr[T]),
+}
+
+fn f[T](e: Expr[T], x: T) -> Option[Int] {
+    let mut v = None
+    match e {
+        Num(_) => { v = Some(x) },
+        _ => { v = Some(x) },
+    }
+    v
+}
+
+fn main(root: Root) {}

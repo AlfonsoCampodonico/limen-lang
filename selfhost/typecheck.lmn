@@ -1194,7 +1194,9 @@ fn derives(cx: env.Cx, mut st: env.State, items: List[ast.Item], own: List[ast.I
             IEnum(e) if e.derive.is_some() && registered_enum(cx, e) => {
                 let parts = (cx.variants.get(e.name) ?? []).flat_map(|v| v.1.map(|t| ("variant `{v.0}`", t)))
                 for d in ast.derived(e.derive) {
-                    if d.0 == "default" {
+                    if let Some(v) = e.variants.find(|v| v.makes.is_some()) && ["default", "shape"].contains(d.0) {
+                        st.report(diag.error("E0132", d.1, "`@derive({d.0})` on `{e.name}`: variant `{v.name}` says the type it makes").note("a value made from a default or a shape could then be a variant that its type cannot have"))
+                    } else if d.0 == "default" {
                         if let Err(deriving.Holds(v)) = deriving.first_variant(e) {
                             st.report(diag.error("E0132", d.1, "`@derive(default)` on `{e.name}`: its first variant, `{v}`, holds a value").note("an enum's default is its first variant, which must hold nothing: put such a variant first"))
                         }
@@ -1860,6 +1862,9 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                         ts.push(t)
                     }
                     vs.push((v.name, ts))
+                    if let Some(te) = v.makes {
+                        if let Some(made) = makes(mut st, cx, genv, e, v, te) { cx.narrow[e.name + "." + v.name] = made }
+                    }
                 }
                 // a variant without `@field` is numbered by its index
                 let oneof = e.variants.any(|v| v.num.is_some() && !v.payload.is_empty())
@@ -1871,6 +1876,46 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
         }
     }
     st.plat = ast.plat_any()
+}
+
+// What `-> te` after variant `v` of `e` gives each type parameter of `e`:
+// a type without type parameters, or None where it leaves it as it is.
+fn makes(mut st: env.State, cx: env.Cx, genv: List[(Str, types.Ty)], e: ast.EnumDecl, v: ast.Variant, te: ast.TyExpr) -> Option[List[Option[types.Ty]]] {
+    let form = env.short(e.name) + (if e.generics.is_empty() { "" } else { "[{e.generics.join(", ")}]" })
+    let args = match te.desc {
+        TyName(n, args) if n == e.name => args,
+        _ => {
+            st.report(diag.error("E0173", te.span, "variant `{v.name}` belongs to `{env.short(e.name)}`, so it makes one").note("write `{form}`, with a type in place of a type parameter that `{v.name}` fixes"))
+            return None
+        },
+    }
+    if e.generics.is_empty() {
+        st.report(diag.error("E0173", te.span, "`{env.short(e.name)}` has no type parameters for `{v.name}` to fix").note("leave out the `->` and the type"))
+        return None
+    }
+    let before = st.error_count()
+    let made = st.resolve(cx, genv, te)
+    if st.error_count() > before {
+        return None
+    }
+    let found = match st.subst.repr(made) {
+        TNamed(_, ts) => ts,
+        _ => {
+            return None
+        },
+    }
+    let mut out: List[Option[types.Ty]] = []
+    for ((g, t), at) in e.generics.zip(found).zip(args) {
+        if t == TParam(g) {
+            out.push(None)
+        } else if !params_in(st, [], t).is_empty() {
+            st.report(diag.error("E0173", at.span, "`{v.name}` gives `{g}` the type `{st.show(t)}`, which has a type parameter in it").note("a variant leaves `{g}` as it is, or gives it a type without type parameters, such as `Int` or `List[Str]`"))
+            return None
+        } else {
+            out.push(Some(t))
+        }
+    }
+    if out.all(|t| t.is_none()) { None } else { Some(out) }
 }
 
 fn own_bounds(cx: env.Cx, n: Str) -> List[env.Bounds] {
@@ -2859,7 +2904,10 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     }
     // a refined result checks the body's literals against its range
     let refined_ret = st.subst.has_refined(s.ret)
-    let tail_needs = literal_uint || refined_ret || match d.body.tail {
+    // a result whose type an arm of the body's `match` may know more of
+    // (narrow.lmn) is checked arm by arm
+    let narrowed = !cx.narrow.is_empty() && !params_in(st, [], s.ret).is_empty()
+    let tail_needs = literal_uint || refined_ret || narrowed || match d.body.tail {
         Some(x) => checker.needs_type(st, x),
         None => false,
     }

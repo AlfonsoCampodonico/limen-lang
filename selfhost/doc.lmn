@@ -291,6 +291,7 @@ pub fn field_sig(text: Str, s: ast.StructDecl, f: ast.Field) -> Str {
 
 pub fn variant_sig(text: Str, v: ast.Variant) -> Str {
     let head = if v.payload.is_empty() { v.name } else { v.name + "(" + v.payload.map(|t| slice(text, t.span)).join(", ") + ")" }
+    let head = head + (v.makes.map(|t| " -> " + slice(text, t.span)) ?? "")
     head + attr_after(text, v.num.map(|n| n.1)) + attr_after(text, v.value.map(|n| n.1)) + attr_after(text, v.deprecated.map(|d| d.1))
 }
 

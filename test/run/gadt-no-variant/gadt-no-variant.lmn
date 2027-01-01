@@ -1,0 +1,30 @@
+enum Tag[T] {
+    I -> Tag[Int],
+    B(Bool) -> Tag[Bool],
+}
+
+fn of[T](t: Option[Tag[T]], x: T) -> T {
+    match t {
+        None => x,
+        Some(I) => x + 1,
+        Some(B(b)) => b && x,
+    }
+}
+
+fn raw[T](t: Tag[T], x: T) -> T {
+    match t {
+        I => x * 2,
+        B(b) => !x,
+    }
+}
+
+fn go[T](t: Option[Tag[T]], x: T) -> T {
+    match t {
+        Some(u) => raw(u, x),
+        None => x,
+    }
+}
+
+fn main(root: Root) {
+    root.stdout.print("{of(None, "s")} {of(Some(I), 1)} {go(None, "t")} {go(Some(B(true)), true)} {go(Some(I), 4)}")
+}

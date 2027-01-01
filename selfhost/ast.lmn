@@ -650,6 +650,8 @@ pub struct Variant {
     pub name: Str,
     pub span: Span,
     pub payload: List[TyExpr],
+    // the type it makes, `-> Expr[Int]`, when it says so (narrow.lmn)
+    pub makes: Option[TyExpr],
     // `@field(n)`: the variant's number in protobuf, and the attribute's
     // span; without it the number is the variant's index. In a protobuf
     // oneof every variant carries one value and has a number, its field's

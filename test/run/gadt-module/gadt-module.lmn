@@ -1,0 +1,17 @@
+use lang
+
+type IntExpr = lang.Expr[Int]
+
+fn eval[T](e: lang.Expr[T]) -> T {
+    match e {
+        lang.Num(n) => n,
+        Flag(b) => b,
+        None_ => [lang.Num(1)],
+        _ => panic("old"),
+    }
+}
+
+fn main(root: Root) {
+    let e: IntExpr = lang.Num(4)
+    root.stdout.print("{eval(e)} {eval(lang.Flag(true))} {eval(lang.None_)}")
+}

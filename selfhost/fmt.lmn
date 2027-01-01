@@ -1250,9 +1250,10 @@ fn field_end(f: ast.Field) -> Int {
 }
 
 fn variant_end(v: ast.Variant) -> Int {
-    let base = match v.payload.last() {
-        Some(t) => t.span.hi + 1,
-        None => v.span.hi,
+    let base = match (v.makes, v.payload.last()) {
+        (Some(t), _) => t.span.hi,
+        (None, Some(t)) => t.span.hi + 1,
+        (None, None) => v.span.hi,
     }
     after(base, [num_attr(v.num), num_attr(v.value), dep_attr(v.deprecated)])
 }
@@ -1479,7 +1480,7 @@ fn item(mut self: F, it: ast.Item) {
                 self.leading(4, prev, v.span.lo)
                 self.new_line(4)
                 let attrs = self.attr(num_attr(v.num)) + self.attr(num_attr(v.value)) + self.attr(dep_attr(v.deprecated))
-                self.add(v.name + (if v.payload.is_empty() { "" } else { "(" + v.payload.map(ty).join(", ") + ")" }) + attrs + ",")
+                self.add(v.name + (if v.payload.is_empty() { "" } else { "(" + v.payload.map(ty).join(", ") + ")" }) + (v.makes.map(|t| " -> " + ty(t)) ?? "") + attrs + ",")
                 let hi = variant_end(v)
                 if !single {
                     self.trailing(hi)

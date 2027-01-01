@@ -187,6 +187,40 @@ fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
 - Types can be recursive through an enum, a `List` or a `Map`, which hold their contents indirectly: `struct Node { value: Int, next: Option[Node] }`, `enum Tree { Leaf, Node(Tree, Tree) }`, `struct Dir { files: List[Dir] }`. A struct stores its fields inline, so one that contains itself through structs, tuples or arrays alone would be infinitely large (E0114). There is no `box`: those types are the indirection.
 - A struct or enum that holds itself, directly or through other types, holds itself with its own type parameters or with fixed ones: `enum Tree[T] { Leaf(T), Node(List[Tree[T]]) }`, or `S[T]` holding `Option[S[Int]]`. One whose type arguments grow at each level, `enum Nested[T] { Leaf(T), More(Option[Nested[List[T]]]) }`, or `A[T]` holding `B[T]` that holds `A[List[T]]`, is E0117: a `Nested[Int]` holds a `Nested[List[Int]]`, which holds a `Nested[List[List[Int]]]`, a new type at each level, and the compiler makes code for each type it uses. The error is on the field or variant whose arguments grow.
 
+### Variants that fix a type
+
+A variant of a generic enum can say which type it makes, with `->` after it:
+
+```
+enum Expr[T] {
+    Num(Int) -> Expr[Int],
+    Flag(Bool) -> Expr[Bool],
+    Add(Expr[Int], Expr[Int]) -> Expr[Int],
+    Eq(Expr[Int], Expr[Int]) -> Expr[Bool],
+    If(Expr[Bool], Expr[T], Expr[T]),
+}
+
+fn eval[T](e: Expr[T]) -> T {
+    match e {
+        Num(n) => n,                          // here `T` is `Int`
+        Flag(b) => b,                         // and here `Bool`
+        Add(a, b) => eval(a) + eval(b),
+        Eq(a, b) => eval(a) == eval(b),
+        If(c, a, b) => if eval(c) { eval(a) } else { eval(b) },
+    }
+}
+
+eval(If(Eq(Num(1), Num(1)), Num(10), Num(20)))   // 10, an Int
+```
+
+`Num(1)` is always an `Expr[Int]`, so `Add(Flag(true), Num(1))` is a type error where it is written, and `eval` has no case for it. Other languages call these GADTs. They suit an interpreter, a query builder, or a protocol whose states are types.
+
+- **The type** after `->` is the enum itself (E0173). In place of each type parameter it has that parameter, left open, or a type without type parameters: `Int`, `List[Str]`, `Expr[Int]`. A variant without `->` leaves them all open.
+- **In an arm** whose pattern names such a variant, the type parameters are what the variant says, for everything in scope: with `x: T`, `Num(n) => n + x` is right. It ends with the arm. A guard and a nested `match` know it too; an arm of several alternatives, `A | B`, does not.
+- **Exhaustive** means the variants the type can have: a `match` on an `Expr[Int]` needs no arm for `Flag`, and one that has it is E0174. Of two values, `match (a, b)` with `a` and `b` both `Expr[T]`, a `(Num(_), Flag(_))` cannot be, and is not asked for.
+- **The type must be known**: a closure parameter that nothing gives a type, matched with such a variant, is E0174. A `match` whose arms give different types, as `eval`'s do, needs its type from outside: a function's result, or the annotation of a `let`.
+- It prints and compares as any enum does, and can `@derive(eq, ord, hash, show)`. It has no default, no shape and no JSON (E0132, E0212), which could make a variant that the type cannot have, and an `@export` function cannot take one (E0334).
+
 ### Contracts
 
 A function can say what it needs and what it promises, between its signature and its body: `requires c` and `ensures c`, each followed by a condition, a `Bool`, one a line, as many as needed, in any order. The body's `{` then goes on a line of its own.
@@ -2839,6 +2873,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0170 | a `device` or `chip` that is not one: a register that overlaps another, is not at a multiple of its size or is of a type a register cannot hold; or a device used as a struct; or an interrupt whose number is taken or that the board has not (section 4, Devices, Interrupts) |
 | E0171 | a function that runs in an interrupt and takes memory, waits, or calls what is not known where it is given (section 4, Interrupts) |
 | E0172 | a query that the database would refuse, or whose rows do not fit what they are read into, by the tables `[sql]` in limen.toml names (section 19, Queries checked against the tables) |
+| E0173 | the type after a variant's `->` is not the enum itself, or has a type parameter inside another type (section 4, Variants that fix a type) |
+| E0174 | a pattern for a variant that the value's type cannot have, or whose type is not known where the variant says something of it (section 4) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2938,7 +2974,7 @@ struct     = "struct" IDENT [ bgenerics ] "{" [ field { sep field } [ sep ".." ]
 field      = { attr } [ "pub" ] IDENT ":" type { attr }   (* the attributes after it on the type's line *)
            | [ "pub" ] [ IDENT "." ] UPPER [ "[" typearg { "," typearg } "]" ] ;   (* an embedded struct *)
 enum       = "enum" IDENT [ bgenerics ] "{" [ variant { sep variant } [ sep ".." ] [ "," ] | ".." [ "," ] ] "}" ;
-variant    = { attr } IDENT [ "(" type { "," type } ")" ] { attr } ;   (* on the variant's line *)
+variant    = { attr } IDENT [ "(" type { "," type } ")" ] [ "->" type ] { attr } ;   (* on the variant's line *)
 type       = type1 { "|" type1 } ;               (* a union; the first "|" on the same line *)
 type1      = "dyn" bound                          (* an interface value *)
            | "(" type "," type { "," type } ")"     (* a tuple *)

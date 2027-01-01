@@ -190,6 +190,9 @@ fn crosses(cx: env.Cx, st: env.State, t: types.Ty, inward: Bool, file: Int, seen
             }
             match cx.enums.get(n) {
                 Some(e) => {
+                    if let Some(v) = e.variants.find(|v| v.makes.is_some()) {
+                        return Some("variant `{v.name}` of `{n}` says the type it makes, which JavaScript cannot keep to")
+                    }
                     let sub = e.generics.zip(args)
                     inside((cx.variants.get(n) ?? []).flat_map(|v| v.1).map(|x| st.subst.subst(sub, x)))
                 },

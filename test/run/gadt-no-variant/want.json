@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "gadt-no-variant.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "s 2 t false 8\n",
+  "stderr": ""
+}

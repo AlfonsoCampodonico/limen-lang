@@ -688,7 +688,7 @@ pub fn index(p: Program) -> List[Occ] {
                 bounds(ix, mut acc, e.bounds)
                 for v in e.variants {
                     def_of(ix, mut acc, "v:" + e.name + "#" + v.name, v.name, v.span)
-                    for t in v.payload {
+                    for t in v.payload + (v.makes.map(|t| [t]) ?? []) {
                         ty(ix, mut acc, t)
                     }
                 }

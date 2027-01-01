@@ -2996,6 +2996,12 @@ fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
     }
     let (v, p) = p.expect_ident()?
     let (payload, p) = if p.is_sym("(") { comma_list(p.skip(), ")", parse_type)? } else { ([], p) }
+    let (makes, p) = if p.is_sym("->") {
+        let (t, p) = parse_type(p.skip())?
+        (Some(t), p)
+    } else {
+        (None, p)
+    }
     let (attrs, p) = parse_attrs(p, Some(attrs))?
     let a = apply_attrs(p, AtVariant, attrs)?
     let kind = kind_of(p, attrs)?
@@ -3013,7 +3019,7 @@ fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
         Some(x) => Some((attr_value(x)?, x.span)),
         None => None,
     }
-    Ok((ast.Variant { name: v.text, span: v.span, payload, num, kind: kind.map(|k| k.0), deprecated: a.deprecated, value }, p))
+    Ok((ast.Variant { name: v.text, span: v.span, payload, makes, num, kind: kind.map(|k| k.0), deprecated: a.deprecated, value }, p))
 }
 
 fn parse_interface(p: Parser) -> Parsed[ast.Item] {

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "gadt-params.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0173",
+  "says": "belongs to `A`, so it makes one"
+}

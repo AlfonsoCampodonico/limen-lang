@@ -2144,9 +2144,47 @@ fn no_arm_matched(mut self: Lx, sp: ast.Span) {
     self.set_dead()
 }
 
+// Whether a value of type `t` can match `p`, going by the types that
+// variants make (narrow.lmn).
+fn can_match(ro: Ro, t: types.Ty, p: ast.Pat) -> Bool {
+    let all = |ts: List[types.Ty], ps: List[ast.Pat]| exhaust.fill_rest(ps, ts.len()).zip(ts).all(|x| can_match(ro, x.1, x.0))
+    match p.desc {
+        PVariant(_, vn, args) => makes(ro, t, vn) && all(variants(ro, t).find(|v| v.0 == vn).map(|v| v.1) ?? [], args),
+        PTuple(ps) if !ps.is_empty() => all(field_types(ro, t).map(|f| f.1), ps),
+        PStruct(_, _, fields, _) if !is_bits(ro, t) => {
+            let fts = field_types(ro, t)
+            fields.all(|f| fts.find(|x| x.0 == f.name).map(|x| can_match(ro, x.1, f.pat)) ?? true)
+        },
+        PList(ps) => match t {
+            TList(el) => ps.all(|q| ast.is_rest(q) || can_match(ro, el, q)),
+            _ => true,
+        },
+        POr(alts) => alts.any(|q| can_match(ro, t, q)),
+        PAs(q, _, _) => can_match(ro, t, q),
+        _ => true,
+    }
+}
+
+// Whether a `t`, an enum's type, can be a `v`.
+fn makes(ro: Ro, t: types.Ty, v: Str) -> Bool {
+    match t {
+        TNamed(n, args) => match ro.enums[n].variants.find(|x| x.name == v).flat_map(|x| x.makes) {
+            Some(te) => {
+                let env = ro.enums[n].generics.zip(args)
+                resolve(env + ro.refined, te) == t
+            },
+            None => true,
+        },
+        _ => true,
+    }
+}
+
 fn lower_match(mut self: Lx, e: ast.Expr, s: ast.Expr, arms: List[ast.Arm], ty: types.Ty) -> ir.Atom {
     let sa = self.lower(s)
     let st = self.tyof(s)
+    // an arm for a variant that makes another type never runs here, and its
+    // body has the types of that other one
+    let arms = arms.filter(|a| can_match(self.ro, st, a.pat))
     let r = self.fresh_var("$m", ty)
     self.emit(Decl(r))
     if arms.all(|a| a.guard.is_none()) {

@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "gadt-eval.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "if ((1 + 2) == 3) then 10 else 20 = 10\n(if ((1 + 2) == 3) then 10 else 20 == 20) = false Some(5) None\ntrue false 3 left If(Eq(Add(Num(1), Num(2)), Num(3)), Num(10), Num(20))\n",
+  "stderr": ""
+}

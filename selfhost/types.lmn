@@ -108,6 +108,9 @@ pub struct Subst {
     // a program found right is checked again with the conversions derive.lmn
     // wrote, which do not see units
     pub loose: Bool,
+    // the type parameters known here: in the arm of a `match` whose variant
+    // says the type it makes (narrow.lmn), and empty elsewhere
+    pub given: Map[Str, Ty],
 }
 
 // A fixed-size integer type's name.
@@ -141,7 +144,7 @@ pub fn fixed_range(sg: Bool, bits: Int) -> (Str, Str) {
 }
 
 pub fn empty() -> Subst {
-    Subst { links: map(), next: 1, authority: map(), fn_holders: map(), loose: false }
+    Subst { links: map(), next: 1, authority: map(), fn_holders: map(), loose: false, given: map() }
 }
 
 pub fn fresh(self: Subst) -> (Ty, Subst) {
@@ -149,8 +152,42 @@ pub fn fresh(self: Subst) -> (Ty, Subst) {
 }
 
 // `t` with the links of the variable at its top followed: the outermost
-// part of the type is known, or it is an unlinked variable.
+// part of the type is known, or it is an unlinked variable. A type
+// parameter known here is the type it stands for.
 pub fn repr(self: Subst, t: Ty) -> Ty {
+    match self.root(t) {
+        TParam(g) => self.given.get(g) ?? TParam(g),
+        u => u,
+    }
+}
+
+// The type parameter `g` is `t`, which has none itself, from here on.
+pub fn giving(self: Subst, g: Str, t: Ty) -> Subst {
+    let mut s = self
+    s.given[g] = t
+    s
+}
+
+// What tells `t` from other types, without what it holds.
+pub fn head(self: Subst, t: Ty) -> Str {
+    match self.repr(t) {
+        TList(_) => "List",
+        TMap(_, _) => "Map",
+        TArray(_, _) => "Array",
+        TSimd(_, _) => "Simd",
+        TChan(_) => "Chan",
+        TShared(_) => "Shared",
+        TGroup(_) => "group",
+        TMut(_) => "mut",
+        TFn(ps, _) => "fn {ps.len()}",
+        TNamed(n, _) => "type " + n,
+        TDyn(n, _) => "dyn " + n,
+        u => self.show(u),
+    }
+}
+
+// `repr`, but a type parameter stays one.
+fn root(self: Subst, t: Ty) -> Ty {
     let mut t = t
     while true {
         match t {
@@ -321,6 +358,12 @@ fn occurs(self: Subst, v: Int, t: Ty) -> Bool {
 // when they cannot be; the links made before the mismatch was found stay.
 pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
     let s = self.compress(a).compress(b)
+    // a variable is linked to the type as written: what a type parameter
+    // is known to be holds only in this arm
+    let as_written = match s.repr(a) {
+        TVar(_) => s.root(b),
+        _ => s.root(a),
+    }
     let a = s.repr(a)
     let b = s.repr(b)
     match (a, b) {
@@ -333,7 +376,7 @@ pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
                 return (false, s)
             }
             let mut s = s
-            s.links[v] = t
+            s.links[v] = as_written
             (true, s)
         },
         (TInt, TInt) | (TFloat, TFloat) | (TFloat32, TFloat32) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => (true, s),

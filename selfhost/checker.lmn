@@ -13,6 +13,7 @@ use ast
 use builtins
 use diag
 use fmtspec
+use narrow
 use env
 use platforms
 use errsets
@@ -91,7 +92,8 @@ fn fill_template(mut st: env.State, cx: env.Cx, e: ast.Expr, v: types.Ty) {
             Some(vs) => {
                 let inst = (cx.enums.get(en).map(|d| d.generics) ?? []).zip(targs)
                 let sub = st.subst
-                Some((en, vs.map(|x| (x.0, x.1.map(|p| sub.subst(inst, p))))))
+                let fits = vs.filter(|x| narrow.fit(cx, sub, en, x.0, targs) != Misfit)
+                Some((en, fits.map(|x| (x.0, x.1.map(|p| sub.subst(inst, p))))))
             },
             None => None,
         },
@@ -1929,7 +1931,11 @@ fn variant_scope(cx: env.Cx, v: Str, file: Int) -> List[Str] {
 // function from its payload to the enum.
 fn ctor_ty(mut st: env.State, cx: env.Cx, en: Str, v: Str, sp: ast.Span) -> types.Ty {
     let gen = cx.enums.get(en).map(|e| e.generics) ?? []
-    let targs = st.fresh_list(gen.len())
+    let open = st.fresh_list(gen.len())
+    let targs = match narrow.fixed(cx, en, v) {
+        [] => open,
+        made => open.zip(made).map(|x| x.1 ?? x.0),
+    }
     st.add_type_bounds(cx, en, targs, sp)
     let inst = gen.zip(targs)
     let payload = (cx.variants.get(en) ?? []).find(|x| x.0 == v).map(|x| x.1) ?? []
@@ -5548,7 +5554,15 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, s: ast.Ex
     for (i, ap) in arm_plats.with_index() {
         let mut arm = arms[i]
         st.plat = ast.plat_meet(outer, ap)
+        let given = st.subst.given
         let inside = check_pat(mut st, cx, fx.push(), scrutinee, arm.pat)
+        // an arm that knows more about the type parameters: what it needs
+        // of a type is asked of the type as the arm knows it
+        let narrows = st.subst.given != given
+        let asked = st.pending
+        if narrows {
+            st.pending = []
+        }
         // a name for a set holds only the errors the arms before it leave
         if form == Written && i > 0 && st.error_count() == errors_before {
             for w in errsets.wholes(cx, st.subst, scrutinee, arm.pat) {
@@ -5570,6 +5584,12 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, s: ast.Ex
             expect(mut st, cx, inside, g, TBool)
         }
         check_arm(mut st, cx, inside, form, arm, want, result)
+        if narrows {
+            let known = st.subst
+            let env = known.given.entries()
+            st.pending = st.pending.map(|p| { p with ty: known.subst(env, p.ty) }) + asked
+            st.subst.given = given
+        }
     }
     st.plat = outer
     if changed {
@@ -5904,7 +5924,10 @@ fn check_or(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, alts: List[a
 
 // What alternative `alt` binds, by name.
 fn binds_of(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, alt: ast.Pat) -> List[(Str, env.Var)] {
+    // another alternative may say something else of the type parameters
+    let given = st.subst.given
     let inside = check_pat(mut st, cx, fx.push(), t, alt)
+    st.subst.given = given
     inside.scopes[0].vars.entries().sort_by(|x| x.0)
 }
 
@@ -5984,7 +6007,22 @@ fn check_variant_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: 
     st.plat_use(cx, v, en + "." + v, p.span)
     let gen = cx.enums.get(en).map(|e| e.generics) ?? []
     let targs = st.fresh_list(gen.len())
+    let before = st.error_count()
     st.unify_at(p.span, t, TNamed(en, targs))
+    if st.error_count() == before {
+        // what the variant says of the type parameters holds in its arm
+        match narrow.fit(cx, st.subst, en, v, targs) {
+            When(s) => {
+                st.subst = s
+            },
+            why => {
+                let made = TNamed(en, targs.zip(narrow.fixed(cx, en, v)).map(|x| x.1 ?? x.0))
+                let d = diag.error("E0174", p.span, "`{v}` makes `{st.show(made)}`, and this value is `{st.show(t)}`")
+                st.report(if why == Unsure { d.note("say what the value is, with a type on the parameter or the `let` that holds it") } else { d.note("this pattern can never match: leave it out") })
+                return all_err(mut st, cx, fx, args)
+            },
+        }
+    }
     let inst = gen.zip(targs)
     let ptys = payload.map(|x| st.subst.subst(inst, x))
     let rest = args.any(ast.is_rest)
