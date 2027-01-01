@@ -1,0 +1,143 @@
+// A cleanup that finishes a `@must_finish` value runs only while the value
+// is unfinished.
+@must_finish
+struct Lease {
+    name: Str,
+    out: Stdout,
+}
+
+fn take(out: Stdout, name: Str) -> Lease {
+    out.print("  take {name}")
+    Lease { name, out }
+}
+
+fn drop(self: Lease) {
+    let Lease { name, out } = self
+    out.print("  drop {name}")
+}
+
+fn keep(self: Lease, how: Str, n: Int) -> Result[Int, Str] {
+    let Lease { name, out } = self
+    out.print("  keep {name} {how} {n}")
+    if n < 0 { Err("negative") } else { Ok(n) }
+}
+
+fn both(a: Lease, b: Lease) {
+    a.drop()
+    b.drop()
+}
+
+fn loud(out: Stdout, n: Int) -> Int {
+    out.print("  work out {n}")
+    if n > 9 {
+        panic("too much")
+    }
+    n
+}
+
+fn step(n: Int) -> Result[Int, Str] {
+    if n == 5 { Err("five") } else { Ok(n) }
+}
+
+// the receiver is the callee's only once the arguments are known
+fn kept(out: Stdout, n: Int) -> Result[Int, Str] {
+    let l = take(out, "l{n}")
+    errdefer l.drop()
+    l.keep("with {loud(out, n)}", loud(out, n + 1))
+}
+
+fn plain(out: Stdout, n: Int) -> Result[Int, Str] {
+    let l = take(out, "l{n}")
+    defer l.drop()
+    let m = step(n)?
+    if m > 2 {
+        return l.keep("plain", m)
+    }
+    Ok(0)
+}
+
+fn two(out: Stdout, n: Int) -> Result[(), Str] {
+    let a = take(out, "a")
+    errdefer a.drop()
+    let b = take(out, "b")
+    errdefer b.drop()
+    let _ = step(n)?
+    both(a, b)
+    Ok(())
+}
+
+// each round has its own
+fn rounds(out: Stdout) -> Int {
+    let mut sum = 0
+    for n in 1..<7 {
+        let l = take(out, "r{n}")
+        defer l.drop()
+        if n == 2 {
+            continue
+        }
+        if n == 5 {
+            break
+        }
+        if n % 2 == 1 {
+            sum = sum + (l.keep("round", n) ?? 0)
+        }
+    }
+    sum
+}
+
+// one that waits for two values in order
+fn order(out: Stdout) {
+    let a = take(out, "a")
+    defer a.drop()
+    let b = take(out, "b")
+    defer {
+        out.print("  after")
+        b.drop()
+    }
+    if loud(out, 1) == 1 {
+        a.drop()
+    }
+}
+
+fn inner(out: Stdout, n: Int) -> Str {
+    let f = |n: Int| {
+        let l = take(out, "c{n}")
+        errdefer l.drop()
+        let m = step(n)?
+        l.keep("closure", m)
+    }
+    "{f(n)}"
+}
+
+// a cancelled task has not finished with it
+fn slow(out: Stdout, clock: Clock, started: Chan[Int]) -> Result[Int, Str] {
+    let l = take(out, "slow")
+    errdefer l.drop()
+    started.send(1)
+    clock.sleep(1min)
+    l.keep("slept", 1)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for n in [1, -2] {
+        out.print("{kept(out, n)}")
+    }
+    for n in [1, 3, 5] {
+        out.print("{plain(out, n)}")
+    }
+    for n in [1, 5] {
+        out.print("{two(out, n)}")
+    }
+    out.print("{rounds(out)}")
+    order(out)
+    out.print("{inner(out, 4)} {inner(out, 5)}")
+    let started: Chan[Int] = channel(1)
+    let r = group g until root.clock.after(20ms) {
+        g.go(|| slow(out, root.clock, started))
+        started.recv()
+    }
+    out.print("{r}")
+    // the second argument panics, with the lease still held
+    out.print("{catch(|| kept(out, 9))}")
+}

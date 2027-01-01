@@ -465,6 +465,46 @@ pub fn transaction[T](self: Db, body: fn() -> Result[T, IoError]) -> Result[T, I
     }
 }
 
+// An open transaction, from `db.begin()`: a `Db` to run statements on, which
+// must be finished, with `commit` or `rollback`, or the program does not
+// compile.
+@must_finish
+pub struct Tx {
+    pub Db,
+    // private, so that only `begin` makes one
+    begun: (),
+}
+
+// Start a transaction that `commit` or `rollback` ends, for when the steps do
+// not fit in the closure `transaction` takes. They do not
+// nest.
+pub fn begin(self: Db) -> Result[Tx, IoError] {
+    if !self.using(|db| Ok(sqlite3_get_autocommit(db)))? {
+        return Err(Failed("sql: a transaction is already open on this connection"))
+    }
+    // whatever ends this early, a cancellation while it runs too, no
+    // transaction is left open
+    errdefer self.exec(raw("ROLLBACK"))
+    self.exec(raw("BEGIN"))?
+    Ok(Tx { Db: self, begun: () })
+}
+
+// Keep what the transaction did. An `Err` says that it was not kept: it is
+// rolled back then, so the transaction is over either way.
+pub fn commit(self: Tx) -> Result[(), IoError] {
+    let Tx { Db: db, .. } = self
+    errdefer db.exec(raw("ROLLBACK"))
+    db.exec(raw("COMMIT"))?
+    Ok(())
+}
+
+// Undo what the transaction did.
+pub fn rollback(self: Tx) -> Result[(), IoError] {
+    let Tx { Db: db, .. } = self
+    db.exec(raw("ROLLBACK"))?
+    Ok(())
+}
+
 // ---------- reading rows ----------
 
 fn index(self: Row, name: Str) -> Int {

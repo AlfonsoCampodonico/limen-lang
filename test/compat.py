@@ -78,6 +78,7 @@ case("struct-made-private", "breaks", "has a private field now, so other modules
 case("struct-order", "runs", "has its fields in another order", S, S.replace("    pub tries: Int,\n    pub name: Str,\n", "    pub name: Str,\n    pub tries: Int,\n"), 'let o = p.Opts { tries: 1, name: "b" }')
 case("struct-key", "runs", "`p.Opts.name` has another key", S, S.replace("name: Str", 'name: Str @key("n")'), "let n = p.make().name")
 case("struct-generic", "breaks", "`p.B` takes 1 type argument now, was 0", "pub struct B { pub n: Int }\n", "pub struct B[T] { pub n: T }\n", "let f = |b: p.B| b.n")
+case("struct-must-finish", "breaks", "`p.Opts` must be finished now", S, "@must_finish\n" + S, "let o = p.make()")
 case("struct-derive", "breaks", "no longer derives `default`", "@derive(default)\n" + S, S, "let o: p.Opts = default()")
 case("struct-to-str", "breaks", "`p.Opts.to_str` is gone", "@derive(show)\n" + S, S, "let o = p.make().to_str()")
 case("struct-to-enum", "breaks", "`p.B` is an enum now, was a struct", "pub struct B { pub n: Int }\n", "pub enum B { N(Int) }\n", "let b = p.B { n: 1 }")
@@ -96,6 +97,7 @@ case("method-mut", "breaks", "`p.Opts.bump` changes the value it is called on no
 case("method-new", "ok", "", S, M, "let o = p.make()")
 
 E = "pub enum Level {\n    Low,\n    High,\n}\npub fn level() -> Level { Low }\n"
+case("enum-must-finish", "breaks", "`p.Level` must be finished now", E, "@must_finish\n" + E, "let n = [p.level()]")
 case("enum-variant-new", "breaks", "`p.Level` has a new variant, `Mid`", E, E.replace("    High,\n", "    High,\n    Mid,\n"), "let n = match p.level() { Low => 1, High => 2 }")
 EG = E.replace("    High,\n", "    High,\n    ..\n")
 case("enum-grows-variant", "ok", "", EG, EG.replace("    ..\n", "    Mid,\n    ..\n"), "let n = match p.level() { Low => 1, High => 2, _ => 3 }")

@@ -2820,7 +2820,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
         if at == own_uses {
             before = (diags, rdiags)
         }
-        match e.desc {
+        match through_field(c, e) {
             // `shape.of()`: pointed at the function of the type expected
             // there, `shape$User`, or at one written here that makes the
             // shape from those, `shape.of$1` for a `List[User]`
@@ -3033,7 +3033,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     }
     let mut made: Map[Str, Use] = map()
     for (at, e) in uses.with_index() {
-        let (w, form, on) = match (rewrites.get(e.id), e.desc) {
+        let (w, form, on) = match (rewrites.get(e.id), through_field(c, e)) {
             (Some(EVar(w)), EVar(n)) => (w, n, None),
             (Some(ECall(ast.Expr { desc: EVar(w), .. }, _)), EMethod(recv, m, _, _)) => (w, m, c.state.types.get(recv.id).map(|t| deep(c.state.subst, t))),
             _ => {
@@ -3089,6 +3089,19 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
         changed[typecheck.item_file(i)] = true
     }
     Some(Expanded { items: items + more, changed, diags: diags + rdiags.flat_map(|d| d), next_id: next, uses: made.values() })
+}
+
+// `e` as it is written, but for a method of an embedded struct, as
+// `tx.all(q)` for a `Tx` that holds a `Db`: that is `tx.Db.all(q)`, as the
+// checker wrote it.
+fn through_field(c: typecheck.Checked, e: ast.Expr) -> ast.ExprDesc {
+    match (e.desc, env.form(c.state.rewrites, e)) {
+        (EMethod(r, m, ..), EMethod(x, n, sp, args)) if m == n && x.id != r.id => match x.desc {
+            EField(..) => EMethod(x, n, sp, args),
+            _ => e.desc,
+        },
+        _ => e.desc,
+    }
 }
 
 // When the checker made `e` a method value, `{ let $recv = x; |a|

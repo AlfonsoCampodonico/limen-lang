@@ -703,6 +703,12 @@ of it breaks code, so it can land in a 1.x.
   half-finished work (a pod created, a stream opened) without the flag that
   `defer if !done { ... }` needs. Left out: handing the error to the cleanup
   (Zig's `errdefer |e|`), since a panic or a cancellation has none.
+- Values that must be finished, done: `@must_finish` on a struct or an enum,
+  and a program that can lose a value of it does not compile (SPEC.md section
+  4). `db.begin()` of `sql`, `postgres` and `mysql` gives such a transaction,
+  for steps that do not fit in `db.transaction`'s closure. Left for later: such
+  values in lists and channels, and a closure that the compiler knows runs
+  once.
 - Error sets, done: `Result[T, IoError | ParseError]` names the errors a
   function returns, `?` puts each into the set, and a `match` is checked
   for all of them (SPEC.md section 4). After arms for some, a name holds

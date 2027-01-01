@@ -13,6 +13,7 @@ use diag
 use env
 use exports
 use ffi
+use finish
 use loader
 use naming
 use par
@@ -484,7 +485,7 @@ pub fn check(p: loader.Program, methods: Str, how: How) -> Checked {
         }
     }
     let lent = if brief { [] } else { lent_caps(cx, st, p.packages, limited) }
-    let rw = st.rewrites
+    let rw = Forms { exprs: with_ends(st), guards: st.guards }
     // a check of one file rewrote only its bodies
     let rewrite = |i: ast.Item| match how.only {
         _ if proving && is_helper(i) => rewritten_item(rw, i),
@@ -535,6 +536,9 @@ fn declared(p: loader.Program, methods: Str, how: How, files: List[diag.Source])
             IFn(d) => deprecate(mut cx, d.name, d.deprecated),
             IStruct(s) => {
                 deprecate(mut cx, s.name, s.deprecated)
+                if s.must.is_some() {
+                    cx.must[s.name] = true
+                }
                 platformed(mut cx, s.name, s.plat)
                 for f in s.fields {
                     deprecate(mut cx, s.name + "." + f.name, f.deprecated)
@@ -542,6 +546,9 @@ fn declared(p: loader.Program, methods: Str, how: How, files: List[diag.Source])
             },
             IEnum(e) => {
                 deprecate(mut cx, e.name, e.deprecated)
+                if e.must.is_some() {
+                    cx.must[e.name] = true
+                }
                 platformed(mut cx, e.name, e.plat)
                 for v in e.variants {
                     deprecate(mut cx, e.name + "." + v.name, v.deprecated)
@@ -588,6 +595,10 @@ fn declared(p: loader.Program, methods: Str, how: How, files: List[diag.Source])
     authority(cx, mut st, all)
     derives(cx, mut st, all, items, grows)
     let sigs = signatures(mut cx, mut st, mut ds, all)
+    finish.declarations(cx, mut st, all)
+    for f in sigs {
+        finish.signature(cx, mut st, f.decl, f.sig)
+    }
     by_suffixes(mut cx)
     // the bounds of the types written in declarations
     check_deferred(cx, mut st, mut ds)
@@ -2949,6 +2960,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
             st.report(diag.error("E0134", sp, "a generator's body has no value, but this has type `{st.show(bt)}`").note("hand it out with `yield`"))
         }
         check_pending(cx, mut st, mut ds)
+        finish.body(cx, mut st, d, s)
         out_of_fn(mut st)
         return
     }
@@ -2956,6 +2968,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         // the body's value becomes `dyn` or an error set, branch by branch
         checker.expect_block(mut st, cx, fx, d.body, s.ret)
         check_pending(cx, mut st, mut ds)
+        finish.body(cx, mut st, d, s)
         out_of_fn(mut st)
         return
     }
@@ -2980,6 +2993,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         // a closure in the body's value takes its types from the return type
         checker.expect_block(mut st, cx, fx, d.body, s.ret)
         check_pending(cx, mut st, mut ds)
+        finish.body(cx, mut st, d, s)
         out_of_fn(mut st)
         return
     }
@@ -3005,6 +3019,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
         st.report(problem)
     }
     check_pending(cx, mut st, mut ds)
+    finish.body(cx, mut st, d, s)
     out_of_fn(mut st)
 }
 
@@ -3214,12 +3229,12 @@ fn enclosing_fn(ds: Decls, sp: ast.Span) -> Int {
 pub fn rewrite_items(st: env.State, items: List[ast.Item]) -> List[ast.Item] {
     // only the rewrites are passed down: a copy of the whole State for
     // each expression of the tree costs more than the rebuilding
-    let rw = st.rewrites
-    items.map(|i| rewritten_item(rw, i))
+    rewrite_with(st.rewrites, items)
 }
 
 // `items` with the expressions `rw` names given new forms.
 pub fn rewrite_with(rw: Map[Int, ast.ExprDesc], items: List[ast.Item]) -> List[ast.Item] {
+    let rw = Forms { exprs: rw, guards: map() }
     items.map(|i| rewritten_item(rw, i))
 }
 
@@ -3344,7 +3359,22 @@ fn generic_fn(i: ast.Item) -> Bool {
     }
 }
 
-fn rewritten_item(rw: Map[Int, ast.ExprDesc], i: ast.Item) -> ast.Item {
+// What the rewritten tree gets: expressions' new forms, by id, and the
+// guards of cleanups (selfhost/finish.lmn).
+struct Forms {
+    exprs: Map[Int, ast.ExprDesc],
+    guards: Map[Str, env.Guard],
+}
+
+fn with_ends(st: env.State) -> Map[Int, ast.ExprDesc] {
+    let mut rw = st.rewrites
+    for (id, x) in st.ends.entries() {
+        rw[id] = x
+    }
+    rw
+}
+
+fn rewritten_item(rw: Forms, i: ast.Item) -> ast.Item {
     match i {
         IFn(d) => {
             let table = d.table.map(|t| { t with cases: expr(rw, t.cases) })
@@ -3354,11 +3384,29 @@ fn rewritten_item(rw: Map[Int, ast.ExprDesc], i: ast.Item) -> ast.Item {
     }
 }
 
-fn block(rw: Map[Int, ast.ExprDesc], b: ast.Block) -> ast.Block {
-    { b with stmts: b.stmts.map(|s| stmt(rw, s)), tail: b.tail.map(|e| expr(rw, e)) }
+fn block(rw: Forms, b: ast.Block) -> ast.Block {
+    { b with stmts: if rw.guards.len() == 0 { b.stmts.map(|s| stmt(rw, s)) } else { b.stmts.flat_map(|s| guarded(rw, s)) }, tail: b.tail.map(|e| expr(rw, e)) }
 }
 
-fn stmt(rw: Map[Int, ast.ExprDesc], s: ast.Stmt) -> ast.Stmt {
+// A cleanup that runs only while its value is unfinished (finish.lmn), and
+// the variable that says so before it.
+fn guarded(rw: Forms, s: ast.Stmt) -> List[ast.Stmt] {
+    let s = stmt(rw, s)
+    match s.desc {
+        SDefer(when, b) => match rw.guards.get(env.guard_key(s.span)) {
+            Some(g) => {
+                let all = b.stmts + (b.tail.map(|x| [ast.Stmt { desc: SExpr(x), span: x.span }]) ?? [])
+                let body = ast.Block { stmts: all, tail: None, span: b.span }
+                let check = { g.whole with desc: EIf(g.cond, body, None) }
+                [ast.Stmt { desc: SLet(true, g.flag, s.span, None, g.first), span: s.span }, { s with desc: SDefer(when, ast.Block { stmts: [ast.Stmt { desc: SExpr(check), span: s.span }], tail: None, span: b.span }) }]
+            },
+            None => [s],
+        },
+        _ => [s],
+    }
+}
+
+fn stmt(rw: Forms, s: ast.Stmt) -> ast.Stmt {
     let x = |e: ast.Expr| expr(rw, e)
     let desc = match s.desc {
         SLet(m, n, nsp, t, e) => SLet(m, n, nsp, t, x(e)),
@@ -3378,10 +3426,10 @@ fn stmt(rw: Map[Int, ast.ExprDesc], s: ast.Stmt) -> ast.Stmt {
     { s with desc }
 }
 
-fn expr(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> ast.Expr {
+fn expr(rw: Forms, e: ast.Expr) -> ast.Expr {
     let x = |e: ast.Expr| expr(rw, e)
     let inits = |fs: List[ast.FieldInit]| fs.map(|f| { f with value: x(f.value) })
-    let form = rw.get(e.id) ?? e.desc
+    let form = rw.exprs.get(e.id) ?? e.desc
     let desc = match form {
         EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) => form,
         EMeasure(a, u) => EMeasure(x(a), u),

@@ -1,0 +1,9 @@
+{
+  "kind": "errs",
+  "file": "must-finish-on-bits.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0126"
+  ]
+}

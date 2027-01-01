@@ -19,6 +19,10 @@ Ok([[Int(7), Null]])
 nested: Err(Failed("mysql: a transaction is already open on this connection"))
 Err(Failed("no")) 3
 [None, Some((1062, "23000")), Some((1452, "23000")), Some((1064, "42000")), None]
+Ok(Some(Some("one"))) Ok(Some(Some("one")))
+false Ok(Some(Some("one")))
+true Ok(Some(Some("three")))
+Err(Failed("mysql: a transaction is already open on this connection")) Ok(())
 pool 20 of 20
 after losing connections 8 of 8
 -- mariadb
@@ -42,6 +46,10 @@ Ok([[Int(7), Null]])
 nested: Err(Failed("mysql: a transaction is already open on this connection"))
 Err(Failed("no")) 3
 [None, Some((1062, "23000")), Some((1452, "23000")), Some((1064, "42000")), None]
+Ok(Some(Some("one"))) Ok(Some(Some("one")))
+false Ok(Some(Some("one")))
+true Ok(Some(Some("three")))
+Err(Failed("mysql: a transaction is already open on this connection")) Ok(())
 pool 20 of 20
 after losing connections 8 of 8
 ed25519: ok Failed("mysql: Access denied for user 'signs'

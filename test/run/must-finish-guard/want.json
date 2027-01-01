@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "must-finish-guard.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "  take l1\n  work out 1\n  work out 2\n  keep l1 with 1 2\nOk(2)\n  take l-2\n  work out -2\n  work out -1\n  keep l-2 with -2 -1\nErr(\"negative\")\n  take l1\n  drop l1\nOk(0)\n  take l3\n  keep l3 plain 3\nOk(3)\n  take l5\n  drop l5\nErr(\"five\")\n  take a\n  take b\n  drop a\n  drop b\nOk(())\n  take a\n  take b\n  drop b\n  drop a\nErr(\"five\")\n  take r1\n  keep r1 round 1\n  take r2\n  drop r2\n  take r3\n  keep r3 round 3\n  take r4\n  drop r4\n  take r5\n  drop r5\n4\n  take a\n  take b\n  work out 1\n  drop a\n  after\n  drop b\n  take c4\n  keep c4 closure 4\n  take c5\n  drop c5\nOk(4) Err(\"five\")\n  take slow\n  drop slow\n[None]\n  take l9\n  work out 9\n  work out 10\n  drop l9\nErr(\"too much\")\n",
+  "stderr": "",
+  "exit": 0
+}

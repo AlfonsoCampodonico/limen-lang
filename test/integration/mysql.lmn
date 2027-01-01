@@ -113,6 +113,14 @@ fn check(root: Root, port: Str) -> Result[(), IoError] {
     ].map(told)}")
     db.exec(mysql"DROP TABLE told")?
 
+    // a transaction the program finishes itself
+    let note_of = || db.query_one(mysql"SELECT note FROM samples WHERE id = {1}").map(|r| r.map(|r| r.text("note")))
+    out.print("{renamed(db, "one", mysql"SELECT 1", false).map(|s| s.map(|s| s.note))} {note_of()}")
+    out.print("{renamed(db, "two", mysql"SELECT nothing", false).is_ok()} {note_of()}")
+    out.print("{renamed(db, "three", mysql"SELECT nothing", true).is_ok()} {note_of()}")
+    let tx = db.begin()?
+    out.print("{db.begin().map(|t| t.rollback())} {tx.rollback()}")
+
     // the pool: 20 tasks share 4 connections
     let pool = mysql.pool(root.net, root.rand, address, 4)?
     let counts = group g {
@@ -143,6 +151,21 @@ fn check(root: Root, port: Str) -> Result[(), IoError] {
     }
     out.print("after losing connections {good} of 8")
     Ok(())
+}
+
+// Changes the note of sample 1 with `q` in the same transaction, which it
+// commits although `q` may fail when `go_on`.
+fn renamed(db: mysql.Db, note: Str, q: mysql.Query, go_on: Bool) -> Result[Option[Sample], IoError] {
+    let tx = db.begin()?
+    errdefer tx.rollback()
+    tx.exec(mysql"UPDATE samples SET note = {note} WHERE id = {1}")?
+    let ran = tx.exec(q)
+    if !go_on {
+        let _ = ran?
+    }
+    let s: Option[Sample] = tx.one(mysql"SELECT * FROM samples WHERE id = {1}")?
+    tx.commit()?
+    Ok(s)
 }
 
 fn main(root: Root) -> Result[(), IoError] {
