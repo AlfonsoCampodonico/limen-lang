@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "attr-tag-struct.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "App { name: \"a\" }\n",
+  "stderr": ""
+}

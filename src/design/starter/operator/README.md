@@ -12,8 +12,12 @@ One of the tests runs `sync` on an API server in memory that lets the operator
 do what `deploy/base/rbac.yaml` says, so a role that is out of date fails the
 test. `limen deploy` writes it again.
 
-- `crd.yaml` describes your resource. `app.lmn` has its types, which
-  `limen gen crd.yaml > app.lmn` writes again after a change.
+- `app.lmn` has the types of your resource. `crd.yaml` is its definition, for
+  the cluster, which `limen gen app.lmn -o crd.yaml` writes again after a
+  change. What a type does not say is in a `@tag`: a default
+  (`crd.default=1`), a column of `kubectl get` (`crd.column`), a validation
+  rule (`crd.rule=self >= oldSelf // replicas can only grow`).
+  In CI, `limen gen app.lmn | cmp - crd.yaml` fails when it is out of date.
 - `main.lmn` is the operator. `plan` says what should exist for an `App`, and
   `sync` brings one in step. `k.operate` calls it for each `App` that changed
   and for each whose Deployment or Service did, tries again what failed, and
@@ -26,8 +30,8 @@ test. `limen deploy` writes it again.
 
 ## Say no, or fill in
 
-The schema in `crd.yaml` refuses what is wrong in itself, a `port` of 0, and a
-validation rule there (`x-kubernetes-validations`) compares fields. For a rule
+The types in `app.lmn` refuse what is wrong in itself, a `port` of 0, and a
+validation rule there (`crd.rule`) compares fields. For a rule
 that needs code, or the cluster, the API server can ask the operator before it
 keeps an object:
 
@@ -61,10 +65,11 @@ webhooks:
 MutatingWebhookConfiguration. In a test, `kube.fake(..., webhooks: hooks())`
 refuses what the cluster would.
 
-When `crd.yaml` gets a second version, `kube.convert` among the hooks converts
-between the two: `limen gen crd.yaml --version v1` writes the types of each.
-The definition then needs a `spec.conversion` that asks the Service at
-`/convert/example.com/apps`.
+For a second version, give each a file of types, and both to `limen gen`:
+`limen gen app_v1.lmn app_v2.lmn --version v1 -o crd.yaml` keeps objects in
+`v1`. `kube.convert` among the hooks converts between the two, and
+`@tag("crd.convert=__NAME__/__NAME__:9443")` on the struct has the API server ask
+for it.
 
 ## Run it from here
 

@@ -1,0 +1,5 @@
+[package]
+name = "gen-crd"
+
+[dependencies]
+k8s = { path = "@TEST@/../packages/k8s" }

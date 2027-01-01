@@ -31,6 +31,7 @@ use clocks
 use compat
 use consts
 use coverage
+use crdgen
 use deploy
 use derive
 use deriving
@@ -2723,9 +2724,12 @@ fn doc_cmd(cx: Ctx, srcs: List[Str], all: Bool, html: Bool, target: Option[Str])
 // `gen`: a module from a schema (selfhost/schemagen.lmn) or, when its name
 // ends in `.h`, from a C library's header (selfhost/cbind.lmn), or in
 // `.svd`, from the description of a microcontroller (selfhost/svdgen.lmn).
+// Of a file of Limen, the definitions of its kinds (selfhost/crdgen.lmn).
 fn gen_args(cx: Ctx, env: Env, rest: List[Str]) -> Int {
     let err = cx.err
     let mut source: Option[Str] = None
+    // the files after a first one of Limen: other versions of its kinds
+    let mut more: List[Str] = []
     let mut target: Option[Str] = None
     let mut version: Option[Str] = None
     let mut client = false
@@ -2795,14 +2799,23 @@ fn gen_args(cx: Ctx, env: Env, rest: List[Str]) -> Int {
             }
         } else if a.len() > 1 && a.starts_with("-") {
             return die_usage(err, "unknown gen option " + a)
-        } else if source.is_some() {
-            return die_usage(err, "gen takes one SCHEMA, HEADER.h or CHIP.svd")
+        } else if let Some(s) = source {
+            if !s.ends_with(".lmn") || !a.ends_with(".lmn") {
+                return die_usage(err, "gen takes one SCHEMA, HEADER.h or CHIP.svd, or files of Limen")
+            }
+            more.push(a)
         } else {
             source = Some(a)
         }
     }
     let Some(file) = source else {
-        return die_usage(err, "gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON), a C library's HEADER.h or a microcontroller's CHIP.svd")
+        return die_usage(err, "gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON), a C library's HEADER.h, a microcontroller's CHIP.svd, or a FILE.lmn with the types of a custom resource")
+    }
+    if file.ends_with(".lmn") {
+        return match (of_schema.filter(|a| a != "--version") + of_header + of_chip).first() {
+            Some(wrong) => die_usage(err, "{wrong} is not for types, which {file} has"),
+            None => gen_definitions(cx, [file] + more, version, target),
+        }
     }
     if file.ends_with(".svd") {
         return match (of_schema + of_header).first() {
@@ -2828,6 +2841,32 @@ fn gen_args(cx: Ctx, env: Env, rest: List[Str]) -> Int {
         return die_usage(err, "--lib {c.lib}: a library's name is what follows `-l`, as in --lib z")
     }
     gen_header(cx, env, { c with header: file }, target)
+}
+
+// The CustomResourceDefinitions of the kinds that files of Limen have types
+// for. Each file is a program of its own, which has to be right.
+fn gen_definitions(cx: Ctx, files: List[Str], version: Option[Str], target: Option[Str]) -> Int {
+    let mut programs: List[(Str, loader.Program)] = []
+    for file in files {
+        let f = match load(cx, file) {
+            Ok(f) => f,
+            Err(code) => {
+                return code
+            },
+        }
+        if !f.errors.is_empty() {
+            report(cx.err, f)
+            return 1
+        }
+        programs.push((file, f.loaded))
+    }
+    match crdgen.generate(crdgen.Opts { programs, version }) {
+        Ok(out) => gen_write(cx, out, target),
+        Err(m) => {
+            cx.err.print("limen: " + m)
+            1
+        },
+    }
 }
 
 // The declarations of a C header, on stdout or in the file -o names.

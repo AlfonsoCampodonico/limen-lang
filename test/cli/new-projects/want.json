@@ -281,7 +281,7 @@
       "run": [
         "sh",
         "-c",
-        "cd app-operator && limen gen crd.yaml | cmp - app.lmn"
+        "cd app-operator && limen gen app.lmn | cmp - crd.yaml"
       ],
       "exit": 0
     },

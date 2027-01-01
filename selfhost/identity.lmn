@@ -37,6 +37,7 @@ fn own() -> List[(Str, Bytes)] {
         ("consts.lmn", embed_bytes("consts.lmn")),
         ("counts.lmn", embed_bytes("counts.lmn")),
         ("coverage.lmn", embed_bytes("coverage.lmn")),
+        ("crdgen.lmn", embed_bytes("crdgen.lmn")),
         ("cpre.lmn", embed_bytes("cpre.lmn")),
         ("deploy.lmn", embed_bytes("deploy.lmn")),
         ("derive.lmn", embed_bytes("derive.lmn")),

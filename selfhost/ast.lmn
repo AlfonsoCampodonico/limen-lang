@@ -540,6 +540,9 @@ pub struct StructDecl {
     // `@derive(eq, show)`: each name with where it is written, and the
     // attribute's span (SPEC 4)
     pub derive: Option[(List[(Str, Span)], Span)],
+    // `@tag("a", "b")`: a library's own words for the struct, which are in
+    // no shape; those of `crd.` are `limen gen`'s (selfhost/crdgen.lmn)
+    pub tags: Option[(List[Str], Span)],
     // `bits Ctrl: UInt32 { on: Bool at 0 }`: an integer whose bits have names
     pub bits: Option[Bits],
     // `device Uart { data: UInt32 at 0x00 }`: a block of registers at an

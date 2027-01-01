@@ -692,7 +692,7 @@ fn expand(mut st: State, cx: Context, seen: List[Str], m: Module, alias: ast.Ali
 }
 
 // `t` with the type parameters in `pairs` replaced by their arguments.
-fn subst(pairs: List[(Str, ast.TyExpr)], t: ast.TyExpr) -> ast.TyExpr {
+pub fn subst(pairs: List[(Str, ast.TyExpr)], t: ast.TyExpr) -> ast.TyExpr {
     match t.desc {
         TyName(g, []) if pairs.any(|p| p.0 == g) => pairs.find(|p| p.0 == g).map(|p| p.1) ?? t,
         TyName(n, args) => { t with desc: TyName(n, args.map(|a| subst(pairs, a))) },
