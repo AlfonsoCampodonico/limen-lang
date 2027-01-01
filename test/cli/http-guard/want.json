@@ -1,0 +1,7 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "http-guard", "run": ["limen", "test", "guard_test.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["20 tests, 0 failed"]},
+    {"name": "http-guard-fmt", "run": ["limen", "fmt", "--check", "guard_test.lmn"], "exit": 0}
+  ]
+}

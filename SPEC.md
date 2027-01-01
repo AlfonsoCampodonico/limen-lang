@@ -3918,6 +3918,7 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `struct Response { status: Int, headers, body, .. }`, `respond(status, headers, body)`, `text(status, body)`, `json(status, body)`, `html(status, body)`, `reason(status)` | a response; `text`, `json` and `html` set its Content-Type |
 | `get(net, url)`, `post(net, url, content_type, body)`, `request(net, method, url, headers = [], body = "")` | `Result[Response, IoError]`; `http://` and `https://` URLs, read with the `url` module: the request names the path and query (`/` when there is no path), never the `#fragment`, which stays with the client; an IPv6 host is written in brackets (`http://[::1]:8080/`); a URL `url.parse` rejects is an error with its message. Chunked responses decoded, one connection per request. Unless `headers` has an Accept-Encoding, the request says `Accept-Encoding: gzip`, and a body sent with `Content-Encoding: gzip`, `deflate` or `zstd` is decompressed with the `compress` module (up to 64 MiB; damaged data is an error), the response then leaving out Content-Encoding and Content-Length, which describe the bytes sent |
 | `client(net) -> Client`, `c.request(method, url, headers = [], body = "")`, `c.get(url)`, `c.post(url, content_type, body)` | the same requests, from a client that keeps its connections open for the next request to the same server, which then waits for no TCP or TLS handshake. Copies of a `Client` share the connections (at most 16 idle ones are kept), and tasks may use it at once: each connection carries one request at a time. A connection the server closed in the meantime is replaced. When it closes one just as a request leaves, the request is sent again on a new connection, except a POST or a PATCH, which the server may have acted on: that is `Err(Failed("http: connection closed before the response"))` |
+| `c.guarded(guard) -> Client`, `guard(clock) -> Guard`, `struct Guard { try_ms, all_ms, tries, wait_ms, max_wait_ms, fails, of, open_ms, report }` | the client, with time limits, asking a server that fails again after a wait, and leaving one alone that keeps failing (below) |
 | `request_fold(net, method, url, headers, body, init, f)` | `Result[(Response, T), IoError]`: the body is passed to `f: fn(T, Str) -> T` piece by piece as it arrives instead of being held in memory, as it was sent (not decompressed: it asks for no encoding unless `headers` does); the response comes back with an empty body |
 | `request_lines(net, method, url, headers, body, f)` | `Result[Response, IoError]`: for a stream that may never end (a Kubernetes watch, server-sent events, a log follow), each line of a 2xx body is passed to `f: fn(Str) -> Bool` as soon as it has arrived, without its `\n` or `\r\n`; `f` returns `false` to stop, and the connection is closed. Any other status is returned with its whole body, and `f` is not called |
 | `serve_forever(listener, handler) -> IoError` | serve every connection in its own task until the listener is closed (by another task holding it) or fails; returns that error. The tasks are an `interleaved` group (section 10): what a handler prints goes out at once |
@@ -4127,6 +4128,36 @@ let handler = http.cors(|r| http.route(r, routes), ["https://app.example.com", "
 - It keeps nothing out: a client that is no browser never asks, and the request of an origin that is not allowed still runs, without the page seeing the answer. `from_other_site` is for that.
 
 `compressed` compresses answers of `min` bytes or more that are text, JSON, a script, XML, SVG or WebAssembly, with what the request's Accept-Encoding takes: zstd, which makes them smaller in less time and which most browsers take, or gzip. `gzipped` only makes gzip. They leave alone an answer that has a Content-Encoding, a 206, and one whose Cache-Control says `no-transform`. A strong `ETag` becomes a weak one (`W/"..."`), so compare `If-None-Match` without the `W/`, as `files` does. Leave out pages that show a secret beside something the sender chose: how well they compress tells the two apart (BREACH). Around both, `http.cors(http.compressed(handler), origins)`.
+
+#### Servers that fail or are slow
+
+A plain client waits for an answer as long as it takes, and asks once. `guarded` keeps a program from being held up by a server it depends on:
+
+```
+let c = http.client(root.net).guarded(http.guard(root.clock))
+let r = c.get("http://prices/today")?
+```
+
+- **Time limits.** A try that takes longer than `try_ms` is given up, and a request is over after `all_ms`, its tries and waits together: `Err(TimedOut(..))`.
+- **Trying again.** A try that gets no answer, or 429, 502, 503 or 504, is made again, up to `tries` in all. Before it the client waits up to `wait_ms`, doubled each time up to `max_wait_ms`, and at random from half of that to all of it, so that programs which failed together do not come back together. A `Retry-After` that asks for more is followed. When there are no more tries, or no time left for the wait, the last answer or error is the result.
+- **What is sent once.** The server may have acted on a request that got no answer, so a POST or a PATCH is made again only if none of it was sent (the connection was refused, say) or it has an `Idempotency-Key` header, by which a server that keeps them (`idempotency`, below) knows it has seen it. Its 409 with a `Retry-After`, which says that the first is still being carried out, is asked again too. Other methods must be safe to repeat, as HTTP says they are.
+- **Leaving a server alone.** Once `fails` of the last `of` tries of a server got no answer or a 5xx, requests to it are `Err(Refused(..))` at once for `open_ms`: the program does not wait for what will not come, and the server gets room to recover. Then one request is let through. If it goes well all are, and otherwise the server is left alone again. A server is a scheme, a host and a port.
+- What the `Net` does not allow is `Err(Denied(..))` at once, and counts for nothing. Neither does a request that the program itself gives up, by a `time.within` around it that is shorter than `try_ms`: set `try_ms` and `all_ms` instead.
+- Copies of the client share what it knows, and it is kept in memory for up to 1024 servers that failed lately. So make one client for the program, not one for each request. Each replica of a program finds out by itself.
+- `report` is called with a line for each request made again and each server left alone or asked again, for a log: `http: GET to prices:80: 503; again in 84 ms`. It names no path or query, which may hold secrets.
+- It is for `c.request`, `c.get` and `c.post`. `request_fold`, `request_lines` and `upstream` are not guarded.
+
+The fields to change, as in `{ http.guard(clock) with tries: 5 }`:
+
+| Field | Default | |
+| --- | --- | --- |
+| `try_ms` | `10s` | the longest a try may take, from connecting to the end of the answer; `0` for no limit. Raise it for large answers |
+| `all_ms` | `30s` | the longest all of a request may take; `0` for no limit |
+| `tries` | `3` | how many times a request is made at most; `1` never makes it again |
+| `wait_ms`, `max_wait_ms` | `100ms`, `5s` | the longest wait before the second try, and before any |
+| `fails`, `of` | `10`, `20` | how many of how many last tries must fail for the server to be left alone; `fails: 0` for never, and `of` is at most 62 |
+| `open_ms` | `10s` | how long it is left alone |
+| `report` | nothing | `fn(Str)`, told what happens |
 
 #### Files
 

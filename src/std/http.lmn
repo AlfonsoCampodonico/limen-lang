@@ -1835,6 +1835,7 @@ pub struct Client {
     // an idle connection to a server, and one put back
     take: fn(Str) -> Option[Conn],
     give: fn(Str, Conn),
+    watch: Option[Watch],
 }
 
 // How many idle connections a client keeps.
@@ -1874,6 +1875,7 @@ pub fn client(net: Net, through: Option[Proxy] = None) -> Client {
             None
         },
         give,
+        watch: None,
     }
 }
 
@@ -1884,16 +1886,32 @@ pub fn client(net: Net, through: Option[Proxy] = None) -> Client {
 pub fn request(self: Client, method: Str, url: Str, headers: List[Header] = [], body: Str = "") -> Result[Response, IoError] {
     let (u, text) = written(method, url, encodings(headers), body, true)?
     let server = if u.tls { "https://" + u.addr } else { u.addr }
+    let r = match self.watch {
+        None => self.ask(u, server, method, text, atomic(0))?,
+        Some(w) => {
+            let twice = !["POST", "PATCH"].contains(method) || find_header(headers, "Idempotency-Key").is_some()
+            w.ask(server, method, twice, |sent| self.ask(u, server, method, text, sent))?
+        },
+    }
+    decoded(r)
+}
+
+// Sends the request `text` and reads the response. `sent` is 1 once some of
+// it may have left.
+fn ask(self: Client, u: Target, server: Str, method: Str, text: Str, sent: Atomic) -> Result[Response, IoError] {
     if let Some(c) = (self.take)(server) {
+        sent.set(1)
         match self.exchange(c, server, method, text, true)? {
-            Some(r) => { return decoded(r) },
+            Some(r) => { return Ok(r) },
             None => if ["POST", "PATCH"].contains(method) {
                 return Err(cut("connection closed before the response"))
             },
         }
     }
-    match self.exchange(dial(self.net, u, self.through)?, server, method, text, false)? {
-        Some(r) => decoded(r),
+    let c = dial(self.net, u, self.through)?
+    sent.set(1)
+    match self.exchange(c, server, method, text, false)? {
+        Some(r) => Ok(r),
         None => Err(cut("connection closed before the response")),
     }
 }
@@ -1973,6 +1991,272 @@ pub fn get(net: Net, url: Str) -> Result[Response, IoError] {
 
 pub fn post(net: Net, url: Str, content_type: Str, body: Str) -> Result[Response, IoError] {
     request(net, "POST", url, [Header { name: "Content-Type", value: content_type }], body)
+}
+
+// ---------- servers that fail or are slow ----------
+
+// What a client does about servers that fail or are slow: how long it waits,
+// when it asks again, and when it stops asking for a while. `guard` makes one
+// with the defaults, and `with` changes them:
+//
+//   let c = http.client(root.net).guarded(http.guard(root.clock))
+//   let c = http.client(root.net).guarded({ http.guard(root.clock) with tries: 5 })
+pub struct Guard {
+    clock: Clock,
+    pub try_ms: Int[ms],        // one try, from connecting to the end of the answer; 0 for no limit
+    pub all_ms: Int[ms],        // all the tries of a request and the waits between them; 0 for no limit
+    pub tries: Int,             // how many times a request is sent at most; 1 never sends it again
+    pub wait_ms: Int[ms],       // the longest wait before the second try, doubled for each one after it
+    pub max_wait_ms: Int[ms],   // the longest those waits become
+    pub fails: Int,             // a server is left alone once this many of its last `of` tries failed; 0 for never
+    pub of: Int,                // 62 at most
+    pub open_ms: Int[ms],       // how long it is left alone before one request tries it
+    // told of each request that is sent again and each server that is left
+    // alone or asked again, in one line, which names no path or query
+    pub report: fn(Str),
+}
+
+// The defaults: 10 s for a try and 30 s for all of them, 3 tries with waits
+// from 100 ms up to 5 s, and a server of whose last 20 tries 10 failed left
+// alone for 10 s.
+pub fn guard(clock: Clock) -> Guard {
+    Guard { clock, try_ms: 10s, all_ms: 30s, tries: 3, wait_ms: 100ms, max_wait_ms: 5s, fails: 10, of: 20, open_ms: 10s, report: |_| () }
+}
+
+// This client, kept from servers that fail or are slow by `g`. What it knows
+// of each server is shared by its copies, so make one for the program and not
+// one for each request.
+//
+// A try that gets no answer, or 429, 502, 503 or 504, is made again after a
+// wait, or after what the answer's Retry-After says when that is longer. A
+// POST or a PATCH is not, since the server may have acted on it, unless none
+// of it was sent or it has an Idempotency-Key header (to a server that knows
+// what it means: see `idempotency`). When there are no more
+// tries, or no time for one, the last answer or error is the result.
+//
+// A server whose tries keep failing (no answer, or a 5xx) is left alone for
+// `open_ms`: requests to it are `Err(Refused(..))` at once. Then one is let
+// through, and if that goes well, all are.
+pub fn guarded(self: Client, g: Guard) -> Client {
+    if g.tries < 1 || g.try_ms < 0ms || g.all_ms < 0ms || g.wait_ms < 0ms || g.max_wait_ms < 0ms {
+        panic("http.guarded: `tries` is 1 or more, and no time is less than 0")
+    }
+    if g.fails < 0 || g.fails > 0 && (g.of < g.fails || g.of > 62 || g.open_ms <= 0ms) {
+        panic("http.guarded: `fails` is from 0 to `of`, which is at most 62, and `open_ms` is more than 0")
+    }
+    let servers: Shared[Map[Str, Health]] = shared(map())
+    let count = atomic(0)
+    { self with watch: Some(Watch { g, known: || servers.get(), change: |f| servers.update(f), next: || count.add(1) }) }
+}
+
+// A guard at work.
+struct Watch {
+    g: Guard,
+    // the servers with a failure among their last tries, and a change to them,
+    // which is one step for all tasks and gives them as they are after it
+    known: fn() -> Map[Str, Health],
+    change: fn(fn(Map[Str, Health]) -> Map[Str, Health]) -> Map[Str, Health],
+    // 1, 2, 3 and so on
+    next: fn() -> Int,
+}
+
+struct Health {
+    last: Int,         // the last tries, a bit for each, 1 for one that failed
+    at: Int[ms],       // when the last one failed
+    // While it is left alone: until when, and the request let through since
+    // then to see how it is. That one has until `until` as well, so one that
+    // is given up and never heard of again keeps nobody out for long.
+    until: Option[Int[ms]],
+    trying: Int,
+}
+
+// How many servers a watch remembers.
+fn max_watched() -> Int {
+    1024
+}
+
+// The answer of `ask`, which is called for each try, with an Atomic that it
+// sets to 1 before it sends anything. `twice` is whether the server may be
+// sent the request twice.
+fn ask(self: Watch, server: Str, method: Str, twice: Bool, ask: fn(Atomic) -> Result[Response, IoError]) -> Result[Response, IoError] {
+    let g = self.g
+    let start = g.clock.now_ms()
+    let mut last: Option[Result[Response, IoError]] = None
+    let mut n = 0
+    while true {
+        let pass = match self.enter(server) {
+            Ok(p) => p,
+            Err(e) => { return last ?? Err(e) },
+        }
+        let sent = atomic(0)
+        let left = g.all_ms - (g.clock.now_ms() - start)
+        let limit = if g.all_ms == 0ms { g.try_ms } else if g.try_ms == 0ms { left } else { left.min(g.try_ms) }
+        let r = if g.all_ms == 0ms && g.try_ms == 0ms { ask(sent) } else { time.within(g.clock, limit, || ask(sent)) }
+        let (failed, again) = match r {
+            // the program may not reach it: no try of the server
+            Err(Denied(_)) => { return r },
+            Err(_) => (true, twice || sent.get() == 0),
+            // a 409 that says when is the answer while the same request, sent
+            // before, is still carried out (`idempotency`)
+            Ok(a) => (a.status >= 500, twice && ([429, 502, 503, 504].contains(a.status) || a.status == 409 && a.header("Retry-After").is_some())),
+        }
+        let alone = self.leave(server, pass, failed)
+        n = n + 1
+        if !again || alone || n >= g.tries {
+            return r
+        }
+        let wait = self.pause(n).max(asked_wait(r, g.clock))
+        if g.all_ms > 0ms && g.clock.now_ms() - start + wait >= g.all_ms {
+            return r
+        }
+        let why = match r {
+            Ok(a) => "{a.status}",
+            Err(e) => e.message(),
+        }
+        (g.report)("http: {method} to {server}: {why}; again in {wait} ms")
+        g.clock.sleep(wait)
+        last = Some(r)
+    }
+    Err(cut("no answer"))
+}
+
+// The wait after try number `n` (1 for the first): anywhere from half of
+// what it has come to, to all of it, so that programs which failed together
+// do not all come back at once.
+fn pause(self: Watch, n: Int) -> Int[ms] {
+    let g = self.g
+    let mut most = g.wait_ms.min(g.max_wait_ms).value()
+    for _ in 1..<n {
+        // a doubling that went past the longest wait ends there
+        if most >= g.max_wait_ms.value() - most {
+            most = g.max_wait_ms.value()
+            break
+        }
+        most = most * 2
+    }
+    // the clock's nanoseconds, mixed: nothing here has to be hard to guess
+    let mut x = (g.clock.now_ns().value() +% (self.next)() *% 1099511628211) *% -7046029288634856825
+    x = (x ^ x.shift_right_unsigned(32)) *% -7046029288634856825
+    let half = most / 2
+    (half + x.shift_right_unsigned(20) % (most - half + 1)).with_unit(ms)
+}
+
+// How long the answer asks to be left alone: the seconds or the date of its
+// Retry-After.
+fn asked_wait(r: Result[Response, IoError], clock: Clock) -> Int[ms] {
+    let Ok(a) = r else { return 0ms }
+    let said = (a.header("Retry-After") ?? "").trim()
+    // a number of seconds too large to read is as long as a day
+    if said != "" && said.bytes().all(|b| b >= 48 && b <= 57) {
+        return (said.parse_int() ?? 86400).min(86400) * 1000ms
+    }
+    match parse_date(said) {
+        Some(at) => (at * 1000ms - clock.now_ms()).max(0ms).min(1d),
+        None => 0ms,
+    }
+}
+
+// Whether `server` may be asked: what to tell `leave` afterwards, or an error
+// while it is left alone.
+fn enter(self: Watch, server: Str) -> Result[Int, IoError] {
+    let Some(h) = (self.known)().get(server) else { return Ok(0) }
+    let Some(until) = h.until else { return Ok(0) }
+    let g = self.g
+    let now = g.clock.now_ms()
+    // a moment further off than that is from before the clock was set back
+    let hold = g.open_ms.max(g.try_ms)
+    let over = |until: Int[ms]| until <= now || until - now > hold
+    if !over(until) {
+        return Err(alone(server, until - now))
+    }
+    let me = (self.next)()
+    let after = (self.change)(|all| match all.get(server) {
+        Some(h) if h.until.map(over) ?? false => {
+            let mut all = all
+            all[server] = { h with until: Some(now + hold), trying: me }
+            all
+        },
+        _ => all,
+    })
+    match after.get(server) {
+        Some(h) if h.trying == me => {
+            (g.report)("http: {server} is asked again, by one request")
+            Ok(me)
+        },
+        Some(Health { until: Some(until), .. }) => Err(alone(server, (until - now).max(0ms))),
+        // another task found it well
+        _ => Ok(0),
+    }
+}
+
+fn alone(server: Str, left: Int[ms]) -> IoError {
+    Refused("http: {server} was not asked: too many of its last answers failed, and it is left alone for {left} ms more")
+}
+
+fn ones(bits: Int) -> Int {
+    let mut n = 0
+    let mut left = bits
+    while left != 0 {
+        left = left & (left - 1)
+        n = n + 1
+    }
+    n
+}
+
+// Takes note of a try that `enter` gave `pass` for. Returns whether the
+// server is left alone now.
+fn leave(self: Watch, server: Str, pass: Int, failed: Bool) -> Bool {
+    let g = self.g
+    // nearly always: nothing is known against it, and nothing is now
+    if g.fails == 0 || !failed && !(self.known)().contains(server) {
+        return false
+    }
+    let now = g.clock.now_ms()
+    let before = (self.known)().get(server)
+    let after = (self.change)(|all| {
+        let mut all = all
+        let h = all.get(server) ?? Health { last: 0, at: now, until: None, trying: 0 }
+        if h.until.is_some() {
+            // only the one let through says how it is now: the others were
+            // sent before
+            if pass == 0 || pass != h.trying {
+                return all
+            }
+            if failed {
+                all[server] = { h with at: now, until: Some(now + g.open_ms), trying: 0 }
+            } else {
+                all.remove(server)
+            }
+            return all
+        }
+        let last = ((h.last << 1) | (if failed { 1 } else { 0 })) & ((1 << g.of) - 1)
+        if last == 0 {
+            all.remove(server)
+        } else if failed && ones(last) >= g.fails {
+            all[server] = Health { last: 0, at: now, until: Some(now + g.open_ms), trying: 0 }
+        } else {
+            all[server] = { h with last, at: if failed { now } else { h.at } }
+        }
+        if all.len() > max_watched() {
+            // the one that has not failed for longest
+            let mut oldest = server
+            for name in all.keys() {
+                if all[name].at < all[oldest].at {
+                    oldest = name
+                }
+            }
+            all.remove(oldest)
+        }
+        all
+    })
+    let is_alone = |h: Option[Health]| h.map(|h| h.until.is_some()) ?? false
+    let closed = is_alone(after.get(server))
+    if closed && failed && (pass != 0 || !is_alone(before)) {
+        (g.report)("http: {server} is left alone for {g.open_ms} ms: too many of its last answers failed")
+    } else if pass != 0 && !closed {
+        (g.report)("http: {server} answers again")
+    }
+    closed
 }
 
 // ---------- one server, streamed ----------

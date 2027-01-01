@@ -68,9 +68,10 @@ out on iOS.
 - After 0.9.32: SQL checked against the database's tables when the program
   builds (`[sql]` in limen.toml), TOML read in one pass, into structs more
   than twice as fast, children added to a supervisor while it runs,
-  `limen audit`, which finds packages with known security problems, and
+  `limen audit`, which finds packages with known security problems,
   requests to an API that are carried out once however often they are sent
-  (`once` in `api`, and `idempotency`).
+  (`once` in `api`, and `idempotency`), and an `http` client that asks a
+  failing server again and leaves one alone that keeps failing (`http.guard`).
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
   WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
   `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,
