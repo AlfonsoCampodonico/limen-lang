@@ -1,0 +1,100 @@
+use nats
+use secret
+use time
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let port = root.args()[0]
+    let dial = |password: Str, report: fn(Str)| nats.connect(root.net, root.rand, clock, "127.0.0.1:{port}", login: Some(Password("al", secret.hide(password))), report: Some(report))
+    match dial("no", |_| ()) {
+        Err(Denied(why)) => out.print(why.replace(port, "PORT")),
+        _ => out.print("let in"),
+    }
+    let nc = dial("s3cret", |line| out.print("# {line.replace(port, "PORT")}"))?
+    // nothing but a subject reaches the connection as one
+    for s in ["", "a b", "a..b", "a.", "a.*", "a\r\nPUB x 0"] {
+        assert(nc.publish(s, "").is_err())
+    }
+    assert(nc.publish("a", "", headers: [("a", "b\r\nc")]).is_err())
+    let long = "aaaaaaaaaa".replace("a", "aaaaaaaaaa").replace("a", "aaaaaaaaaaa")
+    out.print("{nc.publish("a", long)}")
+
+    // wildcards, headers and a queue group
+    let every = nc.subscribe("orders.>")?
+    let one = nc.subscribe("orders.*", queue: "q")?
+    let two = nc.subscribe("orders.*", queue: "q")?
+    nc.publish("orders.new", "a\r\n\0b", headers: [("Trace", "t 1")])?
+    nc.publish("orders.new", "second")?
+    nc.publish("orders.new.far", "third")?
+    nc.flush()?
+    for _ in 0..<3 {
+        let Some(m) = every.next()? else { panic("ended") }
+        out.print("{m.subject} {m.data.len()} {m.header("trace")}")
+    }
+    out.print("{(one.next()?).is_some()} {(two.next()?).is_some()} {one.next_within(20ms)}")
+    one.stop()
+    out.print("{one.next()}")
+
+    // requests from many tasks, some of which give up
+    out.print("{nc.request("nobody", "").map(|_| ())}")
+    let stop: Chan[()] = channel(0)
+    let good = shared(0)
+    let r = group g interleaved {
+        g.go(|| nc.serve("rpc", stop, |m| {
+            if m.data == "err" {
+                return Err("no good")
+            }
+            if m.data == "panic" {
+                panic("ouch")
+            }
+            Ok("re {m.data}")
+        }))
+        g.go(|| {
+            while nc.request("rpc", "ready").is_err() {
+                clock.sleep(1ms)
+            }
+            out.print("{nc.request("rpc", "err").map(|m| m.data)} {nc.request("rpc", "panic").map(|m| m.data)}")
+            let _ = group h {
+                for t in 0..<8 {
+                    h.go(|| {
+                        for i in 0..<40 {
+                            let _ = time.within(clock, ((t + i) % 3).with_unit(ms), || {
+                                let r = nc.request("rpc", "given up")
+                                r
+                            })
+                            if nc.request("rpc", "{t}.{i}").map(|m| m.data) == Ok("re {t}.{i}") {
+                                good.update(|n| n + 1);
+                            }
+                        }
+                    })
+                }
+            }
+            out.print("answered {good.get()}")
+            // the connection is lost, and what was subscribed to is again
+            nc.publish("cut", "")?
+            while nc.request("rpc", "back", within: 200ms).is_err() {
+                clock.sleep(20ms)
+            }
+            stop.close()
+            Ok(())
+        })
+    }
+    out.print("{r}")
+    nc.publish("orders.late", "fourth")?
+    out.print("{(every.next()?).map(|m| m.data)}")
+    out.print("pings answered {(nc.request("test.pings", "")?).data}")
+
+    // whoever waits when it is closed is told
+    let r = group g interleaved {
+        g.go(|| every.next())
+        g.go(|| two.next())
+        g.go(|| {
+            clock.sleep(50ms)
+            nc.close()
+            Ok(None)
+        })
+    }
+    out.print("{r} {nc.publish("a", "")}")
+    Ok(())
+}

@@ -24,7 +24,7 @@ keep what was done and why, release by release.
 
 For web services and small APIs:
 
-- Clients for NATS and Kafka.
+- A client for Kafka.
 
 For Kubernetes:
 
@@ -63,6 +63,7 @@ out on iOS.
 
 ### Done since 2026-12-30
 
+- After 0.9.32: a client for NATS and JetStream (`nats`).
 - After 0.9.32: SQL checked against the database's tables when the program
   builds (`[sql]` in limen.toml), TOML read in one pass, into structs more
   than twice as fast, children added to a supervisor while it runs,

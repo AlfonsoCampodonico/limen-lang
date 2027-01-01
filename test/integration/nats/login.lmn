@@ -1,0 +1,57 @@
+use nats
+use secret
+
+// The ways to log in, TLS, and what a user is not let do.
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let port = root.args()[0].parse_int() ?? 0
+    let plain = |s: Str| (1..<6).fold(s, |s, i| s.replace("{port + i}", "PORT{i}"))
+    let say = |l: Str| out.print("# {plain(l)}")
+    let try_it = |what: Str, url: Str, login: Option[nats.Login]| {
+        let r = nats.connect(root.net, root.rand, clock, url, login: login, name: "test", report: Some(say))
+        match r {
+            Ok(nc) => {
+                let s = nc.subscribe("ok.a")
+                let _ = nc.publish("ok.a", "1")
+                out.print("{what}: {nc.flush()} {s.flat_map(|s| s.next_within(1s)).map(|m| m.map(|x| x.data))}")
+                nc.close()
+            },
+            Err(e) => out.print("{what}: {plain("{e}")}"),
+        }
+    }
+    let read = |p: Str| root.fs.read(p) ?? panic(p)
+    let sec = |s: Str| secret.hide(s)
+    try_it("creds", "nats://127.0.0.1:{port + 1}", Some(Creds(sec(read("user.creds")))))
+    try_it("no creds", "nats://127.0.0.1:{port + 1}", None)
+    try_it("bad creds", "nats://127.0.0.1:{port + 1}", Some(Creds(sec("hm"))))
+    try_it("nkey", "nats://127.0.0.1:{port + 2}", Some(Nkey(sec(read("nkey.seed")))))
+    try_it("bad nkey", "nats://127.0.0.1:{port + 2}", Some(Nkey(sec("SUAAA"))))
+    try_it("user", "nats://127.0.0.1:{port + 3}", Some(Password("al", sec("p@ss:w/d"))))
+    try_it("user in url", "nats://al:p%40ss%3Aw%2Fd@127.0.0.1:{port + 3}/", None)
+    try_it("wrong", "nats://al:no@127.0.0.1:{port + 3}", None)
+    try_it("token", "nats://s3cret@127.0.0.1:{port + 4}", None)
+    try_it("token 2", "127.0.0.1:{port + 4}", Some(Token(sec("s3cret"))))
+    try_it("tls", "nats://localhost:{port + 5}", None)
+    try_it("tls insisted", "tls://localhost:{port + 5}", None)
+    try_it("tls wrong name", "tls://127.0.0.1:{port + 5}", None)
+    try_it("tls where none", "tls://127.0.0.1:{port + 4}", None)
+    try_it("nobody", "nats://127.0.0.1:1,127.0.0.1:2", None)
+    try_it("second", "nats://127.0.0.1:1,s3cret@127.0.0.1:{port + 4}", None)
+    try_it("http", "http://x", None)
+    // what it may not do
+    let nc = nats.connect(root.net, root.rand, clock, "nats://al:p%40ss%3Aw%2Fd@127.0.0.1:{port + 3}")?
+    nc.publish("no.a", "")?
+    out.print("{nc.flush()} {nc.flush()}")
+    let s = nc.subscribe("no.b")?
+    out.print("{s.next_within(1s)}")
+    match nc.request("ok.x", "", within: 1s) {
+        Err(Denied(why)) => out.print("{why.split("_INBOX").first()}"),
+        _ => out.print("let in"),
+    }
+    out.print("{nc.request("no.x", "", within: 1s).map(|_| ())}")
+    let pc = nats.connect(root.net, root.rand, clock, "nats://al:p%40ss%3Aw%2Fd@127.0.0.1:{port + 3}", inbox: "PRE")?
+    let refused = "{pc.request("ok.x", "", within: 1s).map(|_| ())}"
+    out.print(refused)
+    Ok(())
+}

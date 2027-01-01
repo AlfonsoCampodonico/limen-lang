@@ -3703,6 +3703,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `mysql` | `net` and `rand` (the padding of a password under the server's key) |
 | `kube` | `net`, `listen` (`kube.fake` in tests, no other call), `fs` (the service account directory or the kubeconfig's), `env` (the API server's address), and `exec` and `clock` (a kubeconfig's exec plugin, and when its credential expires; `clock` and `rand` also for how long `keep_following` waits before it tries again, and `rand` for the WebSockets of `exec`, `start`, `connect` and `forward`); trusted with the runtime's own helpers that write a line to stderr and say where a caught panic happened, for a sync that panicked |
 | `redis` | `net` |
+| `nats` | `net`, `rand` (the subject answers come to, and how long it waits before it connects again) and `clock` (deadlines); trusted with the runtime's own helpers that put off a cancellation while tasks change what they share, and let another task go first |
 | `stream` | `fs` |
 | `websocket` | `net` and `rand` (a client's masking keys) |
 | `http2` | `net`, `listen` (the server) and `clock` (`request_within`'s deadline and `Server`'s limits); trusted with the same stderr helper as `http` |
@@ -4900,6 +4901,48 @@ match cache.get("todo:1")? {
 - `redis.connect(net, address, password = None, user = "")` connects to `address`: `host:port` or `redis://host:port` in plain TCP, `rediss://host:port` over TLS with the server's certificate checked (the port defaults to 6379). It logs in with `AUTH` when given a password, an `Option[secret.Secret[Str]]` such as `root.env.get("REDIS_PASSWORD").map(secret.hide)` (and a user, for an ACL user).
 - Methods for the common commands: `get(key) -> Option[Str]`, `set(key, value, ttl = 0s)` (with `ttl`, an `Int[s]`, `SET ... EX`), `del(key) -> Bool`, `exists(key) -> Bool`, `incr(key, by = 1) -> Int`, `expire(key, seconds: Int[s]) -> Bool`, `ttl(key) -> Int[s]` (`-1s` for no expiry, `-2s` for no key), `publish(channel, message) -> Int` and `ping() -> Bool`. `run(words)` sends any other command, as its words, and returns the reply, a `redis.Reply` (which may gain variants, so a `match` on one needs a `_`): `Simple(Str)`, `Number(Int)`, `Bulk(Str)`, `Nil`, `Many(List[Reply])`. Each word goes as its own bulk string, so keys and values may hold any bytes. An error reply (`-ERR ...`) is `Err(Failed("redis: ..."))`.
 - A `Client` is one connection, used by one task at a time. `redis.pool(net, address, size, password = None, user = "")` (`size` a `redis.PoolSize`, `Int where 1..`) and `redis.using(pool, |c| ...)` lend connections to tasks as `postgres.pool` does. After a command that was cut short, a `Client` takes no more commands, and a pool replaces it, as `postgres`'s does, and one the server closed while it waited.
+
+### nats
+
+NATS and JetStream through their own protocol, written in Limen: no C library, and nothing to grant but the servers' hosts, `rand` and `clock`.
+
+```
+use nats
+
+let nc = nats.connect(root.net, root.rand, root.clock, "nats://nats.internal:4222")?
+nc.publish("orders.new", json.encode(order))?
+
+let orders = nc.subscribe("orders.*", queue: "billing")?
+while let Some(m) = orders.next()? {
+    bill(m.data)
+}
+```
+
+- `nats.connect(net, rand, clock, address, login = None, name = "", echo = true, inbox = "_INBOX", patience = 1min, report = None)` connects to the first server of `address` that answers: `host:port` or `nats://host:port`, several with commas between them (the port defaults to 4222). `tls://host` insists on TLS, with the server's certificate checked; on `nats://` TLS is used when the server asks for it. `login` is a `nats.Login`: `Password(user, password)`, `Token(token)`, `Nkey(seed)` or `Creds(text)`, the text of a `.creds` file, each secret a `secret.Secret[Str]`. An address may hold one too, `nats://user:password@host` or `nats://token@host`. A login that is refused is `Err(Denied(...))`. With `echo: false` the client's own subscriptions don't get what it publishes; `inbox` is what the subjects for answers start with.
+- A `Client` is one connection that any number of tasks use at once. It starts no task of its own: whichever task waits, for a message or an answer, reads the connection for all of them, and answers the server's pings. So a program that subscribes and then works for minutes without waiting for anything runs `nc.tend(stop)` in a task beside that, or the server takes it for dead.
+- When the connection is lost, the task that reads connects again, to another server of the address or of the cluster, and subscribes again to what was subscribed. A call that needs the connection waits for that, for `patience` at most. `report` gets a line when the connection is lost, when there is one again, and when a handler of `serve` or `run` fails, for a log. What was published meanwhile is not sent again to who was away: NATS itself keeps nothing, JetStream does.
+- `nc.publish(subject, data, headers = [], reply = "")` sends a message. `Ok` says it is on its way; `nc.flush(within = 10s)` waits until the server has handled all that came before, and is `Err(Denied(...))` when it did not let some of it be published. `nc.publish_all(messages)` sends an `Iter[Result[(Str, Str), IoError]]` of subjects and data in few writes. Data is a `Str`, which holds any bytes. A subject with a space, a line break or an empty word, a header that would start another, and data larger than the server takes are an `Err` before anything is sent.
+- `nc.subscribe(subject, queue = "")` takes `*` for one word and `>` at the end for the rest; of the subscriptions with the same `queue`, one gets each message. `next()` waits for a `nats.Message` (`subject`, `data`, `reply`, `headers`, and `header(name)` in any case), and is None once the subscription ended; `next_within(time)` is `Err(TimedOut(...))` after that time. `stop()` ends it at once, `drain()` after what has arrived is taken. Waiting may be cancelled at any time without a message being lost. A subscription holds 524,288 messages or 64 MB for a program that is slow to take them; later ones are dropped, and `next` says so once with an `Err`.
+- `nc.request(subject, data, within = 5s, headers = [])` waits for the first answer: `Err(Refused(...))` at once when nobody subscribes to the subject, `Err(TimedOut(...))` when no answer came. `nc.respond(m, data)` answers one. `nc.serve(subject, stop, handler, queue = "", tasks = 64)` answers requests until `stop` closes, with the `Ok` of `handler`; its `Err` or panic is what the other side's `request` fails with.
+- `nc.close()` ends it: tasks that wait for messages get None.
+
+**JetStream** stores what is published. `nc.jetstream(domain = "")` gives a `JetStream`, whose errors are `IoError`s; `nats.error_code(e)` is the number JetStream gave one, or 0.
+
+```
+let js = nc.jetstream()
+js.stream("ORDERS", ["orders.>"], max_age: 24h)?
+js.publish("orders.new", json.encode(order), id: order.id)?
+
+let billing = js.consumer("ORDERS", "billing", ack_wait: 30s)?
+billing.run(root.signals.stop_requested(), |m| Ok(bill(db, json.decode(m.data)?)?))?
+```
+
+- `js.stream(name, subjects, retention = "", storage = "", max_age = 0ms, max_bytes = 0, max_messages = 0, duplicates = 0ms, replicas = 0, more = [])` makes a stream or changes the one there is. What is left out is JetStream's default for a new one and stays as it is in an old one; `more` has any other field of JetStream's configuration, by its own name, as `json.Field`s. `js.stream_info`, `js.delete_stream`, `js.purge(stream, subject = "")`, `js.message(stream, seq)` and `js.last_message(stream, subject)` do what they say.
+- `js.publish(subject, data, id = "", expect = None, headers = [], within = 5s)` waits until the message is stored, and gives a `nats.Ack` (`stream`, `seq`, `duplicate`). One with an `id` is stored once, however often it is published within the stream's `duplicates`, and is then sent again by itself when the connection is lost. With `expect`, it is stored only when that is the number of the last message on its subject. `js.publish_all(messages)` sends many without waiting for each, and is `Ok` when all are stored.
+- `js.consumer(stream, name, filter = [], start = None, ack_wait = 30s, max_tries = 0, max_unacknowledged = 0, more = [])` makes or changes a durable consumer. `start` is a `nats.Start`: `First`, `New`, `Last`, `LastOfEach`, `Seq(n)` or `At(ms)`. `run(stop, handler, tasks = 16, ahead = 0)` handles its messages, each a `nats.Delivery` (`subject`, `data`, `headers`, `stream`, `consumer`, `seq`, `tries`, `pending`, `at`), until `stop` closes: a handler's `Ok` acknowledges the message, its `Err` or panic has it given out again, after a second and then twice as long each time, up to a minute. A handler may take longer than `ack_wait`: JetStream is told that it is at it. Each message is handled at least once, and after a lost connection perhaps again. By hand: `fetch(n, within = 5s)` and `next(within = 5s)`, then `ack`, `confirm` (which waits until JetStream has it), `nak(m, delay = 0ms)`, `term` or `working`. `progress()` says how far it is, and `js.delete_consumer(stream, name)` deletes it.
+- `js.bucket(name, history = 0, ttl = 0ms, max_bytes = 0, storage = "", replicas = 0, more = [])` makes or changes a bucket of keys and values. `get(key)` is an `Option[nats.Entry]` (`key`, `value`, `revision`, `at`, `deleted`); `put`, `create` (the key must have no value) and `update(key, value, revision)` (the revision must be its last) give the new revision, and the last two `Err(AlreadyExists(...))` when that is not so; `delete`, `purge`, `keys(filter = ">")`, `history(key)`, and `js.delete_bucket(name)`. `watch(filter = ">")` gives the value of every key and then each change: `next()`, `next_within(time)`, `caught_up()`, whether the values of the start are through, and `stop()`.
+
+It is written for servers from 2.10 on. Not here: consumers that push or that are ordered (a durable one or `watch` does), object stores, and NATS over WebSocket.
 
 ### stream
 
