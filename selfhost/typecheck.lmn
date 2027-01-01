@@ -2849,6 +2849,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     st.compared = []
     st.stored = []
     st.eq_types = []
+    st.holes = []
     st.uses_here = []
     st.cur_fn = d.name
     st.plat = ast.plat_of(d.plat)
@@ -2997,6 +2998,7 @@ fn out_of_fn(mut st: env.State) {
 // of the maps it made, and the bounds of the generic functions and types
 // it used.
 fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
+    unfinished(mut st)
     for (sp, k) in st.map_keys {
         if let Some(t) = checker.unkeyable(st, cx, k) {
             let shown = st.show(st.subst.repr(k))
@@ -3144,6 +3146,32 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
                 st.report(diag.error("E0207", p.span, "the type `{p.param}` stands for is not known here, and `{st.show_bound(p.bound)}` is required of it; add a type annotation"))
             }
         }
+    }
+}
+
+// W0008: each `todo()` of the function just checked, with the type of what
+// goes there and the names at hand to make it from.
+fn unfinished(mut st: env.State) {
+    let holes = st.holes
+    st.holes = []
+    for h in holes {
+        // a body checked more than once (an interface's default method, for
+        // each type that takes it) is warned of once
+        if st.diags.any(|d| d.code == "W0008" && d.span == h.span) {
+            continue
+        }
+        let d = match st.subst.repr(h.ty) {
+            // nothing is made of it: a statement, or the end of a body without a value
+            TVar(_) | TUnit | TErr => diag.warning("W0008", h.span, "this is not written yet"),
+            t => diag.warning("W0008", h.span, "this is not written yet: a value of type `{st.show(t)}` goes here"),
+        }
+        // the nearest ones, when there are many
+        let most = 8
+        let near = h.names.skip(h.names.len() - most).map(|n| match st.subst.repr(n.1) {
+            TVar(_) | TErr => "`{n.0}`",
+            t => "`{n.0}: {st.show(t)}`",
+        }).join(", ")
+        st.report(if near == "" { d } else { d.note("in scope: {near}{if h.names.len() > most { ", and {h.names.len() - most} more" } else { "" }}") })
     }
 }
 

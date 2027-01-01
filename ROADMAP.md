@@ -72,6 +72,8 @@ out on iOS.
   failing server again and leaves one alone that keeps failing (`http.guard`).
   A Kubernetes operator builds again in 0.2 to 0.5 s after most edits, where
   it took 1.6 to 3 s.
+- After 0.9.32 too: `todo()` for code still to be written. The program builds,
+  and a warning says what type goes there.
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
   WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
   `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,

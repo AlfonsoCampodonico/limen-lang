@@ -1521,6 +1521,18 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
                         self.set_dead()
                         return r
                     },
+                    "todo" => {
+                        let m = match args {
+                            [a] => {
+                                let said = self.lower(a)
+                                self.tmp(TStr, Format([IStr("not written yet: "), IVal(said, TStr)]))
+                            },
+                            _ => AStr("not written yet"),
+                        }
+                        let r = self.tmp(ty, Panic(m, sp))
+                        self.set_dead()
+                        return r
+                    },
                     "panic" => {
                         let m = self.lower(args[0])
                         let r = self.tmp(ty, Panic(m, sp))

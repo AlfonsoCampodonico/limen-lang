@@ -1833,6 +1833,10 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
     // of the methods named `n`, the last that `keys_in_order` lists
     let suffix = "::" + n
     let mut d = diag.error("E0101", sp, "unknown name `{n}`")
+    if n == "todo" {
+        st.report(d.fix("code still to be written is `todo()`", sp, "todo()"))
+        return TErr
+    }
     if let Some(k) = env.keys_in_order(cx.fns).filter(|k| k.ends_with(suffix)).last() {
         let tn = k.slice(0, k.len() - suffix.len())
         d = d.note("`{n}` is a method of `{tn}`; call it on a value: `x.{n}(...)`")
@@ -2408,6 +2412,19 @@ fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[as
                 _ => wrong_count(mut st, cx, fx, args, sp, "`panic` takes 1 argument (a message)"),
             }
             let t = st.fresh()
+            Some(t)
+        },
+        // `todo()`: code still to be written. It has the type expected where
+        // it is, as `panic` does, and is warned of once that type is known
+        // (typecheck.lmn's `unfinished`).
+        "todo" => {
+            match args {
+                [] => {},
+                [a] => expect(mut st, cx, fx, a, TStr),
+                _ => wrong_count(mut st, cx, fx, args, sp, "`todo` takes at most 1 argument (what is still to be written)"),
+            }
+            let t = st.fresh()
+            st.holes.push(env.Hole { span: sp, ty: t, names: fx.in_scope() })
             Some(t)
         },
         _ => None,
@@ -5435,17 +5452,17 @@ fn match_form(arms: List[ast.Arm]) -> MatchForm {
 
 // Does `e`, the `else` of a `let`, leave the block for sure? Asked of the
 // code as written, not of its type: a type still unknown does not mean the
-// code leaves. `own_panic`: a bare `panic` is the main file's function, or a
-// local, which may return.
-pub fn leaves(e: ast.Expr, own_panic: Bool) -> Bool {
+// code leaves. `own`: which of `panic` and `todo`, written bare, is the main
+// file's function, or a local, which may return.
+pub fn leaves(e: ast.Expr, own: List[Str]) -> Bool {
     match e.desc {
-        EBlock(b) => block_leaves(b, own_panic),
-        EIf(_, b, Some(els)) => block_leaves(b, own_panic) && leaves(els, own_panic),
-        EMatch(s, [_, other]) if is_made_chain(e) => chain_leaves(s, own_panic) && leaves(other.body, own_panic),
-        EMatch(_, arms) => !arms.is_empty() && arms.all(|a| leaves(a.body, own_panic)),
+        EBlock(b) => block_leaves(b, own),
+        EIf(_, b, Some(els)) => block_leaves(b, own) && leaves(els, own),
+        EMatch(s, [_, other]) if is_made_chain(e) => chain_leaves(s, own) && leaves(other.body, own),
+        EMatch(_, arms) => !arms.is_empty() && arms.all(|a| leaves(a.body, own)),
         ECall(callee, _) => match callee.desc {
-            EVar("#panic") => true,
-            EVar("panic") => !own_panic,
+            EVar("#panic" | "#todo") => true,
+            EVar(n) => ["panic", "todo"].contains(n) && !own.contains(n),
             _ => false,
         },
         _ => false,
@@ -5459,20 +5476,20 @@ fn is_made_chain(e: ast.Expr) -> Bool {
     }
 }
 
-fn block_leaves(b: ast.Block, own_panic: Bool) -> Bool {
+fn block_leaves(b: ast.Block, own: List[Str]) -> Bool {
     b.stmts.any(|s| match s.desc {
         SReturn(_) | SBreak | SContinue => true,
-        SExpr(e) => leaves(e, own_panic),
+        SExpr(e) => leaves(e, own),
         _ => false,
-    }) || (b.tail.map(|e| leaves(e, own_panic)) ?? false)
+    }) || (b.tail.map(|e| leaves(e, own)) ?? false)
 }
 
 // The body of a chain, inside the `Some(...)` its parts lead to.
-fn chain_leaves(e: ast.Expr, own_panic: Bool) -> Bool {
+fn chain_leaves(e: ast.Expr, own: List[Str]) -> Bool {
     match e.desc {
-        ECall(_, [body]) => leaves(body, own_panic),
-        EIf(_, b, _) => b.tail.map(|e| chain_leaves(e, own_panic)) ?? false,
-        EMatch(_, [first, ..]) => chain_leaves(first.body, own_panic),
+        ECall(_, [body]) => leaves(body, own),
+        EIf(_, b, _) => b.tail.map(|e| chain_leaves(e, own)) ?? false,
+        EMatch(_, [first, ..]) => chain_leaves(first.body, own),
         _ => false,
     }
 }
@@ -5499,7 +5516,7 @@ fn check_arm(mut st: env.State, cx: env.Cx, fx: env.Fx, form: MatchForm, arm: as
             st.set_type(arm.body, t)
         },
         (EBlock(b), _) if form == LetElse && ast.is_made(arm.pat.span) => {
-            if !block_leaves(b, fx.is_local("panic") || cx.fns.contains("panic")) {
+            if !block_leaves(b, ["panic", "todo"].filter(|n| fx.is_local(n) || cx.fns.contains(n))) {
                 let d = diag.error("E0216", { b.span with lo: b.span.lo.max(b.span.hi - 1) }, "the `else` of a `let` must leave the block: what follows needs the names of the pattern").note("end it with `return`, `break`, `continue` or `panic(...)`")
                 st.report(d)
             }

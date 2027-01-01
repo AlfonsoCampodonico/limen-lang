@@ -1102,6 +1102,21 @@ let report = read_orders(text)
 
 `f(a, b)` calls a function or closure. The number of arguments must match (E0107). `panic(msg: Str)` aborts the program with a message and source location; it can be used where any type is expected.
 
+**Code still to be written.** `todo()`, or `todo(msg: Str)` to say what is missing, stands for it. Like `panic` it can be used where any type is expected, and as the `else` of a `let`, so the rest of the program is checked around the gap, built and run:
+
+```
+fn charge(order: Order, db: postgres.Db) -> Result[Receipt, Str] {
+    let total = order.total()
+    todo("charge the card")
+}
+```
+
+- Each one is warning W0008, which says what goes there and what it could be made from: "this is not written yet: a value of type `Result[Receipt, Str]` goes here", with the note "in scope: `order: Order`, `db: postgres.Db`, `total: Int`" (the 8 bound nearest to it, when there are more; names that start with `_` are left out). Where no value is needed, as in a statement, it says only that the code is not written yet.
+- When the program reaches it, it panics (section 15) with `not written yet: charge the card`, or `not written yet` without a message.
+- `limen check --strict` fails while one is left, as it does on every warning. The lints for what a function never uses (L0001, L0003) wait until its `todo`s are gone.
+- A `@const` function that reaches one does not build (E0163), since the compiler runs it.
+- It is a built-in function and no keyword, so its parentheses are needed: a variable or function of the program's own named `todo` is the one meant where it is in scope.
+
 Evaluation order is left to right: the callee (or a method's receiver), then the arguments in the order they are written. For assignment, the right-hand side is evaluated first, then the target's indexes and keys left to right, each exactly once; a variable used as an index is read where it is written, and the root variable is written as it is after them.
 
 **`mut` arguments.** `f(mut place)` passes a place to a `mut` parameter (section 4), and the callee changes that place. The place's indexes are evaluated where the argument is written, left to right, as written; a plain argument holds the value it had where it is written. A named argument can be `mut` too: `bump(n: mut k)`. It is the same for every callee with `mut` parameters: a function or method, an interface method called on a bounded or `dyn` value, a closure or function value, whose type marks them (`fn(mut Int)`), and a foreign function (section 9). A message about a closure or function value names it as the call writes it ("`g` changes its first parameter").
@@ -2342,6 +2357,7 @@ A sum or a minimum is in a fixed lane order, so it gives the same result everywh
 | Function | Meaning |
 | --- | --- |
 | `panic(msg)` | stop with a message and source location (section 15) |
+| `todo()`, `todo(msg)` | code still to be written: of any type, warning W0008 when checked, a panic when reached (section 5, Calls) |
 | `catch(f)` | `Result[T, Str]`: run `f: fn() -> T`; `Err(message)` if it panicked (section 15) |
 | `channel(n)` | a new `Chan[T]` with capacity `n` |
 | `atomic(n)` | a new `Atomic` holding `n` |
@@ -2816,6 +2832,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | W0003 | a use of a `@deprecated` item from another file |
 | W0006 | a file's own method on a built-in type that hides a built-in method added later (section 20) |
 | W0007 | a tagged query that `[sql]` in limen.toml asks to check and that the check cannot read (section 19, Queries checked against the tables) |
+| W0008 | a `todo()`: code still to be written, with the type of what goes there |
 | L0001-L0007 | `limen lint` (section 17) and `limen check --strict`, never plain `limen check`: a variable never used, a `Result` never used, a capability parameter never used, a `match` that `?` would say, a name that shadows another and is not made from it, a `match` that `if let` or `let ... else` would say, a call whose literal arguments make its `requires` false |
 | E0001-E0011 | lexing and parsing: bad character, unclosed string, unexpected token, missing newline, integer too large, bad escape, empty interpolation, untyped parameter, misshapen multi-line string, nested more than 256 deep (brackets, blocks, arguments, unary operators, interpolations, type arguments and sub-patterns inside one another; a chain such as `a + b + c`, `x.f().g()`, `x \|> f` or an `else if` ladder is not nesting), a chain of more than 50,000 links |
 | E0101 | unknown name (with a suggestion) |
@@ -2916,7 +2933,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0405 | an embedded file outside its package (and, for the program's own files, its embed roots), missing, or not UTF-8 for `embed` |
 | E0406 | a literal of another module's struct that may gain fields |
 
-A **panic** (integer overflow, division by zero, a negative shift count, index out of range, a missing map key, `panic(...)`, no matching arm) stops the code that hit it:
+A **panic** (integer overflow, division by zero, a negative shift count, index out of range, a missing map key, `panic(...)`, `todo()`, no matching arm) stops the code that hit it:
 
 - Inside `catch(|| ...)`, the panic ends the closure and `catch` returns `Err(message)`. Otherwise it returns `Ok(value)`.
 - Inside a task, the panic ends only that task; the other tasks of its group run to completion. When the group finishes, it passes the first panic (in the order the tasks were started) on to the code that ran the group, where a `catch` can handle it.

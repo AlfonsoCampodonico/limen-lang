@@ -1,0 +1,13 @@
+// a name of the program's own comes before the built-in
+fn todo(n: Int) -> Int {
+    n + 1
+}
+
+fn last(xs: List[Int]) -> Int {
+    let mut todo = xs
+    todo.pop() ?? 0
+}
+
+fn main(root: Root) {
+    root.stdout.print("{todo(1)} {last([3])}")
+}

@@ -1,0 +1,8 @@
+@const
+fn primes() -> List[Int] {
+    todo("the first hundred")
+}
+
+fn main(root: Root) {
+    root.stdout.print("{primes()}")
+}
