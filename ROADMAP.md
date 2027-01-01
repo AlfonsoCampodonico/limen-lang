@@ -12,60 +12,73 @@ before the promise not to break it: what is listed first below.
 This file is the plan. The design doc keeps the reasons and the history of
 what was done; its older lists of what was missing point here.
 
-Updated 2026-12-30, after 0.9.31.
+Updated 2027-01-01, after 0.9.32.
 
 ## What is next
 
-Chosen on 2026-12-30. The goal it is ranked by: the best language for web,
-Kubernetes and small APIs. The sections after this one keep what was done
-and why, release by release.
+Chosen on 2026-12-30 and 2027-01-01. The goal it is ranked by: the best
+language for web, Kubernetes and small APIs. The sections after this one
+keep what was done and why, release by release.
 
 ### Under way
 
-Before 1.0:
-
-- No memory leak in programs built with `--dev --target linux-x86_64` that
-  decode JSON or YAML, and CI builds with the two flags together.
-- What the promise of 1.0 leaves out: `quic`, `--quick` and microcontrollers,
-  decided on 2026-12-30 (SPEC.md section 20). `ui` is in it on macOS and
-  Linux, and out on iOS.
-- One commit with every test passing on Linux x86-64, Linux arm64 and macOS.
-
-Getting Limen to people:
-
-- `image`, `pdf`, `mcp`, `workflow`, `edit` and `solid` through `limen add`:
-  built, and their index entries go out with 0.9.31
-  (`dev/release/index.sh`).
-- `limen-lang` on npm, with its Vite plugin.
-- The VS Code extension on the Marketplace, with debugging set up.
-- A GitHub action that installs Limen.
-
 For web services and small APIs:
 
-- Sign-in with Google, GitHub and OpenID Connect.
-- Sending mail.
-- Postgres `LISTEN`, `NOTIFY` and `COPY` (done, 0.9.31).
-- API descriptions with the ranges of refined types, and errors that name
-  the field (done, 0.9.31).
-- A TypeScript client that updates each time the server is saved, with
-  React and Vue helpers (done, 0.9.31).
+- Clients for NATS and Kafka.
+- SQL checked against the database's schema when the program builds.
+- Live pages: HTML that the server changes while it is open.
 
 For Kubernetes:
 
-- Operators and `limen deploy` run on a real EKS or GKE cluster.
-
-### Later, the larger pieces
-
-- The outside security review of the sandbox and the capability checks. It
-  comes before 1.0.
-- Clients for NATS and Kafka.
-- SQL checked against the database's schema when the program builds.
 - In the API gateway: HTTP/2 to clients, gRPC, and TLS to the services.
+- Faster builds of an operator after an edit.
+
+The language, the library and the tools:
+
+- Contracts proven when the program builds, where they are mostly checked
+  when it runs today.
+- Distinct types that need no range (`type UserId = Int` is an alias today).
+- Patterns over bytes.
+- More lazy methods on `Iter`.
+- Children added to a supervisor while it runs.
+- Tests that try every order of a program's tasks.
+- `limen test` skips what can't have changed since it last passed.
+- Faster reading of TOML.
+
+### Waiting
+
+- `limen-lang` on npm, with its Vite plugin, and the VS Code extension on
+  the Marketplace: built, to be published.
+- Operators and `limen deploy` run on a real EKS or GKE cluster.
+- Sign-in with Google, GitHub and OpenID Connect, and sending mail.
+
+### Before 1.0
+
+- The outside security review of the sandbox and the capability checks.
+- One commit with every test passing on Linux x86-64, Linux arm64 and macOS.
+
+What the promise of 1.0 leaves out is decided: `quic`, `--quick` and
+microcontrollers (SPEC.md section 20). `ui` is in it on macOS and Linux, and
+out on iOS.
+
+### Later
+
 - For programs that are a virtual machine's kernel (`--target vm-x86_64`):
   arm64 and IPv6.
 - Windows.
-- Contracts proven when the program builds.
 - Android, and builds for a real iPhone.
+
+### Done since 2026-12-30
+
+- 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
+  WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
+  `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,
+  gRPC health checks, reflection, gzip and load balancing, `kube` into pods,
+  Helm charts from `limen deploy`, `[modules]` limits for a program's own
+  modules, proxies, programs that are a virtual machine's kernel, and faster
+  builds after an edit to a type.
+- `edit`, `image`, `mcp`, `pdf`, `solid` and `workflow` through `limen add`.
+- A GitHub action that installs Limen (`actions/setup`).
 
 ## 0.4: a server you can leave running (done, 0.4.0)
 
