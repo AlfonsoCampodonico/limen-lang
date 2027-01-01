@@ -4184,7 +4184,9 @@ fn check_fn_args(mut st: env.State, cx: env.Cx, fx: env.Fx, passed_to: Option[St
                 }
                 match desc {
                     EVar(_) => { st.lending = st.effect_of(cx, p).is_some() },
-                    EClosure(..) => { st.lend_to = if passed_to.is_some() { passed_to } else { key } },
+                    EClosure(..) => {
+                        st.lend_to = if passed_to.is_some() { passed_to } else { key }
+                    },
                     _ => {},
                 }
                 expect(mut st, cx, fx, a, p)

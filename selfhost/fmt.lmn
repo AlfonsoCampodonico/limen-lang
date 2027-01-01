@@ -1359,7 +1359,7 @@ fn op_sig(s: ast.StructDecl, f: ast.Field) -> Str {
 // Where operation `f` of an effect ends, or a place before its `)`.
 fn op_end(s: ast.StructDecl, f: ast.Field) -> Int {
     match op_of(s, f) {
-        Some(m) => (m.ret.map(|t| t.span.hi) ?? 0).max(m.params.fold(m.span.hi, |h, p| h.max(p.ty.span.hi)))
+        Some(m) => (m.ret.map(|t| t.span.hi) ?? 0).max(m.params.fold(m.span.hi, |h, p| h.max(p.ty.span.hi))),
         None => 0,
     }
 }
