@@ -4907,7 +4907,7 @@ match cache.get("todo:1")? {
 
 ### nats
 
-NATS and JetStream through their own protocol, written in Limen: no C library, and nothing to grant but the servers' hosts, `rand` and `clock`.
+NATS and JetStream through their own protocol, written in Limen: no C library, and nothing to grant but the servers' hosts, `rand` and `clock`. While it is new it is **experimental**: outside the promise of section 20.
 
 ```
 use nats
@@ -6607,7 +6607,7 @@ Only the latest minor release gets patch releases, security fixes included. A fi
 - The environment variables that tune the runtime, such as `LIMEN_THREADS`, `LIMEN_BLOCKING_THREADS`, `LIMEN_STACK_KB`, `LIMEN_URING` and `LIMEN_LEAKCHECK`. A release may ignore one or give it another default; a program behaves the same without them.
 - `limen eval`, `limen repl` and the playground, which run a subset of the language and may change what they refuse, and what the REPL prints.
 - Which platforms releases are built for (section 21).
-- What is marked experimental: the `ui` module on iOS and `--target ios-simulator`, film and sound in `ui`, and what is new there: `Dark`, `hovers`, `spoken` and `print`; and the `quic` module (section 19).
+- What is marked experimental: the `ui` module on iOS and `--target ios-simulator`, film and sound in `ui`, and what is new there: `Dark`, `hovers`, `spoken` and `print`; the `quic` module; and, while it is new, the `nats` module (section 19).
 - How a window of the `ui` module looks: the platform's widgets, their sizes, spaces, colours and pictures, and what a newer macOS or GTK makes of them. What a view shows, the messages it sends and when, and what each grant lets the program do are covered. Where section 19 says that a platform lacks something, a release may add it.
 - `limen build --quick` (section 17), experimental too: which programs it takes, and whether the flag stays.
 - Microcontrollers, which have run in emulators and not on a real board: `device`, `chip`, `Addr` and `root.chip` (section 4, Devices), the `mmio` module (section 19), and in sections 17 and 18 the `--target` names of chips, boards and QEMU, `[board.NAME]`, `limen flash` and `limen gen` from an SVD file.
