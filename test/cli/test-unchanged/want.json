@@ -245,59 +245,6 @@
       }
     },
     {
-      "name": "the whole project, which has the same record",
-      "run": [
-        "limen",
-        "test"
-      ],
-      "env": {
-        "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_STAMP": ""
-      },
-      "exit": 0,
-      "stdout_has": [
-        "ok    main.lmn: twice (unchanged)\n",
-        "ok    main.lmn: the words (",
-        "6 tests in 1 file, 0 failed, 3 unchanged ("
-      ],
-      "stdout_lacks": [
-        "the words (unchanged)"
-      ]
-    },
-    {
-      "name": "the whole project again",
-      "run": [
-        "limen",
-        "test"
-      ],
-      "env": {
-        "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_STAMP": ""
-      },
-      "exit": 0,
-      "stdout_has": [
-        "ok    main.lmn: twice (unchanged)\n",
-        "6 tests in 1 file, 0 failed, 4 unchanged ("
-      ]
-    },
-    {
-      "name": "one by its name",
-      "run": [
-        "limen",
-        "test",
-        "--run",
-        "half"
-      ],
-      "env": {
-        "LIMEN_CACHE": "@CASE@/own-cache",
-        "LIMEN_STAMP": ""
-      },
-      "exit": 0,
-      "stdout_has": [
-        "1 test in 1 file, 0 failed, 1 unchanged ("
-      ]
-    },
-    {
       "name": "a test of the running program itself, the first time",
       "run": [
         "limen",
@@ -328,6 +275,59 @@
       "stdout_has": [
         "ok    sums (unchanged)\n",
         "2 tests, 0 failed, 1 unchanged ("
+      ]
+    },
+    {
+      "name": "the whole project, which has the same record",
+      "run": [
+        "limen",
+        "test"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "ok    main.lmn: twice (unchanged)\n",
+        "ok    main.lmn: the words (",
+        "8 tests in 2 files, 0 failed, 4 unchanged ("
+      ],
+      "stdout_lacks": [
+        "the words (unchanged)"
+      ]
+    },
+    {
+      "name": "the whole project again",
+      "run": [
+        "limen",
+        "test"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "ok    main.lmn: twice (unchanged)\n",
+        "8 tests in 2 files, 0 failed, 5 unchanged ("
+      ]
+    },
+    {
+      "name": "one by its name",
+      "run": [
+        "limen",
+        "test",
+        "--run",
+        "half"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "1 test in 1 file, 0 failed, 1 unchanged ("
       ]
     }
   ]
