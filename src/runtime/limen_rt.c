@@ -7534,14 +7534,15 @@ W_RT int w_sel_lock(WSelOp *ops, int n, WChan **cs) {
 }
 W_RT void w_sel_unlock(WChan **cs, int k) { for (int i = k - 1; i >= 0; i--) w_ch_unlock(cs[i]); }
 
-/* A select that is cancelled sends nothing: its values are released. */
+/* A select that is cancelled sends nothing: its values are released, also
+   those of arms that their guard turned off. */
 W_RT void w_sel_drop_sends(WSelOp *ops, int n) {
-  for (int i = 0; i < n; i++) if (ops[i].on && ops[i].send == W_SEL_SEND && ops[i].c->edrop) ops[i].c->edrop(ops[i].val);
+  for (int i = 0; i < n; i++) if (ops[i].send == W_SEL_SEND && ops[i].c->edrop) ops[i].c->edrop(ops[i].val);
 }
 W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where) {
   int any = 0;
   for (int i = 0; i < n; i++) if (ops[i].on) any = 1;
-  if (!any && !has_default) w_panic_c("every arm of this `select` is turned off by its guard", where);
+  if (!any && !has_default) { w_sel_drop_sends(ops, n); w_panic_c("every arm of this `select` is turned off by its guard", where); }
   int64_t start = 0;
   for (int i = 0; i < n; i++) {
     if (ops[i].on && ops[i].send == W_SEL_SEND && ops[i].c->eshare) ops[i].c->eshare(ops[i].val);
