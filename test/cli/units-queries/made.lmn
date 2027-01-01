@@ -1,0 +1,9 @@
+use sql
+
+pub fn n() -> Int {
+    1
+}
+
+pub fn make(db: sql.Db) -> Result[Int, IoError] {
+    db.exec(sql"CREATE TABLE tags (name TEXT)")
+}

@@ -374,6 +374,18 @@ pub fn questions(self: Slot, p: loader.Program) -> List[List[Str]] {
     p.files.filter(|s| !s.path.starts_with("<std>")).map(|s| ["file", s.path, digest(s.text)]) + (p.inputs ?? []).map(|i| self.record(i))
 }
 
+// The module that made the embed call a question of `asked` is of, and the
+// directories its files may come from.
+pub fn embed_roots(question: Str) -> Option[(Str, List[Str])] {
+    if !question.starts_with("5:embed") {
+        return None
+    }
+    match unpack(question) ?? [] {
+        ["embed", file, _, _, _, "1", ..roots] => Some((file, roots)),
+        _ => None,
+    }
+}
+
 // Whether a question of `asked` has the answer it had.
 pub fn same(self: Slot, question: Str) -> Bool {
     self.holds(unpack(question) ?? [])

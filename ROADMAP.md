@@ -29,7 +29,6 @@ For web services and small APIs:
 For Kubernetes:
 
 - In the API gateway: HTTP/2 to clients, gRPC, and TLS to the services.
-- Faster builds of an operator after an edit.
 
 The language, the library and the tools:
 
@@ -72,6 +71,8 @@ out on iOS.
   requests to an API that are carried out once however often they are sent
   (`once` in `api`, and `idempotency`), and an `http` client that asks a
   failing server again and leaves one alone that keeps failing (`http.guard`).
+  A Kubernetes operator builds again in 0.2 to 0.5 s after most edits, where
+  it took 1.6 to 3 s.
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
   WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
   `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,

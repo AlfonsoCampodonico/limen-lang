@@ -1,0 +1,125 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "the whole program",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0
+    },
+    {
+      "run": [
+        "./p"
+      ],
+      "stdout": "1 1 1\n"
+    },
+    {
+      "write": {
+        "notes.lmn": "use sql\n\npub fn n() -> Int {\n    2\n}\n\npub fn add(db: sql.Db) -> Result[Int, IoError] {\n    db.exec(sql\"INSERT INTO notes (text) VALUES ({\"a\"})\")\n}\n"
+      }
+    },
+    {
+      "name": "a body next to a query, whose tables another module makes",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0
+    },
+    {
+      "run": [
+        "./p"
+      ],
+      "stdout": "2 1 1\n"
+    },
+    {
+      "write": {
+        "m/1.sql": "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL);\n"
+      }
+    },
+    {
+      "name": "a table that changed, and a query in a module that did not",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0172",
+        "notes.lmn:8"
+      ]
+    },
+    {
+      "write": {
+        "m/1.sql": "CREATE TABLE notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL);\n"
+      }
+    },
+    {
+      "name": "as it was",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0
+    },
+    {
+      "write": {
+        "made.lmn": "use sql\n\npub fn n() -> Int {\n    1\n}\n\npub fn make(db: sql.Db) -> Result[Int, IoError] {\n    db.exec(sql\"CREATE TABLE other (name TEXT)\")\n}\n"
+      }
+    },
+    {
+      "name": "a table that a body no longer makes, and a query of it elsewhere",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0172",
+        "tags.lmn:8"
+      ]
+    }
+  ]
+}

@@ -189,6 +189,8 @@ struct Front {
     // and the files of what ran (selfhost/consts.lmn)
     consts: Map[Str, Str],
     reached: List[Int],
+    // the uses of conversions, for a build that leaves bodies out (derive.expand)
+    converted: List[derive.Use],
 }
 
 fn main(root: Root) -> Int {
@@ -578,13 +580,15 @@ fn checked(cx: Ctx, p: loader.Program) -> Front {
 }
 
 // `checked`, for a build that leaves some of `p` out or unchecked.
-fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How) -> Front {
+// `called`: functions of its dependencies that bodies left out call, and `also`
+// the uses of conversions in those.
+fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How, called: List[Str] = [], also: List[derive.Use] = []) -> Front {
     let (fs, place, tm) = (cx.fs, cx.place, cx.tm)
     let how = { how with tm, tasks: cx.tasks }
     let std = sources.std()
     let methods = std.get("methods.lmn") ?? ""
     if !p.diags.is_empty() {
-        return Front { loaded: p, checked: None, files: p.files, errors: p.diags.filter(|d| !d.warning), warnings: p.diags.filter(|d| d.warning), all: p.diags, consts: map(), reached: [] }
+        return Front { loaded: p, checked: None, files: p.files, errors: p.diags.filter(|d| !d.warning), warnings: p.diags.filter(|d| d.warning), all: p.diags, consts: map(), reached: [], converted: [] }
     }
     let c = typecheck.check(p, methods, how)
     let files = p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }, diag.Source { path: "<std>/limen.toml", text: std.get("limen.toml") ?? "" }]
@@ -604,19 +608,20 @@ fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How) -> Front {
     let conv = derive.conversions(p.items, c)
     if c.diags.all(|d| d.warning) && !conv.diags.is_empty() {
         let diags = conv.diags.filter(|d| !d.warning) + p.warnings + conv.diags.filter(|d| d.warning) + c.diags.filter(|d| d.warning)
-        return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
+        return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [], converted: [] }
     }
     // the queries, against the tables that [sql] in limen.toml names
     let p = if c.diags.all(|d| d.warning) {
         let asked = queries.problems(p, c, conv.convs)
         if asked.any(|d| !d.warning) {
             let diags = asked.filter(|d| !d.warning) + p.warnings + asked.filter(|d| d.warning) + c.diags
-            return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
+            return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [], converted: [] }
         }
         { p with warnings: p.warnings + asked }
     } else { p }
+    let mut converted: List[derive.Use] = []
     let (p, c) = match json {
-        _ if c.diags.all(|d| d.warning) => match derive.expand(json, yaml, toml, rows, proto, grpc, shape, p.items, c, conv.convs, p.packages.map(|x| x.0)) {
+        _ if c.diags.all(|d| d.warning) => match derive.expand(json, yaml, toml, rows, proto, grpc, shape, p.items, c, conv.convs, p.packages.map(|x| x.0), called, also) {
             None => {
                 let _ = phases.mark(tm, "derive", t1)
                 (p, c)
@@ -624,15 +629,16 @@ fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How) -> Front {
             Some(x) if !x.diags.is_empty() => {
                 let diags = x.diags.filter(|d| !d.warning) + p.warnings + x.diags.filter(|d| d.warning) + c.diags.filter(|d| d.warning)
                 let p = { p with items: x.items }
-                return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
+                return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [], converted: [] }
             },
             Some(x) => {
                 let _ = phases.mark(tm, "derive", t1)
+                converted = x.uses
                 let p = { p with items: x.items, next_id: x.next_id }
                 // only the files with a conversion or a use of one are not as
                 // they were
                 let kept = c.parts.filter(|k, _| !x.changed.contains(k))
-                (p, typecheck.check(p, methods, { how with written: true, kept }))
+                (p, typecheck.check(p, methods, { how with written: true, declared: Some(c.declared), kept }))
             },
         },
         _ => (p, c),
@@ -648,17 +654,17 @@ fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How) -> Front {
     let decls = consts.of(c.items, how.skip)
     if how.skip.is_empty() && !diags.any(|d| !d.warning) && !platforms.mentioned(p.items) {
         let wrong = handlers.problems(c, files)
-        if !wrong.is_empty() { return Front { loaded: p, checked: Some(c), files, errors: wrong, warnings: diags, all: wrong + diags, consts: map(), reached: [] } }
+        if !wrong.is_empty() { return Front { loaded: p, checked: Some(c), files, errors: wrong, warnings: diags, all: wrong + diags, consts: map(), reached: [], converted: [] } }
     }
     if decls.is_empty() || diags.any(|d| !d.warning) || platforms.mentioned(p.items) {
-        return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
+        return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [], converted }
     }
     let t3 = phases.now(tm)
     let made = consts.run(c, files, decls)
     let _ = phases.mark(tm, "consts", t3)
     let mut c = c
     c.state.consts = made.values
-    Front { loaded: p, checked: Some(c), files, errors: made.diags, warnings: diags, all: made.diags + diags, consts: made.digests, reached: made.files }
+    Front { loaded: p, checked: Some(c), files, errors: made.diags, warnings: diags, all: made.diags + diags, consts: made.digests, reached: made.files, converted }
 }
 
 // `f` for a command that only reports: a program with `@const` functions or
@@ -2171,16 +2177,23 @@ fn built_units(cx: Ctx, exec: Exec, env: Env, rand: Rand, m: Mode, slot: stamp.S
         let mut now = lines
         now.context_of(requested(requests))
     } else { us.context + "\0" + lines.all() }
-    let objs = builder.unit_objects(units, part_program(machine, us.how.around), |u, roots| if skipped.contains(u) || ds.lacks(roots) { None } else {
+    // (begun with what the last build came to, of the functions still there)
+    let begun = match plan {
+        Some(p) => p.roots.map(|r| (r.0, r.1.filter(|x| !ds.lacks(Some([x]))))).filter(|r| !r.1.is_empty() && units.any(|u| u.lib && u.name == r.0)),
+        None => [],
+    }
+    let objects = |last: Option[native.Last]| builder.unit_objects(units, part_program(machine, us.how.around), |u, roots| if skipped.contains(u) || ds.lacks(roots) { None } else {
         Some(unit_c(ds, f.files, starts, m.tests && u == "", u, roots, how))
-    }, native.Shared { which: |r| group_in(grouped, r), context, make: |g, requests| part_c(ds, f.files, starts, requests, how, g, grouped) }, |fns| thunks_c(ds, f.files, starts, fns), tmp)
+    }, native.Shared { which: |r| group_in(grouped, r), context, make: |g, requests| part_c(ds, f.files, starts, requests, how, g, grouped) }, |fns| thunks_c(ds, f.files, starts, fns), tmp, last)
+    let first_try = if begun.is_empty() { None } else { objects(Some(native.Last { keys: map(), roots: begun, parts: [], sure: false })) }
+    let objs = if first_try.is_some() { first_try } else { objects(None) }
     gitdeps.remove_all(fs, cx.place.locate(tmp))
     let t0 = phases.mark(cx.tm, "units", t0)
     if objs.is_none() && !skipped.is_empty() {
         return Some(Err(unchecked()))
     }
     if let Some(p) = plan && objs.is_some() {
-        keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, whole(cx, m, c, f, us, slot, objs.map(|o| o.roots) ?? [], [], made_groups(objs.map(|o| o.parts) ?? [], context)))
+        keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, objs.map(|o| o.roots) ?? [], whole(cx, m, c, f, us, slot, [], made_groups(objs.map(|o| o.parts) ?? [], context)))
     }
     if let Some(made) = objs {
         let (objs, tls_libs) = (made.objs, made.tls_libs)
@@ -2254,7 +2267,7 @@ fn release(cx: Ctx, builder: native.Builder, c: typecheck.Checked, f: Front, pla
         None => if skipped.is_empty() { AsOne } else { Unchecked },
         Some(made) => {
             if let Some(p) = plan {
-                keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, whole(cx, m, c, f, us, slot, made.roots, made.copied, []))
+                keep_checked(fs, n, p, us, f, c.state.used.keys(), memo, made.roots, whole(cx, m, c, f, us, slot, made.copied, []))
             }
             let libs = ffi.libs(c.items)
             let r = link_made(builder, made, libs, m, exe, nonce)
@@ -3118,16 +3131,15 @@ fn units_of(items: List[ast.Item], files: List[diag.Source], loaded: loader.Prog
     }
     for (k, f) in files.with_index() {
         if !memo.contains(ids[k]) {
-            memo[ids[k]] = links.scan(f.text, at.spots(k), (uses.get(k) ?? []).map(|u| u.0), f.path.starts_with("<std>"), lazy_refused)
+            memo[ids[k]] = links.scan(f.text, at.spots(k), (uses.get(k) ?? []).map(|u| u.0), f.path.starts_with("<std>"), converting())
         }
     }
     let modules = loaded.placed.map(|x| links.File { file: x.file, name: x.name, std: files[x.file].path.starts_with("<std>"), uses: x.uses, declared: memo[ids[x.file]] })
     // the files that are no module's
     let others = files.with_index().filter(|x| !uses.contains(x.0)).map(|x| x.1.path + "\0" + ids[x.0])
     let around = hash.md5_hex(([around] + others + if dev { [] } else { [shared_variants(items)] }).join("\0").to_bytes())
-    // (shape descriptions are written for the whole program, grpc's
-    // conversions into every unit)
-    let apart = loaded.only == "" && !loaded.std_modules.any(|x| x.1 == "shape" || x.1 == "grpc")
+    // (shape descriptions are written for the whole program)
+    let apart = loaded.only == "" && !loaded.std_modules.any(|x| x.1 == "shape" || !dev && x.1 == "grpc")
     let mut convert: Map[Str, Bool] = map()
     for (name, m) in loaded.std_modules {
         if converting().contains(m) {
@@ -3168,17 +3180,13 @@ struct Within {
 // that the modules it reaches declare.
 fn unit_contexts(modules: List[links.File], own: Map[Str, List[Int]], how: Within) -> (Str, Map[Str, Str], Map[Int, Str]) {
     let said = |f: links.File| f.name + "\0" + f.declared.uses + "\0" + f.declared.whole
-    let context = hash.md5_hex(("limen unit 7\0" + how.around + "\0" + modules.map(said).join("\0")).to_bytes())
+    let context = hash.md5_hex(("limen unit 8\0" + how.around + "\0" + modules.map(said).join("\0")).to_bytes())
     let mut of: Map[Int, Str] = map()
-    let mut converted = context
     if how.apart && how.dev {
         let mut g = links.graph(modules, false)
         for f in modules {
             of[f.file] = g.context(f.file)
         }
-        // a conversion is of a type that a file which names one of those modules
-        // leads to (`lazy_refused`)
-        converted = links.text_id("converted\0" + how.around + "\0" + modules.filter(|f| f.declared.refused).map(|f| of[f.file]).join("\0"))
     } else if how.apart {
         of = reached_digests(modules, own, how.convert)
     }
@@ -3186,9 +3194,9 @@ fn unit_contexts(modules: List[links.File], own: Map[Str, List[Int]], how: Withi
     for (u, from) in own.entries() {
         // the main unit calls every test
         let all = from.is_empty() || u == "" && how.tests || from.any(|k| !of.contains(k))
-        contexts[u] = if all { context } else if how.convert.contains(u) {
-            if how.dev { converted } else { context }
-        } else { links.text_id("apart\0" + how.around + "\0" + from.map(|k| of[k]).join("\0")) }
+        // (a conversion's name says what it is made from, derive.tag, so a module
+        // that has them is as any other in a development build)
+        contexts[u] = if all || !how.dev && how.convert.contains(u) { context } else { links.text_id("apart\0" + how.around + "\0" + from.map(|k| of[k]).join("\0")) }
     }
     (context, contexts, of)
 }
@@ -3341,10 +3349,12 @@ fn file_id(f: diag.Source, mut known: Map[Str, (Str, Str)]) -> Str {
 // the bodies called. The next development build of the program leaves the
 // bodies of a unit with the same key unchecked: the cache has its objects,
 // so nothing of them is lowered either. Not a library's unit (its objects
-// depend on which of its functions the others call), nor one whose files
-// name a module whose uses get conversions written once types are known
-// (json, yaml, toml, protobuf, shape, sql, postgres, mysql) or say `default(`;
-// with grpc, every unit is checked. The program's own `@const` functions
+// depend on which of its functions the others call), nor one whose files embed
+// others; nor for a release build one that names a module whose uses get
+// conversions written once types are known (json, yaml, toml, protobuf, grpc,
+// shape, sql, postgres, mysql). A development build writes down those uses, and
+// has the conversions of a body it leaves out written with the others, so that
+// json's unit can be made again. The program's own `@const` functions
 // need not run when nothing their values come from changed and every unit
 // with one is left unchecked (`run_again`); when they do run, every body is
 // checked, as what they call may be anywhere. A unit left unchecked that has to be
@@ -3365,6 +3375,8 @@ struct Plan {
     known: Map[Str, (Str, Str)],
     // what is known of the `@const` functions that did not run again
     ran: Ran,
+    // the roots of the libraries' units (`R`)
+    roots: List[(Str, List[Str])],
 }
 
 // What an earlier build's `@const` functions gave: a digest of the values
@@ -3378,7 +3390,7 @@ struct Ran {
 }
 
 fn checked_magic() -> Str {
-    "limen checked 9"
+    "limen checked 10"
 }
 
 // Where the record of a build of `file` is, if there is a cache.
@@ -3399,12 +3411,17 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
     }
     let t0 = phases.now(tm)
     let record = record_path(cx, key, n, file, tests)
+    let tables = has_tables(cx, file)
     // the record: `u UNIT\tDIGEST`, `f PATH\tID`, `d ID\t...`
     // (`links.words`), `b METHOD`, and of the `@const` functions
     // `c CONTEXT`, `v UNIT\tDIGEST`, `r PATH\tID` (`Ran`)
     let mut kept: Map[Str, Str] = map()
     let mut ids: Map[Str, Str] = map()
     let mut used: List[Str] = []
+    // `R UNIT FN...`: what the units called of each library's, and the uses of
+    // conversions, `Z FN\tFORM\tPATH\tON\tPARAMETER TYPE...`
+    let mut roots: List[(Str, List[Str])] = []
+    let mut converted: List[(Str, derive.Use)] = []
     let mut ran = Ran { context: "", values: map(), files: map() }
     let mut memo: Map[Str, links.Declared] = map()
     let text = match record {
@@ -3428,6 +3445,18 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
                     }
                 },
                 ("b ", [m]) => used.push(m),
+                ("R ", [u, ..fns]) => roots.push((u, fns)),
+                ("Z ", [made, form, path, on, ..ts]) => {
+                    let ty = |s: Str| {
+                        let mut at = 0
+                        lower.decode_ty(s, mut at)
+                    }
+                    let insts = ts.flat_map(|t| match t.index_of(" ") {
+                        Some(i) => [(t.slice(0, i), ty(t.slice(i + 1, t.len())))],
+                        None => [],
+                    })
+                    converted.push((path, derive.Use { form, on: if on == "" { None } else { Some(ty(on)) }, file: 0, insts, made, here: false }))
+                },
                 ("c ", [d]) => {
                     ran.context = d
                 },
@@ -3449,7 +3478,7 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
     for (path, id) in ids.entries() {
         if let Ok(t) = fs.read(place.locate(path)) {
             let now = file_id(diag.Source { path, text: t }, mut known)
-            if let Some(d) = memo.get(now) && !d.refused && now == id {
+            if let Some(d) = memo.get(now) && !always_read(d, dev, tables) && now == id {
                 lazy[path] = true
             }
         }
@@ -3468,7 +3497,7 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
     }
     let t0 = phases.now(tm)
     let q = narrowed(cx, on, p)
-    let (skipped, skip) = plan_skips(q ?? p, dev, tests, kept, ran, mut memo, mut known)
+    let (skipped, skip) = plan_skips(q ?? p, dev, tests, tables, kept, ran, mut memo, mut known)
     let unparsed = p.files.with_index().filter(|x| lazy.contains(x.1.path) && !skip.contains(x.0)).map(|x| x.1.path)
     let (p, q, skipped, skip) = if unparsed.is_empty() { (p, q, skipped, skip) } else {
         for path in unparsed {
@@ -3479,7 +3508,7 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
             return Ok((checked(cx, p), None))
         }
         let q = narrowed(cx, on, p)
-        let (a, b) = plan_skips(q ?? p, dev, tests, kept, ran, mut memo, mut known)
+        let (a, b) = plan_skips(q ?? p, dev, tests, tables, kept, ran, mut memo, mut known)
         if p.files.with_index().any(|x| lazy.contains(x.1.path) && !b.contains(x.0)) {
             // (the same files are left out both times, so this is not for now)
             return Ok((front(cx, file), None))
@@ -3496,46 +3525,56 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
     }
     let _ = phases.noted(tm, "plan", t0, "{skipped.len()} units kept")
     let how = { typecheck.everything() with skip, used }
-    let f = checked_with(cx, { p with items: bare(p.items) }, how)
+    let called = roots.flat_map(|r| r.1)
+    let mut file_at: Map[Str, Int] = map()
+    for (k, f) in p.files.with_index() {
+        file_at[f.path] = k
+    }
+    let also = if skipped.is_empty() { [] } else { converted.flat_map(|x| file_at.get(x.0).map(|file| [{ x.1 with file }]) ?? []) }
+    let f = checked_with(cx, { p with items: bare(p.items) }, how, called, also)
     let f = match q {
         Some(q) if f.errors.is_empty() => {
-            let g = checked_with(cx, { q with items: bare(q.items) }, how)
+            let g = checked_with(cx, { q with items: bare(q.items) }, how, called, also)
             if g.errors.is_empty() { { g with warnings: f.warnings, all: g.errors + f.warnings } } else { g }
         },
         _ => f,
     }
     // with nothing left unchecked, all of them ran
     let ran = if skipped.is_empty() { Ran { context: "", values: map(), files: map() } } else { ran }
-    Ok((f, Some(Plan { record, skipped, used, memo, known, ran })))
+    Ok((f, Some(Plan { record, skipped, used, memo, known, ran, roots })))
 }
 
-// Whether name `w` then symbol `sym` makes a module's bodies parsed and
-// checked in full even when unchanged: an embed call (the loader reads
-// the files), a use of a module whose conversions are written from the
-// checked bodies, or `default()`.
-fn lazy_refused(w: Str, sym: Str) -> Bool {
-    match sym {
-        "(" => w == "embed" || w == "embed_bytes" || w == "embed_dir" || w == "default",
-        _ => converting().contains(w),
-    }
+// Whether a file that says `d` is parsed and checked in full by each build, even
+// when unchanged: the loader reads what it embeds, and one for release has the
+// conversions written for every body (derive.expand). `tables`: `has_tables`.
+fn always_read(d: links.Declared, dev: Bool, tables: Bool) -> Bool {
+    d.embeds || needs_all(d, dev, tables)
+}
+
+// Whether `rebuilt` leaves a change to a file that says `d` to the build of the
+// whole program. A query is checked against the tables of [sql] and those that
+// other bodies make (queries.problems).
+fn needs_all(d: links.Declared, dev: Bool, tables: Bool) -> Bool {
+    d.refused || tables && d.queries || !dev && (d.embeds || d.converts)
 }
 
 // The units of `p` whose bodies an earlier build checked as they are
 // (`kept`: each unit's key digest), and their files.
-fn plan_skips(p: loader.Program, dev: Bool, tests: Bool, kept: Map[Str, Str], ran: Ran, mut memo: Map[Str, links.Declared], mut known: Map[Str, (Str, Str)]) -> (Map[Str, Bool], Map[Int, Bool]) {
+fn plan_skips(p: loader.Program, dev: Bool, tests: Bool, tables: Bool, kept: Map[Str, Str], ran: Ran, mut memo: Map[Str, links.Declared], mut known: Map[Str, (Str, Str)]) -> (Map[Str, Bool], Map[Int, Bool]) {
     let mut skipped: Map[Str, Bool] = map()
     let mut skip: Map[Int, Bool] = map()
     let mods = converting()
-    // (with one of them by another name, `lazy_refused` would not see it)
+    // (with one of them by another name, `Declared.converts` would not say it,
+    // nor does it of a call on a gRPC client)
     let named = p.std_modules.filter(|x| mods.contains(x.1))
-    if kept.is_empty() || named.any(|x| x.1 == "grpc" || x.0 != x.1) {
+    if kept.is_empty() || !dev && named.any(|x| x.1 == "grpc" || x.0 != x.1) {
         return (skipped, skip)
     }
     let us = units_of(p.items, p.files, p, tests, ran.values, mut memo, mut known, dev)
     for u in us.units {
         let files = (us.own.get(u.name) ?? map()).keys().filter(|k| k < p.files.len())
         let refused = files.any(|k| match memo.get(us.ids[k]) {
-            Some(d) => d.refused,
+            Some(d) => always_read(d, dev, tables),
             None => true,
         })
         if !u.lib && !refused && kept.get(u.name) == Some(u.key) {
@@ -3573,14 +3612,15 @@ fn run_again(p: loader.Program, us: Units, ran: Ran, skipped: Map[Str, Bool], me
     }
     ran.context != us.context || own.any(|u| !skipped.contains(u)) || ran.files.entries().any(|e| {
         // (a file that may embed others is the same text whatever they say)
-        let embeds = !e.0.starts_with("<std>") && (memo.get(e.1).map(|m| m.refused) ?? false)
+        let embeds = !e.0.starts_with("<std>") && (memo.get(e.1).map(|m| m.refused || m.embeds) ?? false)
         embeds || ids.get(e.0) != Some(e.1)
     })
 }
 
 // Write down what a build of `us` checked (`dev_load`): every unit, since
-// the build has no errors, and the built-in methods called.
-fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: List[Str], memo: Map[Str, links.Declared], whole: List[Str]) {
+// the build has no errors, the built-in methods called, and what was called
+// of each library's (`roots`).
+fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: List[Str], memo: Map[Str, links.Declared], roots: List[(Str, List[Str])], whole: List[Str]) {
     let r = match p.record {
         Some(r) => r,
         None => {
@@ -3623,7 +3663,19 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
     }
     let values = p.ran.values.merge(unit_values(f.consts))
     let ran = if values.is_empty() { [] } else { ["c " + us.context] + values.entries().map(|e| "v {e.0}\t{e.1}") + from.entries().map(|e| "r {e.0}\t{e.1}") }
-    let lines = [checked_magic()] + us.units.filter(quiet).map(|u| "u {u.name}\t{u.key}") + mods + digests + all.keys().sort().map(|u| "b " + u) + ran + whole
+    // (a body left out may have one that no unit asks for, in a test)
+    let mut asked: Map[Str, Bool] = map()
+    for r in roots {
+        for x in r.1 {
+            asked[x] = true
+        }
+    }
+    let lazy = |k: Int| us.own.entries().any(|x| p.skipped.contains(x.0) && x.1.contains(k))
+    let uses = f.converted.filter(|u| u.file < files.len() && (u.here || asked.contains(u.made) || lazy(u.file))).map(|u| "Z " + ([u.made, u.form, files[u.file].path, match u.on {
+        Some(t) => lower.encode_ty(t),
+        None => "",
+    }] + u.insts.map(|x| x.0 + " " + lower.encode_ty(x.1))).join("\t"))
+    let lines = [checked_magic()] + us.units.filter(quiet).map(|u| "u {u.name}\t{u.key}") + mods + digests + all.keys().sort().map(|u| "b " + u) + roots.map(|r| "R " + ([r.0] + r.1).join("\t")) + uses + ran + whole
     write_record(fs, n, r, lines)
     n.prune(fs, paths.dirname(r))
 }
@@ -3646,8 +3698,8 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 // ones that changed, and so are the groups of generic instances (`Group`).
 //
 // Anything else is for the build of the whole program: another `use`, a
-// mistake, a declaration that changed in a module that converts json and the
-// like, a use of a function no earlier build has in the cache, a file made or
+// mistake, a change to a type that is converted to json or the like, a use of a
+// conversion or a function no earlier build has in the cache, a file made or
 // gone that a `use` could mean, and for a release build any edit outside a
 // function's body. `rebuilt` says nothing then, and has done nothing that shows.
 // LIMEN_KEEP_CHECKED=units builds the whole program each time.
@@ -3660,6 +3712,9 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 // `rebuilt` begins again with them among the units to make.
 //
 // The rest of the record, each with its numbers those of the `F` lines:
+//   R UNIT FN...       a library's unit's roots (native.Objects)
+//   Z FN FORM PATH ON PARAMETER TYPE...
+//                      a use of a conversion (derive.Use)
 //   w AROUND           what every unit's key has (Within)
 //   F PATH ID          each file, in order (file_id)
 //   P FILE NAME ROOT DIR PACKAGE MAIN LIMITED
@@ -3668,7 +3723,6 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 //   X FILE OTHER       a file that has methods of the module FILE
 //   U NAME LIB CONTEXT each unit, what its key begins with, and
 //   O UNIT FILE        its files
-//   R UNIT FN...       a library's unit's roots (native.Objects)
 //   Q GROUP CONTEXT REQUEST...
 //                      a group of the shared part (`Group`)
 //   G FN DIGEST        a function a unit of a release build has a copy of
@@ -3684,12 +3738,11 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 
 // What the record says of the whole program `f`, checked as `c`; nothing
 // for a program `rebuilt` leaves alone.
-fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stamp.Slot, roots: List[(Str, List[Str])], copied: List[Str], groups: List[Group]) -> List[Str] {
+fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stamp.Slot, copied: List[Str], groups: List[Group]) -> List[Str] {
     let p = f.loaded
     let libs = ffi.libs(c.items)
-    // (shape descriptions are written for the whole program, and grpc has
-    // every unit made again)
-    let alone = m.on.is_none() && p.only == "" && !p.placed.is_empty() && !p.std_modules.any(|x| x.0 != x.1 || x.1 == "shape" || x.1 == "grpc") && !libs.contains(native.ui_lib())
+    // (shape descriptions are written for the whole program)
+    let alone = m.on.is_none() && p.only == "" && !p.placed.is_empty() && !p.std_modules.any(|x| x.0 != x.1 || x.1 == "shape" || !m.dev && x.1 == "grpc") && !libs.contains(native.ui_lib())
     let inputs = match p.inputs {
         Some(i) if alone => i,
         _ => {
@@ -3721,9 +3774,6 @@ fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stam
                 lines.push(("X ", ["{file}", "{k}"]))
             }
         }
-    }
-    for (u, rs) in roots {
-        lines.push(("R ", [u] + rs))
     }
     for g in groups {
         lines.push(("Q ", group_words(g)))
@@ -3833,6 +3883,9 @@ struct Whole {
     ran: Map[Str, Bool],
     owners: List[(Str, List[Str])],
     roots: List[(Str, List[Str])],
+    // `Z`: the conversions written, and the types they are of
+    made: Map[Str, Bool],
+    converted: Map[Str, Bool],
     copied: Map[Str, Str],
     asked: List[Str],
     libs: List[Str],
@@ -3846,7 +3899,7 @@ fn whole_of(text: Str) -> Option[Whole] {
     if lines[0] != checked_magic() || !text.ends_with("\nend\n") || !lines.any(|l| l.starts_with("w ")) {
         return None
     }
-    let mut w = Whole { lines, contexts: map(), around: "", groups: [], files: [], placed: [], more: map(), units: [], own: map(), digests: map(), declared: map(), values: map(), ran: map(), owners: [], roots: [], copied: map(), asked: [], libs: [], tests: [], linked: [] }
+    let mut w = Whole { lines, contexts: map(), around: "", groups: [], files: [], placed: [], more: map(), units: [], own: map(), digests: map(), declared: map(), values: map(), ran: map(), owners: [], roots: [], made: map(), converted: map(), copied: map(), asked: [], libs: [], tests: [], linked: [] }
     let mut uses: Map[Int, List[(Str, Int)]] = map()
     for l in lines.skip(1) {
         if l.len() < 2 {
@@ -3890,6 +3943,15 @@ fn whole_of(text: Str) -> Option[Whole] {
             },
             ("V ", [v, ..enums]) => w.owners.push((v, enums)),
             ("R ", [u, ..rs]) => w.roots.push((u, rs)),
+            ("Z ", [made, _, _, _, ..ts]) => {
+                w.made[made] = true
+                for t in ts {
+                    let mut at = (t.index_of(" ") ?? 0) + 1
+                    for n in lower.names_of("", [("", lower.decode_ty(t, mut at))]) {
+                        w.converted[n] = true
+                    }
+                }
+            },
             ("Q ", [name, context, ..requests]) => w.groups.push(Group { name, context, requests: requests.map(|r| r.replace("\u{1f}", "\t")) }),
             ("G ", [f, d]) => {
                 w.copied[f] = d
@@ -3972,7 +4034,7 @@ fn told(self: Whole, known: Map[Str, (Str, Str)], dev: Bool, tests: Bool) -> Lis
             continue
         }
         if let Some(was) = self.declared.get(id) && let Ok((parsed, _)) = parser.parse_file(text, k, 1) {
-            let d = links.scan(text, fn_places(parsed.items).spots(k), self.used_by(k), false, lazy_refused)
+            let d = links.scan(text, fn_places(parsed.items).spots(k), self.used_by(k), false, converting())
             declared[now] = d
             moved = moved || d.whole != was.whole
         } else {
@@ -4015,6 +4077,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     let record = record_path(cx, target.key(None, env) + profile_key(m), n, file, m.tests)?
     let w = whole_of(fs.read(n.in_fs(record)) ?? "")?
     let std = sources.std()
+    let tables = has_tables(cx, file)
     // the files as they are now, and which changed
     let mut known: Map[Str, (Str, Str)] = map()
     let mut files: List[diag.Source] = []
@@ -4060,8 +4123,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         }
     }
     for k in changed {
-        // (one that converts json is likely to go on doing so)
-        if w.ran.contains(files[k].path) || (w.declared.get(w.files[k].1)?).refused {
+        if w.ran.contains(files[k].path) || needs_all(w.declared.get(w.files[k].1)?, m.dev, tables) {
             return None
         }
         full[k] = true
@@ -4069,7 +4131,14 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     // and all they reach
     let mut want = w.reached(full)?
     let _ = phases.noted(tm, "plan", t0, "{changed.len()} changed, {want.len()} of {files.len()} files")
-    let mut loaded = if want.is_empty() { None } else { Some(loader.load_part(std, files, w.placed, want, full, copies, tm)?) }
+    // where the files each module embeds may be, as the last load found it
+    let mut embed_roots: Map[Str, List[Str]] = map()
+    for q in w.asked {
+        if let Some((path, roots)) = stamp.embed_roots(q) {
+            embed_roots[path] = roots
+        }
+    }
+    let mut loaded = if want.is_empty() { None } else { Some(loader.load_part(fs, place, std, files, w.placed, want, full, copies, embed_roots, tm)?) }
     let t0 = phases.now(tm)
     // what the changed files declare now, and what that makes of the units: a
     // development build makes those again that lead to something else than they
@@ -4090,9 +4159,9 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         let mut changes: List[(Str, links.Declared, links.Declared)] = []
         for k in changed {
             let was = w.declared.get(w.files[k].1)?
-            let now = links.scan(files[k].text, at.spots(k), w.used_by(k), false, lazy_refused)
+            let now = links.scan(files[k].text, at.spots(k), w.used_by(k), false, converting())
             // (a function in a unit that had none in this file)
-            if now.refused || now.uses != was.uses || !m.dev && now.whole != was.whole || at.own.entries().any(|e| e.1.contains(k) && !(w.own.get(e.0) ?? []).contains(k)) {
+            if needs_all(now, m.dev, tables) || now.uses != was.uses || !m.dev && now.whole != was.whole || at.own.entries().any(|e| e.1.contains(k) && !(w.own.get(e.0) ?? []).contains(k)) {
                 return None
             }
             declared[ids[k]] = now
@@ -4108,6 +4177,16 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
             let (_, now_of_units, now) = w.contexts_now(modules, true, m.tests)
             let (_, _, then) = w.contexts_now(was, true, m.tests)
             contexts = now_of_units
+            // a conversion of what changed is written into the json unit or the
+            // like, by the build of the whole program
+            let types = w.converted.keys()
+            if m.dev && !types.is_empty() {
+                let mut a = links.graph(modules, false)
+                let mut b = links.graph(was, false)
+                if a.context_of(types) != b.context_of(types) {
+                    return None
+                }
+            }
             let held = (full.len(), want.len(), copies)
             for (u, lib) in w.units {
                 if contexts.get(u) != w.contexts.get(u) && !again.contains(u) {
@@ -4148,7 +4227,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
             }
             want = w.reached(from)?
             if held != (full.len(), want.len(), copies) {
-                loaded = Some(loader.load_part(std, files, w.placed, want, full, copies, tm)?)
+                loaded = Some(loader.load_part(fs, place, std, files, w.placed, want, full, copies, embed_roots, tm)?)
             }
         }
         let _ = phases.noted(tm, "declarations", t0, "{again.len() - before} units name what changed")
@@ -4158,11 +4237,39 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
             }
         }
     }
+    // the files that were embedded, which are as they were, and no others
+    let mut embedded: Map[Str, List[Str]] = map()
+    if let Some(p) = loaded && m.dev {
+        let inputs = p.inputs ?? []
+        let mut asks: Map[Str, Bool] = map()
+        for q in slot.asked(inputs) {
+            asks[q] = true
+        }
+        let mut reads: Map[Str, Bool] = map()
+        for k in full.keys() {
+            reads[files[k].path] = true
+        }
+        let had = w.asked.filter(|q| stamp.embed_roots(q).map(|x| reads.contains(x.0)) ?? false).distinct()
+        if had.len() != asks.len() || !had.all(|q| asks.contains(q)) {
+            return None
+        }
+        for i in inputs {
+            if let Embed(file, _, call) = i {
+                embedded[file] = (embedded.get(file) ?? []) + [call.name + "\0" + call.path + "\0" + stamp.found_digest(call.found)]
+            }
+        }
+    }
     let part = match loaded {
         Some(p) => {
             // (the files that [sql] names are as they were: `w.asked`)
             let p = { p with schemas: schemas_of(cx, file)?, std_modules: w.placed.filter(|x| want.contains(x.file) && files[x.file].path.starts_with("<std>/")).map(|x| (x.name, paths.basename(files[x.file].path).replace(".lmn", ""))) }
-            Some(part_checked(tm, { w with owners }, p, files, want, full, copies, m.dev)?)
+            let mut made: Map[Int, Bool] = map()
+            for u in again.keys() {
+                for k in w.own.get(u) ?? [] {
+                    made[k] = true
+                }
+            }
+            Some(part_checked(tm, { w with owners }, p, files, want, full, made, copies, m.dev)?)
         },
         None => None,
     }
@@ -4185,7 +4292,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     }
     let mut digests = w.digests
     for u in again.keys() {
-        digests[u] = unit_key(contexts.get(u)?, (w.own.get(u) ?? []).sort().map(|k| files[k].path + "\0" + ids[k] + "\0"), None)
+        digests[u] = unit_key(contexts.get(u)?, (w.own.get(u) ?? []).sort().map(|k| files[k].path + "\0" + ids[k] + "\0" + (embedded.get(files[k].path) ?? []).join("\0")), None)
     }
     let mut units: List[native.Unit] = []
     for (name, lib) in w.units {
@@ -4212,7 +4319,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         },
         None => None,
     }
-    let last = native.Last { keys: was, roots: w.roots, parts: w.groups.map(|g| (g.name, g.requests)) }
+    let last = native.Last { keys: was, roots: w.roots, parts: w.groups.map(|g| (g.name, g.requests)), sure: true }
     let thunks = |fns: List[ir.Fn]| match decls {
         Some((ds, files, starts, _)) => thunks_c(ds, files, starts, fns),
         None => "",
@@ -4373,6 +4480,13 @@ fn linked(cx: Ctx, how: Str, exe: Str, from: Str) -> List[Str] {
     }
 }
 
+// Whether the limen.toml of `file` has an [sql] with something in it, or may.
+fn has_tables(cx: Ctx, file: Str) -> Bool {
+    let Some(toml) = loader.find_manifest(cx.fs, cx.place, file) else { return false }
+    let src = cx.fs.read(cx.place.locate(toml)) ?? "sql"
+    src.contains("sql") && package.parse(0, toml, src).map(|m| !m.schemas.is_empty()) ?? true
+}
+
 // What [sql] of the limen.toml of `file` names, read; None when it cannot be.
 fn schemas_of(cx: Ctx, file: Str) -> Option[List[loader.Tables]] {
     let Some(toml) = loader.find_manifest(cx.fs, cx.place, file) else { return Some([]) }
@@ -4385,8 +4499,8 @@ fn schemas_of(cx: Ctx, file: Str) -> Option[List[loader.Tables]] {
 // The files `want` of the program `w`, as `loader.load_part` gave them (`p`),
 // checked; None when there is a mistake in them. Only those in
 // `full` have their bodies, and with `copies` (a release build's) those have
-// the bodies units get copies of.
-fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: List[diag.Source], want: Map[Int, Bool], full: Map[Int, Bool], copies: Bool, dev: Bool) -> Option[Part] {
+// the bodies units get copies of. `again`: the files of the units made again.
+fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: List[diag.Source], want: Map[Int, Bool], full: Map[Int, Bool], again: Map[Int, Bool], copies: Bool, dev: Bool) -> Option[Part] {
     let std = sources.std()
     if platforms.mentioned(p.items) {
         return None
@@ -4413,7 +4527,11 @@ fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: Li
     }
     // whether a dependency may have what a bound gives it, all the program
     // says (caps.check)
-    if w.placed.any(|m| m.package.is_some() || m.limited) && typecheck.lends(c) {
+    let mut of_std: Map[Str, Bool] = map()
+    for m in w.placed.filter(|m| files[m.file].path.starts_with("<std>")) {
+        of_std[m.name] = true
+    }
+    if w.placed.any(|m| m.package.is_some() || m.limited) && typecheck.lends(c, of_std) {
         return None
     }
     // and so is whether a limited module may have what a closure in it takes,
@@ -4427,22 +4545,25 @@ fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: Li
             return None
         }
     }
-    if !copies {
-        return Some(part_of(p, c, methods))
-    }
     // the whole program's build says what it warns of
     if !dev && !(p.warnings + c.diags + conv.diags).is_empty() {
         return None
     }
-    // a body units have copies of may use a conversion (derive.expand)
+    // a body may use a conversion (derive.expand). In a development build the
+    // json unit and the like are in the cache with what the last build's units
+    // called, so only what the changed ones call is looked for.
     let std_module = |name: Str| if w.placed.any(|m| want.contains(m.file) && m.name == name && files[m.file].path == "<std>/" + name + ".lmn") { Some(name) } else { None }
     let rows = ["sql", "postgres", "mysql"].filter(|q| std_module(q).is_some())
-    match derive.expand(std_module("json"), std_module("yaml"), std_module("toml"), rows, std_module("protobuf"), None, None, p.items, c, conv.convs) {
+    match derive.expand(std_module("json"), std_module("yaml"), std_module("toml"), rows, std_module("protobuf"), if dev { std_module("grpc") } else { None }, None, p.items, c, conv.convs, names: dev) {
         None => Some(part_of(p, c, methods)),
         Some(x) if !x.diags.is_empty() => None,
+        // (one that no earlier build has written, in what is made again: that
+        // of an instance is found out when json's unit does not have it, and
+        // functions of a package that nothing calls have some that are not)
+        Some(x) if dev && !x.uses.all(|u| w.made.contains(u.made) || !again.contains(u.file)) => None,
         Some(x) => {
             let p = { p with items: x.items, next_id: x.next_id }
-            let c = typecheck.check(p, methods, { how with written: true })
+            let c = typecheck.check(p, methods, { how with written: true, declared: Some(c.declared), kept: if dev { c.parts.filter(|k, _| !x.changed.contains(k)) } else { map() } })
             if c.diags.is_empty() || dev && !c.diags.any(|d| !d.warning) { Some(part_of(p, c, methods)) } else { None }
         },
     }

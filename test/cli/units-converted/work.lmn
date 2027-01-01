@@ -1,0 +1,11 @@
+use json
+use types
+
+pub fn go(n: Int) -> Str {
+    let s = types.Spec { size: n, id: types.Id { n: 1 } }
+    json.encode(s) + json.stringify(types.to(s))
+}
+
+pub fn role() -> Str {
+    embed("role.txt")
+}

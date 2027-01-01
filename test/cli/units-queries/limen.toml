@@ -1,0 +1,5 @@
+[package]
+name = "t"
+
+[sql]
+sqlite = "m"
