@@ -28,6 +28,13 @@
     "this value is an `Email`, but `id` is `bigserial`",
     "`Swapped.id` is an `Email`, but the column `id` is `bigserial`"
    ]},
+  {"name": "what embeds the migrations, or other SQL, is checked all the same", "run": ["limen", "check", "--json", "embeds.lmn"],
+   "codes": ["E0172", "E0172", "E0172"],
+   "diags_say": [
+    "`users` has no column `emial`; did you mean `email`?",
+    "there is no table `old`",
+    "`posts` has no column `titel`; did you mean `title`?"
+   ]},
   {"name": "SQLite and MySQL", "run": ["limen", "check", "--json", "lite/main.lmn"],
    "codes": ["E0172", "E0172", "E0172"],
    "diags_say": [

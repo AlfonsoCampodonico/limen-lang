@@ -1,0 +1,13 @@
+// A file that runs the migrations itself, and some SQL of its own.
+use postgres
+
+fn start(db: postgres.Db) -> Result[List[postgres.Row], IoError] {
+    let _ = db.migrate(embed_dir("migrations"))?
+    let _ = db.exec(postgres.raw(embed("extra.sql")))?
+    let _ = db.query(postgres"SELECT anything FROM extra")?
+    let _ = db.query(postgres"SELECT emial FROM users")?
+    let _ = db.query(postgres"SELECT id FROM old")?
+    db.query(postgres"SELECT titel FROM posts")
+}
+
+fn main(root: Root) {}
