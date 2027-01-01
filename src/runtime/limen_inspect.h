@@ -17,7 +17,7 @@
 #ifdef W_INSPECT
 #include <signal.h>
 #include <time.h>
-#include <ucontext.h>
+#include <sys/ucontext.h>   /* ucontext_t alone: on macOS the other one asks for more */
 #ifdef __linux__
 #include <sys/auxv.h>
 #include <sys/syscall.h>

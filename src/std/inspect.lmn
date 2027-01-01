@@ -399,6 +399,9 @@ pub fn text(self: Report, top: Int = 25) -> Str {
     if let Some(g) = self.groups {
         return self.about + "\n\n" + g
     }
+    if self.stacks.is_empty() {
+        return self.about + "\n"
+    }
     let total = self.stacks.sum_by(|s| s.numbers[self.main]).max(1)
     let mut own: Map[Str, Int] = map()
     let mut with_calls: Map[Str, Int] = map()
