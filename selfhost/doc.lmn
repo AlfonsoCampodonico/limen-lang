@@ -88,6 +88,13 @@ pub fn doc_above(text: Str, bs: List[Int], off: Int) -> Str {
     acc.reverse().join("\n")
 }
 
+// Where a struct starts: at its name, or the first of its attributes, which
+// may be on several lines.
+pub fn struct_start(s: ast.StructDecl) -> ast.Span {
+    let attrs = [s.deprecated.map(|x| x.1), s.derive.map(|x| x.1), s.tags.map(|x| x.1)].flat_map(|o| o.map(|a| [a]) ?? [])
+    attrs.fold(s.span, |first, a| if a.lo < first.lo { a } else { first })
+}
+
 // The comment block that opens the file, when a blank line separates it from
 // what follows, or the file's first `use` does.
 fn module_comment(text: Str) -> Str {
@@ -379,7 +386,7 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
                     continue
                 }
                 let fields = shown_fields(s, all).map(|fd| Member { name: fd.name, sig: field_sig(text, s, fd), doc: doc_above(text, bs, fd.span.lo) })
-                types.push(entry(fmt.struct_word(s), s.name, plat_line(s.plat) + attr_line(text, s.deprecated) + struct_sig(text, s, all), doc_above(text, bs, s.span.lo), fields))
+                types.push(entry(fmt.struct_word(s), s.name, plat_line(s.plat) + attr_line(text, s.deprecated) + struct_sig(text, s, all), doc_above(text, bs, struct_start(s).lo), fields))
             },
             IEnum(e) => {
                 if !shown(e.public) {

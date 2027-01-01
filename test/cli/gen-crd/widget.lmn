@@ -1,0 +1,73 @@
+// Every form a type can take.
+use json
+use k8s
+use kube
+
+// Widgets of all sorts.
+//
+// A second paragraph,
+// on two lines.
+@deprecated("use Gadget")
+@tag("crd.short=wd, wdg", "crd.categories=all", "crd.rule=self.spec.small <= 100", "crd.convert=ops/widget-operator:9443")
+pub struct Widget {
+    pub api_version: Option[Str] @key("apiVersion"),
+    pub kind: Option[Str],
+    pub metadata: Option[k8s.ObjectMeta],
+    pub spec: Spec,
+    pub status: Option[Status],
+}
+
+pub fn widgets() -> kube.Collection[Widget] {
+    kube.collection("example.com/v1", "Widget", "widgets", false, "", |v| json.from_value(v), |x| json.to_value(x))
+}
+
+pub struct Pair[A] {
+    pub left: A,
+    pub right: Option[A],
+}
+
+// Where the files come from.
+pub enum Source {
+    // a git repository
+    Git(Git),
+    Url(Str),
+}
+
+pub struct Git {
+    pub url: Str,
+    pub branch: Str @tag("crd.default=main"),
+}
+
+pub type Percent = UInt8 where ..=100
+pub type TeamId = distinct Str
+pub type Seat = distinct Int where 1..=400
+
+pub struct Spec {
+    pub small: UInt8,
+    pub signed: Option[Int32],
+    pub big: Option[UInt64],
+    pub ratio: Option[Float],
+    pub on: Bool @tag("crd.default=true", "crd.column"),
+    pub size: Option[Int[B]],
+    pub percent: Percent @tag("crd.default=50", "crd.wide=Percent"),
+    pub team: Option[TeamId],
+    pub seat: Seat @tag("crd.default=7"),
+    pub replicas: Int @tag("crd.default=1", "crd.scale"),
+    pub surge: k8s.IntOrString @tag("crd.default=25%", "crd.column=Surge"),
+    pub other_surge: Option[k8s.IntOrString] @key("otherSurge") @tag("crd.default=3"),
+    pub source: Option[Source],
+    pub pair: Pair[Str] @tag("crd.default=\{\"left\": \"a\"}"),
+    pub holes: Option[List[Option[Int]]],
+    pub names: List[Str] @tag("crd.set", "crd.items=1..=8", "crd.default=[\"a\"]"),
+    pub ports: Option[Map[Str, Git]] @tag("crd.items=..=4"),
+    pub anything: Option[json.Value],
+    pub resources: Option[k8s.ResourceRequirements],
+    pub selector: Option[k8s.LabelSelector],
+    pub dotted: Option[Str] @key("a.b") @tag("crd.column=Dotted"),
+}
+
+pub struct Status {
+    pub replicas: Int @tag("crd.default=0", "crd.scale"),
+    pub selector: Option[Str] @tag("crd.scale"),
+    pub since: Option[Str] @tag("crd.format=date-time", "crd.column"),
+}

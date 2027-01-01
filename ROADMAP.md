@@ -68,6 +68,8 @@ out on iOS.
   try every order of their tasks (`for all orders`).
 - After 0.9.32 too: `todo()` for code still to be written. The program builds,
   and a warning says what type goes there.
+- After 0.9.32, for operators: a CustomResourceDefinition written from its
+  Limen types (`limen gen app.lmn -o crd.yaml`).
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
   WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
   `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,

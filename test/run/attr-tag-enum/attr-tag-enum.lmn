@@ -1,0 +1,3 @@
+@tag("a")
+enum E { A }
+fn main() {}

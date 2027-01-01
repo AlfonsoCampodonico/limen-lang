@@ -308,7 +308,7 @@
       "exit": 2,
       "stdout": "",
       "stderr_has": [
-        "limen: gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON), a C library's HEADER.h or a microcontroller's CHIP.svd"
+        "limen: gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON), a C library's HEADER.h, a microcontroller's CHIP.svd, or a FILE.lmn with the types of a custom resource"
       ]
     },
     {

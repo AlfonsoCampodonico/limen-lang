@@ -1,4 +1,4 @@
-// __NAME__: runs each App (crd.yaml) as a Deployment and a Service, and says
+// __NAME__: runs each App (app.lmn) as a Deployment and a Service, and says
 // in its status how many of its pods are ready.
 //
 //   limen test
@@ -38,7 +38,7 @@ fn plan(a: app.App) -> Result[Plan, dyn Error] {
                 metadata: Some(k8s.object_meta(labels: Some(labels))),
                 spec: Some(k8s.pod_spec([container])),
             ),
-            replicas: Some(a.spec.replicas ?? 1),
+            replicas: Some(a.spec.replicas),
         )),
     )
     let port = k8s.service_port(80, target_port: Some(k8s.port(a.spec.port)))
@@ -47,13 +47,13 @@ fn plan(a: app.App) -> Result[Plan, dyn Error] {
 }
 
 // The status an App should show, given its Deployment as the cluster has it.
-fn status(a: app.App, d: k8s.Deployment) -> app.AppStatus {
-    let want = a.spec.replicas ?? 1
+fn status(a: app.App, d: k8s.Deployment) -> app.Status {
+    let want = a.spec.replicas
     let ready = d.status?.ready_replicas ?? 0
-    app.app_status(
+    app.Status {
         ready: Some("{ready}/{want}"),
         message: Some(if ready >= want { "running" } else { "waiting for pods" }),
-    )
+    }
 }
 
 // ---------- making it so ----------
@@ -109,7 +109,10 @@ fn main(root: Root) -> Result[(), dyn Error] {
 // ---------- tests ----------
 
 fn example() -> app.App {
-    app.app(app.app_spec("nginx:1.27", 80, replicas: Some(2)), metadata: Some(k8s.object_meta(name: Some("web"), namespace: Some("shop"))))
+    app.app(
+        k8s.object_meta(name: Some("web"), namespace: Some("shop")),
+        app.Spec { image: "nginx:1.27", replicas: 2, port: 80, env: None },
+    )
 }
 
 test "an App becomes a Deployment and a Service" {

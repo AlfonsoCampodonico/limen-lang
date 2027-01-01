@@ -1924,7 +1924,7 @@ fn attr_usage(name: Str) -> Str {
     } else if name == "derive" {
         "`@derive` takes the names of what the compiler writes for the type: `@derive(eq, show)`"
     } else if name == "tag" {
-        "`@tag` takes one or more strings, a library's own words for the field: `@tag(\"table.skip\")`"
+        "`@tag` takes one or more strings, a library's own words for the field or the struct: `@tag(\"table.skip\")`"
     } else if name == "os" {
         "`@os` takes one or more systems, of `\"linux\"`, `\"macos\"`, `\"wasi\"`, `\"bare\"` and `\"ios\"`: `@os(\"linux\")`"
     } else if name == "arch" {
@@ -1976,7 +1976,7 @@ fn attr_string(p: Parser, a: Attr) -> Result[(Str, ast.Span), ParseError] {
     }
 }
 
-// The strings `@tag` takes, each a library's own word for the field (SPEC
+// The strings `@tag` takes, each a library's own word for the field or the struct (SPEC
 // 4), with the attribute's span: at least one, each on one line, plain,
 // not empty, and none twice.
 fn attr_tags(p: Parser, a: Attr) -> Result[(List[Str], ast.Span), ParseError] {
@@ -2366,12 +2366,12 @@ fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, Pa
         if a.name == "tag" {
             // its strings are `tags_of`'s
             match place {
-                AtField => {},
+                AtField | AtStruct => {},
                 AtEmbed(ty) => {
-                    return Err(error("E0126", a.span, "`@tag` goes on a struct field").note("give it a field name to tag it, as in `{ty.to_lower()}: {ty} @tag(\"word\")`"))
+                    return Err(error("E0126", a.span, "`@tag` goes on a struct field or a struct").note("give it a field name to tag it, as in `{ty.to_lower()}: {ty} @tag(\"word\")`"))
                 },
                 _ => {
-                    return Err(error("E0126", a.span, "`@tag` goes on a struct field"))
+                    return Err(error("E0126", a.span, "`@tag` goes on a struct field or a struct"))
                 },
             }
             continue
@@ -2464,7 +2464,7 @@ fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, Pars
                 _ => {},
             }
             let a = apply_attrs(p, AtStruct, attrs)?
-            Ok(IStruct({ s with deprecated: a.deprecated, derive: derive_of(p, attrs)?, plat: plat_of(p, attrs)? }))
+            Ok(IStruct({ s with deprecated: a.deprecated, derive: derive_of(p, attrs)?, tags: tags_of(p, attrs)?, plat: plat_of(p, attrs)? }))
         },
         IEnum(e) => {
             let a = apply_attrs(p, AtEnum, attrs)?
@@ -2872,6 +2872,7 @@ fn parse_struct(p: Parser) -> Parsed[ast.Item] {
         deprecated: None,
         plat: None,
         derive: None,
+        tags: None,
         bits: None,
         device: None,
         hides: false,
@@ -2913,6 +2914,7 @@ fn parse_bits(p: Parser) -> Parsed[ast.Item] {
         deprecated: None,
         plat: None,
         derive: None,
+        tags: None,
         bits: Some(ast.Bits { base, width, at: fields.map(|f| f.1) }),
         device: None,
         hides: false,
@@ -2996,6 +2998,7 @@ fn parse_device(p: Parser) -> Parsed[ast.Item] {
         deprecated: None,
         plat: None,
         derive: None,
+        tags: None,
         bits: None,
         device: Some(ast.Device { chip, regs: fields.map(|f| f.1) }),
         hides: false,
@@ -3295,7 +3298,7 @@ fn foreign_struct(p: Parser, lib: Str, public: Bool) -> Parsed[ast.Item] {
         return Err(error("E0003", p.span(), "a foreign struct cannot have type parameters"))
     }
     let (fields, p) = comma_list(p.need("\{")?, "\}", foreign_field)?
-    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, grows: None, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty), block: [] }), deprecated: None, plat: None, derive: None, bits: None, device: None, hides: false }
+    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, grows: None, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty), block: [] }), deprecated: None, plat: None, derive: None, tags: None, bits: None, device: None, hides: false }
     Ok((IStruct(d), p))
 }
 
