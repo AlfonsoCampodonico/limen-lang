@@ -1,0 +1,176 @@
+// One handler for HTTP/1.1 and HTTP/2 (`http2.serve_both`), and one way to ask
+// for both (`http.upstream`, `http2.upstream`).
+use http
+use http2
+
+fn line(name: Str, value: Str) -> http.Header {
+    http.Header { name, value }
+}
+
+fn need[T](r: Result[T, IoError]) -> T {
+    match r {
+        Ok(x) => x,
+        Err(e) => panic(e.message()),
+    }
+}
+
+fn times(s: Str, n: Int) -> Str {
+    (0..<n).map(|_| s).join("")
+}
+
+fn handler(mut c: http.Call, freed: Chan[Str]) -> Result[(), IoError] {
+    let r = c.request
+    match r.path {
+        "/seen" => c.respond(http.text(200, "{r.method} {r.version} {r.header("host") ?? "-"} {r.header("x-a") ?? "-"} {c.body.length()}")),
+        "/shout" => {
+            c.send_head(200, [line("Content-Type", "text/plain"), line("Connection", "close")])?
+            while true {
+                let piece = c.body.read()?
+                if piece == "" { break }
+                c.send(piece.to_upper())?
+            }
+            let sums = c.body.trailers().map(|h| "{h.name}={h.value}").join(",")
+            c.finish([line("x-sum", if sums == "" { "none" } else { sums })])
+        },
+        // an answer that is a head alone, as gRPC's errors are
+        "/refuse" => {
+            c.send_head(200, [line("content-type", "application/grpc"), line("grpc-status", "12")])?
+            c.finish()
+        },
+        "/large" => {
+            c.send_head(200, [], Some(4000000))?
+            let piece = times("0123456789", 1000)
+            for _ in 0..<400 { c.send(piece)? }
+            c.finish()
+        },
+        "/count" => {
+            let mut n = 0
+            while true {
+                let piece = c.body.read()?
+                if piece == "" { break }
+                n = n + piece.len()
+            }
+            c.respond(http.text(200, "{n}"))
+        },
+        "/wait" => {
+            c.send_head(200)?
+            c.send("started")?
+            c.wait_gone()
+            freed.send("gone")
+            Err(Failed("nobody wants it"))
+        },
+        "/fails" => Err(Failed("on purpose")),
+        "/fails-late" => {
+            c.send_head(200)?
+            c.send("only this")?
+            c.flush()?
+            Err(Failed("on purpose"))
+        },
+        "/panics" => panic("on purpose"),
+        "/take" => match c.take() {
+            Ok(_) => Ok(()),
+            Err(e) => c.respond(http.text(501, e.message())),
+        },
+        _ => c.respond(http.text(404, "")),
+    }
+}
+
+fn all(mut x: http.Exchange) -> Result[Str, IoError] {
+    let mut out = ""
+    while true {
+        let piece = x.read()?
+        if piece == "" { return Ok(out) }
+        out = out + piece
+    }
+    Ok(out)
+}
+
+fn ask(up: http.Upstream, method: Str, path: Str, body: List[Str] = [], headers: List[http.Header] = [], trailers: List[http.Header] = []) -> Result[Str, IoError] {
+    let mut x = up.open(method, path, headers, chunked: !body.is_empty())?
+    defer x.end()
+    for b in body { x.send(b)? }
+    x.finish(trailers)?
+    let r = x.head()?
+    let text = all(mut x)?
+    // a copy read it, and this one has not seen the end
+    let _ = x.read()
+    Ok("{r.status} {if text.len() > 100 { "{text.len()} bytes" } else { text }} {x.trailers().map(|h| "{h.name}={h.value}").join(",")}")
+}
+
+fn main(root: Root) {
+    let clock = root.clock
+    let out = root.stdout
+    let l = need(root.listen.on("127.0.0.1:0"))
+    let url = "http://127.0.0.1:{l.port()}"
+    let stop: Chan[()] = channel(0)
+    let freed: Chan[Str] = channel(4)
+    let _ = group g interleaved {
+        g.go(|| {
+            let one = http.server(clock)
+            need({ http2.server(clock) with window: 256KiB }.serve_both_until(l, stop, one, |mut c: http.Call| handler(mut c, freed)))
+        })
+        let one = need(http.upstream(root.net, url))
+        let two = need(http2.upstream(root.net, clock, url))
+        for (name, up) in [("HTTP/1.1", one), ("HTTP/2", two)] {
+            out.print(name)
+            out.print("  seen    {ask(up, "GET", "/seen", headers: [line("X-A", "1"), line("Host", "shop.example")])}".replace(url, "URL"))
+            out.print("  shout   {ask(up, "POST", "/shout", ["abc", "def"], trailers: [line("x-crc", "7")])}")
+            out.print("  refuse  {ask(up, "POST", "/refuse", ["x"])}")
+            out.print("  head    {ask(up, "HEAD", "/large")}")
+            out.print("  large   {ask(up, "GET", "/large")}")
+            let piece = times("x", 50000)
+            out.print("  count   {ask(up, "POST", "/count", (0..<60).map(|_| piece))}")
+            out.print("  fails   {ask(up, "GET", "/fails")}")
+            out.print("  panics  {ask(up, "GET", "/panics")}")
+            out.print("  late    {ask(up, "GET", "/fails-late").is_err()}")
+            out.print("  path    {up.open("GET", "/a b").is_err()}")
+            // many at once, each with its own answer
+            let answers = group many {
+                for i in 0..<300 {
+                    many.go(|| ask(up, "POST", "/shout", ["a{i}"]) ?? "failed")
+                }
+            }
+            let wrong = (0..<300).filter(|i| !answers[i].starts_with("200 A{i} ")).len()
+            out.print("  many    {wrong} wrong")
+        }
+        out.print("  take    {ask(two, "GET", "/take")}")
+        // the client gives up, and the handler learns of it
+        let mut x = need(two.open("GET", "/wait"))
+        out.print("  wait    {x.read()}")
+        x.end()
+        out.print("  then    {freed.recv()}")
+        // read while another task sends, more than either side has room for
+        let mut x = need(two.open("POST", "/shout", chunked: true))
+        let sending = x
+        let got = group both interleaved {
+            both.go(|| {
+                let mut s = sending
+                let piece = times("y", 10000)
+                for _ in 0..<200 { need(s.send(piece)) }
+                need(s.finish())
+                0
+            })
+            both.go(|| {
+                clock.sleep(50ms)
+                {
+                    let mut r = x
+                    need(all(mut r)).len()
+                }
+            })
+        }
+        out.print("  both    {got}")
+        x.end()
+        // a time limit
+        let mut x = need(two.open("GET", "/wait", until: Some((clock, clock.now_ms() + 300ms))))
+        let _ = x.read()
+        out.print("  late    {x.read()}")
+        x.end()
+        out.print("  then    {freed.recv()}")
+        two.close_idle()
+        out.print("  again   {ask(two, "GET", "/refuse")}")
+        one.close_idle()
+        two.close_idle()
+        stop.close()
+    }
+    out.print("stopped")
+}

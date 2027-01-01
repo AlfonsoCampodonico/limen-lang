@@ -10,7 +10,9 @@ use url
 // The cluster, as far as routing depends on it. The functions give an object by
 // its namespace and name.
 pub struct World {
+    // GRPCRoutes are among them, as `api.as_http` has them
     pub routes: List[api.HTTPRoute],
+    pub policies: List[api.BackendTLSPolicy],
     pub grants: List[api.ReferenceGrant],
     // the labels of each namespace
     pub namespaces: Map[Str, Map[Str, Str]],
@@ -18,6 +20,10 @@ pub struct World {
     pub slices: fn(Str, Str) -> List[k8s.EndpointSlice],
     pub limit: fn(Str, Str) -> Option[api.RateLimit],
     pub signin: fn(Str, Str) -> Option[api.SignIn],
+    // the `ca.crt` of a ConfigMap
+    pub authority: fn(Str, Str) -> Option[Str],
+    // what is wrong with certificates to trust, "" when they can be used
+    pub certificates_problem: fn(Str) -> Str,
 }
 
 // Why something is not as its author wants it, as a condition says it.
@@ -70,16 +76,12 @@ pub fn shape(g: api.Gateway, l: api.Listens) -> Shape {
     } else {
         None
     }
-    let ours = api.RouteKind { api_group: Some(api.api_group()), kind: "HTTPRoute" }
-    let web = l.protocol == "HTTP" || l.protocol == "HTTPS"
+    let ours = if l.protocol == "HTTP" || l.protocol == "HTTPS" { ["HTTPRoute", "GRPCRoute"] } else { [] }
     let named = l.allowed_routes?.kinds ?? []
-    let good = named.filter(|k| is_http_route(k) && web)
-    let bad_kinds = named.find(|k| !(is_http_route(k) && web)).map(|k| problem("InvalidRouteKinds", "{k.kind} routes are not supported on this listener"))
-    Shape { accepted, conflicted, kinds: if good.is_empty() && !(web && named.is_empty()) { [] } else { [ours] }, bad_kinds }
-}
-
-fn is_http_route(k: api.RouteKind) -> Bool {
-    k.kind == "HTTPRoute" && (k.api_group ?? api.api_group()) == api.api_group()
+    let has = |k: api.RouteKind, kind: Str| k.kind == kind && (k.api_group ?? api.api_group()) == api.api_group()
+    let kinds = ours.filter(|kind| named.is_empty() || named.any(|k| has(k, kind))).map(|kind| api.RouteKind { api_group: Some(api.api_group()), kind })
+    let bad_kinds = named.find(|k| !ours.any(|kind| has(k, kind))).map(|k| problem("InvalidRouteKinds", "{k.kind} routes are not supported on this listener"))
+    Shape { accepted, conflicted, kinds, bad_kinds }
 }
 
 fn lets_in(w: World, g: api.Gateway, l: api.Listens, namespace: Str) -> Bool {
@@ -114,10 +116,11 @@ pub fn selects(s: k8s.LabelSelector, labels: Map[Str, Str]) -> Bool {
 // ---------- attaching ----------
 
 // A route at one of its parents: the listeners that take it, each with the host
-// names it answers there, or why none does.
+// names it answers there and what the route itself has for each, or why none
+// does.
 pub struct Attached {
     pub parent: api.ParentRef,
-    pub to: List[(api.Listens, List[Str])],
+    pub to: List[(api.Listens, List[(Str, Str)])],
     pub refused: Option[Problem],
 }
 
@@ -130,8 +133,8 @@ pub fn attach(w: World, r: api.HTTPRoute, g: api.Gateway) -> List[Attached] {
     (r.spec.parent_refs ?? []).filter(|p| is_parent(p, r, g)).map(|p| {
         let no = |reason: Str, message: Str| Attached { parent: p, to: [], refused: Some(problem(reason, message)) }
         let named = (g.spec.listeners ?? []).filter(|l| (p.section_name ?? l.name) == l.name && (p.port ?? l.port) == l.port)
-        let open = named.filter(|l| !shape(g, l).kinds.is_empty() && lets_in(w, g, l, api.namespace_of(r.metadata)))
-        let mut to: List[(api.Listens, List[Str])] = []
+        let open = named.filter(|l| shape(g, l).kinds.any(|k| k.kind == api.kind_of(r)) && lets_in(w, g, l, api.namespace_of(r.metadata)))
+        let mut to: List[(api.Listens, List[(Str, Str)])] = []
         for l in open {
             let hosts = names(l, r)
             if !hosts.is_empty() { to.push((l, hosts)) }
@@ -139,7 +142,7 @@ pub fn attach(w: World, r: api.HTTPRoute, g: api.Gateway) -> List[Attached] {
         if named.is_empty() {
             no("NoMatchingParent", "the Gateway has no listener of that name and port")
         } else if open.is_empty() {
-            no("NotAllowedByListeners", "no listener takes HTTPRoutes of this namespace")
+            no("NotAllowedByListeners", "no listener takes {api.kind_of(r)}s of this namespace")
         } else if to.is_empty() {
             no("NoMatchingListenerHostname", "no listener has a host name in common with the route")
         } else if let Some(why) = invalid {
@@ -150,14 +153,15 @@ pub fn attach(w: World, r: api.HTTPRoute, g: api.Gateway) -> List[Attached] {
     })
 }
 
-fn names(l: api.Listens, r: api.HTTPRoute) -> List[Str] {
+fn names(l: api.Listens, r: api.HTTPRoute) -> List[(Str, Str)] {
     let own = (l.hostname ?? "").to_lower()
     let asked = r.spec.hostnames ?? []
-    if asked.is_empty() { return [own] }
-    asked.flat_map(|h| match table.common(own, h.to_lower()) {
-        Some(x) => [x],
+    if asked.is_empty() { return [(own, "")] }
+    // of several that come to the same name, the closest to it counts
+    asked.map(|h| h.to_lower()).sort_by(table.closeness).flat_map(|h| match table.common(own, h) {
+        Some(x) => [(x, h)],
         None => [],
-    }).distinct()
+    }).distinct_by(|x| x.0)
 }
 
 // ---------- rules ----------
@@ -232,7 +236,7 @@ fn backend(w: World, r: api.HTTPRoute, b: api.ObjectRef) -> Result[(k8s.Service,
     if g != "" || kind != "Service" {
         return Err(problem("InvalidKind", "a backend can be a Service, not {kind}{if g == "" { "" } else { " of {g}" }}"))
     }
-    let from = From { api_group: api.api_group(), kind: "HTTPRoute", namespace: own }
+    let from = From { api_group: api.api_group(), kind: api.kind_of(r), namespace: own }
     if !granted(w.grants, from, "", "Service", namespace, b.name) {
         return Err(problem("RefNotPermitted", "no ReferenceGrant in {namespace} allows the Service {b.name}"))
     }
@@ -244,10 +248,129 @@ fn backend(w: World, r: api.HTTPRoute, b: api.ObjectRef) -> Result[(k8s.Service,
     let wanted = b.port ?? { return Err(problem("BackendNotFound", "the reference to the Service {b.name} has no port")) }
     let port = (s.spec?.ports ?? []).find(|p| p.port == wanted) ?? { return Err(problem("BackendNotFound", "the Service {namespace}/{b.name} has no port {wanted}")) }
     let speaks = port.app_protocol ?? ""
-    if ["kubernetes.io/h2c", "kubernetes.io/wss"].contains(speaks) {
-        return Err(problem("UnsupportedProtocol", "backends that speak {speaks} are not supported"))
+    if speaks == "kubernetes.io/wss" && covering(w, s, port).is_none() {
+        return Err(problem("UnsupportedProtocol", "a backend that speaks {speaks} needs a BackendTLSPolicy, to say what its certificate must be"))
     }
     Ok((s, port))
+}
+
+// ---------- the way to a service ----------
+
+// How a service is spoken to.
+pub struct Way {
+    pub two: Bool,             // over HTTP/2, and not HTTP/1.1
+    pub tls: Option[Trust],
+}
+
+// What a server's certificate must be.
+pub struct Trust {
+    pub authority: Option[Str],   // who signed it, as PEM, or None for those the system trusts
+    pub name: Str,
+}
+
+// A GRPCRoute's services speak HTTP/2, which is what gRPC is made of. Of others
+// the port says so.
+fn way(w: World, r: api.HTTPRoute, s: k8s.Service, port: k8s.ServicePort) -> Result[Way, Str] {
+    let two = api.kind_of(r) == "GRPCRoute" || ["kubernetes.io/h2c", "grpc"].contains(port.app_protocol ?? "")
+    let tls = match covering(w, s, port) {
+        None => None,
+        Some(p) => {
+            let v = verdict(w, p)
+            // never without TLS, when somebody has asked for it
+            let trust = v.trust ?? { return Err("the BackendTLSPolicy {api.key_of(p.metadata)}: {(if v.resolved.is_some() { v.resolved } else { v.accepted })?.message ?? ""}") }
+            Some(trust)
+        },
+    }
+    Ok(Way { two, tls })
+}
+
+fn covers(p: api.BackendTLSPolicy, t: api.PolicyTarget, s: k8s.Service) -> Bool {
+    t.kind == "Service" && t.api_group ?? "" == "" && t.name == api.name_of(s.metadata) && api.namespace_of(p.metadata) == api.namespace_of(s.metadata)
+}
+
+// The policy for a service's port: one that names the port before one for the
+// whole service, then the older one, then the first by name.
+fn covering(w: World, s: k8s.Service, port: k8s.ServicePort) -> Option[api.BackendTLSPolicy] {
+    let found = w.policies.flat_map(|p| p.spec.target_refs.filter(|t| covers(p, t, s)).flat_map(|t| match t.section_name ?? "" {
+        "" => [(1, age(p), p)],
+        n if n == port.name ?? "" => [(0, age(p), p)],
+        _ => [],
+    }))
+    found.min_by(|x| (x.0, x.1)).map(|x| x.2)
+}
+
+fn age(p: api.BackendTLSPolicy) -> (Str, Str) {
+    (p.metadata?.creation_timestamp ?? "", api.key_of(p.metadata))
+}
+
+// Whether a policy counts, whether what it names is there, and what it asks of
+// a certificate, if that can be told.
+pub struct Verdict {
+    pub accepted: Option[Problem],
+    pub resolved: Option[Problem],
+    pub trust: Option[Trust],
+}
+
+pub fn verdict(w: World, p: api.BackendTLSPolicy) -> Verdict {
+    let v = p.spec.validation
+    let own = api.namespace_of(p.metadata)
+    let not = |message: Str| Verdict { accepted: Some(problem("Invalid", message)), resolved: None, trust: None }
+    if !(v.subject_alt_names ?? []).is_empty() {
+        return not("`subjectAltNames` is not supported: a certificate must be for `hostname`")
+    }
+    let refs = v.ca_certificate_refs ?? []
+    if refs.is_empty() {
+        return match v.well_known_ca_certificates {
+            Some("System") => Verdict { accepted: taken(w, p), resolved: None, trust: Some(Trust { authority: None, name: v.hostname }) },
+            _ => not("it needs `caCertificateRefs`, or `wellKnownCACertificates: System`"),
+        }
+    }
+    let mut good: List[Str] = []
+    let mut bad: List[Problem] = []
+    for r in refs {
+        let wrong = |message: Str| problem("InvalidCACertificateRef", "the ConfigMap {own}/{r.name} {message}")
+        if r.kind ?? "ConfigMap" != "ConfigMap" || r.api_group ?? "" != "" {
+            bad.push(problem("InvalidKind", "certificates are in a ConfigMap, not in {r.kind ?? ""} of {r.api_group ?? ""}"))
+        } else {
+            match (w.authority)(own, r.name) {
+                None => bad.push(wrong("is not there, or has no `ca.crt`")),
+                Some(text) => match (w.certificates_problem)(text) {
+                    "" => good.push(text),
+                    why => bad.push(wrong("has no certificate to trust in `ca.crt`: {why}")),
+                },
+            }
+        }
+    }
+    if good.is_empty() {
+        return Verdict { accepted: Some(problem("NoValidCACertificate", bad.map(|b| b.message).join("; "))), resolved: bad.first(), trust: None }
+    }
+    Verdict { accepted: taken(w, p), resolved: bad.first(), trust: Some(Trust { authority: Some(good.join("\n")), name: v.hostname }) }
+}
+
+// Whether another policy is there first for something this one is for.
+fn taken(w: World, p: api.BackendTLSPolicy) -> Option[Problem] {
+    let same = |a: api.PolicyTarget, b: api.PolicyTarget| a.kind == b.kind && a.name == b.name && a.api_group ?? "" == b.api_group ?? "" && a.section_name ?? "" == b.section_name ?? ""
+    let first = w.policies.find(|o| api.namespace_of(o.metadata) == api.namespace_of(p.metadata) && age(o) < age(p) && o.spec.target_refs.any(|a| p.spec.target_refs.any(|b| same(a, b))))?
+    Some(problem("Conflicted", "the BackendTLSPolicy {api.key_of(first.metadata)} is for the same Service, and was there first"))
+}
+
+// The services of these routes, by namespace and name, that a policy may be for.
+pub fn services(w: World, routes: List[api.HTTPRoute]) -> Map[Str, Bool] {
+    let mut out: Map[Str, Bool] = map()
+    for r in routes {
+        for rule in r.spec.rules ?? [] {
+            let refs = rule.backend_refs ?? []
+            let filters = (rule.filters ?? []) + refs.flat_map(|b| b.filters ?? [])
+            let mirrors = filters.flat_map(|f| match f.request_mirror {
+                Some(m) => [m.backend_ref],
+                None => [],
+            })
+            for b in refs.map(to_object) + mirrors {
+                if let Ok((s, _)) = backend(w, r, b) { out[api.key_of(s.metadata)] = true }
+            }
+        }
+    }
+    out
 }
 
 // The addresses that answer for a service's port, those that are ready, or
@@ -367,10 +490,10 @@ pub fn signin_problem(s: api.SignInSpec) -> Str {
 }
 
 // The rules of a route, with each service made ready by `make`, from
-// `namespace/name:port` and its addresses.
-pub fn rules[B](w: World, r: api.HTTPRoute, make: fn(Str, List[Str]) -> B) -> List[Rule[B]] {
+// `namespace/name:port`, its addresses, and how it is spoken to.
+pub fn rules[B](w: World, r: api.HTTPRoute, make: fn(Str, List[Str], Way) -> B) -> List[Rule[B]] {
     let find = |b: api.ObjectRef| match backend(w, r, b) {
-        Ok((s, port)) => Ok(make("{api.key_of(s.metadata)}:{port.port}", addresses(w, s, port))),
+        Ok((s, port)) => way(w, r, s, port).map(|by| make("{api.key_of(s.metadata)}:{port.port}", addresses(w, s, port), by)),
         Err(p) => Err(p.message),
     }
     let steps = |fs: List[api.Filter]| fs.flat_map(|f| step(w, r, f, find))
@@ -431,6 +554,7 @@ fn tests(m: api.RouteMatch) -> Result[(table.PathTest, List[table.ValueTest], Li
         "Exact" => table.Exact(value),
         "PathPrefix" => table.prefix(value),
         "RegularExpression" => table.Like(table.whole(value)?),
+        "GRPCMethod" if value != "" => table.Method(value),
         t => { return Err("a path match of type {t} is not supported") },
     }
     let values = |list: List[api.ValueMatch]| {
@@ -453,7 +577,7 @@ fn tests(m: api.RouteMatch) -> Result[(table.PathTest, List[table.ValueTest], Li
 
 // The routing table of a Gateway, with each rule as `ready` makes it. A route
 // that is not accepted is not in it.
-pub fn routing[B, R](w: World, g: api.Gateway, make: fn(Str, List[Str]) -> B, ready: fn(Rule[B]) -> R) -> table.Table[R] {
+pub fn routing[B, R](w: World, g: api.Gateway, make: fn(Str, List[Str], Way) -> B, ready: fn(Rule[B]) -> R) -> table.Table[R] {
     let mut t: table.Table[R] = table.table()
     for l in served(g) { t.listener(l.port, (l.hostname ?? "").to_lower()) }
     for r in w.routes {
@@ -465,9 +589,9 @@ pub fn routing[B, R](w: World, g: api.Gateway, make: fn(Str, List[Str]) -> B, re
             let asked = (r.spec.rules ?? [])[n].matches ?? []
             for m in if asked.is_empty() { [every] } else { asked } {
                 if let Ok((path, headers, query)) = tests(m) {
-                    let e = table.Entry { path, method: m.method ?? "", headers, query, created: r.metadata?.creation_timestamp ?? "", route: api.key_of(r.metadata), order: n, rule }
+                    let e = table.Entry { named: "", path, method: m.method ?? "", headers, query, created: r.metadata?.creation_timestamp ?? "", route: api.key_of(r.metadata), order: n, rule }
                     for (l, hosts) in at {
-                        for host in hosts { t.add(l.port, (l.hostname ?? "").to_lower(), host, e) }
+                        for (host, named) in hosts { t.add(l.port, (l.hostname ?? "").to_lower(), host, { e with named: named }) }
                     }
                 }
             }

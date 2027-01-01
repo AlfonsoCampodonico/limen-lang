@@ -1566,6 +1566,8 @@ pub struct Meta {
     pub created: Str,
     // whether it is deleted, and waits for its finalizers
     pub deleting: Bool,
+    // its resourceVersion, which changes whenever the object does
+    pub version: Str,
     // all of it, as the API has it
     value: json.Value,
     ..
@@ -1600,6 +1602,7 @@ fn read_meta(v: json.Value) -> Result[Meta, Str] {
         finalizers: finalizers(v),
         created: word("creationTimestamp"),
         deleting: deleting(v),
+        version: word("resourceVersion"),
         value,
     })
 }

@@ -38,6 +38,7 @@ fn main(root: Root) -> Result[(), IoError] {
                 clock,
                 rand: root.rand,
                 listen: root.listen,
+                net: root.net,
                 log,
                 image: need("IMAGE")?,
                 service_type: env.get("SERVICE_TYPE") ?? "LoadBalancer",

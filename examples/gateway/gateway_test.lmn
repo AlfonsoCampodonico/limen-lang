@@ -3,6 +3,7 @@
 // one; README.md says how to run them.
 use api
 use http
+use http2
 use json
 use jwt
 use kube
@@ -12,7 +13,11 @@ use serve
 use yaml
 
 fn plural(kind: Str) -> Str {
-    if kind == "GatewayClass" { "gatewayclasses" } else { "{kind.to_lower()}s" }
+    match kind {
+        "GatewayClass" => "gatewayclasses",
+        "BackendTLSPolicy" => "backendtlspolicies",
+        _ => "{kind.to_lower()}s",
+    }
 }
 
 // `kubectl apply -f` of these documents.
@@ -41,27 +46,28 @@ spec:
 "
 }
 
-// A service of one server, at `address`.
-fn backend(name: Str, address: Str) -> Str {
+// A service of one server, at `address`, whose port has the name `main` and
+// speaks `protocol`.
+fn backend(name: Str, address: Str, protocol: Str = "http") -> Str {
     "
 apiVersion: v1
 kind: Service
 metadata: \{name: {name}, namespace: shop\}
-spec: \{ports: [\{port: 80, targetPort: 8080\}]\}
+spec: \{ports: [\{name: main, port: 80, targetPort: 8080, appProtocol: {protocol}\}]\}
 ---
 apiVersion: discovery.k8s.io/v1
 kind: EndpointSlice
 metadata: \{name: {name}-1, namespace: shop, labels: \{kubernetes.io/service-name: {name}\}\}
 addressType: IPv4
-ports: [\{port: 8080\}]
+ports: [\{name: main, port: 8080\}]
 endpoints: [\{addresses: [{address}], conditions: \{ready: true\}\}]
 "
 }
 
-fn route(name: Str, rules: Str) -> Str {
+fn route(name: Str, rules: Str, kind: Str = "HTTPRoute") -> Str {
     "
 apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
+kind: {kind}
 metadata: \{name: {name}, namespace: shop\}
 spec:
   parentRefs: [\{name: web\}]
@@ -71,7 +77,7 @@ spec:
 
 // Runs a proxy for `web`, with servers at each address that say what they got,
 // and `body` once the proxy is ready.
-fn proxied(net: Net, listen: Listen, clock: Clock, rand: Rand, objects: Str, body: fn(kube.Client) -> ()) {
+fn proxied(net: Net, listen: Listen, clock: Clock, rand: Rand, objects: Str, body: fn(kube.Client) -> (), left: Option[fn()] = None) {
     kube.fake(net, listen, |k, user| {
         apply(user, objects)
         let log: Shared[List[Str]] = shared([])
@@ -88,6 +94,14 @@ fn proxied(net: Net, listen: Listen, clock: Clock, rand: Rand, objects: Str, bod
                 let l = listen.on("{a}:8080") ?? panic("cannot listen")
                 g.go(|| http.server(clock).serve_until(l, quit, |r| echo(a, r, clock)))
             }
+            // one that speaks only HTTP/2, and one that speaks both over TLS
+            let plain = listen.on("10.0.0.3:8080") ?? panic("cannot listen")
+            g.go(|| { http2.server(clock) with wait_ms: 24h }.serve_calls_until(plain, quit, |c| calls(c, left ?? (|| ()))))
+            let safe = (listen.offering(["h2", "http/1.1"]) ?? panic("cannot offer")).on_tls("10.0.0.4:8080", embed("testdata/server.pem"), embed("testdata/server.pem")) ?? panic("cannot listen")
+            g.go(|| http2.server(clock).serve_both_until(safe, quit, http.server(clock), |mut c: http.Call| {
+                let body = c.whole()?
+                c.respond(echo("10.0.0.4 {c.request.version}", body, clock))
+            }))
             g.go(|| {
                 let _ = serve.run(k, settings, metrics.registry(), stop, |ok| if ok { up.send(()) })
                 quit.close()
@@ -274,5 +288,207 @@ test "a connection goes on after an upload" (net: virtual Net, listen: virtual L
             c.close()
             assert_eq((got.contains("POST /one"), got.contains("abcdef"), got.contains("GET /two")), (true, true, true))
         }
+    })
+}
+
+// ---------- HTTP/2 and gRPC ----------
+
+// A server of gRPC, as far as the gateway sees one.
+fn calls(c: http2.Call, left: fn()) -> Result[(), IoError] {
+    let r = c.request
+    let over = |status: Str| c.finish([http.Header { name: "grpc-status", value: status }])
+    match r.path {
+        // gives back each piece as it comes
+        "/shop.Cart/Talk" => {
+            c.send_head(200, [named("content-type", "application/grpc")])?
+            while let Some(b) = c.read()? { c.send(b)? }
+            over("0")
+        },
+        // fails before it has said anything
+        "/shop.Cart/Fail" => {
+            let _ = c.body()?
+            c.send_head(200, [named("content-type", "application/grpc"), named("grpc-status", "5")])?
+            c.finish()
+        },
+        // says nothing until nobody listens any more
+        "/shop.Cart/Wait" => {
+            let _ = c.body()?
+            c.send_head(200, [named("content-type", "application/grpc")])?
+            c.send("waiting".to_bytes())?
+            c.wait_gone()
+            left()
+            Ok(())
+        },
+        _ => {
+            let body = c.body()?
+            let shown = r.headers.map(|h| "{h.name}: {h.value}").join("\n")
+            c.send_head(200, [named("content-type", r.header("content-type") ?? "text/plain"), named("x-server", "10.0.0.3")])?
+            c.send("10.0.0.3 {r.method} {r.path} {r.authority}\n{shown}\n{body.to_str()}".to_bytes())?
+            over("0")
+        },
+    }
+}
+
+// A request over HTTP/2, all of whose body is there: its status, its body, its
+// headers and its trailers.
+fn ask_two(net: Net, clock: Clock, method: Str, path: Str, headers: List[http.Header] = [], body: Str = "", host: Str = "shop.example.com") -> (Int, Str, List[http.Header]) {
+    let up = http2.upstream(net, clock, "http://localhost:61080") ?? panic("no such server")
+    defer up.close_idle()
+    let mut x = up.open(method, path, [named("Host", host)] + headers, length: if body == "" { None } else { Some(body.len()) }) ?? panic("no connection")
+    defer x.end()
+    if body != "" {
+        let _ = x.send(body)
+        let _ = x.finish()
+    }
+    let r = x.head() ?? panic("no answer")
+    let mut all = ""
+    while let Ok(piece) = x.read() {
+        if piece == "" { break }
+        all = all + piece
+    }
+    (r.status, all, r.headers + x.trailers())
+}
+
+// A call of gRPC: its status there, with its message, and the answer's body.
+fn call(net: Net, clock: Clock, path: Str, headers: List[http.Header] = []) -> (Str, Str, Str) {
+    let (status, body, all) = ask_two(net, clock, "POST", path, headers: [named("content-type", "application/grpc"), named("te", "trailers")] + headers, body: "asked")
+    assert_eq(status, 200)
+    let of = |name: Str| http.find_header(all, name) ?? ""
+    (of("grpc-status"), of("grpc-message"), body)
+}
+
+test "HTTP/2 from the client, and to the service" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let objects = [gateway(), backend("a", "10.0.0.1"), backend("c", "10.0.0.3", protocol: "kubernetes.io/h2c"), route("all", "
+  - matches: [\{path: \{value: /two\}\}]
+    backendRefs: [\{name: c, port: 80\}]
+  - backendRefs: [\{name: a, port: 80\}]
+")].join("---")
+    proxied(net, listen, clock, rand, objects, |_| {
+        let (status, body, _) = ask_two(net, clock, "GET", "/x?y=1", headers: [named("cookie", "a=1"), named("cookie", "b=2")])
+        assert_eq((status, body), (200, "10.0.0.1 GET /x?y=1\nhost: shop.example.com\ncookie: a=1; b=2\nX-Forwarded-For: 127.0.0.1\nX-Forwarded-Proto: http\nX-Forwarded-Host: shop.example.com\n"))
+        let mut big = "0123456789"
+        while big.len() < 1000000 { big = big + big }
+        assert(ask_two(net, clock, "POST", "/x", body: big).1.ends_with(big))
+        assert(ask_two(net, clock, "POST", "/two", body: big).1.ends_with(big))
+        assert_eq(ask_two(net, clock, "GET", "/two/x").1.lines()[0], "10.0.0.3 GET /two/x shop.example.com")
+        // the service's trailers come through, and over HTTP/1.1 are left out
+        assert_eq(http.find_header(ask_two(net, clock, "GET", "/two/x").2, "grpc-status"), Some("0"))
+        let r = ask(net, "/two/x", method: "POST", body: "abc")
+        assert_eq((r.status, r.body.lines()[0], r.body.ends_with("abc")), (200, "10.0.0.3 POST /two/x shop.example.com", true))
+    })
+}
+
+test "gRPC" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let left = atomic(0)
+    let objects = [gateway(), backend("a", "10.0.0.1"), backend("c", "10.0.0.3"), backend("away", "10.0.0.9"), route("web", "  - backendRefs: [\{name: a, port: 80\}]\n"), route("cart", kind: "GRPCRoute", rules: "
+  - matches: [\{method: \{service: shop.Cart\}\}]
+    filters: [\{type: RequestHeaderModifier, requestHeaderModifier: \{set: [\{name: x-by, value: gateway\}]\}\}]
+    backendRefs: [\{name: c, port: 80\}]
+  - matches: [\{method: \{service: shop.Cart, method: Away\}\}]
+    backendRefs: [\{name: away, port: 80\}]
+  - matches: [\{method: \{method: Count\}, headers: [\{name: version, value: 'v[2-9]', type: RegularExpression\}]\}]
+    backendRefs: [\{name: c, port: 80\}]
+")].join("---")
+    proxied(net, listen, clock, rand, objects, |_| {
+        let (status, why, body) = call(net, clock, "/shop.Cart/Add")
+        assert_eq((status, why), ("0", ""))
+        assert_eq(body.lines()[0], "10.0.0.3 POST /shop.Cart/Add shop.example.com")
+        assert(body.contains("x-by: gateway\n") && body.contains("te: trailers\n") && body.ends_with("asked"))
+        assert_eq(call(net, clock, "/shop.Cart/Fail"), ("5", "", ""))
+        assert_eq(call(net, clock, "/shop.Cart/Away"), ("14", "the server could not be reached", ""))
+        assert_eq(call(net, clock, "/shop.Stock/Count", headers: [named("version", "v2")]).0, "0")
+        // the HTTPRoute for all paths gets what no GRPCRoute takes
+        assert_eq(ask_two(net, clock, "POST", "/shop.Stock/Count", body: "x").1.lines()[0], "10.0.0.1 POST /shop.Stock/Count")
+
+        // both sides talk in turn, for longer than a request may take
+        let up = http2.upstream(net, clock, "http://localhost:61080") ?? panic("no such server")
+        let mut x = up.open("POST", "/shop.Cart/Talk", [named("Host", "shop"), named("content-type", "application/grpc")], chunked: true) ?? panic("no connection")
+        assert_eq((x.head() ?? panic("no answer")).status, 200)
+        for word in ["one", "two", "three"] {
+            let _ = x.send(word) ?? panic("not sent")
+            assert_eq(x.read() ?? panic("no piece"), word)
+            clock.sleep(1h)
+        }
+        let _ = x.finish() ?? panic("not ended")
+        assert_eq((x.read() ?? panic("no end"), x.trailers().map(|h| h.value)), ("", ["0"]))
+        x.end()
+
+        // a client that goes away ends the call at the server too
+        let mut x = up.open("POST", "/shop.Cart/Wait", [named("Host", "shop"), named("content-type", "application/grpc")]) ?? panic("no connection")
+        assert_eq(x.read() ?? panic("no piece"), "waiting")
+        clock.sleep(1h)
+        assert_eq(left.get(), 0)
+        x.end()
+        clock.sleep(1s)
+        assert_eq(left.get(), 1)
+        up.close_idle()
+    }, left: Some(|| {
+        let _ = left.add(1)
+    }))
+}
+
+test "a gRPC call that no route takes" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let objects = [gateway(), backend("c", "10.0.0.3"), route("cart", kind: "GRPCRoute", rules: "  - matches: [\{method: \{service: shop.Cart, method: Add\}\}]\n    backendRefs: [\{name: c, port: 80\}]\n")].join("---")
+    proxied(net, listen, clock, rand, objects, |_| {
+        assert_eq(call(net, clock, "/shop.Cart/Remove"), ("12", "no route for this", ""))
+        assert_eq(ask_two(net, clock, "GET", "/shop.Cart/Remove").0, 404)
+    })
+}
+
+fn policy(name: Str, service: Str, authority: Str, hostname: Str) -> Str {
+    "
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata: \{name: {name}, namespace: shop\}
+spec:
+  targetRefs: [\{group: '', kind: Service, name: {service}\}]
+  validation: \{hostname: {hostname}, caCertificateRefs: [\{group: '', kind: ConfigMap, name: {authority}\}]\}
+"
+}
+
+fn authority(name: Str, pem: Str) -> Str {
+    "
+apiVersion: v1
+kind: ConfigMap
+metadata: \{name: {name}, namespace: shop\}
+data:
+  ca.crt: |
+{pem.lines().map(|l| "    {l}").join("\n")}
+"
+}
+
+test "TLS to the service" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, rand: Rand) {
+    let objects = [
+        gateway(),
+        backend("plain", "10.0.0.4"),
+        backend("good", "10.0.0.4", protocol: "HTTPS"),
+        backend("two", "10.0.0.4", protocol: "kubernetes.io/h2c"),
+        backend("name", "10.0.0.4"),
+        backend("none", "10.0.0.4"),
+        authority("ours", embed("testdata/ca.pem")),
+        authority("broken", "nothing"),
+        policy("good", "good", "ours", "orders.internal"),
+        policy("two", "two", "ours", "orders.internal"),
+        policy("name", "name", "ours", "other.internal"),
+        policy("none", "none", "broken", "orders.internal"),
+        route("all", ["plain", "good", "two", "name", "none"].map(|n| "  - matches: [\{path: \{value: /{n}\}\}]\n    backendRefs: [\{name: {n}, port: 80\}]\n").join("")),
+        route("calls", kind: "GRPCRoute", rules: "  - matches: [\{method: \{service: shop.Orders\}\}]\n    backendRefs: [\{name: good, port: 80\}]\n"),
+    ].join("---")
+    proxied(net, listen, clock, rand, objects, |user| {
+        let first = |path: Str| {
+            let r = ask(net, path)
+            (r.status, r.body.lines()[0])
+        }
+        assert_eq(first("/good"), (200, "10.0.0.4 HTTP/1.1 GET /good"))
+        assert_eq(first("/two"), (200, "10.0.0.4 HTTP/2 GET /two"))
+        assert_eq(call(net, clock, "/shop.Orders/List").2.lines()[0], "10.0.0.4 HTTP/2 POST /shop.Orders/List")
+        // the certificate is for another name
+        assert_eq(first("/name").0, 502)
+        // it cannot be checked, which is no reason to do without
+        assert_eq(first("/none").0, 500)
+        assert_eq(first("/plain").0, 502)
+        apply(user, authority("broken", embed("testdata/ca.pem")))
+        clock.sleep(1s)
+        assert_eq(first("/none").0, 200)
     })
 }

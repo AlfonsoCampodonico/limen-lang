@@ -114,17 +114,18 @@ kind: ClusterRole
 metadata: { name: limen-gateway-controller }
 rules:
   - apiGroups: [gateway.networking.k8s.io]
-    resources: [gatewayclasses, gateways, httproutes, referencegrants]
+    resources: [gatewayclasses, gateways, httproutes, grpcroutes, backendtlspolicies, referencegrants]
     verbs: [get, list, watch]
   - apiGroups: [gateway.networking.k8s.io]
-    resources: [gatewayclasses/status, gateways/status, httproutes/status]
+    resources: [gatewayclasses/status, gateways/status, httproutes/status, grpcroutes/status, backendtlspolicies/status]
     verbs: [patch]
   - apiGroups: [gateway.limen.dev]
     resources: [ratelimits, signins]
     verbs: [get, list, watch]
-  # the certificates that listeners name, wherever they are
+  # the certificates that listeners name, and in ConfigMaps those that
+  # BackendTLSPolicies do, wherever they are
   - apiGroups: [""]
-    resources: [secrets, services, namespaces]
+    resources: [secrets, configmaps, services, namespaces]
     verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -166,13 +167,15 @@ kind: ClusterRole
 metadata: { name: limen-gateway-proxy }
 rules:
   - apiGroups: [gateway.networking.k8s.io]
-    resources: [gateways, httproutes, referencegrants]
+    resources: [gateways, httproutes, grpcroutes, backendtlspolicies, referencegrants]
     verbs: [get, list, watch]
   - apiGroups: [gateway.limen.dev]
     resources: [ratelimits, signins]
     verbs: [get, list, watch]
+  # of ConfigMaps those that BackendTLSPolicies name are read, for the
+  # certificates to trust
   - apiGroups: [""]
-    resources: [services, namespaces]
+    resources: [services, namespaces, configmaps]
     verbs: [get, list, watch]
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]

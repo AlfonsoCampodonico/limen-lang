@@ -143,7 +143,7 @@ the grants they gave it.
   one that runs MySQL split over shards with Vitess
   ([`vitess_operator`](examples/vitess_operator)), a collector of a cluster's
   logs and metrics ([`node_collector`](examples/node_collector)), and an API
-  gateway that passes the Gateway API's conformance tests for HTTP
+  gateway that passes the Gateway API's conformance tests for HTTP and gRPC
   ([`gateway`](examples/gateway)).
 
 ## What else is in it

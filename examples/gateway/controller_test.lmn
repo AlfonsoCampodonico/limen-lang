@@ -16,6 +16,7 @@ fn apply(k: kube.Client, text: Str) {
         let of = |key: Str| v.get("metadata")?.get(key)?.as_str() ?? ""
         let plural = match word("kind") {
             "GatewayClass" => "gatewayclasses",
+            "BackendTLSPolicy" => "backendtlspolicies",
             kind => "{kind.to_lower()}s",
         }
         let place = if of("namespace") == "" { "" } else { "/namespaces/{of("namespace")}" }
@@ -73,7 +74,31 @@ spec:
   rules:
   - filters: [\{type: ExtensionRef, extensionRef: \{group: gateway.limen.dev, kind: RateLimit, name: typo\}\}]
     backendRefs: [\{name: shop, port: 80\}]
-"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata: \{name: calls, namespace: shop\}
+spec:
+  parentRefs: [\{name: web\}]
+  rules: [\{matches: [\{method: \{service: shop.Cart\}\}], backendRefs: [\{name: shop, port: 80\}]\}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: \{name: ours, namespace: shop\}
+data:
+  ca.crt: |
+{embed("testdata/ca.pem").lines().map(|l| "    {l}").join("\n")}{policy("first", "shop", "ConfigMap", "ours")}{policy("second", "shop", "ConfigMap", "ours")}{policy("missing", "shop, sectionName: a", "ConfigMap", "none")}{policy("odd", "shop, sectionName: b", "Secret", "ours")}{policy("unused", "nobody", "ConfigMap", "ours")}"
+}
+
+fn policy(name: Str, service: Str, kind: Str, authority: Str) -> Str {
+    "
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata: \{name: {name}, namespace: shop\}
+spec:
+  targetRefs: [\{group: '', kind: Service, name: {service}\}]
+  validation: \{hostname: orders.internal, caCertificateRefs: [\{group: '', kind: {kind}, name: {authority}\}]\}"
 }
 
 fn says(all: Option[List[k8s.Condition]], type: Str) -> Str {
@@ -89,7 +114,7 @@ test "a Gateway gets a proxy, and loses it" (net: virtual Net, listen: virtual L
         apply(user, objects())
         let stop: Chan[()] = channel(0)
         let log: Shared[List[Str]] = shared([])
-        let s = controller.Settings { namespace: "limen-gateway", clock, rand, listen, log: |line| {
+        let s = controller.Settings { namespace: "limen-gateway", clock, rand, listen, net, log: |line| {
             let _ = log.update(|l| l + [line])
         }, image: "gateway:1", service_type: "LoadBalancer", replicas: 2 }
         let failed = shared("")
@@ -116,7 +141,7 @@ test "a Gateway gets a proxy, and loses it" (net: virtual Net, listen: virtual L
                 assert_eq(there(), [true, true, true, true, true])
                 assert_eq(says(web.status?.conditions, "Accepted"), "True ListenersNotValid")
                 let listeners = web.status?.listeners ?? []
-                assert_eq(listeners.map(|l| (l.name, l.attached_routes, says(Some(l.conditions), "ResolvedRefs"))), [("http", 2, "True ResolvedRefs"), ("https", 2, "False InvalidCertificateRef")])
+                assert_eq(listeners.map(|l| (l.name, l.attached_routes, says(Some(l.conditions), "ResolvedRefs"))), [("http", 3, "True ResolvedRefs"), ("https", 3, "False InvalidCertificateRef")])
                 // the Gateway of another class is not this controller's
                 let other = user.read(api.gateways("shop"), "other") ?? None ?? panic("no Gateway")
                 assert_eq(says(other.status?.conditions, "Accepted"), "none")
@@ -127,6 +152,18 @@ test "a Gateway gets a proxy, and loses it" (net: virtual Net, listen: virtual L
                 }
                 assert_eq(route("good"), [("web", "True Accepted", "True ResolvedRefs")])
                 assert_eq(route("bad"), [("web", "True Accepted", "False FilterNotFound")])
+                let calls = user.read(api.grpcroutes("shop"), "calls") ?? None ?? panic("no route")
+                assert_eq((calls.status?.parents ?? []).map(|p| says(p.conditions, "Accepted")), ["True Accepted"])
+                let policy = |name: Str| {
+                    let mut k = user
+                    let p = k.read(api.backendtlspolicies("shop"), name) ?? None ?? panic("no policy")
+                    (p.status?.ancestors ?? []).map(|a| "{a.ancestor_ref.name}: {says(a.conditions, "Accepted")}, {says(a.conditions, "ResolvedRefs")}")
+                }
+                assert_eq(policy("first"), ["web: True Accepted, True ResolvedRefs"])
+                assert_eq(policy("second"), ["web: False Conflicted, True ResolvedRefs"])
+                assert_eq(policy("missing"), ["web: False NoValidCACertificate, False InvalidCACertificateRef"])
+                assert_eq(policy("odd"), ["web: False NoValidCACertificate, False InvalidKind"])
+                assert_eq(policy("unused"), [])
                 let _ = user.remove(api.gateways("shop"), web) ?? panic("cannot remove")
                 clock.sleep(5s)
                 assert_eq(there(), [false, false, false, false, false])
