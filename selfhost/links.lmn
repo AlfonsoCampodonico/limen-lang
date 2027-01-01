@@ -75,6 +75,8 @@ pub struct Spots {
     // generic functions, whose instances' code does
     pub foreign: List[(Int, Int)],
     pub generic: List[(Int, Int)],
+    // whether the tests are to be regions too (selfhost/unchanged.lmn)
+    pub tests: Bool,
 }
 
 // A digest of `text`, 128 bits in hex: two multiplicative hashes of its
@@ -211,6 +213,18 @@ fn words_in(toks: List[lexer.Token], uses: Map[Str, Bool], keep: fn(Str) -> Bool
     ok
 }
 
+// What the Limen `code` of a file says, as a region's `says`: the file uses
+// the modules `uses` and declares `own`. None when it does not lex.
+pub fn said(code: Str, uses: List[Str], own: Map[Str, Bool]) -> Option[List[Str]] {
+    let toks = lexer.lex(code).ok()?
+    let mut used: Map[Str, Bool] = map()
+    for u in uses {
+        used[u] = true
+    }
+    let mut out: Map[Str, Bool] = map()
+    if words_in(toks, used, |w| own.contains(w) || maybe_variant(w), mut out) { Some(out.keys().sort()) } else { None }
+}
+
 // The words with a capital that mean something in every program. An enum of
 // the program may still have a variant of one's name (Graph.odd).
 fn common() -> List[Str] {
@@ -300,6 +314,47 @@ fn method_on(toks: List[lexer.Token]) -> Str {
     }
 }
 
+// Where the declaration that the attributes at `j` are of begins.
+fn past_attributes(toks: List[lexer.Token], j: Int) -> Int {
+    let mut j = j
+    while j + 1 < toks.len() && toks[j].kind == Symbol("@") {
+        j = j + 2
+        if j < toks.len() && toks[j].kind == Symbol("(") {
+            let mut depth = 0
+            while j < toks.len() {
+                if toks[j].kind == Symbol("(") {
+                    depth = depth + 1
+                } else if toks[j].kind == Symbol(")") {
+                    depth = depth - 1
+                }
+                j = j + 1
+                if depth == 0 {
+                    break
+                }
+            }
+        }
+    }
+    j
+}
+
+// A test's name as a region has it, which no declaration's can be: with none
+// of what keeps the words of a record apart (`words`).
+pub fn of_test(name: Str) -> Str {
+    "test:" + name.replace("%", "%0").replace(" ", "%1").replace(";", "%2").replace("\t", "%3").replace("\n", "%4")
+}
+
+fn test_name(toks: List[lexer.Token]) -> Str {
+    for t in toks.skip(past_attributes(toks, 0)) {
+        if let StrLit(parts) = t.kind {
+            return of_test(parts.map(|p| match p {
+                Lit(s) => s,
+                Interp(_, _) => "",
+            }).join(""))
+        }
+    }
+    of_test("")
+}
+
 // A file that does not lex: its text is all there is to say of it.
 fn unread(text: Str) -> Declared {
     let d = hash.md5_hex(text.to_bytes())
@@ -385,7 +440,7 @@ pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, converting: List[S
             names = names + [it.name] + it.variants
             variants = variants + it.variants.map(|v| it.name + "." + v)
         }
-        let names = if loose { [] } else { names.distinct() }
+        let names = if at.tests && o.test { [test_name(o.toks)] } else if loose { [] } else { names.distinct() }
         if !o.use_line && !o.test {
             for x in names {
                 own[x] = true
@@ -402,7 +457,7 @@ pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, converting: List[S
             continue
         }
         // (no other module can name a test)
-        if o.test {
+        if o.test && !at.tests {
             continue
         }
         let mut words: Map[Str, Bool] = map()
@@ -456,6 +511,7 @@ fn split(text: Str, toks: List[lexer.Token], at: Spots) -> List[Open] {
                     }
                 } else { "" }
                 let what = if word(j) == "pub" { word(j + 1) } else { word(j) }
+                let what = if at.tests && what == "" { word(past_attributes(toks, j)) } else { what }
                 out.push(Open { lo: t.lo, use_line: what == "use", test: ["test", "bench", "fuzz"].contains(what), toks: [], text: [], lined: [] })
             }
             after_at = t.kind == Symbol("@")
@@ -562,7 +618,7 @@ pub struct Graph {
     // the loose regions, by file, and the files each file reaches one of
     loose: Map[Int, List[Int]],
     // the variants named as something common is
-    odd: Str,
+    pub odd: Str,
     lined: Bool,
     order: Map[Int, Int],
     low: Map[Int, Int],
@@ -730,6 +786,31 @@ fn follow(self: Graph, k: Int, says: List[Str], mut out: Map[Int, Bool]) -> List
         }
     }
     also
+}
+
+// The regions of the file `k` named `name`.
+pub fn regions(self: Graph, k: Int, name: Str) -> List[Int] {
+    self.names.get(k).flat_map(|m| m.get(name)) ?? []
+}
+
+// All the regions that `from` lead to, themselves included, those that are
+// loose for the file `k` too: each one's file, and what it is.
+pub fn closure(self: Graph, k: Int, from: List[Int]) -> List[(Int, Str)] {
+    let mut seen: Map[Int, Bool] = map()
+    let mut next = from + (self.loose.get(k) ?? [])
+    let mut out: List[(Int, Str)] = []
+    while let Some(x) = next.pop() {
+        if seen.contains(x) {
+            continue
+        }
+        seen[x] = true
+        let (to, what) = self.leads(x)
+        out.push((self.nodes[x].file, what))
+        for o in to {
+            next.push(o)
+        }
+    }
+    out
 }
 
 // Regions that lead to each other are found together (Tarjan's strongly

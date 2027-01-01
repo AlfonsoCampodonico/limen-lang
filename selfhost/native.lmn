@@ -596,6 +596,12 @@ pub fn prune(self: Setting, fs: Fs, dir: Str) {
     self.prune_by(fs, dir, |n| !n.contains("."), keep())
 }
 
+// The records of programs' tests (selfhost/unchanged.lmn): a project has one for
+// each of its files with tests.
+pub fn prune_tests(self: Setting, fs: Fs, dir: Str) {
+    self.prune_by(fs, dir, |n| !n.contains("."), 2000)
+}
+
 // Keep the newest precompiled headers and the headers they were made from:
 // the runtime's declarations, and each version of a program's own header that
 // was built.

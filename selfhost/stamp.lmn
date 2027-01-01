@@ -147,12 +147,12 @@ pub fn no_slot(self: Config, fs: Fs, file: Str) -> Slot {
 // ---------- the entry as text ----------
 
 // Strings as one: each with its length before it, `5:hello`.
-fn pack(parts: List[Str]) -> Str {
+pub fn pack(parts: List[Str]) -> Str {
     parts.map(|p| "{p.len()}:{p}").join("")
 }
 
 // The strings `pack` put together; None for anything else.
-fn unpack(s: Str) -> Option[List[Str]] {
+pub fn unpack(s: Str) -> Option[List[Str]] {
     let b = s.to_bytes()
     let n = b.len()
     let mut out: List[Str] = []
@@ -399,6 +399,17 @@ pub fn write(self: Slot, p: loader.Program, e: Entry) {
     }
 }
 
+// What `same` is to ask of the program's `files`, whose load `asked` those
+// questions: whether each is what it was.
+pub fn of_files(files: List[diag.Source], asked: List[Str]) -> List[Str] {
+    // a git dependency's files are its tree's
+    let trees = asked.flat_map(|q| match unpack(q) ?? [] {
+        ["tree", dir, _] => [dir + "/"],
+        _ => [],
+    })
+    files.filter(|s| !s.path.starts_with("<std>") && !trees.any(|t| s.path.starts_with(t))).map(|s| pack(["file", s.path, digest(s.text)]))
+}
+
 // `write` for a program of `files`, whose load `asked` those questions.
 pub fn write_asked(self: Slot, files: List[diag.Source], asked: List[Str], e: Entry) {
     let path = match self.path {
@@ -409,13 +420,7 @@ pub fn write_asked(self: Slot, files: List[diag.Source], asked: List[Str], e: En
     }
     let t0 = phases.now(self.tm)
     let (n, fs) = (self.setting, self.fs)
-    // a git dependency's files are its tree's
-    let trees = asked.flat_map(|q| match unpack(q) ?? [] {
-        ["tree", dir, _] => [dir + "/"],
-        _ => [],
-    })
-    let sources = files.filter(|s| !s.path.starts_with("<std>") && !trees.any(|t| s.path.starts_with(t))).map(|s| ["file", s.path, digest(s.text)])
-    let records = sources.map(pack) + asked
+    let records = of_files(files, asked) + asked
     let text = pack([magic(), self.identity, pack(records), pack(words(e))])
     let dir = paths.dirname(path)
     if !n.make_dirs(fs, n.in_fs(dir)) {

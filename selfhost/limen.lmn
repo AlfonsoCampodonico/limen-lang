@@ -97,6 +97,7 @@ use target
 use text
 use typecheck
 use types
+use unchanged
 use vm
 use watch
 use wrapping
@@ -1770,6 +1771,22 @@ struct Built {
     listed: List[Listed],
     items: List[ast.Item],
     files: List[diag.Source],
+    // for `limen test`: every test of the program, and what it was made of
+    all: List[Listed],
+    from: Option[unchanged.From],
+}
+
+// What was built of the loaded program `f`.
+fn of_front(slot: stamp.Slot, path: Str, listed: List[Listed], f: Front, m: Mode) -> Built {
+    Built { path, listed, items: f.loaded.items, files: f.files, all: if m.for_test { all_tests(f.loaded.items) } else { [] }, from: if m.for_test { loaded_from(slot, f.loaded) } else { None } }
+}
+
+// The program `p` as selfhost/unchanged.lmn wants it.
+fn loaded_from(slot: stamp.Slot, p: loader.Program) -> Option[unchanged.From] {
+    if p.placed.is_empty() {
+        return None
+    }
+    p.inputs.map(|i| unchanged.From { files: p.files, placed: p.placed, asked: slot.asked(i) })
 }
 
 // Build `file` as `m` says, saying what is wrong on the way; Err is the
@@ -1923,7 +1940,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
     let listed = if m.for_test { listed_tests(f.loaded.items, m) } else { [] }
     if m.for_test && listed.is_empty() {
         slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept: None, extra: [] })
-        return Ok(Built { path: "", listed, items: f.loaded.items, files: f.files })
+        return Ok(of_front(slot, "", listed, f, m))
     }
     if m.tests && !m.for_test && !has(|d| d.test.is_some()) {
         out.print("no tests")
@@ -2016,7 +2033,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
                 n.remove_c(fs, exe)
             }
             slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept: Some(k), extra: listed.flat_map(listed_words) })
-            return Ok(Built { path, listed, items: f.loaded.items, files: f.files })
+            return Ok(of_front(slot, path, listed, f, m))
         }
     }
     if units_build(n, m) && !m.dev {
@@ -2035,7 +2052,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
                         if m.ends_it() && n.var("LIMEN_LEAKCHECK") == "" {
                             leave(exec, (f, c))
                         }
-                        Ok(Built { path, listed, items: f.loaded.items, files: f.files })
+                        Ok(of_front(slot, path, listed, f, m))
                     },
                     Err(msg) => {
                         Err(failed(msg))
@@ -2067,7 +2084,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
     let t0 = phases.now(cx.tm)
     if m.wasm() {
         built_wasm(cx, builder, c, c_text, exe, if library { exported } else { [] }, failed)?
-        return Ok(Built { path: exe, listed, items: f.loaded.items, files: f.files })
+        return Ok(of_front(slot, exe, listed, f, m))
     }
     if let Some(b) = m.board() {
         let grants = if m.tests { [] } else { (f.loaded.manifest.map(|m| m.grants) ?? []).filter(|g| g.0 == "foreign").flat_map(|g| ["--grant", g.0 + "=" + g.1]) }
@@ -2083,7 +2100,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
                 } else if !m.for_run && !m.for_test {
                     out.write(said)
                 }
-                Ok(Built { path: exe, listed, items: f.loaded.items, files: f.files })
+                Ok(of_front(slot, exe, listed, f, m))
             },
             Err(msg) => Err(failed(msg)),
         }
@@ -2102,7 +2119,7 @@ fn built_front(cx: Ctx, exec: Exec, env: Env, rand: Rand, file: Str, m: Mode, or
             if kept.is_some() {
                 slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept, extra: listed.flat_map(listed_words) })
             }
-            Ok(Built { path, listed, items: f.loaded.items, files: f.files })
+            Ok(of_front(slot, path, listed, f, m))
         },
         Err(msg) => {
             Err(failed(msg))
@@ -2214,7 +2231,7 @@ fn built_units(cx: Ctx, exec: Exec, env: Env, rand: Rand, m: Mode, slot: stamp.S
                 if kept.is_some() {
                     slot.write(f.loaded, stamp.Entry { out: "", err: warned(f), ended: None, kept, extra: listed.flat_map(listed_words) })
                 }
-                Ok(Built { path, listed, items: f.loaded.items, files: f.files })
+                Ok(of_front(slot, path, listed, f, m))
             },
             // most likely a foreign library that is not there
             Err(msg) => Err(failed(builder.explained(msg, !tls_libs.is_empty(), ffi.libs(c.items)))),
@@ -2367,7 +2384,7 @@ fn again(cx: Ctx, builder: native.Builder, e: stamp.Entry, exe: Str) -> Option[R
             if path != "" {
                 builder.setting.remove_c(cx.fs, exe)
             }
-            Some(Ok(Built { path, listed, items: [], files: [] }))
+            Some(Ok(Built { path, listed, items: [], files: [], all: [], from: None }))
         },
     }
 }
@@ -3039,7 +3056,7 @@ struct Places {
 
 // What `links.scan` is told of the file `k`.
 fn spots(self: Places, k: Int) -> links.Spots {
-    links.Spots { items: self.items.get(k) ?? [], bodies: self.bodies.get(k) ?? [], foreign: self.foreign.get(k) ?? [], generic: self.generic.get(k) ?? [] }
+    links.Spots { items: self.items.get(k) ?? [], bodies: self.bodies.get(k) ?? [], foreign: self.foreign.get(k) ?? [], generic: self.generic.get(k) ?? [], tests: false }
 }
 
 fn fn_places(items: List[ast.Item]) -> Places {
@@ -4102,7 +4119,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     if changed.is_empty() && is_there && !m.tests {
         // the program is there already
         let _ = phases.noted(tm, "plan", t0, "nothing changed")
-        return Some(Built { path: exe, listed: [], items: [], files: [] })
+        return Some(Built { path: exe, listed: [], items: [], files: [], all: [], from: None })
     }
     // (with the instances of the shared part to make again, if it comes to that)
     let mut copies = !m.dev || more.contains(with_instances())
@@ -4358,7 +4375,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         if m.ends_it() && n.var("LIMEN_LEAKCHECK") == "" {
             leave(exec, (part, decls, w, files))
         }
-        return Some(Built { path, listed, items: [], files: [] })
+        return Some(Built { path, listed, items: [], files: [], all: [], from: None })
     }
     let modules = w.modules(ids, declared)?
     let grouped = groups_of(modules, machine)
@@ -4403,7 +4420,7 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     if m.ends_it() && !m.tests && n.var("LIMEN_LEAKCHECK") == "" {
         leave(exec, (part, decls, w, files))
     }
-    Some(Built { path, listed, items: [], files: [] })
+    Some(Built { path, listed, items: [], files: [], all, from: Some(unchanged.From { files, placed: w.placed, asked: w.asked }) })
 }
 
 // What `built` asks `rebuilt` to begin again with, besides units: the
@@ -5553,6 +5570,8 @@ struct TestOpts {
     grants: List[Str],
     // what else each test's process is given: its limits, `--no-sandbox`
     flags: List[Str],
+    // `--all`: also the tests whose result can't have changed
+    all: Bool,
 }
 
 // `--bench-time` and `--fuzz-time` (`flag`): `1s`, `500ms`, `2m`, or
@@ -5584,7 +5603,7 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
     let err = cx.err
     let mut file: Option[Str] = None
     let mut on: Option[Str] = None
-    let mut o = TestOpts { on: None, bench: None, fuzz: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false, grants: [], flags: [] }
+    let mut o = TestOpts { on: None, bench: None, fuzz: None, pattern: None, json: false, coverage: false, seed: 0, seeded: false, grants: [], flags: [], all: false }
     let mut i = 0
     while i < args.len() {
         let a = args[i]
@@ -5617,6 +5636,8 @@ fn test_args(cx: Ctx, root: Root, args: List[Str]) -> Int {
             i = i + 1
         } else if a == "--json" {
             o.json = true
+        } else if a == "--all" {
+            o.all = true
         } else if a == "--target" && more {
             on = Some(args[i + 1])
             i = i + 1
@@ -5730,6 +5751,139 @@ fn no_emulator(root: Root, t: target.Target) -> Option[Str] {
     }
 }
 
+// ---------- the tests that need not run again ----------
+
+// What `limen test` knows of a program's tests from the runs before
+// (selfhost/unchanged.lmn), and then of this one.
+struct Past {
+    // where it is kept; None when every test is to run
+    at: Option[Str],
+    setting: native.Setting,
+    fs: Fs,
+    // what was kept, and whether the program is still made of that
+    was: unchanged.Record,
+    same: Bool,
+    listed: List[Listed],
+    // the digest of each test now, and the tests that ran: whether each
+    // passed, and was alone
+    digests: Map[Str, Str],
+    declared: Map[Str, links.Declared],
+    done: Map[Str, Bool],
+    // the program's warnings, where the command says them
+    warned: Option[List[Str]],
+    // `--all`
+    all: Bool,
+}
+
+// What is known of the tests of `file`. `asked`: the questions this command
+// has asked already, which the programs of one project share.
+fn earlier(cx: Ctx, root: Root, file: Str, o: TestOpts, mut asked: Map[Str, Bool]) -> Past {
+    let n = native.setting(root.env, cx.place)
+    let plain = o.on.is_none() && o.bench.is_none() && o.fuzz.is_none() && !o.coverage && n.var("LIMEN_LEAKCHECK") == "" && root.env.get("LIMEN_LEAKCHECK").is_none()
+    let at = if plain { unchanged.place(n, cx.fs, kept_how(cx, root, n, o), file) } else { None }
+    let mut p = Past { at, setting: n, fs: cx.fs, was: unchanged.none(), same: false, listed: [], digests: map(), declared: map(), done: map(), warned: None, all: o.all }
+    if let Some(a) = at && let Some(r) = unchanged.read(n, cx.fs, a) {
+        p.was = r
+        p.warned = r.warned
+        p.listed = listed_of(r.listed) ?? []
+        let slot = cx.stamps.no_slot(cx.fs, file)
+        p.same = !r.asked.is_empty()
+        for q in r.asked {
+            if !asked.contains(q) {
+                asked[q] = slot.same(q)
+            }
+            if !asked[q] {
+                p.same = false
+                break
+            }
+        }
+    }
+    p
+}
+
+// How the tests are run, and made, besides the program: each way has a record
+// of its own.
+fn kept_how(cx: Ctx, root: Root, n: native.Setting, o: TestOpts) -> List[Str] {
+    let (os, arch) = (cx.platform)(None)
+    let vars = ["CC", "LIMEN_BACKEND", "LIMEN_LINK", "LIMEN_OPENSSL", "LIMEN_UNITS"] + native.key_vars()
+    [os, arch, "{o.seed}"] + o.flags + vars.map(|v| v + "=" + n.var(v)) + [root.env.get("LIMEN_STACK_KB") ?? ""]
+}
+
+// What the tests of `file` are granted.
+fn granted_tests(cx: Ctx, file: Str, o: TestOpts) -> List[Str] {
+    let given = match program_toml(cx, file) {
+        Ok(m) => m.map(|m| m.tests.map(|g| g.0 + "=" + g.1)) ?? [],
+        Err(_) => [],
+    }
+    given + o.grants
+}
+
+// What `t` asks for that none of `grants` gives.
+fn lacking(t: Listed, grants: List[Str]) -> List[Str] {
+    t.needs.split(" ").filter(|k| k != "" && !grants.any(|g| g.starts_with(k + "=")))
+}
+
+// What `limen test` has to run when the program is what it was: None when it
+// may have to run a test, so that the program has to be built; `warns`: the
+// command on the whole project says the program's warnings too.
+fn settled(mut self: Past, cx: Ctx, file: Str, o: TestOpts, warns: Bool) -> Option[Built] {
+    if !self.same || warns && self.warned.is_none() {
+        return None
+    }
+    self.digests = self.was.passed
+    let listed = self.listed.filter(|t| !t.bench && match o.pattern {
+        Some(p) => t.name.contains(p),
+        None => true,
+    })
+    let grants = if listed.any(|t| t.needs != "") { granted_tests(cx, file, o) } else { [] }
+    if !listed.all(|t| self.unchanged(t) || !lacking(t, grants).is_empty()) {
+        return None
+    }
+    Some(Built { path: "", listed, items: [], files: [], all: [], from: None })
+}
+
+// The program was loaded, as `b`: the digest of each of its tests.
+fn loaded(mut self: Past, b: Built) {
+    self.digests = map()
+    if let Some(p) = b.from && self.at.is_some() {
+        self.digests = unchanged.digests(p, b.all.filter(|t| !t.bench && !t.fuzz).map(|t| t.name), self.was.declared, mut self.declared)
+    }
+    if !self.same {
+        self.warned = None
+    }
+}
+
+// Whether `t` need not run: it passed as it is now.
+fn unchanged(self: Past, t: Listed) -> Bool {
+    !self.all && !t.bench && self.digests.contains(t.name) && self.was.passed.get(t.name) == self.digests.get(t.name)
+}
+
+// The test `t` ran; `alone`: it passed, and nothing but the program decided
+// so (`limen: alone`).
+fn ran(mut self: Past, t: Listed, alone: Bool) {
+    self.done[t.name] = alone
+}
+
+// Write down what is known now of the program `b`.
+fn keep(self: Past, b: Built) {
+    let (Some(at), Some(p)) = (self.at, b.from) else {
+        return
+    }
+    let mut passed: Map[Str, Str] = map()
+    for t in b.all {
+        let digest = match self.done.get(t.name) {
+            Some(true) => self.digests.get(t.name),
+            Some(false) => None,
+            // (it was not run: another's turn, or nothing of it changed)
+            None => self.was.passed.get(t.name),
+        }
+        if let Some(d) = digest {
+            passed[t.name] = d
+        }
+    }
+    unchanged.write(self.setting, self.fs, at, unchanged.Record { asked: stamp.of_files(p.files, p.asked) + p.asked, listed: b.all.flat_map(listed_words), warned: self.warned, passed, declared: self.declared })
+}
+
 // `test` with no FILE: every file of the project, each built and tested
 // as `test FILE` does, as its own program, with one report and one exit
 // status. A test is named by its file and its name (`util/more.lmn: bang`); a
@@ -5748,6 +5902,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
     let start = clocks.now_ms(clock)
     let mut seen: Map[Str, Bool] = map()
     let cx = { cx with git: { cx.git with write_lock: true } }
+    let mut asked: Map[Str, Bool] = map()
     // in file order, each file that does not check, or has something selected
     let mut broken: List[(Str, List[diag.Diag], List[diag.Source])] = []
     let mut order: List[(Str, Bool)] = []
@@ -5759,13 +5914,28 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
             err.print("limen: {file}: No such file or directory")
             return 2
         }
-        let f = on_platform(cx, o.on, file, front(cx, file))
-        for d in f.warnings {
-            let r = d.render(f.files)
+        let mut past = earlier(cx, root, file, o, mut asked)
+        let settled = past.settled(cx, file, o, true)
+        let f = if settled.is_some() { None } else { Some(on_platform(cx, o.on, file, front(cx, file))) }
+        let warned = match f {
+            Some(f) => f.warnings.map(|d| d.render(f.files)),
+            None => past.warned ?? [],
+        }
+        for r in warned {
             if !seen.contains(same_key(r)) {
                 seen[same_key(r)] = true
                 err.write(r + "\n")
             }
+        }
+        let Some(f) = f else {
+            if let Some(b) = settled && !b.listed.is_empty() {
+                let mut ran: Map[Str, Bool] = map()
+                for t in run_listed(cx, root, o, file, b, mut past, mut ran).0 {
+                    tests.push((file, t))
+                }
+                order.push((file, true))
+            }
+            continue
         }
         if !f.errors.is_empty() {
             if !o.json {
@@ -5783,15 +5953,22 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
         }
         let dir = scratch(cx, root.env, root.rand, "limen-native-")
         let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: false, for_run: false, for_test: true, to_board: false, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false, sign: None }
-        if listed_tests(f.loaded.items, m).is_empty() {
+        let slot = cx.stamps.no_slot(cx.fs, file)
+        let before = of_front(slot, "", listed_tests(f.loaded.items, m), f, m)
+        past.loaded(before)
+        past.warned = Some(warned)
+        if before.listed.is_empty() {
+            past.keep(before)
             remove_tree(cx.fs, cx.place.locate(dir))
             continue
         }
-        let built = built_front(cx, root.exec, root.env, root.rand, file, m, false, cx.stamps.no_slot(cx.fs, file), f, None)
+        // (no test to run, nothing to build)
+        let built = if before.listed.all(|t| past.unchanged(t)) { Ok(before) } else { built_front(cx, root.exec, root.env, root.rand, file, m, false, slot, f, None) }
         let code = match built {
             Ok(b) => {
                 let mut ran: Map[Str, Bool] = map()
-                let (ts, bs, fs) = run_listed(cx, root, o, file, b, mut ran)
+                let (ts, bs, fs) = run_listed(cx, root, o, file, b, mut past, mut ran)
+                past.keep(b)
                 for t in fs {
                     fuzzed.push((file, t))
                 }
@@ -5839,7 +6016,7 @@ fn test_project(cx: Ctx, root: Root, o: TestOpts) -> Int {
         if order.is_empty() {
             out.print(if o.pattern.is_none() { "no tests" } else { "no tests match" })
         } else {
-            out.write("{count_of(tests.len() - tests.count(|t| skipped_test(t.1.0).is_some()), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}{fuzzed_note(fuzzed.len())} in {count(order.len(), "file")}, {failed} failed{skipped_note(tests.map(|t| t.1.0))} ({fmt_ms(total)})\n")
+            out.write("{count_of(tests.len() - tests.count(|t| skipped_test(t.1.0).is_some()), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}{fuzzed_note(fuzzed.len())} in {count(order.len(), "file")}, {failed} failed{skipped_note(tests.map(|t| t.1.0))}{unchanged_note(tests.map(|t| t.1))} ({fmt_ms(total)})\n")
         }
     }
     if failed == 0 { 0 } else { 1 }
@@ -5885,18 +6062,28 @@ fn test_cmd(cx: Ctx, root: Root, file: Str, o: TestOpts) -> Int {
         return die_usage(cx.err, "--coverage builds the tests to count lines: leave out --bench")
     }
     let start = clocks.now_ms(root.clock)
+    let mut asked: Map[Str, Bool] = map()
+    let mut past = earlier(cx, root, file, o, mut asked)
+    if let Some(b) = past.settled(cx, file, o, false) {
+        return run_tests(cx, root, o, file, b, mut past, start)
+    }
     let dir = scratch(cx, root.env, root.rand, "limen-native-")
     let m = Mode { target: Some(dir + "/program"), on: o.on, dev: o.bench.is_none() && o.fuzz.is_none(), quick: false, emit_c: false, tests: true, profile: false, coverage: o.coverage, for_run: false, for_test: true, to_board: false, bench: o.bench.is_some(), fuzz: o.fuzz.is_some(), pattern: o.pattern, json: o.json, granted: false, sign: None }
     let b = built(cx, root.exec, root.env, root.rand, file, m, false)
     let code = match b {
-        Ok(b) => run_tests(cx, root, o, file, b, start),
+        Ok(b) => {
+            past.loaded(b)
+            let code = run_tests(cx, root, o, file, b, mut past, start)
+            past.keep(b)
+            code
+        },
         Err(code) => code,
     }
     remove_tree(cx.fs, cx.place.locate(dir))
     code
 }
 
-fn run_tests(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, start: Int) -> Int {
+fn run_tests(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut past: Past, start: Int) -> Int {
     let (out, clock) = (cx.out, root.clock)
     if b.listed.is_empty() {
         if o.json {
@@ -5907,7 +6094,7 @@ fn run_tests(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, start: Int) 
         return 0
     }
     let mut ran: Map[Str, Bool] = map()
-    let (tests, benches, found) = run_listed(cx, root, o, file, b, mut ran)
+    let (tests, benches, found) = run_listed(cx, root, o, file, b, mut past, mut ran)
     let fuzzed = found.map(|f| ("", f))
     let total = clocks.now_ms(clock) - start
     let failed = tests.count(|t| t.1.is_err()) + benches.count(|t| t.1.is_err()) + found.count(|f| f.result.is_err())
@@ -5931,7 +6118,7 @@ fn run_tests(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, start: Int) 
             say_bench(out, width, "", t)
         }
         say_fuzzed(out, fuzzed)
-        out.write("{count_of(tests.len() - tests.count(|t| skipped_test(t.0).is_some()), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}{fuzzed_note(fuzzed.len())}, {failed} failed{skipped_note(tests.map(|t| t.0))} ({fmt_ms(total)})\n")
+        out.write("{count_of(tests.len() - tests.count(|t| skipped_test(t.0).is_some()), "test")}{if benches.is_empty() { "" } else { ", " + count_of(benches.len(), "bench") }}{fuzzed_note(fuzzed.len())}, {failed} failed{skipped_note(tests.map(|t| t.0))}{unchanged_note(tests)} ({fmt_ms(total)})\n")
         if let Some(r) = report { out.write(coverage.to_text(r)) }
     }
     if failed == 0 { 0 } else { 1 }
@@ -5950,9 +6137,9 @@ fn test_json(file: Str, t: (Str, Result[(), (Str, Str)], Int)) -> Str {
         return "\{" + file_field(file) + "\"name\":{diag.jstr(n)},\"ok\":true,\"skipped\":true,{if plat.starts_with(no_grant()) { "\"needs\":" + diag.jstr(plat.slice(no_grant().len(), plat.len())) } else if plat.starts_with(no_such()) { "\"reason\":" + diag.jstr(plat.slice(no_such().len(), plat.len())) } else { "\"platforms\":" + diag.jstr(plat) }},\"seconds\":0}"
     }
     "\{" + file_field(file) + "\"name\":{diag.jstr(t.0)}" + match t.1 {
-        Ok(_) => ",\"ok\":true",
+        Ok(_) => if t.2 == unchanged_ms() { ",\"ok\":true,\"unchanged\":true" } else { ",\"ok\":true" },
         Err(e) => fail_json(e),
-    } + ",\"seconds\":{secs(t.2)}}"
+    } + ",\"seconds\":{secs(t.2.max(0))}}"
 }
 
 fn bench_json(file: Str, t: (Str, Result[BenchResult, (Str, Str)])) -> Str {
@@ -5996,6 +6183,18 @@ fn skipped_note(names: List[Str]) -> Str {
     if n == 0 { "" } else { ", {n} skipped" }
 }
 
+// The milliseconds of a test that did not run, since its result can't have
+// changed.
+fn unchanged_ms() -> Int {
+    -1
+}
+
+// ", 3 unchanged" after the count of tests, when some did not run.
+fn unchanged_note(tests: List[(Str, Result[(), (Str, Str)], Int)]) -> Str {
+    let n = tests.count(|t| t.2 == unchanged_ms() && skipped_test(t.0).is_none())
+    if n == 0 { "" } else { ", {n} unchanged" }
+}
+
 fn say_test(out: Stdout, file: Str, t: (Str, Result[(), (Str, Str)], Int)) {
     let (name, r, ms) = t
     let name = if file == "" { name } else { file + ": " + name }
@@ -6005,7 +6204,7 @@ fn say_test(out: Stdout, file: Str, t: (Str, Result[(), (Str, Str)], Int)) {
         return
     }
     match r {
-        Ok(_) => out.write("ok    {name} ({fmt_ms(ms)})\n"),
+        Ok(_) => out.write("ok    {name} ({if ms == unchanged_ms() { "unchanged" } else { fmt_ms(ms) }})\n"),
         Err(e) => say_fail(out, name, e),
     }
 }
@@ -6117,7 +6316,8 @@ fn fuzz_state(cx: Ctx, dir: Str, k: Int) -> (Int, Int, Int, Str) {
 fn run_fuzz_test(cx: Ctx, root: Root, o: TestOpts, file: Str, exe: Str, t: Listed, mut ran: Map[Str, Bool]) -> Result[(), (Str, Str)] {
     let saved = saved_inputs(cx, fuzz_dir(file, t.name))
     let dir = fuzz_scratch(cx, root, saved)
-    let (code, text) = run_binary(cx, root, exe, ["fuzz", "{t.index}", dir, "0", "0", "0", ""], t.takes_fs, o, mut ran)
+    let mut quiet = true
+    let (code, text) = run_binary(cx, root, exe, ["fuzz", "{t.index}", dir, "0", "0", "0", ""], t.takes_fs, o, mut ran, mut quiet)
     let (state, _, _, input) = fuzz_state(cx, dir, 0)
     remove_tree(cx.fs, cx.place.locate(dir))
     if code == 0 {
@@ -6187,7 +6387,8 @@ fn fuzz_one(cx: Ctx, root: Root, o: TestOpts, file: Str, exe: Str, t: Listed, bu
         for k in 0..<workers {
             g.go(|| {
                 let mut none: Map[Str, Bool] = map()
-                let r = run_binary(cx, root, exe, ["fuzz", "{t.index}", dir, "{k}", "{budget}", "{fixed}", corpus], t.takes_fs, { o with seed: seed + k }, mut none)
+                let mut quiet = true
+                let r = run_binary(cx, root, exe, ["fuzz", "{t.index}", dir, "{k}", "{budget}", "{fixed}", corpus], t.takes_fs, { o with seed: seed + k }, mut none, mut quiet)
                 if r.0 != 0 {
                     // one that ended on its own cannot tell the others
                     let _ = cx.fs.append(cx.place.locate(paths.concat(dir, "stop")), "x")
@@ -6277,15 +6478,11 @@ fn fuzz_field(o: TestOpts, fuzzed: List[(Str, Fuzzed)]) -> Str {
 // process of its own: each test's name, result and milliseconds, and each
 // benchmark's name and result. With --fuzz, then fuzz each fuzz test that
 // passed as a test.
-fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut ran: Map[Str, Bool]) -> (List[(Str, Result[(), (Str, Str)], Int)], List[(Str, Result[BenchResult, (Str, Str)])], List[Fuzzed]) {
+fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut past: Past, mut ran: Map[Str, Bool]) -> (List[(Str, Result[(), (Str, Str)], Int)], List[(Str, Result[BenchResult, (Str, Str)])], List[Fuzzed]) {
     let clock = root.clock
-    let given = match program_toml(cx, file) {
-        Ok(m) => m.map(|m| m.tests.map(|g| g.0 + "=" + g.1)) ?? [],
-        Err(_) => [],
-    }
-    let o = { o with grants: given + o.grants }
+    let o = { o with grants: granted_tests(cx, file, o) }
     // what a test asks for and nothing grants
-    let lacks = |t: Listed| t.needs.split(" ").filter(|k| k != "" && !o.grants.any(|g| g.starts_with(k + "=")))
+    let lacks = |t: Listed| lacking(t, o.grants)
     let mut tests: List[(Str, Result[(), (Str, Str)], Int)] = []
     for t in b.listed.filter(|t| !t.bench || !lacks(t).is_empty()) {
         if let Some(on) = o.on && (t.takes_fs || t.needs != "") {
@@ -6297,11 +6494,17 @@ fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut ran: Ma
             tests.push((t.name + "\t" + no_grant() + lacks(t).join(" "), Ok(()), 0))
             continue
         }
+        if past.unchanged(t) {
+            tests.push((t.name, Ok(()), unchanged_ms()))
+            continue
+        }
         let t0 = clocks.now_ms(clock)
+        let mut quiet = true
         let r = if t.fuzz {
             run_fuzz_test(cx, root, o, file, b.path, t, mut ran)
         } else {
-            let (code, text) = run_binary(cx, root, b.path, ["{t.index}"], t.takes_fs, o, mut ran)
+            let (code, text) = run_binary(cx, root, b.path, if past.at.is_some() { ["alone", "{t.index}"] } else { ["{t.index}"] }, t.takes_fs, o, mut ran, mut quiet)
+            past.ran(t, code == 0 && quiet && text.split("\n").contains("limen: alone"))
             if code == 0 { Ok(()) } else { Err(failure(text)) }
         }
         tests.push((t.name, r, clocks.now_ms(clock) - t0))
@@ -6318,7 +6521,8 @@ fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut ran: Ma
     let (budget, fixed) = o.bench ?? (0, 0)
     if o.bench.is_some() {
         for t in b.listed.filter(|t| t.bench && lacks(t).is_empty()) {
-            let (code, text) = run_binary(cx, root, b.path, ["bench", "{t.index}", "{budget}", "{fixed}"], t.takes_fs, o, mut ran)
+            let mut quiet = true
+            let (code, text) = run_binary(cx, root, b.path, ["bench", "{t.index}", "{budget}", "{fixed}"], t.takes_fs, o, mut ran, mut quiet)
             let p = "limen-bench: "
             let r = text.split("\n").find(|l| l.starts_with(p)).map(|l| l.slice(p.len(), l.len()))
             benches.push((t.name, match r {
@@ -6335,8 +6539,9 @@ fn run_listed(cx: Ctx, root: Root, o: TestOpts, file: Str, b: Built, mut ran: Ma
 
 // Run the test binary `exe` with `args` (plus an fs grant to a fresh
 // directory when the test takes Fs), its stdout passed on: its exit status
-// and stderr, without the coverage lines, which go to `ran`.
-fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, o: TestOpts, mut ran: Map[Str, Bool]) -> (Int, Str) {
+// and stderr, without the coverage lines, which go to `ran`. `quiet`: it
+// wrote nothing to stdout.
+fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, o: TestOpts, mut ran: Map[Str, Bool], mut quiet: Bool) -> (Int, Str) {
     let coverage = o.coverage
     let dir = if takes_fs { Some(scratch(cx, root.env, root.rand, "limen-test-")) } else { None }
     let grant = ["--seed", "{o.seed}"] + match dir {
@@ -6356,6 +6561,7 @@ fn run_binary(cx: Ctx, root: Root, exe: Str, args: List[Str], takes_fs: Bool, o:
         },
     }
     cx.out.write(p.stdout)
+    quiet = p.stdout == ""
     if !coverage {
         return (p.code, p.stderr)
     }

@@ -5488,7 +5488,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             m.push("  static const int32_t at_[{(2 * at.len()).max(2)}] = \{ {ats} };")
             m.push("  w_cov_start(files_, at_, w_cov_, {at.len()});")
         }
-        m = m + ["  int fuzz_ = 1;", "  if (argc < 2) return 2;", "  if (strcmp(argv[1], \"bench\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_bench_ = 1;", "    wtest_index_ = atoi(argv[2]);", "    wbench_budget_ = atoll(argv[3]);", "    wbench_fixed_ = atoll(argv[4]);", "    w_init(argc - 4, argv + 4);   /* then `--grant fs=DIR` for a bench that takes Fs */", "  } else if (strcmp(argv[1], \"fuzz\") == 0) \{", "    if (argc < 8) return 2;", "    wtest_index_ = atoi(argv[2]);", "    w_fuzz_start(argv[3], argv[4], atoll(argv[5]), atoll(argv[6]), argv[7]);", "    fuzz_ = 7;", "  } else \{", "    wtest_index_ = atoi(argv[1]);", "  }", "  if (!wtest_bench_) \{"]
+        m = m + ["  int fuzz_ = 1;", "  if (w_alone_arg(argc, argv)) \{ argc--; argv++; }", "  if (argc < 2) return 2;", "  if (strcmp(argv[1], \"bench\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_bench_ = 1;", "    wtest_index_ = atoi(argv[2]);", "    wbench_budget_ = atoll(argv[3]);", "    wbench_fixed_ = atoll(argv[4]);", "    w_init(argc - 4, argv + 4);   /* then `--grant fs=DIR` for a bench that takes Fs */", "  } else if (strcmp(argv[1], \"fuzz\") == 0) \{", "    if (argc < 8) return 2;", "    wtest_index_ = atoi(argv[2]);", "    w_fuzz_start(argv[3], argv[4], atoll(argv[5]), atoll(argv[6]), argv[7]);", "    fuzz_ = 7;", "  } else \{", "    wtest_index_ = atoi(argv[1]);", "  }", "  if (!wtest_bench_) \{"]
         // a test that takes `clock: virtual Clock`, or a network of its own,
         // runs on virtual time,
         // from before any thread starts
@@ -5499,7 +5499,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
         if !virtual.is_empty() {
             m.push("    switch (wtest_index_) \{ {virtual.join(" ")} w_virtual_start(); }")
         }
-        m = m + ["    w_init(argc - fuzz_, argv + fuzz_);   /* `--grant fs=DIR` for a test that takes Fs */", "  }", "  w_run(wtest_entry_, NULL);", "  fflush(stdout);", "  w_leakcheck();", "  return 0;", "}"]
+        m = m + ["    w_init(argc - fuzz_, argv + fuzz_);   /* `--grant fs=DIR` for a test that takes Fs */", "  }", "  w_run(wtest_entry_, NULL);", "  fflush(stdout);", "  w_alone_say();", "  w_leakcheck();", "  return 0;", "}"]
     } else {
         // main runs as the main fiber, so it can wait on groups, channels
         // and sockets

@@ -86,6 +86,7 @@ fn own() -> List[(Str, Bytes)] {
         ("lineedit.lmn", embed_bytes("lineedit.lmn")),
         ("link.lmn", embed_bytes("link.lmn")),
         ("links.lmn", embed_bytes("links.lmn")),
+        ("unchanged.lmn", embed_bytes("unchanged.lmn")),
         ("lint.lmn", embed_bytes("lint.lmn")),
         ("lir.lmn", embed_bytes("lir.lmn")),
         ("little.lmn", embed_bytes("little.lmn")),

@@ -36,7 +36,6 @@ The language, the library and the tools:
   when it runs today.
 - Distinct types that need no range (`type UserId = Int` is an alias today).
 - Tests that try every order of a program's tasks.
-- `limen test` skips what can't have changed since it last passed.
 
 ### Waiting
 
@@ -806,7 +805,8 @@ of it breaks code, so it can land in a 1.x.
   (`LIMEN_STAMP=off` turns it off), so that `check`, `build` and `run`
   on an unchanged program neither parse nor check it: an unchanged
   rebuild of a 60,000-line program takes 0.01 s instead of 0.5 s.
-  `limen test` without `--bench` still runs in full. Done, the third:
+  `limen test` without `--bench` still runs in full (since 2027-01-01 it
+  skips the tests whose result can't have changed, SPEC 12). Done, the third:
   the language server checks each module's function bodies again only
   when the module's text or the program's declarations changed
   (`Check.check_incremental`). It keeps, for each file, the functions it

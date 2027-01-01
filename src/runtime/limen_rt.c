@@ -899,7 +899,7 @@ __attribute__((noreturn)) W_RT void w_cancel_unwind(void) {
    a task changes threads only where it waits. Takes `where`. */
 static __thread char *w_last_where;
 W_TLS_FN void w_caught_at(char *where) { free(w_last_where); w_last_where = where; }
-W_TLS_FN WStr *w_panic_where(void) { return Str_from(w_last_where ? w_last_where : "", w_last_where ? (int64_t)strlen(w_last_where) : 0); }
+W_TLS_FN WStr *w_panic_where(void) { w_from_outside(); return Str_from(w_last_where ? w_last_where : "", w_last_where ? (int64_t)strlen(w_last_where) : 0); }
 __attribute__((noreturn)) W_RT void w_unreachable(void) { w_panic_c("internal: unreachable", "?"); }
 
 /* len bytes, with room for cap (at least len) */
@@ -3197,8 +3197,26 @@ W_RT void w_init(int argc, char **argv) {
 }
 W_RT WCap *w_root(void) { return cap_new(CAP_ROOT); }
 static void w_vfs_start(void);
+/* A test that is skipped while nothing it is made of changes (`limen test`,
+   selfhost/unchanged.lmn) has to come out the same every time it runs. `PROGRAM
+   alone N` runs test N and then says `limen: alone` on stderr if it passed
+   and had nothing but itself to go by: what could make another run of it
+   come out otherwise says so here (w_from_outside) as it is used. That is a
+   capability that is neither in memory nor seeded, tasks on more threads
+   than one, the system's random numbers and time zones, OpenSSL, SQLite,
+   and what the process itself uses. */
+static int w_alone, w_outside;
+W_RT void w_from_outside(void) { __atomic_store_n(&w_outside, 1, __ATOMIC_RELAXED); }
+W_RT int w_alone_arg(int argc, char **argv) { return w_alone = argc > 1 && strcmp(argv[1], "alone") == 0; }
+W_RT void w_alone_say(void) {
+  if (w_alone && !__atomic_load_n(&w_outside, __ATOMIC_RELAXED)) fputs("limen: alone\n", stderr);
+}
+static bool w_field_alone(const char *f) {
+  return strncmp(f, "virtual ", 8) == 0 || strcmp(f, "faults") == 0 || (strcmp(f, "rand") == 0 && g_rand_seeded) || (strcmp(f, "clock") == 0 && w_virtual);
+}
 W_RT WCap *Cap_root_field(WCap *root, const char *f) {
   (void)root;
+  if (w_alone && !w_field_alone(f)) w_from_outside();
 #ifndef LIMEN_ONE
   if (__builtin_expect(w_without != 0, 0)) w_lim_field(f);
 #endif
@@ -3279,6 +3297,7 @@ W_RT WCap *Cap_root_field(WCap *root, const char *f) {
 W_RT uint64_t w_rand_next(void) { return lc_mix64(__atomic_add_fetch(&g_rand_state, LC_GOLDEN, __ATOMIC_RELAXED)); }
 /* `n` bytes from the operating system's secure generator. */
 W_RT void w_os_random(unsigned char *p, int64_t n, const char *where) {
+  w_from_outside();
   if (lc_os_random(p, (size_t)n) != 0) w_panic_c("rand: cannot read the system's secure random generator", where);
 }
 __thread unsigned char w_rand_buf[W_RAND_BUF];
@@ -4855,6 +4874,7 @@ static int w_zone_rule_ok(const char *s, size_t n) {
   return 1;
 }
 W_RT WStr *Cap_zone_name(void) {
+  w_from_outside();
   char name[PATH_MAX];
   w_zone_local(name, sizeof name);
   size_t n = strlen(name);
@@ -4866,6 +4886,7 @@ W_RT WStr *Cap_zone_name(void) {
    else /etc/localtime, and no bytes at all when the system has neither (it
    then runs on UTC, as the C library has it). */
 W_RT WIo Cap_zone_data(WStr *name) {
+  w_from_outside();
   char local[PATH_MAX];
   char m[700];
   const char *nm = name->data;
@@ -5955,7 +5976,7 @@ static long w_pool_size(void) {
   return n;
 }
 /* From the first task on, there may be more workers (w_pool_grow). */
-W_RT void w_pool_start(void) { __atomic_store_n(&w_pool_most, w_pool_size() - 1, __ATOMIC_RELEASE); }
+W_RT void w_pool_start(void) { if (!w_virtual) w_from_outside(); __atomic_store_n(&w_pool_most, w_pool_size() - 1, __ATOMIC_RELEASE); }
 W_RT void w_park(void (*after)(void *), void *arg) {
   WWorker *w = w_self();
   WFiber *f = w->current;
@@ -9441,6 +9462,7 @@ static WIo w_net_with_client(WCap *n, VTlsClient *v) {
 W_RT WIo Cap_net_trusting(WCap *n, WStr *pem) {
   if (w_revoked(n)) return io_err(1, "net: revoked");
   char err[300];
+  w_from_outside();
   VTlsClient *v = vtls_trusting((VTlsClient *)n->client, pem->data, (size_t)pem->len, err, sizeof err);
   if (!v) return io_err(2, err);
   return w_net_with_client(n, v);
@@ -9450,6 +9472,7 @@ W_RT WIo Cap_net_trusting(WCap *n, WStr *pem) {
 W_RT WIo Cap_net_presenting(WCap *n, WStr *cert, WStr *key) {
   if (w_revoked(n)) return io_err(1, "net: revoked");
   char err[300];
+  w_from_outside();
   VTlsClient *v = vtls_presenting((VTlsClient *)n->client, cert->data, (size_t)cert->len, key->data, (size_t)key->len, err, sizeof err);
   if (!v) return io_err(2, err);
   return w_net_with_client(n, v);
@@ -9463,6 +9486,7 @@ W_RT WIo Cap_net_offering(WCap *n, L_Str *protos) {
   char *w = w_alpn_wire(protos, &wn, &why);
   if (why) return io_err(2, why);
   char err[300];
+  w_from_outside();
   VTlsClient *v = vtls_offering((VTlsClient *)n->client, (const unsigned char *)w, (size_t)wn, err, sizeof err);
   free(w);
   if (!v) return io_err(2, err);
@@ -9577,6 +9601,7 @@ static void w_crypto_run(WBlock *h) {
   h->res = s;
 }
 W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
+  w_from_outside();
   if (op != 12) {
     WCryptoJob j = { .a = a, .b = b, .c = c, .d = d, .op = (int)op };
     w_crypto_run(&j.h);
@@ -9762,6 +9787,7 @@ W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) {
   WIo r = Cap_listen_on(l, addr);
   if (r.kind != 0) return r;
   char err[300];
+  w_from_outside();
   SSL_CTX *ctx = vtls_server_ctx(cert->data, (size_t)cert->len, key->data, (size_t)key->len, (const unsigned char *)l->alpn, (size_t)l->nalpn, err, sizeof err);
   WCap *c = (WCap *)r.ptr;
   if (ctx && !vtls_now_add(ctx)) { SSL_CTX_free(ctx); ctx = NULL; snprintf(err, sizeof err, "tls: out of memory"); }
@@ -9776,6 +9802,7 @@ W_RT WIo Cap_listener_replace(WCap *l, WStr *cert, WStr *key) {
   if (!l->tls) return io_err(2, "tls: the listener does not speak TLS");
   /* the protocols it offers stay as they were */
   VTlsAlpn *a = vtls_alpn_index < 0 ? NULL : (VTlsAlpn *)SSL_CTX_get_ex_data((SSL_CTX *)l->tls, vtls_alpn_index);
+  w_from_outside();
   SSL_CTX *ctx = vtls_server_ctx(cert->data, (size_t)cert->len, key->data, (size_t)key->len, a ? a->data : NULL, a ? a->len : 0, err, sizeof err);
   if (!ctx) return io_err(2, err);
   vtls_now_set((SSL_CTX *)l->tls, ctx);
@@ -9794,6 +9821,7 @@ W_RT WIo Cap_listener_replace_all(WCap *l, L_Str *all) {
   SSL_CTX *first = NULL;
   for (int64_t i = 0; i < all->len; i++) {
     WStr *t = all->data[i];
+    w_from_outside();
     SSL_CTX *c = vtls_server_ctx(t->data, (size_t)t->len, t->data, (size_t)t->len, a ? a->data : NULL, a ? a->len : 0, err, sizeof err);
     if (!c) {
       if (first) SSL_CTX_free(first);
@@ -10702,6 +10730,7 @@ static int64_t w_open_fds(void) {
 }
 extern int w_nworkers;
 W_RT WStr *w_runtime_stats(void) {
+  w_from_outside();
   int64_t v[10] = { 0 };
   w_tasks_counted(&v[0], &v[1]);
   v[2] = w_live();
@@ -11519,6 +11548,7 @@ W_RT WHandleEntry *w_handle_find(int64_t id) {
 }
 W_RT void w_handle_remove(WHandleEntry *e) { *e = w_handles[--w_nhandles]; }
 W_RT int64_t w_handle_new(int64_t ptr) {
+  w_from_outside();   /* SQLite */
   pthread_mutex_lock(&w_handles_mu);
   int64_t id;
   do id = w_handle_random(); while (id == 0 || w_handle_find(id));
@@ -12553,6 +12583,7 @@ static void w_prog_bench(void *a) {
 /* The test binary: `PROGRAM N` runs test N, `PROGRAM bench N NS ITERS` runs
    benchmark N, ITERS times, or (ITERS = 0) as many as fit in NS. */
 static int w_prog_tests(int argc, char **argv) {
+  if (w_alone_arg(argc, argv)) { argc--; argv++; }
   if (argc < 2) return 2;
   int skip = 1;
   bool bench = strcmp(argv[1], "bench") == 0;
@@ -12575,6 +12606,7 @@ static int w_prog_tests(int argc, char **argv) {
   w_init(argc - skip, argv + skip);   /* `--grant fs=DIR` for one that takes Fs */
   w_run(bench ? w_prog_bench : w_prog_test, NULL);
   fflush(stdout);
+  w_alone_say();
   w_leakcheck();
   return 0;
 }

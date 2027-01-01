@@ -351,7 +351,7 @@ fn tools(sv: Server) -> List[J] {
                 ("run", prop("string", "Only tests and benches whose name contains this text")),
                 ("bench", prop("boolean", "Also run the benchmarks, natively, for 200ms each (default false)")),
                 ("fuzz", prop("boolean", "Also fuzz each fuzz test, for 2s each; not with bench (default false)")),
-                ("json", prop("boolean", "Report as JSON: \{tests: [\{name, ok, message?, where?, seconds}], benches: [\{name, ok, iterations, ns_per_op, allocs_per_op}], passed, failed, seconds}")),
+                ("json", prop("boolean", "Report as JSON: \{tests: [\{name, ok, unchanged?, message?, where?, seconds}], benches: [\{name, ok, iterations, ns_per_op, allocs_per_op}], passed, failed, seconds}")),
                 timeout,
             ],
             ["source"],
