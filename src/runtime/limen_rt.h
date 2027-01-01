@@ -1643,6 +1643,11 @@ W_RT WIo Cap_zone_data(WStr *name);
 #endif
 #include <sched.h>
 
+/* limen_inspect.h: in programs that use it (native.for_libs), not with one
+   thread, nor without an operating system */
+#if defined(LIMEN_INSPECT) && !defined(LIMEN_ONE) && !defined(LIMEN_VM)
+#define W_INSPECT
+#endif
 typedef struct WFiber WFiber;
 typedef struct WOut WOut;
 /* A group body under its deadline (`group g until ...`): the deadline stops
@@ -1676,6 +1681,13 @@ struct WFiber {
   int bare;                             /* its stack's guard is protected only while it runs (WStackSlab) */
   struct WStackSlab *slab;                   /* where its stack is from, if from one */
   struct WCap *cb_foreign;              /* in a foreign call: its Foreign, for callbacks that take one */
+#ifdef W_INSPECT
+  int why;                              /* what it waits for, or did last: W_FOR_* */
+  bool listed;                          /* it is on a list of w_insp_lists, between these */
+  uint32_t waits;                       /* once it is, how often it waited (atomic) */
+  int64_t since;                        /* and when it last began to wait, or went on (atomic) */
+  WFiber *lprev, *lnext;
+#endif
 #ifdef LIMEN_WASM
   WCl *cl;                              /* its innermost WCl while it is switched out */
   struct { char *cur, *end; } saved;    /* what a switched-out fiber keeps of its wasm frames (w_one_resume) */
@@ -1880,7 +1892,17 @@ __attribute__((noinline)) W_RT WCatch **w_catch_slot(void);
 W_RT void w_mark_unwinding(void);
 W_RT void w_prepare_park(void);
 W_RT void w_park_commit(void *p);
-W_RT void w_park_now(void);
+/* What a task waits for, as std's inspect names them (src/std/inspect.lmn);
+   W_FOR_CPU is none of these: it runs. */
+enum { W_FOR_ANY, W_FOR_CPU, W_FOR_TIME, W_FOR_RECV, W_FOR_SEND, W_FOR_SELECT, W_FOR_GROUP, W_FOR_READ, W_FOR_WRITE, W_FOR_CALL, W_FOR_LOCK };
+W_RT void w_park_now(int why);
+/* std's inspect (limen_inspect.h) */
+W_RT void w_inspect_start(void);
+W_RT int64_t w_inspect_cpu(void);
+W_RT WStr *w_inspect_cpu_end(void);
+W_RT WStr *w_inspect_memory(void);
+W_RT WStr *w_inspect_tasks(int64_t least);
+W_RT WStr *w_inspect_names(WStr *places);
 W_RT void w_wake(WFiber *f);
 void w_fiber_main(WFiber *f);
 W_RT void w_run(void (*entry)(void *), void *arg);

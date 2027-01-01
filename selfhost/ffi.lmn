@@ -265,6 +265,13 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         ("limen_float_bits", [Float], Int),
         ("limen_float_from_bits", [Int], Float),
         ("limen_runtime_stats", [], Bytes),
+        // looking inside the running program (src/std/inspect.lmn)
+        ("limen_inspect_start", [], Unit),
+        ("limen_inspect_cpu", [], Int),
+        ("limen_inspect_cpu_end", [], Bytes),
+        ("limen_inspect_memory", [], Bytes),
+        ("limen_inspect_tasks", [Int], Bytes),
+        ("limen_inspect_names", [Bytes], Str),
         // these answer nothing, empty Bytes or -1, where the module has to
         // do the work itself (limen_hash.h, limen_big.h, limen_json.h); so they do in
         // `limen eval`
@@ -659,12 +666,14 @@ fn is_fn_type(te: ast.TyExpr) -> Bool {
 }
 
 // The libraries a program's foreign declarations name, each once, in
-// order; the runtime's own `limen` is not one, nor is `asm`.
+// order; the runtime's own `limen` is not one, nor is `asm`. What the std
+// `inspect` module uses of the runtime counts as one (native.inspect_lib).
 pub fn libs(items: List[ast.Item]) -> List[Str] {
     let mut acc: List[Str] = []
     for i in items {
         if let IFn(d) = i {
             if let Some(f) = d.foreign && f.lib != "limen" && f.lib != "asm" && !acc.contains(f.lib) { acc.push(f.lib) }
+            if let Some(f) = d.foreign && f.lib == "limen" && f.sym == "limen_inspect_start" { acc.push("limen_inspect") }
         }
     }
     acc

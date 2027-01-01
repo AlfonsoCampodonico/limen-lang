@@ -1,0 +1,108 @@
+// Looking inside itself: the CPU, the memory and the tasks are where they
+// are, by the functions' names, in text and in pprof's format.
+use compress
+use http
+use inspect
+
+fn fib(n: Int) -> Int {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+// Kept from its caller, as a recursion is.
+fn lines(n: Int, from: Int) -> List[Str] {
+    if n > 1000 { lines(n / 2, from) + lines(n - n / 2, from + n / 2) } else { (from..<from + n).map(|i| "a line of text that is kept, number {i}") }
+}
+
+fn wait_here(c: Chan[Int], deep: Int) -> Int {
+    if deep > 0 { wait_here(c, deep - 1) + 1 } else { c.recv() ?? 0 }
+}
+
+// The number of MB in a report's first line.
+fn held(r: inspect.Report) -> Float {
+    let words = r.text().split("\n")[0].split(" ")
+    let n = words[2].parse_float() ?? -1.0
+    match words[3] {
+        "MB" => n,
+        "KB" => n / 1024.0,
+        _ => 0.0,
+    }
+}
+
+fn get(routes: List[http.Route], target: Str) -> http.Response {
+    http.route(http.new_request("GET", target), routes)
+}
+
+fn main(root: Root) {
+    inspect.start()
+    let say = |what: Str, ok: Bool| root.stdout.print("{what}: {ok}")
+
+    // CPU: a report at a time, and it sees who is busy
+    let sums = group g {
+        g.go(|| {
+            let mut n = 0
+            let end = root.clock.now_ms() + 900ms
+            while root.clock.now_ms() < end {
+                n = n + fib(20 + n % 3)
+            }
+            n
+        })
+        let seen = inspect.cpu(root.clock, 500ms)
+        group two {
+            two.go(|| {
+                let _ = inspect.cpu(root.clock, 300ms)
+            })
+            root.clock.sleep(100ms)
+            say("one at a time", inspect.cpu(root.clock, 10ms).is_err())
+        }
+        match seen {
+            Ok(r) => {
+                let t = r.text()
+                say("the CPU is in fib", t.contains(" fib\n"))
+                say("as a table", t.starts_with("CPU: ") && t.contains("function\n"))
+                let p = compress.gunzip(r.pprof(), 1 << 20).map(|b| b.to_str()) ?? ""
+                say("for pprof", ["samples", "cpu", "nanoseconds", "fib"].all(|s| p.contains(s)))
+            },
+            Err(e) => root.stdout.print(e),
+        }
+    }
+    say("one worked", sums.len() == 1 && sums[0] > 0)
+
+    // memory: what is held, and no longer
+    let before = held(inspect.memory())
+    let mut kept = lines(200000, 0)
+    let r = inspect.memory()
+    let more = held(r) - before
+    say("the lines are held", more > 8.0 && more < 50.0)
+    say("by lines", r.text().contains("lines"))
+    say("all of them", kept.len() == 200000)
+    kept = []
+    say("and given back", held(inspect.memory()) < before + 4.0)
+
+    // tasks: those that wait in one place are together
+    let c: Chan[Int] = channel(0)
+    let _ = group g {
+        for i in 0..<5 {
+            g.go(|| {
+                let _ = wait_here(c, 2)
+            })
+        }
+        root.clock.sleep(1200ms)
+        let t = inspect.tasks(1s).text()
+        say("five wait", t.contains("5 tasks wait to receive from a channel for 1 s\n"))
+        say("here", t.contains("    wait_here\n"))
+        say("none for an hour", !inspect.tasks(3600s).text().contains("wait_here"))
+
+        // over HTTP
+        let routes = inspect.routes(root.clock)
+        say("/debug/", get(routes, "/debug/").body.contains("/debug/pprof/heap"))
+        say("/debug/tasks", get(routes, "/debug/tasks?longer=1").body.contains("5 tasks wait"))
+        say("/debug/memory", get(routes, "/debug/memory?top=3").body.starts_with("Memory: about "))
+        say("/debug/cpu", get(routes, "/debug/cpu?seconds=1").body.starts_with("CPU: "))
+        root.stdout.print("{get(routes, "/debug/cpu?seconds=no").status} {get(routes, "/debug/cpu?seconds=900").body}")
+        for name in ["profile?seconds=1", "heap", "goroutine"] {
+            let a = get(routes, "/debug/pprof/" + name)
+            say(name, a.status == 200 && compress.gunzip(a.body.to_bytes(), 1 << 20).is_ok())
+        }
+        c.close()
+    }
+}

@@ -915,6 +915,10 @@ static int w_landlock(const WSandboxSpec *s, char *err, size_t en) {
      all of /proc stays readable (Landlock still keeps ptrace-guarded entries
      such as another process's environ and memory out of reach). */
   bad |= w_ll_allow(rs, s->exec ? "/proc" : "/proc/self", rd, handled);
+#ifdef LIMEN_INSPECT
+  /* its own program, whose function names std's inspect reads */
+  bad |= w_ll_allow(rs, "/proc/self/exe", W_LL_READ_FILE, handled);
+#endif
   bad |= w_ll_allow(rs, "/dev", W_LL_READ_FILE | W_LL_READ_DIR, handled);
   bad |= w_ll_allow(rs, "/dev/null", W_LL_READ_FILE | W_LL_WRITE_FILE | W_LL_TRUNCATE, handled);
   bad |= w_ll_allow(rs, "/dev/tty", W_LL_READ_FILE | W_LL_WRITE_FILE, handled);

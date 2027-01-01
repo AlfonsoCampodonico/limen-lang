@@ -1,0 +1,46 @@
+// Reports made while tasks come, wait and go on every thread.
+use inspect
+
+fn churn(n: Int, c: Chan[Int]) -> Int {
+    let mut sum = 0
+    for i in 0..<n {
+        group g {
+            g.go(|| c.send(i))
+            g.go(|| c.send(i + 1))
+            sum = sum + (c.recv() ?? 0) + (c.recv() ?? 0)
+        }
+        sum = sum + (0..<50).map(|k| "{k} of {i}").sum_by(|s| s.len())
+    }
+    sum
+}
+
+fn main(root: Root) {
+    inspect.start()
+    let end = root.clock.now_ms() + 2s
+    let on = || root.clock.now_ms() < end
+    group all {
+        for i in 0..<3 {
+            all.go(|| {
+                while on() {
+                    let _ = inspect.tasks().text()
+                    let _ = inspect.memory().pprof()
+                    root.clock.sleep(1ms)
+                }
+            })
+        }
+        all.go(|| {
+            while on() {
+                let _ = inspect.cpu(root.clock, 20ms)
+            }
+        })
+        for i in 0..<8 {
+            all.go(|| {
+                let c: Chan[Int] = channel(0)
+                while on() {
+                    let _ = churn(20, c)
+                }
+            })
+        }
+    }
+    root.stdout.print("done")
+}

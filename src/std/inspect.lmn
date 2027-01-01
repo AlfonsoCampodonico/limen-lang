@@ -1,0 +1,598 @@
+// Looking inside a running program: where its CPU time goes, what holds its
+// memory, and what its tasks are waiting for.
+//
+//     group g {
+//         g.go(|| inspect.serve(root.listen, root.clock, root.signals.stop_requested()))
+//         ...
+//     }
+//
+// serves it all on 127.0.0.1:6060, which only the machine itself reaches, or
+// `kubectl port-forward POD 6060` where that is a pod:
+//
+//     curl localhost:6060/debug/cpu?seconds=10     the functions that use the CPU
+//     curl localhost:6060/debug/memory             those that made what is held now
+//     curl localhost:6060/debug/tasks?longer=30    the tasks that have waited for 30 s
+//     go tool pprof -http=: localhost:6060/debug/pprof/profile
+//
+// The addresses under `/debug/pprof/` are those of Go's `net/http/pprof` and
+// answer in pprof's format, so what reads profiles of Go programs (`go tool
+// pprof`, Pyroscope, Parca) reads these. `routes` gives the same as routes of
+// a server the program has; what they tell (the program's function names, how
+// much it holds) is for those who run it, so not for a server anyone reaches.
+//
+// A release build will do. Nothing is noted until the program first asks
+// (`start`, and everything else here calls it); from then on one allocation in about 512 KB of them is noted with
+// where it was made, and a task says when it begins to wait. So call this
+// early: what was allocated before is in no report. CPU time is watched only
+// while a report on it is made, 100 times in each second of it.
+//
+// A function the C compiler has put into its caller counts as its caller.
+// Names come from the program's own file: after `strip` there are only
+// addresses.
+//
+// A program that uses this module is compiled a little differently (its C
+// keeps frame pointers, its runtime can count), which takes a few
+// instructions in a hundred; one that doesn't has none of it. `limen build`
+// compiles that runtime the first time, so it needs a C compiler.
+use compress
+use http
+
+foreign "limen" {
+    fn limen_inspect_start()
+    fn limen_inspect_cpu() -> Int
+    fn limen_inspect_cpu_end() -> Bytes
+    fn limen_inspect_memory() -> Bytes
+    fn limen_inspect_tasks(least: Int) -> Bytes
+    fn limen_inspect_names(places: Bytes) -> Str
+    fn limen_bytes_int(b: Bytes, at: Int) -> Int
+    fn limen_runtime_stats() -> Bytes
+}
+
+// Begin to note what the program allocates and how long its tasks wait. The
+// other functions do it themselves; call this first in `main` if they come
+// late.
+pub fn start() {
+    limen_inspect_start()
+}
+
+// ---------- what the runtime says ----------
+
+// A stack the runtime counted something for: its numbers, and the places in
+// the program, innermost first.
+struct Seen {
+    numbers: List[Int],
+    places: List[Int],
+}
+
+// The same with names.
+struct Stack {
+    numbers: List[Int],
+    names: List[Str],
+}
+
+// Groups of `n` numbers, how many places follow, and the places.
+fn read(b: Bytes, from: Int, n: Int) -> List[Seen] {
+    let mut out: List[Seen] = []
+    let mut at = from
+    let end = b.len() / 8
+    while at + n < end {
+        let depth = limen_bytes_int(b, (at + n) * 8)
+        out.push(Seen { numbers: (at..<at + n).map(|i| limen_bytes_int(b, i * 8)), places: (at + n + 1..<at + n + 1 + depth).map(|i| limen_bytes_int(b, i * 8)) })
+        at = at + n + 1 + depth
+    }
+    out
+}
+
+// The stacks with the names of their places. What the runtime does around a
+// task is left out, and what it does innermost too unless `inner`: for
+// memory and waiting, the function that asked for it is the answer. Stacks
+// that are then the same are one, their numbers joined by `join`.
+fn named(seen: List[Seen], inner: Bool, join: fn(List[Int], List[Int]) -> List[Int]) -> List[Stack] {
+    let mut number: Map[Int, Int] = map()
+    let mut places = bytes([])
+    for s in seen {
+        for p in s.places {
+            if !number.contains(p) {
+                number[p] = number.len()
+                places.push_all(bytes_of(0, 8))
+                places.put_i64_le(places.len() - 8, p)
+            }
+        }
+    }
+    let lines = limen_inspect_names(places).split("\n")
+    let mut names: Map[Int, Str] = map()
+    for (p, i) in number.entries() {
+        names[p] = match lines.get(i) ?? "" {
+            "" => "0x{p:x}",
+            c => name_of(c),
+        }
+    }
+    let mut at: Map[Str, Int] = map()
+    let mut out: List[Stack] = []
+    for s in seen {
+        // (w_try_*: where a panic stops, around each request and the like)
+        let all = s.places.map(|p| names[p]).filter(|n| !n.starts_with("runtime.w_try_"))
+        let ours = all.reverse().skip_while(|n| is_runtime(n)).reverse()
+        let inside = if inner { ours } else { ours.skip_while(|n| is_runtime(n)) }
+        // all of it the runtime's own: the innermost says what
+        let shown = if !inside.is_empty() { inside } else if all.is_empty() { ["runtime"] } else { all.take(1) }
+        let key = shown.join("\n")
+        match at.get(key) {
+            Some(i) => {
+                out[i].numbers = join(out[i].numbers, s.numbers)
+            },
+            None => {
+                at[key] = out.len()
+                out.push(Stack { numbers: s.numbers, names: shown })
+            },
+        }
+    }
+    out
+}
+
+fn added(a: List[Int], b: List[Int]) -> List[Int] {
+    a.zip(b).map(|p| p.0 + p.1)
+}
+
+fn is_runtime(name: Str) -> Bool {
+    name.starts_with("runtime.")
+}
+
+// The number a C name has at `at`, and where it ends.
+fn digits(s: Str, at: Int) -> (Int, Int) {
+    let mut n = 0
+    let mut i = at
+    while i < s.len() && i < at + 6 && s.slice(i, i + 1) >= "0" && s.slice(i, i + 1) <= "9" {
+        n = n * 10 + (s.slice(i, i + 1).parse_int() ?? 0)
+        i = i + 1
+    }
+    (n, i)
+}
+
+// What the program calls the function that C calls `c`, whose name the
+// compiler made (c_name in selfhost/lower.lmn):
+//
+//     wf_load            load                 of the main file
+//     wm5_store_find     store.find           of the module store
+//     ws4_json_encode    json.encode          of the standard library's
+//     wp1_2_s_s3_get     s/s3.get             of a package's module
+//     wc2_wf_main        main, closure 2      the second closure in main
+//     w_alloc_k          runtime.w_alloc_k    the runtime, or a C library in the program
+//     [libssl.so.3]      [libssl.so.3]        a library beside it
+fn name_of(c: Str) -> Str {
+    // what gcc adds to the parts it cuts a function into
+    let c = match c.index_of(".") {
+        Some(i) if i > 0 && !c.starts_with("[") => c.slice(0, i),
+        _ => c,
+    }
+    if c.starts_with("[") {
+        return c
+    }
+    // what calls main, which C may have put into it
+    if c == "wmain_entry_" {
+        return "main"
+    }
+    let (n, at) = digits(c, 2)
+    let tail = c.slice(at + 1, c.len())
+    let sep = c.slice(at, at + 1) == "_"
+    match c.slice(0, 2) {
+        "wf" if at == 2 && sep => plain(tail),
+        "wm" | "ws" if at > 2 && sep && tail.slice(n, n + 1) == "_" => tail.slice(0, n) + "." + plain(tail.slice(n + 1, tail.len())),
+        "wp" if at > 2 && sep => {
+            let (m, to) = digits(c, at + 1)
+            let rest = c.slice(to + 1, c.len())
+            if to > at + 1 && rest.slice(n, n + 1) == "_" && rest.slice(n + 1 + m, n + 2 + m) == "_" {
+                rest.slice(0, n) + "/" + rest.slice(n + 1, n + 1 + m) + "." + plain(rest.slice(n + 2 + m, rest.len()))
+            } else {
+                "runtime." + c
+            }
+        },
+        "wc" | "wl" if at > 2 && sep => "{name_of(tail)}, closure {n}",
+        _ => "runtime." + c,
+    }
+}
+
+// A function's own name: a method as `Type.method`, and without the digest
+// of its types that an instance of a generic function has at its end.
+fn plain(s: Str) -> Str {
+    let mut s = s
+    if let Some(i) = s.last_index_of("_") {
+        // a second instance with the same digest: _2
+        if s.len() - i <= 3 && s.slice(i + 1, s.len()).parse_int().is_some() {
+            s = undigested(s.slice(0, i)) ?? s
+        }
+    }
+    s = undigested(s) ?? s
+    match s.index_of("__") {
+        Some(i) if i > 0 => s.slice(0, i) + "." + s.slice(i + 2, s.len()),
+        _ => s,
+    }
+}
+
+// The name without the digest at its end, if it has one: 8 digits, or 12 or
+// 16 where nothing counts those that are the same.
+fn undigested(s: Str) -> Option[Str] {
+    let i = s.last_index_of("_")?
+    let d = s.slice(i + 1, s.len())
+    if i > 0 && [8, 12, 16].contains(d.len()) && d.chars().all(|c| (c >= "0" && c <= "9") || (c >= "a" && c <= "f")) { Some(s.slice(0, i)) } else { None }
+}
+
+// ---------- reports ----------
+
+// What one of the reports found: read it with `text`, or give `pprof` to a
+// tool.
+pub struct Report {
+    about: Str,                 // the first line of `text`
+    stacks: List[Stack],
+    kinds: List[(Str, Str)],    // what the numbers of a stack are, and their units, as pprof names them
+    main: Int,                  // which of them counts
+    show: fn(Int) -> Str,       // how it reads
+    period: Int,                // what one sample stands for, in units of `main`
+    took: Int[ms],
+    groups: Option[Str],        // the text, where it is not a table of functions
+}
+
+// What the program spent its CPU time on during the next `time`, function by
+// function. The task waits that long; only one report on the CPU is made at
+// a time, and another is an `Err` meanwhile.
+pub fn cpu(clock: Clock, time: Int[ms] = 10s) -> Result[Report, Str] {
+    start()
+    match limen_inspect_cpu() {
+        1 => {},
+        0 => {
+            return Err("another report on the CPU is being made, or the program was built with --profile")
+        },
+        _ => {
+            return Err(not_here())
+        },
+    }
+    errdefer {
+        let _ = limen_inspect_cpu_end()
+    }
+    let before = cpu_micros()
+    let from = clock.now_ms()
+    clock.sleep(time)
+    let took = clock.now_ms() - from
+    let used = cpu_micros() - before
+    let b = limen_inspect_cpu_end()
+    let each = limen_bytes_int(b, 0)
+    let lost = limen_bytes_int(b, 8)
+    let stacks = named(read(b, 2, 1), true, added).map(|s| Stack { numbers: [s.numbers[0], s.numbers[0] * each], names: s.names })
+    let seconds = took.max(1ms).to_float().to(s).value()
+    let busy = used.to_float() / 1000000.0
+    let note = if lost > 0 { "\n{lost} samples were of more different stacks than there is room for, and are left out" } else { "" }
+    Ok(Report {
+        about: "CPU: {busy:.2} s used in {seconds:.1} s, {busy / seconds:.2} processors on average, {stacks.sum_by(|s| s.numbers[0])} samples{note}",
+        stacks,
+        kinds: [("samples", "count"), ("cpu", "nanoseconds")],
+        main: 1,
+        show: |n| "{n.to_float() / 1000000000.0:.2} s",
+        period: each,
+        took,
+        groups: None,
+    })
+}
+
+// What a program says that has one thread (WebAssembly, a board) or is a
+// virtual machine's kernel: what these reports need is not there.
+fn not_here() -> Str {
+    "there are no reports on a program of this kind"
+}
+
+fn cpu_micros() -> Int {
+    limen_bytes_int(limen_runtime_stats(), 48)
+}
+
+// What the program holds in memory now, by the functions that allocated it,
+// worked out from a sample of its allocations since `start`. Task stacks,
+// memory of C libraries and what the allocator keeps to use again are not in
+// it; the process's whole is in the first line of `text`.
+pub fn memory() -> Report {
+    start()
+    let b = limen_inspect_memory()
+    let stacks = named(read(b, 1, 4), false, added).map(|s| Stack { numbers: [s.numbers[2], s.numbers[3], s.numbers[0], s.numbers[1]], names: s.names })
+    let held = stacks.sum_by(|s| s.numbers[3])
+    let resident = limen_bytes_int(limen_runtime_stats(), 40)
+    Report {
+        about: if b.is_empty() { not_here() } else { "Memory: about {size(held)} held in {stacks.sum_by(|s| s.numbers[2])} objects, {size(resident)} used by the whole process" },
+        stacks,
+        kinds: [("alloc_objects", "count"), ("alloc_space", "bytes"), ("inuse_objects", "count"), ("inuse_space", "bytes")],
+        main: 3,
+        show: size,
+        period: if b.is_empty() { 1 } else { limen_bytes_int(b, 0) },
+        took: 0ms,
+        groups: None,
+    }
+}
+
+// What the program's tasks are doing now: those that wait for the same in
+// the same place together, with for how long, the longest first. Only the
+// tasks that have done so for `longer` or more: one that is stuck stands out
+// among many that come and go.
+pub fn tasks(longer: Int[ms] = 0ms) -> Report {
+    start()
+    let b = limen_inspect_tasks(longer.value() * 1000000)
+    let of = |i: Int| if b.len() > i * 8 { limen_bytes_int(b, i * 8) } else { 0 }
+    let (all, waiting, running) = (of(0), of(1), of(2))
+    let mut stacks: List[Stack] = []
+    let seen = read(b, 3, 4)
+    // one name for what a task does in front of each stack keeps those that
+    // differ in it apart
+    for why in seen.map(|s| s.numbers[0]).distinct() {
+        let same = named(seen.filter(|s| s.numbers[0] == why), false, |a, b| [a[0], a[1] + b[1], a[2].max(b[2]), a[3].min(b[3])])
+        for s in same {
+            stacks.push(s)
+        }
+    }
+    let sorted = stacks.sort_by(|s| (-s.numbers[2], -s.numbers[1]))
+    let parts = sorted.map(|s| {
+        let n = s.numbers[1]
+        let (short, long) = (span(s.numbers[3]), span(s.numbers[2]))
+        let time = if s.numbers[2] == 0 { "" } else if short == long { " for {long}" } else { " for {short} to {long}" }
+        "{n} {if n == 1 { "task" } else { "tasks" }} {doing(s.numbers[0], n == 1)}{time}\n" + s.names.map(|f| "    {f}\n").join("")
+    })
+    let about = if b.is_empty() { not_here() } else { "Tasks: {all}, of which {running} running, {waiting} waiting and {(all - running - waiting).max(0)} ready to run" }
+    Report {
+        about,
+        stacks: sorted.map(|s| Stack { numbers: [s.numbers[1]], names: s.names }),
+        // as Go names them, for the tools that go by the name
+        kinds: [("goroutine", "count")],
+        main: 0,
+        show: |n| "{n}",
+        period: 1,
+        took: 0ms,
+        groups: Some(parts.join("\n")),
+    }
+}
+
+// What a task does, by the runtime's W_FOR_* (src/runtime/limen_rt.h).
+fn doing(why: Int, one: Bool) -> Str {
+    let does = if one { "waits" } else { "wait" }
+    match why {
+        1 => if one { "runs" } else { "run" },
+        2 => if one { "sleeps" } else { "sleep" },
+        3 => does + " to receive from a channel",
+        4 => does + " to send on a channel",
+        5 => does + " in a select",
+        6 => does + " for the tasks of a group",
+        7 => does + " to read, or for a connection",
+        8 => does + " to write",
+        9 => does + " for a call into C",
+        10 => does + " for a Shared value that another task holds",
+        _ => does,
+    }
+}
+
+// Nanoseconds, as people say it.
+fn span(ns: Int) -> Str {
+    let secs = ns / 1000000000
+    if ns < 1000000000 {
+        "{ns / 1000000} ms"
+    } else if secs < 120 {
+        "{secs} s"
+    } else if secs < 7200 {
+        "{secs / 60} min"
+    } else if secs < 172800 {
+        "{secs / 3600} h"
+    } else {
+        "{secs / 86400} days"
+    }
+}
+
+fn size(n: Int) -> Str {
+    let x = n.to_float()
+    if n.abs() < 1024 {
+        "{n} B"
+    } else if n.abs() < 1048576 {
+        "{x / 1024.0:.1} KB"
+    } else if n.abs() < 1073741824 {
+        "{x / 1048576.0:.1} MB"
+    } else {
+        "{x / 1073741824.0:.2} GB"
+    }
+}
+
+// The report to read: a table of the `top` functions, with what each took
+// itself and with all it called, then the stacks that took the most. For
+// tasks, each group of them and where it is.
+pub fn text(self: Report, top: Int = 25) -> Str {
+    if let Some(g) = self.groups {
+        return self.about + "\n\n" + g
+    }
+    let total = self.stacks.sum_by(|s| s.numbers[self.main]).max(1)
+    let mut own: Map[Str, Int] = map()
+    let mut with_calls: Map[Str, Int] = map()
+    for s in self.stacks {
+        let n = s.numbers[self.main]
+        own[s.names[0]] = (own.get(s.names[0]) ?? 0) + n
+        // once for each, however often it calls itself
+        for f in s.names.distinct() {
+            with_calls[f] = (with_calls.get(f) ?? 0) + n
+        }
+    }
+    let column = |n: Int| "{(self.show)(n):>10} {100.0 * n.to_float() / total.to_float():>5.1}%"
+    let rows = with_calls.entries().filter(|e| e.1 > 0).sort_by(|e| (-(own.get(e.0) ?? 0), -e.1))
+    let mut out = self.about + "\n\n{"itself":>17}  {"with its calls":>17}  function\n"
+    for (f, n) in rows.take(top) {
+        out = out + "{column(own.get(f) ?? 0)}  {column(n)}  {f}\n"
+    }
+    if rows.len() > top {
+        out = out + "{"":>36}  and {rows.len() - top} more\n"
+    }
+    let heavy = self.stacks.filter(|s| s.numbers[self.main] > 0).sort_by(|s| -s.numbers[self.main]).take(10)
+    if !heavy.is_empty() {
+        out = out + "\nWhere most of it was, each function called by the one below it:\n"
+    }
+    for s in heavy {
+        out = out + "\n{column(s.numbers[self.main])}\n" + s.names.map(|f| "    {f}\n").join("")
+    }
+    out
+}
+
+// ---------- pprof's format ----------
+
+// The report as pprof's tools take it: its `Profile` message
+// (github.com/google/pprof, proto/profile.proto), compressed with gzip.
+pub fn pprof(self: Report) -> Bytes {
+    let mut texts: Map[Str, Int] = map()
+    let mut strings: List[Str] = []
+    let mut p = bytes([])
+    let _ = no(mut texts, mut strings, "")
+    for (kind, unit) in self.kinds {
+        part(mut p, 1, value_type(no(mut texts, mut strings, kind), no(mut texts, mut strings, unit)))
+    }
+    let mut functions: Map[Str, Int] = map()
+    for s in self.stacks {
+        let mut ids = bytes([])
+        for f in s.names {
+            if !functions.contains(f) {
+                functions[f] = functions.len() + 1
+            }
+            varint(mut ids, functions[f])
+        }
+        let mut ns = bytes([])
+        for n in s.numbers {
+            varint(mut ns, n)
+        }
+        let mut sample = bytes([])
+        part(mut sample, 1, ids)
+        part(mut sample, 2, ns)
+        part(mut p, 2, sample)
+    }
+    // a place for each function, and the program they are all in, which has
+    // its names already
+    let mut program = bytes([])
+    field(mut program, 1, 1)
+    field(mut program, 7, 1)
+    part(mut p, 3, program)
+    for (f, id) in functions.entries() {
+        let name = no(mut texts, mut strings, f)
+        let mut line = bytes([])
+        field(mut line, 1, id)
+        let mut place = bytes([])
+        field(mut place, 1, id)
+        field(mut place, 2, 1)
+        part(mut place, 4, line)
+        part(mut p, 4, place)
+        let mut function = bytes([])
+        field(mut function, 1, id)
+        field(mut function, 2, name)
+        field(mut function, 3, name)
+        part(mut p, 5, function)
+    }
+    let (kind, unit) = self.kinds[self.main]
+    let period = value_type(no(mut texts, mut strings, if kind == "inuse_space" { "space" } else { kind }), no(mut texts, mut strings, unit))
+    for s in strings {
+        part(mut p, 6, s.to_bytes())
+    }
+    field(mut p, 10, self.took.value() * 1000000)
+    part(mut p, 11, period)
+    field(mut p, 12, self.period)
+    field(mut p, 14, texts[kind])
+    compress.gzip(p, 1)
+}
+
+// The number of a text in the profile's table of them.
+fn no(mut texts: Map[Str, Int], mut strings: List[Str], s: Str) -> Int {
+    match texts.get(s) {
+        Some(i) => i,
+        None => {
+            texts[s] = strings.len()
+            strings.push(s)
+            strings.len() - 1
+        },
+    }
+}
+
+fn value_type(kind: Int, unit: Int) -> Bytes {
+    let mut b = bytes([])
+    field(mut b, 1, kind)
+    field(mut b, 2, unit)
+    b
+}
+
+// protobuf's numbers: 7 bits a byte, the lowest first. None here is
+// negative.
+fn varint(mut b: Bytes, n: Int) {
+    let mut n = n.max(0)
+    while n >= 128 {
+        b.push(n % 128 + 128)
+        n = n / 128
+    }
+    b.push(n)
+}
+
+fn field(mut b: Bytes, number: Int, n: Int) {
+    varint(mut b, number * 8)
+    varint(mut b, n)
+}
+
+fn part(mut b: Bytes, number: Int, data: Bytes) {
+    varint(mut b, number * 8 + 2)
+    varint(mut b, data.len())
+    b.push_all(data)
+}
+
+// ---------- over HTTP ----------
+
+fn index() -> Str {
+    "Inside this program:\n\n" + "  /debug/cpu?seconds=10       the functions that use the CPU, over the next 10 s\n" + "  /debug/memory               the functions that made what is held in memory now\n" + "  /debug/tasks?longer=30      what the tasks are waiting for that have waited for 30 s\n\n" + "For go tool pprof, Pyroscope and Parca:\n\n" + "  /debug/pprof/profile?seconds=30\n" + "  /debug/pprof/heap\n" + "  /debug/pprof/goroutine\n"
+}
+
+fn profile_of(r: Report, name: Str) -> http.Response {
+    http.respond(200, [http.Header { name: "Content-Type", value: "application/octet-stream" }, http.Header { name: "Content-Disposition", value: "attachment; filename=\"{name}\"" }], r.pprof().to_str())
+}
+
+// The seconds a query asks for, `least` to `most`; `or` when it does not say.
+fn seconds(r: http.Request, name: Str, least: Int, most: Int, or: Int) -> Result[Int[ms], http.Response] {
+    match r.query().get(name) {
+        None => Ok(or * 1000ms),
+        Some(t) => match t.parse_int() {
+            Some(n) if n >= least && n <= most => Ok(n * 1000ms),
+            _ => Err(http.text(400, "{name} is a whole number of seconds, {least} to {most}\n")),
+        },
+    }
+}
+
+fn top(r: http.Request) -> Int {
+    (r.query().int("top") ?? 25).max(1)
+}
+
+// The reports as routes, for a server the program has already:
+//
+//     http.route(r, api + inspect.routes(root.clock))
+//
+// `/debug/` lists them. Ask who is asking first, or let only your own
+// network reach that server: they tell how the program is made.
+pub fn routes(clock: Clock) -> List[http.Route] {
+    start()
+    let on_cpu = |r: http.Request, or: Int, answer: fn(Report) -> http.Response| match seconds(r, "seconds", 1, 300, or) {
+        Err(no) => no,
+        Ok(time) => match cpu(clock, time) {
+            Ok(rep) => answer(rep),
+            Err(why) => http.text(409, why + "\n"),
+        },
+    }
+    [
+        http.on("GET /debug/", |r, p| http.text(200, index())),
+        http.on("GET /debug/cpu", |r, p| on_cpu(r, 10, |rep| http.text(200, rep.text(top(r))))),
+        http.on("GET /debug/memory", |r, p| http.text(200, memory().text(top(r)))),
+        http.on("GET /debug/tasks", |r, p| match seconds(r, "longer", 0, 1000000000, 0) {
+            Ok(longer) => http.text(200, tasks(longer).text()),
+            Err(no) => no,
+        }),
+        http.on("GET /debug/pprof/", |r, p| http.text(200, index())),
+        http.on("GET /debug/pprof/profile", |r, p| on_cpu(r, 30, |rep| profile_of(rep, "profile.pb.gz"))),
+        http.on("GET /debug/pprof/heap", |r, p| profile_of(memory(), "heap.pb.gz")),
+        http.on("GET /debug/pprof/goroutine", |r, p| profile_of(tasks(), "goroutine.pb.gz")),
+    ]
+}
+
+// The same reports on a server of their own, until `stop` closes. With the
+// address it has unless told otherwise, nothing outside the machine (or the
+// pod) reaches it: `kubectl port-forward` does.
+pub fn serve(listen: Listen, clock: Clock, stop: Chan[()], address: Str = "127.0.0.1:6060") -> Result[(), IoError] {
+    let all = [http.on("GET /", |r, p| http.text(200, index()))] + routes(clock)
+    let l = listen.on(address)?
+    { http.server(clock) with stop_ms: 1s }.serve_until(l, stop, |r| http.route(r, all))
+}

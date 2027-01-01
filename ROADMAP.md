@@ -138,6 +138,8 @@ parallel; development builds (`limen build --dev`, `limen run --native`,
   of the modules that changed (see incremental checking under 1.x).
 - A profiler and test coverage. Done: `limen build --profile` (own CPU
   time and calls per function, sampled) and `limen test --coverage`.
+  A running server says where its CPU time and memory go and which tasks
+  are stuck with the std module `inspect`, which `go tool pprof` reads.
 
 Done when a crash in a native build shows the Limen line that caused it
 (it does, in a development build).

@@ -1,0 +1,9 @@
+{
+  "kind": "tsan",
+  "file": "std-inspect-threads.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "done\n",
+  "stderr": "",
+  "exit": 0
+}

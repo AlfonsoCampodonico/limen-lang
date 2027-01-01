@@ -112,9 +112,37 @@ typedef struct WStacks {
   int64_t started, finished;                /* and of the tasks started and finished, for w_runtime_stats */
   int64_t fibers;                           /* and of w_fibers_alive: those it made less those it freed */
   bool forever;                             /* what is shared now becomes immortal (limen_forever) */
+#ifdef W_INSPECT
+  int64_t bytes, sample_at;                 /* bytes it has allocated, and how many when the next is noted (w_hp_take) */
+  uint64_t sample_rand;
+  pthread_t thread;
+#ifdef __linux__
+  int tid, timer; bool timed;               /* its timer while the CPU is watched (w_cpu_arm) */
+#endif
+#endif
   struct WStacks *prev, *next;              /* in w_stk_all */
 } WStacks;
 static __thread WStacks *w_stk;
+#ifdef W_INSPECT
+/* limen_inspect.h. An allocation that was noted has a block of its own,
+   whose size_class is W_SAMPLED more than its place among them. */
+#define W_SAMPLED (1 << 22)
+static int w_insp_on;
+static int32_t w_hp_take(WStacks *s, size_t size);
+static void w_hp_gone(int32_t class);
+static size_t w_hp_size(int32_t class);
+static void w_hp_grown(int32_t class, size_t size);
+static void w_insp_thread(WStacks *s);
+static void w_insp_thread_ends(WStacks *s);
+static void w_insp_wait(WFiber *f);
+static int64_t w_insp_now(void);
+static void w_insp_gone(WFiber *f);
+#define W_IS_NOTED(h) ((h)->size_class >= W_SAMPLED)
+/* Whether these bytes more are to be noted */
+#define W_HP_DUE(s, size) __builtin_expect(((s)->bytes += (int64_t)(size)) >= __atomic_load_n(&(s)->sample_at, __ATOMIC_RELAXED), 0)
+#else
+#define W_IS_NOTED(h) false
+#endif
 /* The allocations made and not yet freed, and those ever made: each thread
    counts its own, since a shared counter would cost every allocation an
    atomic operation, and the counts of the threads that ended are here. */
@@ -162,6 +190,9 @@ static void w_stacks_free(void *p) {
   WStacks *s = (WStacks *)p;
   w_arenas_orphan(s);
   pthread_mutex_lock(&w_stk_mu);
+#ifdef W_INSPECT
+  w_insp_thread_ends(s);
+#endif
   w_live_ended += s->live; w_allocs_ended += s->allocs;
   w_started_ended += s->started; w_finished_ended += s->finished; w_fibers_ended += s->fibers;
   if (s->prev) s->prev->next = s->next; else w_stk_all = s->next;
@@ -186,6 +217,9 @@ __attribute__((noinline)) static WStacks *w_stk_new(void) {
   s->next = w_stk_all;
   if (s->next) s->next->prev = s;
   w_stk_all = s;
+#ifdef W_INSPECT
+  w_insp_thread(s);
+#endif
   pthread_mutex_unlock(&w_stk_mu);
   w_stk = s;
   return s;
@@ -452,6 +486,16 @@ W_TLS_FN void *w_alloc_k(size_t n, int kind) {
   int32_t class = (int32_t)c;
 #if W_ARENA_ON
   size_t steps = (size + 15) / 16;   /* an arena's blocks are of whole steps */
+#endif
+#ifdef W_INSPECT
+  int32_t noted = W_HP_DUE(s, size) ? w_hp_take(s, size) : 0;
+  if (noted) {
+    h = (WHdr *)malloc(size);
+    if (!h) w_oom();
+    class = noted;
+  } else
+#endif
+#if W_ARENA_ON
   if (c && s->arena && steps <= W_POOL_CLASSES) { h = w_arena_block(s->arena, steps); class = -(int32_t)steps; }
   else
 #endif
@@ -493,14 +537,26 @@ W_RT void *w_alloc(size_t n) { return w_alloc_k(n, WK_BUF); }
 #define W_SLAB_AFTER 64     /* and so have a list's first ones */
 #define W_SLAB (1 << 20)
 #define W_SLAB_OPEN ((int64_t)1 << 32)
-typedef struct { int64_t live, pad; } WSlab;
+typedef struct { int64_t live; int32_t noted, pad; } WSlab;   /* noted: its size_class, had it one (W_SAMPLED), or 0 (limen_inspect.h) */
 typedef struct { WStacks *s; WHdr *objs; WSlab *slab; char *p; int64_t n; } WSlabs;
-static inline void w_slab_less(WSlab *b, int64_t n) { if (__atomic_sub_fetch(&b->live, n, __ATOMIC_ACQ_REL) == 0) free(b); }
+static inline void w_slab_less(WSlab *b, int64_t n) {
+  if (__atomic_sub_fetch(&b->live, n, __ATOMIC_ACQ_REL) != 0) return;
+#ifdef W_INSPECT
+  if (b->noted) w_hp_gone(b->noted);
+#endif
+  free(b);
+}
 static inline void w_free_block(WStacks *s, WHdr *h) {
   w_hdr_unlink(h);
   W_COUNT(s->live, -1);
   int32_t c = h->size_class;
-  if (__builtin_expect(c >= W_SLAB, 0)) { w_slab_less((WSlab *)(void *)((char *)h - (size_t)(c - W_SLAB) * 8), 1); return; }
+  if (__builtin_expect(c >= W_SLAB, 0)) {
+#ifdef W_INSPECT
+    if (c >= W_SAMPLED) { w_hp_gone(c); free(h); return; }
+#endif
+    w_slab_less((WSlab *)(void *)((char *)h - (size_t)(c - W_SLAB) * 8), 1);
+    return;
+  }
 #if W_ARENA_ON
   if (c < 0) { w_arena_free(s, h); return; }
 #endif
@@ -773,6 +829,15 @@ W_RT void *w_brealloc(void *p, size_t n) {
   if (n > SIZE_MAX - sizeof(WHdr)) w_oom();
   size_t size = sizeof(WHdr) + (n ? n : 1), had;
   int32_t c = h->size_class;
+#ifdef W_INSPECT
+  if (c >= W_SAMPLED) {
+    if (size <= w_hp_size(c)) return p;
+    h = (WHdr *)realloc(h, size);
+    if (!h) w_oom();
+    w_hp_grown(c, size);
+    return h + 1;
+  }
+#endif
   had = c < 0 ? (size_t)-c * 16 : c >= W_MID ? (size_t)(c - W_MID) * 16 : c ? (size_t)c * 16 + W_BLOCK_MORE : 0;
   if (size <= had) return p;
   /* a block grown into a kept one is a copy, one beyond those malloc's work */
@@ -1182,6 +1247,10 @@ W_TLS_FN void w_slabs_next(WSlabs *k) {
   k->slab->live = W_SLAB_OPEN;
   k->p = (char *)(k->slab + 1); k->n = 0;
   k->s = w_stk_get();
+#ifdef W_INSPECT
+  k->slab->noted = 0;
+  if (W_HP_DUE(k->s, W_SLAB_BYTES)) k->slab->noted = w_hp_take(k->s, W_SLAB_BYTES);
+#endif
   WWorker *w = k->s->self;
   k->objs = w && w->current && w->current->catch_top ? &w->current->catch_top->objs : NULL;
 }
@@ -1375,7 +1444,7 @@ W_RT void Bytes_make(WStr **p, int64_t need) {
      are moved, not copied. A block on a boundary's list stays where that
      list points. */
   WHdr *h = (WHdr *)s - 1;
-  if (w_rc_unique(&s->rc) && s->data == (char *)(s + 1) && h->size_class == 0 && !h->next) {
+  if (w_rc_unique(&s->rc) && s->data == (char *)(s + 1) && (h->size_class == 0 || W_IS_NOTED(h)) && !h->next) {
     if ((uint64_t)cap > SIZE_MAX - sizeof(WStr) - 1) w_oom();
     s = (WStr *)w_brealloc(s, sizeof(WStr) + (size_t)cap + 1);
     s->cap = cap; s->data = (char *)(s + 1);
@@ -5394,6 +5463,9 @@ static void w_pool_trim(WWorker *w) {
 }
 W_RT void w_fiber_free(void *p) {
   WFiber *f = (WFiber *)p;
+#ifdef W_INSPECT
+  if (f->listed) w_insp_gone(f);
+#endif
   if (f->map) {
 #ifdef W_TSAN
     __tsan_destroy_fiber(f->tsan);
@@ -5863,7 +5935,7 @@ static void w_worker_enter(WWorker *w) {
   w->id = __atomic_fetch_add(&w_nworkers, 0, __ATOMIC_SEQ_CST);
   __atomic_store_n(&w_workers[w->id], w, __ATOMIC_RELEASE);
   __atomic_fetch_add(&w_nworkers, 1, __ATOMIC_RELEASE);
-  w_self_tls = w; w_stk_get()->self = w;
+  w_self_tls = w; __atomic_store_n(&w_stk_get()->self, w, __ATOMIC_RELEASE);
   w_altstack();
 }
 
@@ -5960,12 +6032,20 @@ W_RT void w_park(void (*after)(void *), void *arg) {
   /* C's frames are on this fiber's stack: it must not move to another thread */
   if (f->in_cb) w_fatal_c(W_CB_WAIT, f->in_cb);
   w->after = after; w->after_arg = arg;
+#ifdef W_INSPECT
+  if (__builtin_expect(__atomic_load_n(&w_insp_on, __ATOMIC_RELAXED), 0)) {
+    w_insp_wait(f);
+    w_switch(f, &w->sched, 0);
+    __atomic_store_n(&f->since, w_insp_now(), __ATOMIC_RELAXED);   /* it goes on */
+    return;
+  }
+#endif
   w_switch(f, &w->sched, 0);
 }
 
 /* Waiting protocol. The fiber calls w_prepare_park(), registers itself
    wherever a waker will find it (under that structure's own lock), releases
-   the lock, then calls w_park_now(). A waker calls w_wake(f). Whichever of
+   the lock, then calls w_park_now(why). A waker calls w_wake(f). Whichever of
    "the fiber is fully parked" and "the wakeup" comes second makes the fiber
    runnable, so no wakeup is lost and no fiber is resumed while it still runs.
    Locks are never held across a switch. */
@@ -5987,7 +6067,15 @@ W_RT void w_park_commit(void *p) {
     w_ready(f);
   }
 }
-W_RT void w_park_now(void) { WFiber *f = w_current(); w_park(w_park_commit, f); }
+W_RT void w_park_now(int why) {
+  WFiber *f = w_current();
+#ifdef W_INSPECT
+  f->why = why;
+#else
+  (void)why;
+#endif
+  w_park(w_park_commit, f);
+}
 /* Step aside: this worker runs what it has queued, then the fiber again. A
    worker with nothing to do may take it before that, as it may any other,
    unless the fiber `stays`: generated code may keep the address of a
@@ -6391,7 +6479,7 @@ W_RT int w_nap(int64_t ms) {
   t.at = w_deadline_ms(ms); t.pos = -1; t.f = w_current(); t.sel = &tok; t.idx = 0;
   if (!w_wait_begin(&tok)) return -2;
   w_tm_add(&t);
-  w_park_now();
+  w_park_now(W_FOR_TIME);
   w_wait_end();
   if (w_tok_fired(&tok) == W_CANCEL) { w_tm_remove(&t); return -2; }
   return 0;
@@ -6977,7 +7065,7 @@ W_RT void w_group_wait(WGroup *g, int cancellable) {
     }
     g->waiter = w_current(); g->wtok = &tok;
     pthread_mutex_unlock(&g->mu);
-    w_park_now();
+    w_park_now(W_FOR_GROUP);
     /* resumed by the last task (w_wake's atomics order its writes before
        ours) or by cancellation */
     if (cancellable) {
@@ -7123,7 +7211,7 @@ W_RT void w_chan_send(WChan *c, void *v, const char *where) {
   if (!w_wait_begin(&tok)) { w_ch_unlock(c); if (c->edrop) c->edrop(v); w_cancel_unwind(); }
   w_chq_push(&c->sq, &c->sq_t, &me);
   w_ch_unlock(c);
-  w_park_now();
+  w_park_now(W_FOR_SEND);
   w_wait_end();
   if (w_tok_fired(&tok) == W_CANCEL) {
     w_ch_lock(c);
@@ -7164,7 +7252,7 @@ W_RT bool w_chan_recv(WChan *c, void *out) {
   if (!w_wait_begin(&tok)) { w_ch_unlock(c); w_cancel_unwind(); }
   w_chq_push(&c->rq, &c->rq_t, &me);
   w_ch_unlock(c);
-  w_park_now();
+  w_park_now(W_FOR_RECV);
   w_wait_end();
   if (w_tok_fired(&tok) == W_CANCEL) {
     w_ch_lock(c);
@@ -7576,7 +7664,7 @@ W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where) {
   }
   w_sel_unlock(cs, k);
   if (tm.f) w_tm_add(&tm);
-  w_park_now();
+  w_park_now(W_FOR_SELECT);
   /* woken by the channel or timer that claimed us; take our other waiters back */
   if (tm.f) w_tm_remove(&tm);
   k = w_sel_lock(ops, n, cs);
@@ -8435,7 +8523,7 @@ W_RT int w_wait_fd_until(int fd, int write, int64_t at) {
     t.at = at; t.pos = -1; t.f = w_current(); t.sel = &tok; t.idx = 1;
     w_tm_add(&t);
   }
-  w_park_now();
+  w_park_now(write ? W_FOR_WRITE : W_FOR_READ);
   if (waits) __atomic_fetch_sub(waits, 1, __ATOMIC_ACQ_REL);
   w_wait_end();
   if (at && !lasting) w_tm_remove(&t);
@@ -10166,6 +10254,9 @@ W_RT void w_bl_settle(void) {
 static void w_bl_next_heavy(void);
 W_RT void *w_bl_thread(void *arg) {
   (void)arg;
+#ifdef W_INSPECT
+  w_stk_get();   /* among the threads whose CPU time is watched */
+#endif
   pthread_mutex_lock(&w_bl_mu);
   for (;;) {
     if (!w_bl_head) {
@@ -10286,7 +10377,7 @@ W_RT void w_block_wait(WBlock *b) {
     w_cpu_relax();
     if ((i & 63) == 0 && w_real_ns() > until) break;
   }
-  if (!quick) w_park_now();
+  if (!quick) w_park_now(W_FOR_CALL);
   __atomic_fetch_sub(&w_io_waiters, 1, __ATOMIC_SEQ_CST);
   if (cancellable) w_wait_end();
   /* cancelled: the job stays pooled and w_block_end, as the task unwinds,
@@ -10304,7 +10395,7 @@ W_RT void w_block_wait(WBlock *b) {
         w_prepare_park();
         __atomic_fetch_add(&w_io_waiters, 1, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&w_bl_mu);
-        w_park_now();
+        w_park_now(W_FOR_CALL);
         __atomic_fetch_sub(&w_io_waiters, 1, __ATOMIC_SEQ_CST);
       } else pthread_mutex_unlock(&w_bl_mu);
     }
@@ -10582,7 +10673,7 @@ W_RT void w_irq_wait(uint32_t at, const char *where) {
   w_irq_on += real;
   if (real) w_nvic(W_NVIC_ON, at);
   w_irq_unlock(m);
-  w_park_now();
+  w_park_now(W_FOR_ANY);
   w_wait_end();
   bool stop = w_tok_fired(&tok) == W_CANCEL;
   m = w_irq_lock();
@@ -11036,7 +11127,7 @@ W_RT void w_lock_acquire(WLock *l) {
   l->tail = &me;
   w_prepare_park();
   pthread_mutex_unlock(&l->mu);
-  w_park_now();
+  w_park_now(W_FOR_LOCK);
 }
 W_RT void w_lock_release(WLock *l) {
   __atomic_store_n(&l->held, 0, __ATOMIC_SEQ_CST);
@@ -12929,7 +13020,7 @@ W_RT void w_park_commit(void *p) {
   else { f->park_state = W_RUNNING; w_ready(f); }   /* woken before it finished parking */
   w_unmask(m);
 }
-W_RT void w_park_now(void) { w_park(w_park_commit, w_current()); }
+W_RT void w_park_now(int why) { (void)why; w_park(w_park_commit, w_current()); }
 static void w_yield_after(void *p) { w_ready((WFiber *)p); }
 static void w_step_aside(bool stays) {   /* there is one thread to stay on */
   (void)stays;
@@ -13183,7 +13274,7 @@ W_RT int w_wait_fd_until(int id, int write, int64_t at) {
     t.at = at; t.pos = -1; t.f = w_current(); t.sel = &tok; t.idx = 1;
     w_tm_add(&t);
   }
-  w_park_now();
+  w_park_now(W_FOR_ANY);
   w_wait_end();
   if (at) w_tm_remove(&t);
   for (WJsWait **p = &w_js_waits; *p; p = &(*p)->next) if (*p == &me) { *p = me.next; break; }
