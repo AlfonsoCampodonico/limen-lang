@@ -170,6 +170,7 @@ static void w_hp_grown(int32_t class, size_t size) {
    the objects and bytes held, those ever made
    since the start, how many places follow, and they. */
 W_RT WStr *w_inspect_memory(void) {
+  w_from_outside();
   WInspOut o = { 0 };
   w_insp_put(&o, W_HP_RATE);
   pthread_mutex_lock(&w_hp_mu);
@@ -300,6 +301,7 @@ static void w_insp_thread_ends(WStacks *s) {
 }
 /* 1: it is watched now. 0: it was already. */
 W_RT int64_t w_inspect_cpu(void) {
+  w_from_outside();
   int no = 0;
   if (w_prof_calls) return 0;       /* built with --profile, which has the timer */
   if (!__atomic_compare_exchange_n(&w_cpu_busy, &no, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return 0;
@@ -489,6 +491,7 @@ W_INSP_RAW static bool w_insp_waiting(WFiber *f, int64_t now, int *why, int64_t 
    that has done the same for at least `least` ns: what (W_FOR_*), how many,
    for how long at most and at least, how many places follow, and they. */
 W_RT WStr *w_inspect_tasks(int64_t least) {
+  w_from_outside();
   WInspOut o = { 0 };
   WInspSames g = { 0 };
   int64_t now = w_insp_now(), waiting = 0, running = 1;   /* this one runs */

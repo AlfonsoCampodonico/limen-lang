@@ -296,6 +296,39 @@
       "stdout_has": [
         "1 test in 1 file, 0 failed, 1 unchanged ("
       ]
+    },
+    {
+      "name": "a test of the running program itself, the first time",
+      "run": [
+        "limen",
+        "test",
+        "inside.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "2 tests, 0 failed ("
+      ]
+    },
+    {
+      "name": "and it runs again",
+      "run": [
+        "limen",
+        "test",
+        "inside.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "ok    sums (unchanged)\n",
+        "2 tests, 0 failed, 1 unchanged ("
+      ]
     }
   ]
 }
