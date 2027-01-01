@@ -5684,7 +5684,9 @@ W_RT WFiber *w_find_work(WWorker *w, int look) {
   WFiber *f;
   /* now and then what comes after the ring goes first, each in turn, so
      that none of it is starved by a ring that never empties; where fibers
-     take long, sockets and timers are looked at before each of them */
+     take long, sockets and timers are looked at before each of them. Those
+     that stepped aside then go before every other one only: they may be
+     waiting for what is in the ring, and step aside again until it ran */
   if (++w->tick % W_GLOBAL_EVERY == 0 || w->task_ns > W_SHARE_NS) {
     uint32_t turn = w->tick % W_GLOBAL_EVERY ? 1 : w->tick / W_GLOBAL_EVERY;
     w_uring_tick(w);
@@ -5692,7 +5694,7 @@ W_RT WFiber *w_find_work(WWorker *w, int look) {
       switch ((turn + i) % 3) {
       case 0: f = w_global_some(w); break;
       case 1: f = w_poll_net(w); break;
-      default: f = w_yielded_pop(w, false);
+      default: f = w->tick % W_GLOBAL_EVERY == 0 || w->tick % 2 ? w_yielded_pop(w, false) : NULL;
       }
       if (f) return f;
     }
