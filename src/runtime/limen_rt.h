@@ -2646,6 +2646,7 @@ W_RT int64_t w_float_digits(double x);
 W_RT int64_t w_float_exponent(double x);
 W_RT WStr *w_hash_blocks(int64_t op, WStr *state, WStr *data, int64_t from, int64_t count);
 W_RT int64_t w_crc32(int64_t crc, WStr *data);
+W_RT int64_t w_crc32c(int64_t crc, WStr *data);
 W_RT WStr *w_big_mul(WStr *a, WStr *b, int64_t signs);
 W_RT WStr *w_huff_decode(WStr *raw, int64_t from, int64_t to);
 W_RT WStr *w_big_div(WStr *a, WStr *b);

@@ -1,6 +1,6 @@
 /* Checksums and digests with the processor's own instructions, for the std
-   hash and compress modules (limen_hash_blocks and limen_crc32 in
-   ffi.runtime_fns). Those modules have the same functions written in Limen,
+   hash, compress and kafka modules (limen_hash_blocks, limen_crc32 and
+   limen_crc32c in ffi.runtime_fns). Those modules have the same functions written in Limen,
    which they use wherever these say they cannot: another processor, one
    without the instructions, WebAssembly, and `limen eval`. So nothing here
    needs a slow path of its own, and the two are checked against each other
@@ -20,7 +20,7 @@
 #endif
 
 /* What the processor has: 1 the SHA-1 and SHA-256 instructions, 2 those a
-   CRC-32 needs, and 4 once it has been asked. */
+   CRC-32 needs, 8 those for a CRC-32C, and 4 once it has been asked. */
 #if defined(W_HASH_X86) || defined(W_HASH_ARM)
 static int w_hash_cpu_ask(void) {
   int has = 4;
@@ -29,14 +29,15 @@ static int w_hash_cpu_ask(void) {
   if (__get_cpuid(1, &a, &b, &c, &d)) {
     int sse41 = (c >> 19 & 1) && (c >> 9 & 1);
     if (sse41 && (c >> 1 & 1)) has |= 2;
+    if (c >> 20 & 1) has |= 8;
     if (sse41 && __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 29 & 1)) has |= 1;
   }
 #elif defined(__linux__)
   unsigned long cap = getauxval(AT_HWCAP);
   if ((cap >> 5 & 1) && (cap >> 6 & 1)) has |= 1;
-  if (cap >> 7 & 1) has |= 2;
+  if (cap >> 7 & 1) has |= 2 | 8;
 #elif defined(__APPLE__)
-  has |= 3;   /* every arm64 Mac has both */
+  has |= 3 | 8;   /* every arm64 Mac has them all */
 #endif
   return has;
 }
@@ -293,6 +294,42 @@ W_RT int64_t w_crc32(int64_t crc, WStr *data) {
     }
     return (int64_t)(c ^ 0xffffffffu);
   }
+#else
+  (void)crc; (void)data;
+#endif
+  return -1;
+}
+
+#if defined(W_HASH_X86)
+/* in assembly, since compilers disagree on which target has the builtins */
+static uint32_t w_crc32c_hw(uint32_t c, const uint8_t *p, int64_t n) {
+  uint64_t x = c;
+  for (; n >= 8; p += 8, n -= 8) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    __asm__("crc32q %1, %0" : "+r"(x) : "r"(v));
+  }
+  c = (uint32_t)x;
+  for (; n > 0; p++, n--) __asm__("crc32b %1, %0" : "+r"(c) : "q"(*p));
+  return c;
+}
+#elif defined(W_HASH_ARM)
+static uint32_t w_crc32c_hw(uint32_t c, const uint8_t *p, int64_t n) {
+  for (; n >= 8; p += 8, n -= 8) {
+    uint64_t v;
+    memcpy(&v, p, 8);
+    __asm__(".arch_extension crc\n\tcrc32cx %w0, %w0, %x1" : "+r"(c) : "r"(v));
+  }
+  for (; n > 0; p++, n--) __asm__(".arch_extension crc\n\tcrc32cb %w0, %w0, %w1" : "+r"(c) : "r"((uint32_t)*p));
+  return c;
+}
+#endif
+
+/* The CRC-32C (Castagnoli) of what `crc` is the CRC-32C of and then `data`,
+   or -1 when this machine has no instructions for it. */
+W_RT int64_t w_crc32c(int64_t crc, WStr *data) {
+#if defined(W_HASH_X86) || defined(W_HASH_ARM)
+  if (w_hash_cpu(8)) return (int64_t)(w_crc32c_hw((uint32_t)crc ^ 0xffffffffu, (const uint8_t *)data->data, data->len) ^ 0xffffffffu);
 #else
   (void)crc; (void)data;
 #endif

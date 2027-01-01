@@ -1,5 +1,5 @@
 // Cryptographic hashes over Bytes: SHA-256 (FIPS 180-4) and HMAC-SHA-256
-// (RFC 2104) for checksums, signatures and keys; SHA-1 and MD5 only for
+// (RFC 2104) for checksums, signatures and keys, and SHA-512; SHA-1 and MD5 only for
 // formats that still name them (git object ids, ETags, older protocols),
 // since both are broken for security. BLAKE2b-256 (RFC 7693) is what
 // limen.lock records of a dependency's files. Digests are Bytes; the `_hex`
@@ -208,6 +208,158 @@ pub fn finish_hex(self: Hasher) -> Str {
 }
 
 // ---------- BLAKE2b ----------
+
+// The SHA-512 digest of `data` (FIPS 180-4): 64 bytes.
+pub fn sha512(data: Bytes) -> Bytes {
+    let k = [
+        wide(0x428a2f98, 0xd728ae22),
+        wide(0x71374491, 0x23ef65cd),
+        wide(0xb5c0fbcf, 0xec4d3b2f),
+        wide(0xe9b5dba5, 0x8189dbbc),
+        wide(0x3956c25b, 0xf348b538),
+        wide(0x59f111f1, 0xb605d019),
+        wide(0x923f82a4, 0xaf194f9b),
+        wide(0xab1c5ed5, 0xda6d8118),
+        wide(0xd807aa98, 0xa3030242),
+        wide(0x12835b01, 0x45706fbe),
+        wide(0x243185be, 0x4ee4b28c),
+        wide(0x550c7dc3, 0xd5ffb4e2),
+        wide(0x72be5d74, 0xf27b896f),
+        wide(0x80deb1fe, 0x3b1696b1),
+        wide(0x9bdc06a7, 0x25c71235),
+        wide(0xc19bf174, 0xcf692694),
+        wide(0xe49b69c1, 0x9ef14ad2),
+        wide(0xefbe4786, 0x384f25e3),
+        wide(0x0fc19dc6, 0x8b8cd5b5),
+        wide(0x240ca1cc, 0x77ac9c65),
+        wide(0x2de92c6f, 0x592b0275),
+        wide(0x4a7484aa, 0x6ea6e483),
+        wide(0x5cb0a9dc, 0xbd41fbd4),
+        wide(0x76f988da, 0x831153b5),
+        wide(0x983e5152, 0xee66dfab),
+        wide(0xa831c66d, 0x2db43210),
+        wide(0xb00327c8, 0x98fb213f),
+        wide(0xbf597fc7, 0xbeef0ee4),
+        wide(0xc6e00bf3, 0x3da88fc2),
+        wide(0xd5a79147, 0x930aa725),
+        wide(0x06ca6351, 0xe003826f),
+        wide(0x14292967, 0x0a0e6e70),
+        wide(0x27b70a85, 0x46d22ffc),
+        wide(0x2e1b2138, 0x5c26c926),
+        wide(0x4d2c6dfc, 0x5ac42aed),
+        wide(0x53380d13, 0x9d95b3df),
+        wide(0x650a7354, 0x8baf63de),
+        wide(0x766a0abb, 0x3c77b2a8),
+        wide(0x81c2c92e, 0x47edaee6),
+        wide(0x92722c85, 0x1482353b),
+        wide(0xa2bfe8a1, 0x4cf10364),
+        wide(0xa81a664b, 0xbc423001),
+        wide(0xc24b8b70, 0xd0f89791),
+        wide(0xc76c51a3, 0x0654be30),
+        wide(0xd192e819, 0xd6ef5218),
+        wide(0xd6990624, 0x5565a910),
+        wide(0xf40e3585, 0x5771202a),
+        wide(0x106aa070, 0x32bbd1b8),
+        wide(0x19a4c116, 0xb8d2d0c8),
+        wide(0x1e376c08, 0x5141ab53),
+        wide(0x2748774c, 0xdf8eeb99),
+        wide(0x34b0bcb5, 0xe19b48a8),
+        wide(0x391c0cb3, 0xc5c95a63),
+        wide(0x4ed8aa4a, 0xe3418acb),
+        wide(0x5b9cca4f, 0x7763e373),
+        wide(0x682e6ff3, 0xd6b2b8a3),
+        wide(0x748f82ee, 0x5defb2fc),
+        wide(0x78a5636f, 0x43172f60),
+        wide(0x84c87814, 0xa1f0ab72),
+        wide(0x8cc70208, 0x1a6439ec),
+        wide(0x90befffa, 0x23631e28),
+        wide(0xa4506ceb, 0xde82bde9),
+        wide(0xbef9a3f7, 0xb2c67915),
+        wide(0xc67178f2, 0xe372532b),
+        wide(0xca273ece, 0xea26619c),
+        wide(0xd186b8c7, 0x21c0c207),
+        wide(0xeada7dd6, 0xcde0eb1e),
+        wide(0xf57d4f7f, 0xee6ed178),
+        wide(0x06f067aa, 0x72176fba),
+        wide(0x0a637dc5, 0xa2c898a6),
+        wide(0x113f9804, 0xbef90dae),
+        wide(0x1b710b35, 0x131c471b),
+        wide(0x28db77f5, 0x23047d84),
+        wide(0x32caab7b, 0x40c72493),
+        wide(0x3c9ebe0a, 0x15c9bebc),
+        wide(0x431d67c4, 0x9c100d4c),
+        wide(0x4cc5d4be, 0xcb3e42b6),
+        wide(0x597f299c, 0xfc657e2a),
+        wide(0x5fcb6fab, 0x3ad6faec),
+        wide(0x6c44198c, 0x4a475817),
+    ]
+    let mut h = [
+        wide(0x6a09e667, 0xf3bcc908),
+        wide(0xbb67ae85, 0x84caa73b),
+        wide(0x3c6ef372, 0xfe94f82b),
+        wide(0xa54ff53a, 0x5f1d36f1),
+        wide(0x510e527f, 0xade682d1),
+        wide(0x9b05688c, 0x2b3e6c1f),
+        wide(0x1f83d9ab, 0xfb41bd6b),
+        wide(0x5be0cd19, 0x137e2179),
+    ]
+    let mut b = data
+    b.push(128)
+    b.push_all(bytes_of(0, (240 - b.len() % 128) % 128 + 16))
+    b.put_i64_be(b.len() - 8, data.len() * 8)
+    let mut at = 0
+    while at < b.len() {
+        let mut m = (0..<16).map(|i| b.i64_be(at + i * 8))
+        for i in 16..<80 {
+            let x = m[i - 15]
+            let y = m[i - 2]
+            let s0 = turn64(x, 1) ^ turn64(x, 8) ^ x.shift_right_unsigned(7)
+            let s1 = turn64(y, 19) ^ turn64(y, 61) ^ y.shift_right_unsigned(6)
+            m.push(m[i - 16] +% s0 +% m[i - 7] +% s1)
+        }
+        let mut v = h
+        for i in 0..<80 {
+            let s1 = turn64(v[4], 14) ^ turn64(v[4], 18) ^ turn64(v[4], 41)
+            let choice = v[4] & v[5] ^ ~v[4] & v[6]
+            let t1 = v[7] +% s1 +% choice +% k[i] +% m[i]
+            let s0 = turn64(v[0], 28) ^ turn64(v[0], 34) ^ turn64(v[0], 39)
+            let most = v[0] & v[1] ^ v[0] & v[2] ^ v[1] & v[2]
+            v = [t1 +% s0 +% most, v[0], v[1], v[2], v[3] +% t1, v[4], v[5], v[6]]
+        }
+        for i in 0..<8 {
+            h[i] = h[i] +% v[i]
+        }
+        at = at + 128
+    }
+    let mut out = bytes_of(0, 64)
+    for i in 0..<8 {
+        out.put_i64_be(i * 8, h[i])
+    }
+    out
+}
+
+// A 64-bit word from its halves, and one turned right by `n` bits.
+fn wide(high: Int, low: Int) -> Int { high << 32 | low }
+
+fn turn64(x: Int, n: Int) -> Int { x.shift_right_unsigned(n) | x << (64 - n) }
+
+// `sha512(data)` as 128 hex digits.
+pub fn sha512_hex(data: Bytes) -> Str {
+    hex.encode(sha512(data))
+}
+
+// The HMAC-SHA-512 of `data` under `key`: 64 bytes, for any length of key.
+// Compare a MAC you are given with `equal`, not `==`.
+pub fn hmac_sha512(key: Bytes, data: Bytes) -> Bytes {
+    let mut inner = if key.len() > 128 { sha512(key) } else { key }
+    inner.push_all(bytes_of(0, 128 - inner.len()))
+    let mut outer = inner
+    for i in 0..<128 {
+        inner[i] = inner[i] ^ 0x36
+        outer[i] = outer[i] ^ 0x5c
+    }
+    sha512(outer + sha512(inner + data))
+}
 
 // The BLAKE2b digest of `data` with a 32-byte output and no key (RFC 7693):
 // what `b2sum -l 256` gives.

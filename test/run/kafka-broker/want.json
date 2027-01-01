@@ -1,0 +1,14 @@
+{
+  "kind": "out",
+  "file": "kafka-broker.lmn",
+  "server": "python3 server.py",
+  "grants": [
+    "net=127.0.0.1"
+  ],
+  "args": [
+    "@PORT@"
+  ],
+  "stdout": "[\"lost\", \"moved\", \"packed\", \"plain\", \"refused\", \"small\", \"work\"]\nOk(()) true Ok(())\nErr(NotFound(\"kafka: no such topic: `made` (error 3)\"))\n[(1, 0), (2, 0), (1, 1), (0, 0), (1, 2), (0, 1)]\n[kafka.Record { topic: \"plain\", partition: 2, offset: 1, time: 1000, key: Some(\"a\"), value: \"\", deleted: true, headers: [] }]\n0 0 Some(\"key40\") vkey40 Some(\"key40\") false\n0 1 Some(\"\") v Some(\"\") false\n1 0 Some(\"a\") va Some(\"a\") false\n1 1 Some(\"key3\") vkey3 Some(\"key3\") false\n1 2 Some(\"key500\") vkey500 Some(\"key500\") false\n2 0 Some(\"b\") vb Some(\"b\") false\n2 1 Some(\"a\")  None true\nlost: [Ok(0), Ok(1), Ok(2)] [\"0\", \"1\", \"2\"]\nmoved: [Ok(0), Ok(1), Ok(2)] [\"0\", \"1\", \"2\"]\nsmall: 19 sent, 19 there\nErr(Failed(\"kafka: partition 0 of `small`: the batch is larger than the topic's max.message.bytes (error 10)\"))\nErr(Failed(\"kafka: partition 0 of `refused`: the login may not use the topic (error 29)\"))\nErr(NotFound(\"kafka: no such topic: `none` (error 3)\"))\npacked: 80\n[2, 2] 100\n[0, 4]\n101 twice: 0, left: [0, 0, 0, 0]\nErr(Failed(\"kafka: the client was closed\"))\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -30,6 +30,7 @@ postgres = { path = ".", caps = ["net", "rand"] }
 mysql = { path = ".", caps = ["net", "rand"] }
 redis = { path = ".", caps = ["net"] }
 nats = { path = ".", caps = ["net", "clock", "rand"] }
+kafka = { path = ".", caps = ["net", "clock", "rand"] }
 stream = { path = ".", caps = ["fs"] }
 websocket = { path = ".", caps = ["net", "rand"] }
 crypto = { path = ".", caps = ["rand"] }
@@ -70,4 +71,4 @@ ui = { path = ".", caps = ["ui", "foreign=limen_ui"] }
 # base: their C calls need no Foreign capability, so a program using them
 # only grants what the module's own functions take (sql: an Fs).
 [trust]
-foreign = ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "actor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "nats", "jwt", "vmnet", "grpc"]
+foreign = ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "actor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "nats", "jwt", "vmnet", "grpc", "kafka"]

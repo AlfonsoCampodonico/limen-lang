@@ -22,10 +22,6 @@ keep what was done and why, release by release.
 
 ### Under way
 
-For web services and small APIs:
-
-- A client for Kafka.
-
 The language, the library and the tools:
 
 - Contracts proven when the program builds, where they are mostly checked
@@ -58,7 +54,9 @@ out on iOS.
 
 ### Done since 2026-12-30
 
-- After 0.9.32: a client for NATS and JetStream (`nats`).
+- After 0.9.32: a client for NATS and JetStream (`nats`), and one for Kafka
+  (`kafka`), which shares a topic with a group's other consumers, Java's and
+  Go's among them.
 - After 0.9.32: SQL checked against the database's tables when the program
   builds (`[sql]` in limen.toml), TOML read in one pass, into structs more
   than twice as fast, children added to a supervisor while it runs,
