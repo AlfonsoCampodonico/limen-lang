@@ -1034,6 +1034,11 @@ of it breaks code, so it can land in a 1.x.
   `examples/site_operator.lmn` runs its watchers, its worker and its lease
   under them. Children can also be added and removed while it runs
   (`supervisor.crew()`), checked against Elixir's `DynamicSupervisor`.
+- Actors: tasks that own a state and take messages one at a time. Done: the
+  `actor` module (SPEC.md section 19), with questions that carry the type of
+  their answer, actors found by key and started on demand, restarts that keep
+  the messages that wait, timers, and an end for those that are idle.
+  Not yet: actors that send to each other between programs.
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
   Zig's `@Vector` does, for hashing, parsing and compression. Done:

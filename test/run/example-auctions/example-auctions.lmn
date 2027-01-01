@@ -1,0 +1,79 @@
+// An auction house as actors: each item has one, which keeps the best bid,
+// takes one bid at a time, and closes by itself when its time is over. The
+// server's tasks only ask it.
+// Run: limen run examples/auctions.lmn --grant listen=127.0.0.1:0 --grant net=127.0.0.1
+use actor
+use http
+
+struct Auction {
+    best: Int,
+    by: Str,
+    open: Bool,
+}
+
+enum Msg {
+    Bid(Str, Int, fn(Result[Int, Str])),
+    Show(fn(Auction)),
+    Close,
+}
+
+fn step(mut a: Auction, m: Msg, _me: actor.Me[Msg]) {
+    match m {
+        Bid(_, _, reply) if !a.open => reply(Err("the auction is over")),
+        Bid(_, amount, reply) if amount <= a.best => reply(Err("{a.by} bid {a.best}")),
+        Bid(who, amount, reply) => {
+            a.best = amount
+            a.by = who
+            reply(Ok(amount))
+        },
+        Show(reply) => reply(a),
+        Close => { a.open = false },
+    }
+}
+
+fn route(r: http.Request, items: actor.Many[Str, Msg]) -> http.Response {
+    let item = r.path.split("?")[0]
+    let q = r.query()
+    let amount = (q.get("amount") ?? "").parse_int() ?? 0
+    match items.ask(item, |reply| Bid(q.get("by") ?? "?", amount, reply), 2s) {
+        Ok(Ok(n)) => http.text(200, "the best bid is {n}"),
+        Ok(Err(why)) => http.text(409, why),
+        Err(lost) => http.text(503, lost.message()),
+    }
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let listener = root.listen.on("127.0.0.1:0")?
+    let base = "http://127.0.0.1:{listener.port()}"
+    let items = actor.many(root.clock, "auction", start: |_item: Str, me| {
+        me.after(1min, Close)
+        Ok(Auction { best: 0, by: "nobody", open: true })
+    }, step: step)
+    let stop: Chan[()] = channel(0)
+    let _ = group g interleaved {
+        g.go(|| items.run(stop, |e| if e.is_failure() { root.stderr.print(e.line()) }))
+        g.go(|| {
+            let _ = http.server(root.clock).serve_until(listener, stop, |r| route(r, items))
+        })
+        // three people bid on two items, all at once
+        let _ = group bids {
+            for who in ["ada", "bob", "cy"] {
+                for (item, top) in [("/lamp", 50), ("/clock", 70)] {
+                    bids.go(|| {
+                        for n in 1..<11 {
+                            let _ = http.request(root.net, "POST", "{base}{item}?by={who}&amount={n * top / 10}", [], "")
+                        }
+                    })
+                }
+            }
+        }
+        for item in items.keys() {
+            match items.ask(item, Show) {
+                Ok(a) => root.stdout.print("{item}: {a.best}"),
+                Err(e) => root.stdout.print("{item}: {e.message()}"),
+            }
+        }
+        stop.close()
+    }
+    Ok(())
+}

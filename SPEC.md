@@ -3667,6 +3667,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `arena` | nothing; trusted with the runtime's own helpers that open and close an arena, which change where values are kept and nothing a program can see |
 | `mmio` | a device's registers, and `foreign` to write an address to one; trusted with the runtime's own helpers that read and write registers |
 | `supervisor` | `clock`; trusted with the runtime's own helper that says where a caught panic happened |
+| `actor` | `clock`; trusted with the same helper |
 | `http` | `net` (Net, Conn), `listen` (Listener, Conn), `clock` (time limits, rate limits) and `fs` (`files`); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked or a request body that is too large |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -6096,6 +6097,70 @@ let _ = group g {
 - A crew that gave up is empty when a supervisor above starts it again (`nested_crew`), as in Elixir: its children were added by someone, who has to add them again.
 - Once the crew has stopped or gave up, `add` returns `NotRunning`, `remove` `false` and `names` `[]`. Before it runs for the first time, they wait for it. A crew runs once at a time: a second `run_crew` beside the first panics.
 - `report` must not call `add`, `remove` or `names` on its own crew, and a child must not `remove` itself: each would wait for itself. A child that is done returns.
+
+### actor
+
+Actors: tasks that each own a state nobody else can touch, and take messages one at a time. They fit what has a name and a state of its own for a while, such as a chat room, a game, a device or a customer's session.
+
+```
+use actor
+
+enum Msg {
+    Join(Str),
+    Who(fn(List[Str])),      // a question carries the function to answer with
+}
+
+fn main(root: Root) {
+    let rooms = actor.many(root.clock, "room",
+        start: |_id: Int, _| Ok([]),
+        step: |mut names: List[Str], m: Msg, _| match m {
+            Join(name) => names.push(name),
+            Who(reply) => reply(names),
+        },
+        idle: Some(10min),
+    )
+    let stop: Chan[()] = channel(0)
+    let _ = group g interleaved {
+        g.go(|| rooms.run(stop, |e| root.stderr.print(e.line())))
+        rooms.tell(42, Join("ana"))
+        match rooms.ask(42, Who, 1s) {
+            Ok(names) => root.stdout.print("{names}"),      // ["ana"]
+            Err(e) => root.stderr.print(e.message()),
+        }
+        stop.close()
+    }
+}
+```
+
+| Item | Meaning |
+| --- | --- |
+| `many(clock, name, start, step, idle: Option[Int[ms]] = None, mailbox: Int = 64, max_restarts: Int = 3, within_ms: Int[ms] = 5s) -> Many[K, M]` | actors of one kind, one for each key that gets a message. `start: fn(K, Me[M]) -> Result[S, dyn Error]` makes the state for a key and `step: fn(mut S, M, Me[M])` changes it for a message. With `idle`, an actor that got no message for that long ends |
+| `one(clock, name, start, step, mailbox: Int = 64, max_restarts: Int = 3, within_ms: Int[ms] = 5s) -> One[M]` | a single actor, which starts with `run`. Its `start` takes only the `Me[M]` |
+| `rooms.run(stop, report, grace_ms: Int[ms] = 5s)` | runs the actors until the channel `stop` closes. `report: fn(supervisor.Event)` gets what a supervisor's does, with the actor called `room/42`. The `run` of a `One` returns `Result[(), supervisor.GaveUp]` |
+| `rooms.tell(key, m)` | sends `m`, waiting while the mailbox is full |
+| `rooms.try_tell(key, m) -> Bool` | sends `m` if there is room for it now |
+| `rooms.ask(key, make, within: Int[ms] = 5s) -> Result[R, Lost]` | sends the message that `make: fn(fn(R)) -> M` builds around the function to answer with, and waits for the answer. A variant that holds just that function is such a `make`: `rooms.ask(42, Who)`. Another is written out: `rooms.ask(42, \|reply\| Find("ana", reply))` |
+| `rooms.at(key) -> Ref[M]` | the actor for `key`, to keep or hand on, with `tell`, `try_tell` and `ask` without the key. It does not start it. A `One` has those methods too, and its `Ref` is `counter.ref` |
+| `rooms.keys() -> List[K]` | the keys of the actors there are now, in order |
+| `Lost` | why there is no answer: `TimedOut`, `Crashed(why)`, `NotStarted(why)` with the error of `start`, `Stopped`. It is an error, so `?` passes it on |
+| `me.after(wait, m)` | hands `m` to this actor's `step` once `wait` is over; `0ms` is right after this step |
+| `me.stop()` | ends this actor after this step |
+| `me.at_end(m)` | hands `m` to `step` as the last message before the actor ends, to save its state for instance |
+| `me.ref` | this actor's `Ref`, for others to send to |
+
+- **Messages are copied**, as every value is, so sender and actor share nothing. Those of one task to one actor arrive in the order it sent them.
+- **An actor does one thing at a time.** While a `step` waits, for a database for instance, its messages wait too, and other actors go on. Work that takes long and must not hold the actor up belongs in a task outside, which tells the actor the result.
+- **Starting.** The first message for a key starts its actor, and that message waits for `start`. However many tasks send at once, a key has one actor. When `start` returns `Err`, the questions that wait get `NotStarted`, the other messages are lost, and the next message tries again.
+- **Answers** can come later: keep `reply` in the state and call it in another step. Only the first call counts. An actor leaves out a question whose asker has given up, so one that is behind does not work for nobody; use `tell` for what must be done in any case.
+- **A panic** in `step` ends the state, not the actor. Who waits for an answer from it gets `Crashed` at once. The actor starts again with what `start` makes, and goes on with the messages that wait: only the one it panicked at is lost. After more than `max_restarts` panics in `within_ms`, an actor of a `many` gives up, as if its `start` had failed; the other actors do not notice. With a `one`, `run` returns `Err(GaveUp)`, also when it is `start` that fails that often, for a supervisor above or `main` to deal with.
+- **Ending.** An actor that is idle, or that called `me.stop()`, first gets the message of `me.at_end`, then ends. No message is lost over it: one that arrives meanwhile is taken by this actor or starts the next. An actor with a timer set, or with a question it has not answered, is not idle. After a panic there is no last message, so what must survive one is saved in the `step` that changes it.
+- **Stopping.** When `stop` closes, each actor takes the messages that wait for it, gets its `me.at_end`, and ends; timers are forgotten. Those not done after `grace_ms` are cancelled, as at a group's deadline (section 10). After that, `tell` does nothing, `try_tell` is false and `ask` gives `Stopped`, until `run` is called again.
+- What is sent before `run` waits for it, so start `run` in a task first: a mailbox that is full makes the sender wait.
+- **Waiting in circles.** An actor that asks itself, or two that ask each other, wait until the time is over and get `TimedOut`. Two that `tell` each other while both mailboxes are full wait for ever: use `try_tell` between actors that talk in both directions, or `me.after(0ms, m)` for an actor's message to itself, which needs no room.
+- `run` fits a supervisor: `supervisor.child("rooms", supervisor.Always, |stop| { rooms.run(stop, report); Ok(()) })`.
+- Each actor is a task, with about 14 KB of memory while it waits: 100,000 take some 1.3 GB, so give those that come and go an `idle`.
+- Actors live in one program. With several replicas of a service, each has its own actor for a key.
+- In a test, `clock: virtual Clock` (section 12) makes time limits, timers and `idle` instant.
 
 ### ui
 
