@@ -262,6 +262,22 @@ fn main(root: Root) -> Int {
         ["deps"] => pkgcmds.deps(index_cx(cx, root.env), None),
         ["deps", name] => pkgcmds.deps(index_cx(cx, root.env), Some(name)),
         ["deps", ..] => die_usage(err, "deps takes at most one NAME"),
+        ["audit", ..rest] => {
+            let mut ignored: List[Str] = []
+            let mut rest = rest
+            while !rest.is_empty() {
+                match rest {
+                    ["--ignore", id, ..more] => {
+                        ignored.push(id)
+                        rest = more
+                    },
+                    _ => {
+                        return die_usage(err, "audit takes only --ignore ID, as often as needed")
+                    },
+                }
+            }
+            pkgcmds.audit(index_cx(cx, root.env), ignored)
+        },
         ["index", "entry"] => registry.entry(index_cx(cx, root.env), place.absolute(place.cwd)),
         ["index", "entry", dir] => registry.entry(index_cx(cx, root.env), dir),
         ["index", ..] => die_usage(err, "index takes `entry`, and optionally the package's directory"),

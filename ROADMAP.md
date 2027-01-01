@@ -69,7 +69,8 @@ out on iOS.
 ### Done since 2026-12-30
 
 - After 0.9.32: SQL checked against the database's tables when the program
-  builds (`[sql]` in limen.toml).
+  builds (`[sql]` in limen.toml), and `limen audit`, which finds packages
+  with known security problems.
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
   WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
   `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,

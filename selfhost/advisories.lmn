@@ -1,0 +1,166 @@
+// The advisories of the package index: known security problems of packages,
+// for `limen audit` (selfhost/pkgcmds.lmn) and `limen add`
+// (selfhost/registry.lmn, which reads them from the index).
+//
+//     [[advisory]]
+//     id = "LIMEN-2027-0001"
+//     package = "color"
+//     affected = ["..<v1.2.1", "v2.0.0..<v2.0.3"]
+//     severity = "high"
+//     title = "Escape codes in a name reach the terminal"
+//     url = "https://example.com/color/advisories/1"
+//
+// `affected` says which versions have the problem, each a range written as
+// Limen's are: `FROM..<FIXED`, `FROM..=LAST`, `FROM..` when nothing fixes it
+// yet, each without FROM for every version before, or one tag alone.
+use ast
+use diag
+use package
+use tables
+use versions
+
+pub struct Advisory {
+    pub id: Str,
+    // the name in the index
+    pub package: Str,
+    pub affected: List[Range],
+    pub severity: Str,
+    pub title: Str,
+    // "" for none
+    pub url: Str,
+}
+
+pub enum Range {
+    Only(Str),
+    // from a version ("" for the first) to one; whether that has it too
+    Between(Str, Str, Bool),
+    From(Str),
+}
+
+// Worst first.
+fn severities() -> List[Str] {
+    ["critical", "high", "medium", "low"]
+}
+
+fn range(s: Str) -> Option[Range] {
+    let version = |t: Str| if package.tag_ok(t) && versions.parse(t).is_some() { Some(t) } else { None }
+    let i = match s.index_of("..") {
+        Some(i) => i,
+        None => {
+            return if package.tag_ok(s) { Some(Only(s)) } else { None }
+        },
+    }
+    let from = if i == 0 { "" } else { version(s.slice(0, i))? }
+    let to = s.slice(i + 2, s.len())
+    if to == "" {
+        return Some(From(from))
+    }
+    if !(to.starts_with("<") || to.starts_with("=")) {
+        return None
+    }
+    Some(Between(from, version(to.slice(1, to.len()))?, to.starts_with("=")))
+}
+
+// The advisories in `src`. A field this compiler does not know is skipped.
+pub fn parse(src: Str) -> Result[List[Advisory], diag.Diag] {
+    let bad = |span: ast.Span, m: Str| diag.error("E0321", span, m)
+    let mut out: List[Advisory] = []
+    for t in tables.read(0, src)? {
+        if !(t.array && t.name == "advisory") {
+            return Err(bad(t.span, "a file of advisories holds only [[advisory]] tables"))
+        }
+        let get = |k: Str| t.keys.find(|x| x.name == k)
+        let str = |k: Str| match get(k) {
+            Some(x) => match x.value {
+                VStr(s) if s != "" => Ok(s),
+                _ => Err(bad(x.span, "`{k}` is a string, and not empty")),
+            },
+            None => Err(bad(t.span, "this advisory has no `{k}`")),
+        }
+        let severity = str("severity")?
+        if !severities().contains(severity) {
+            return Err(bad(get("severity").map(|x| x.span) ?? t.span, "`severity` is one of {severities().join(", ")}"))
+        }
+        let mut affected: List[Range] = []
+        match get("affected") {
+            Some(x) => match x.value {
+                VArr(rs) if !rs.is_empty() => {
+                    for r in rs {
+                        match range(r) {
+                            Some(got) => affected.push(got),
+                            None => {
+                                return Err(bad(x.span, "`{r}` is no range of versions: write `v1.0.0..<v1.2.1`, `v1.0.0..=v1.2.0`, `v1.0.0..` or `v1.0.0`"))
+                            },
+                        }
+                    }
+                },
+                _ => {
+                    return Err(bad(x.span, "`affected` is a list of strings, and not empty"))
+                },
+            },
+            None => {
+                return Err(bad(t.span, "this advisory has no `affected`"))
+            },
+        }
+        let url = match get("url") {
+            None => "",
+            Some(_) => str("url")?,
+        }
+        out.push(Advisory { id: str("id")?, package: str("package")?, affected, severity, title: str("title")?, url })
+    }
+    Ok(out)
+}
+
+// Whether the version at `tag` has the problem; None when `tag` is not a
+// version, which no range can be compared with.
+pub fn affects(self: Advisory, tag: Str) -> Option[Bool] {
+    if self.affected.any(|r| r == Only(tag)) {
+        return Some(true)
+    }
+    if versions.parse(tag).is_none() {
+        return None
+    }
+    let after = |from: Str| from == "" || versions.compare_tags(tag, from) >= 0
+    Some(self.affected.any(|r| match r {
+        Only(t) => versions.compare_tags(tag, t) == 0,
+        From(from) => after(from),
+        Between(from, to, with_to) => {
+            let c = versions.compare_tags(tag, to)
+            after(from) && (c < 0 || (c == 0 && with_to))
+        },
+    }))
+}
+
+// The version that ends the range `tag` is in, when one is named.
+pub fn fixed_in(self: Advisory, tag: Str) -> Option[Str] {
+    self.affected.flat_map(|r| match r {
+        Between(_, to, false) if { self with affected: [r] }.affects(tag) == Some(true) => [to],
+        _ => [],
+    }).get(0)
+}
+
+pub fn worst_first(all: List[Advisory]) -> List[Advisory] {
+    severities().flat_map(|s| all.filter(|a| a.severity == s))
+}
+
+test "which versions a range has" for (r, tag, want) in [
+    ("..<v1.2.1", "v1.2.0", Some(true)),
+    ("..<v1.2.1", "v1.2.1", Some(false)),
+    ("..<v1.2.1", "v1.10.0", Some(false)),
+    ("v1.0.0..<v1.2.1", "v0.9.0", Some(false)),
+    ("v1.0.0..<v1.2.1", "1.0.0", Some(true)),
+    ("v1.0.0..=v1.2.0", "v1.2.0", Some(true)),
+    ("v1.0.0..=v1.2.0", "v1.2.1", Some(false)),
+    ("v1.0.0..", "v9.0.0", Some(true)),
+    ("v1.0.0", "1.0.0", Some(true)),
+    ("v1.0.0", "v1.0.1", Some(false)),
+    ("nightly", "nightly", Some(true)),
+    ("..<v1.2.1", "nightly", None),
+] {
+    let a = Advisory { id: "x", package: "x", affected: range(r).map(|x| [x]) ?? [], severity: "low", title: "x", url: "" }
+    assert_eq(a.affects(tag), want)
+}
+
+test "what is no range" for r in ["", "..v1.0.0", "v1.0.0..v2.0.0", "x..<v1.0.0", "..<x", "..<", "a b"] {
+    assert(range(r).is_none())
+}

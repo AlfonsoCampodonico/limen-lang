@@ -16,6 +16,7 @@ use wrapping
 fn own() -> List[(Str, Bytes)] {
     [
         ("a64.lmn", embed_bytes("a64.lmn")),
+        ("advisories.lmn", embed_bytes("advisories.lmn")),
         ("asm.lmn", embed_bytes("asm.lmn")),
         ("ast.lmn", embed_bytes("ast.lmn")),
         ("bare.lmn", embed_bytes("bare.lmn")),
