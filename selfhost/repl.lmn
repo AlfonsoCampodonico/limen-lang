@@ -466,6 +466,7 @@ fn names_in(p: ast.Pat) -> List[Str] {
         PVariant(_, _, ps) | PTuple(ps) | PList(ps) => ps.flat_map(names_in),
         PStruct(_, _, fs, _) => fs.flat_map(|f| names_in(f.pat)),
         PAs(q, n, _) => names_in(q) + [n],
+        PBytes(items) => items.flat_map(|i| names_in(i.pat)),
         POr(ps) => names_in(ps[0]),
         _ => [],
     }

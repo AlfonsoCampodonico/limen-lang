@@ -739,6 +739,7 @@ fn binds(p: ast.Pat, locals: List[Str]) -> List[Str] {
         PVariant(_, _, ps) | PTuple(ps) | PList(ps) | POr(ps) => ps.fold(locals, |acc, x| binds(x, acc)),
         PStruct(_, _, fields, _) => fields.fold(locals, |acc, f| binds(f.pat, acc)),
         PAs(q, n, _) => binds(q, [n] + locals),
+        PBytes(items) => items.fold(locals, |acc, i| binds(i.pat, acc)),
         _ => locals,
     }
 }
@@ -827,6 +828,21 @@ fn pat(mut st: State, cx: Context, locals: List[Str], p: ast.Pat) -> ast.Pat {
         PAs(q, n, nsp) => {
             let q = pat(mut st, cx, locals, q)
             { p with desc: PAs(q, n, nsp) }
+        },
+        PBytes(items) => {
+            let mut out: List[ast.ByteItem] = []
+            for i in items {
+                let q = pat(mut st, cx, locals, i.pat)
+                let form = match i.form {
+                    Some(ast.Form { desc: FormBits(n, layout), span }) => {
+                        let n = struct_name(mut st, cx, locals, n, span)
+                        Some(ast.Form { desc: FormBits(n, layout), span })
+                    },
+                    form => form,
+                }
+                out.push(ast.ByteItem { pat: q, form })
+            }
+            { p with desc: PBytes(out) }
         },
         _ => p,
     }

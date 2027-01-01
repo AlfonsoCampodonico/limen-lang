@@ -1336,6 +1336,10 @@ fn parse_pat1(p: Parser) -> Parsed[ast.Pat] {
         Keyword("false") => Ok((pat(PBool(false), start), p.skip())),
         Ident(first) => {
             let p = p.skip()
+            if first == "bytes" && p.is_sym("[") && !p.nl() {
+                let (items, p) = byte_items(p.skip())?
+                return Ok((pat(PBytes(items), merge(start, p.last_span())), p))
+            }
             // `Shape.Rect` names the enum too, `geo.Rect` its module and
             // `geo.Shape.Rect` both
             let (qualifier, variant, p) = if p.is_sym(".") {
@@ -1383,6 +1387,130 @@ fn parse_pat1(p: Parser) -> Parsed[ast.Pat] {
     }
 }
 
+// The items of a byte pattern up to its `]`: `pattern: form`, a byte, a
+// string, and at most one `..` or `..rest`.
+fn byte_items(p: Parser) -> Parsed[List[ast.ByteItem]] {
+    let mut p = p
+    let mut items: List[ast.ByteItem] = []
+    let mut seen = false
+    while !p.is_sym("]") {
+        if p.is_sym("..") {
+            if seen {
+                return Err(error("E0003", p.span(), "a pattern can have only one `..`"))
+            }
+            seen = true
+            let (rest, next) = rest_item(p, true)?
+            items.push(ast.ByteItem { pat: rest, form: None })
+            p = next
+        } else {
+            let (q, next) = parse_pat(p)?
+            if next.is_sym(":") {
+                let (form, next) = byte_form(next.skip())?
+                items.push(ast.ByteItem { pat: q, form: Some(form) })
+                p = next
+            } else {
+                items.push(ast.ByteItem { pat: q, form: None })
+                p = next
+            }
+        }
+        if p.is_sym(",") {
+            p = p.skip()
+        } else if !p.is_sym("]") && !p.nl() {
+            return Err(p.expected("`,` or `]`"))
+        }
+    }
+    Ok((items, p.skip()))
+}
+
+// The names of the numbers a byte pattern reads, as Bytes names its methods,
+// and those of 3 bytes.
+pub fn byte_numbers() -> List[Str] {
+    ["u8", "i8", "u16_be", "u16_le", "i16_be", "i16_le", "u24_be", "u24_le", "u32_be", "u32_le", "i32_be", "i32_le", "u64_be", "u64_le", "i64_be", "i64_le"]
+}
+
+// How an item is laid out: `u16_be`, `bytes(len)`, `Flags`, `Head(u16_be)`.
+fn byte_form(p: Parser) -> Parsed[ast.Form] {
+    let (name, p) = p.expect_ident()?
+    if name.text == "bytes" {
+        let (_, p) = p.expect("(")?
+        let (size, p) = byte_size(p)?
+        let (_, p) = p.expect(")")?
+        return Ok((ast.Form { desc: FormBytes(size), span: merge(name.span, p.last_span()) }, p))
+    }
+    let (qualified, p) = if p.is_sym(".") {
+        let (t, p) = p.skip().expect_ident()?
+        (ast.Name { text: name.text + "." + t.text, span: merge(name.span, t.span) }, p)
+    } else {
+        (name, p)
+    }
+    if qualified.text == name.text && !is_upper(name.text) {
+        let _ = byte_number(name)?
+        return Ok((ast.Form { desc: FormNum(name.text), span: name.span }, p))
+    }
+    if !p.is_sym("(") {
+        return Ok((ast.Form { desc: FormBits(qualified.text, None), span: qualified.span }, p))
+    }
+    let (layout, p) = p.skip().expect_ident()?
+    let _ = byte_number(layout)?
+    let (_, p) = p.expect(")")?
+    Ok((ast.Form { desc: FormBits(qualified.text, Some(layout.text)), span: qualified.span }, p))
+}
+
+fn byte_number(name: ast.Name) -> Result[(), ParseError] {
+    let n = name.text
+    if byte_numbers().contains(n) {
+        return Ok(())
+    }
+    if byte_numbers().contains(n + "_be") {
+        return Err(error("E0003", name.span, "a number of several bytes needs their order: `{n}_be` (the highest byte first, as in most network protocols) or `{n}_le`"))
+    }
+    let e = error("E0003", name.span, "`{n}` is not something a byte pattern reads")
+    Err(e.note("it reads `u8`, `i8`, `u16_be`, `u16_le` and the like up to 64 bits, `bytes(size)`, and `bits` types"))
+}
+
+// A number of bytes: `len`, `len - 4`, `2 * (count + 1)`.
+fn byte_size(p: Parser) -> Parsed[ast.Size] {
+    let (first, next) = byte_product(p)?
+    let mut whole = first
+    let mut p = next
+    while p.is_sym("+") || p.is_sym("-") {
+        let op: ast.BinOp = if p.is_sym("+") { Add } else { Sub }
+        let (b, next) = byte_product(p.skip())?
+        whole = SizeOp(op, whole, b)
+        p = next
+    }
+    Ok((whole, p))
+}
+
+fn byte_product(p: Parser) -> Parsed[ast.Size] {
+    let start = p.span()
+    let (first, next) = byte_factor(p)?
+    let mut whole = first
+    let mut p = next
+    while p.is_sym("*") {
+        let (b, next) = byte_factor(p.skip())?
+        if !ast.size_names(whole).is_empty() && !ast.size_names(b).is_empty() {
+            return Err(error("E0003", merge(start, next.last_span()), "a size can multiply by a number only, not by another variable").note("work it out before the `match`, or in a second pattern on the rest"))
+        }
+        whole = SizeOp(Mul, whole, b)
+        p = next
+    }
+    Ok((whole, p))
+}
+
+fn byte_factor(p: Parser) -> Parsed[ast.Size] {
+    match p.kind() {
+        IntLit(n) => Ok((SizeNum(n), p.skip())),
+        Ident(n) if !is_upper(n) => Ok((SizeName(n, p.span()), p.skip())),
+        Symbol("(") => {
+            let (s, next) = byte_size(p.skip().deeper()?)?
+            let (_, next) = next.expect(")")?
+            Ok((s, { next with depth: p.depth }))
+        },
+        _ => Err(p.expected("a number of bytes: a number, a variable, or a sum of them")),
+    }
+}
+
 // What `let` and `for` can take apart: names and `_`, in tuples and struct
 // patterns, as deep as they like.
 fn irrefutable_tuple(p: ast.Pat) -> Bool {
@@ -1417,6 +1545,7 @@ fn pattern_ahead(p: Parser) -> Bool {
         Ident(n) => match (p.next_kind(), p.kind_at(p.pos + 2)) {
             (Symbol("("), _) => is_upper(n),
             (Symbol("."), Ident(v)) => is_upper(v),
+            (Symbol("["), _) => n == "bytes",
             (Symbol("|"), _) | (Ident("as"), _) => true,
             _ => false,
         },

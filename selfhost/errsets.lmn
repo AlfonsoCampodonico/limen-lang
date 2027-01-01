@@ -107,7 +107,7 @@ fn for_member(cx: env.Cx, s: types.Subst, ms: List[types.Ty], p: ast.Pat) -> Opt
 // is none.
 pub fn pattern(cx: env.Cx, s: types.Subst, t: types.Ty, p: ast.Pat) -> Option[ast.Pat] {
     match p.desc {
-        PWild | PBind(_) | PInt(_) | PBool(_) | PRest(_) | PMask(_) => {
+        PWild | PBind(_) | PInt(_) | PBool(_) | PRest(_) | PMask(_) | PBytes(_) => {
             return None
         },
         PAs(q, n, nsp) => {

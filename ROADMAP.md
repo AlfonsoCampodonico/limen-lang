@@ -36,7 +36,6 @@ The language, the library and the tools:
 - Contracts proven when the program builds, where they are mostly checked
   when it runs today.
 - Distinct types that need no range (`type UserId = Int` is an alias today).
-- Patterns over bytes.
 - More lazy methods on `Iter`.
 - Tests that try every order of a program's tasks.
 - `limen test` skips what can't have changed since it last passed.
@@ -759,6 +758,13 @@ of it breaks code, so it can land in a 1.x.
   (L0006), with a fix. Counted on the repository before: 366 `match`es
   with a second arm that does nothing, 24 `let x = match ... { _ => { return } }`
   and 8 loops that end when a pattern fails.
+- Byte patterns, done: `bytes[len: u16_be, body: bytes(len), ..rest]` takes
+  binary data apart, as Elixir's `<<len::16, body::binary-size(len),
+  rest::binary>>` does (SPEC.md section 7). A size that is negative, past
+  the end or overflows does not match, so a length from the network can't
+  make a program panic. Lowering turns them into the reads and compares a
+  program would do by hand, so no backend knows of them. Not yet: making
+  bytes the same way, floats, and numbers of varying length.
 - `limen lint`. Checks the type checker does not make: results and
   variables never used, a capability passed and never used, copies that
   could be borrows, needless `clone`s, a `match` that a `?` would say,

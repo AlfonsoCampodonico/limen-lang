@@ -33,6 +33,19 @@ pub fn bytes_fixed() -> List[(Str, types.Ty)] {
     out
 }
 
+// A number a byte pattern reads, by its name there (`u16_be`): its type and
+// how many bytes it has. There is no type of 24 bits, so those of 3 bytes
+// are a UInt32.
+pub fn byte_number(n: Str) -> Option[(types.Ty, Int)] {
+    if n == "u24_be" || n == "u24_le" {
+        return Some((TFixed(false, 32), 3))
+    }
+    bytes_fixed().find(|f| f.0 == n).map(|f| match f.1 {
+        TFixed(_, bits) => (f.1, bits / 8),
+        _ => (f.1, 8),
+    })
+}
+
 // Whether the primitive `n` is a fixed-size read of Bytes (`bytes_u32_be`).
 pub fn is_bytes_read(n: Str) -> Bool {
     n.starts_with("bytes_") && bytes_fixed().any(|f| f.0 == n.slice(6, n.len()))

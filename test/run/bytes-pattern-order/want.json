@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "bytes-pattern-order.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0003",
+  "says": "needs their order: `u16_be`"
+}

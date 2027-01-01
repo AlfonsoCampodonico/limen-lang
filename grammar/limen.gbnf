@@ -254,9 +254,15 @@ group     ::= "group" sp1 ident (sp1 "interleaved")? (sp1 "until" sp1 expr)? sp 
 pattern ::= palt (ws "|" ws palt)* (sp1 "as" sp1 asname)?
 # the name `as` gives: any name but `_`
 asname  ::= [A-Za-z] [A-Za-z0-9_]* | "_" [A-Za-z0-9_]+
-palt    ::= "-"? int | plainstr | ident ("." ident ("." ident)?)? (sp "(" ws pitems ws ")")? | spat | "(" ws pitems? ws ")" | "[" ws pitems? ws "]"
+palt    ::= "-"? int | plainstr | ident ("." ident ("." ident)?)? (sp "(" ws pitems ws ")")? | spat | "(" ws pitems? ws ")" | "[" ws pitems? ws "]" | bpat
 pitems  ::= pitem (isep pitem)* (ws ",")?
 pitem   ::= pattern | ".." (sp ident)?
+# a byte pattern: `bytes[0x82, len: u8, body: bytes(len - 4), ..rest]`
+bpat    ::= "bytes[" ws (bitem (isep bitem)* (ws ",")?)? ws "]"
+bitem   ::= pattern (sp ":" ws bform)? | ".." (sp ident)?
+bform   ::= [ui] "8" | [ui] ("16" | "32" | "64") ("_be" | "_le") | "u24" ("_be" | "_le") | "bytes(" ws bsize ws ")" | (ident ".")? upper ("(" ident ")")?
+bsize   ::= bterm (sp [-+*] ws bterm)*
+bterm   ::= int | ident | "(" ws bsize ws ")"
 # a struct pattern: `Point { x, y: 0, .. }`, with `..` last
 spat    ::= (ident ".")? upper sp "{" ws (fpat (isep fpat)* (isep "..")? (ws ",")? | ".." (ws ",")?)? ws "}"
 fpat    ::= ident (sp ":" ws pattern)?

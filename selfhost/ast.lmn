@@ -85,9 +85,44 @@ pub enum PatDesc {
     PStruct(Str, Span, List[FieldPat], Bool),
     // `p as name`: matches p, and binds the whole value to name too
     PAs(Pat, Str, Span),
+    // `bytes[0x82, len: u16_be, body: bytes(len), ..rest]`: what is in a
+    // Bytes from its start to its end
+    PBytes(List[ByteItem]),
     // written only by lowering, for a pattern of a `bits` type: for each
     // (mask, values), the bits of the value under the mask are one of these
     PMask(List[(Int, List[Int])]),
+}
+
+// An item of a byte pattern: `pattern: form`. Without a form it is one byte
+// (`u8`), or the bytes of the string or the `..` its pattern is.
+pub struct ByteItem {
+    pub pat: Pat,
+    pub form: Option[Form],
+}
+
+// How an item is laid out in the bytes.
+pub struct Form {
+    pub desc: FormDesc,
+    pub span: Span,
+}
+
+pub enum FormDesc {
+    // `u16_be`: a number, by the name of the method of Bytes that reads it,
+    // or one of 3 bytes (`u24_be`, `u24_le`)
+    FormNum(Str),
+    // `bytes(len - 4)`: that many bytes
+    FormBytes(Size),
+    // `TcpFlags`, `Head(u16_be)`: a `bits` type, and how its integer is
+    // laid out
+    FormBits(Str, Option[Str]),
+}
+
+// How many bytes: numbers, and variables that hold integers.
+pub enum Size {
+    SizeNum(Int),
+    SizeName(Str, Span),
+    // `+`, `-`, or `*` where one side has no names
+    SizeOp(BinOp, Size, Size),
 }
 
 // A field of a struct pattern: `x: pattern`, or `x` alone for `x: x` (a
@@ -1128,12 +1163,116 @@ fn add_names(p: Pat, mut out: List[(Str, Span)]) {
                 add_names(f.pat, mut out)
             }
         },
+        PBytes(items) => {
+            for i in items {
+                add_names(i.pat, mut out)
+            }
+        },
         PAs(q, n, span) => {
             add_names(q, mut out)
             add_name(n, span, mut out)
         },
         PRest(Some(n)) => add_name(n, { p.span with lo: p.span.hi - n.len() }, mut out),
         PRest(None) | PWild | PInt(_) | PStr(_) | PBool(_) | PMask(_) => {},
+    }
+}
+
+// The names `s` takes its number from, in order.
+pub fn size_names(s: Size) -> List[(Str, Span)] {
+    match s {
+        SizeNum(_) => [],
+        SizeName(n, span) => [(n, span)],
+        SizeOp(_, a, b) => size_names(a) + size_names(b),
+    }
+}
+
+// The names that the sizes in `p` take from around it: those that nothing
+// before them in `p` binds.
+pub fn size_uses(p: Pat) -> List[(Str, Span)] {
+    let mut bound: List[Str] = []
+    let mut out: List[(Str, Span)] = []
+    add_size_uses(p, mut bound, mut out)
+    out
+}
+
+fn add_size_uses(p: Pat, mut bound: List[Str], mut out: List[(Str, Span)]) {
+    match p.desc {
+        PBind(n) | PRest(Some(n)) => bound.push(n),
+        PVariant(_, _, ps) | PTuple(ps) | PList(ps) | POr(ps) => {
+            for q in ps {
+                add_size_uses(q, mut bound, mut out)
+            }
+        },
+        PStruct(_, _, fields, _) => {
+            for f in fields {
+                add_size_uses(f.pat, mut bound, mut out)
+            }
+        },
+        PAs(q, n, _) => {
+            add_size_uses(q, mut bound, mut out)
+            bound.push(n)
+        },
+        PBytes(items) => {
+            for i in items {
+                for (n, span) in size_of(i).map(size_names) ?? [] {
+                    if !bound.contains(n) {
+                        out.push((n, span))
+                    }
+                }
+                add_size_uses(i.pat, mut bound, mut out)
+            }
+        },
+        PRest(None) | PWild | PInt(_) | PStr(_) | PBool(_) | PMask(_) => {},
+    }
+}
+
+// The number a size without names is. One past a million million, more
+// bytes than anything has, counts as that.
+pub fn size_value(s: Size) -> Int {
+    let most = 1 << 40
+    let within = |n: Int| n.min(most).max(-most)
+    match s {
+        SizeNum(n) => within(n),
+        SizeName(_, _) => 0,
+        SizeOp(op, a, b) => {
+            let (x, y) = (size_value(a), size_value(b))
+            match op {
+                Mul => if x.abs().max(y.abs()) > 1 << 31 { most } else { within(x * y) },
+                Sub => within(x - y),
+                _ => within(x + y),
+            }
+        },
+    }
+}
+
+// How many bits longer than its longest variable the number `s` can be.
+// Lowering (lower.size_atom) leaves room for that many.
+pub fn size_growth(s: Size) -> Int {
+    let bits = |n: Int| {
+        let mut n = n.abs()
+        let mut k = 0
+        while n > 0 {
+            n = n >> 1
+            k = k + 1
+        }
+        k
+    }
+    match s {
+        SizeNum(n) => 0.max(bits(n) - 32),
+        SizeName(_, _) => 0,
+        SizeOp(Mul, a, b) => {
+            let (k, x) = if size_names(a).is_empty() { (a, b) } else { (b, a) }
+            bits(size_value(k)) + size_growth(k) + size_growth(x)
+        },
+        SizeOp(_, a, b) => 1 + size_growth(a).max(size_growth(b)),
+    }
+}
+
+// The size an item says, `bytes(len)`.
+pub fn size_of(i: ByteItem) -> Option[Size] {
+    match i.form {
+        Some(Form { desc: FormBytes(s), .. }) => Some(s),
+        _ => None,
     }
 }
 

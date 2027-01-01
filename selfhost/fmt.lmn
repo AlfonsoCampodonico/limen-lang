@@ -392,7 +392,11 @@ fn pat(src: Str, p: ast.Pat) -> Str {
     match p.desc {
         PWild => "_",
         PBind(n) => n,
-        PInt(n) => n.to_str(),
+        // as written: `0x82` stays so
+        PInt(n) => {
+            let text = src.slice(p.span.lo, p.span.hi)
+            if text == "" || text.contains(" ") { n.to_str() } else { text }
+        },
         PStr(s) => if p.span.lo < src.len() && src.slice(p.span.lo, p.span.lo + 1) == "`" { src.slice(p.span.lo, p.span.hi) } else { "\"" + escape(s) + "\"" },
         PBool(b) => b.to_str(),
         PVariant(q, v, args) => {
@@ -422,7 +426,47 @@ fn pat(src: Str, p: ast.Pat) -> Str {
             n + " \{ " + (fs.map(field) + (if rest { [".."] } else { [] })).join(", ") + " \}"
         },
         PAs(q, n, _) => pat(src, q) + " as " + n,
+        PBytes(items) => "bytes[" + items.map(|i| {
+            let shown = match (i.form, i.pat.desc) {
+                // `(A as x): u8` needs none, but reads better with them
+                (Some(_), PAs(..)) => "(" + pat(src, i.pat) + ")",
+                _ => pat(src, i.pat),
+            }
+            match i.form {
+                Some(f) => shown + ": " + form(f.desc),
+                None => shown,
+            }
+        }).join(", ") + "]",
         PMask(_) => panic("a mask is made in lowering"),
+    }
+}
+
+fn form(f: ast.FormDesc) -> Str {
+    match f {
+        FormNum(n) => n,
+        FormBytes(s) => "bytes(" + size(s) + ")",
+        FormBits(n, None) => n,
+        FormBits(n, Some(layout)) => n + "(" + layout + ")",
+    }
+}
+
+fn size(s: ast.Size) -> Str {
+    match s {
+        SizeNum(n) => n.to_str(),
+        SizeName(n, _) => n,
+        SizeOp(op, a, b) => {
+            // a sum inside a product, or on the right, keeps its parentheses
+            let part = |x: ast.Size, right: Bool| match x {
+                SizeOp(Add | Sub, _, _) if op == Mul || right => "(" + size(x) + ")",
+                _ => size(x),
+            }
+            let sign = match op {
+                Add => " + ",
+                Sub => " - ",
+                _ => " * ",
+            }
+            part(a, false) + sign + part(b, true)
+        },
     }
 }
 

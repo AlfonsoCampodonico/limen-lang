@@ -5749,9 +5749,111 @@ fn check_pat(mut st: env.State, cx: env.Cx, fx: env.Fx, t: types.Ty, p: ast.Pat)
             let fx = check_pat(mut st, cx, fx, t, q)
             bind(fx, n, t, nsp)
         },
+        PBytes(items) => {
+            st.unify_at(p.span, t, TBytes)
+            check_byte_items(mut st, cx, fx, items)
+        },
         PStruct(name, nsp, fields, rest) => check_struct_pat(mut st, cx, fx, t, p, name, nsp, fields, rest),
         POr(alts) => check_or(mut st, cx, fx, t, alts),
         PVariant(q, v, args) => check_variant_pat(mut st, cx, fx, t, p, q, v, args),
+    }
+}
+
+// `bytes[len: u16_be, body: bytes(len), ..rest]`. A size sees the names
+// bound before it, and one after the `..` those bound before the `..`,
+// since where it starts depends on it.
+fn check_byte_items(mut st: env.State, cx: env.Cx, fx: env.Fx, items: List[ast.ByteItem]) -> env.Fx {
+    let mut fx = fx
+    let mut sizes: Option[env.Fx] = None
+    for i in items {
+        if ast.is_rest(i.pat) {
+            sizes = Some(fx)
+        }
+        let t = match (i.pat.desc, i.form) {
+            (PRest(Some(n)), _) => {
+                fx = fx.bind(n, env.Var { ty: TBytes, mutable: false, span: i.pat.span, kind: KPat })
+                continue
+            },
+            (PRest(None), _) | (PStr(_), None) => {
+                continue
+            },
+            (_, None) => TFixed(false, 8),
+            (_, Some(f)) => match f.desc {
+                FormNum(n) => {
+                    if let Some((_, 3)) = builtins.byte_number(n) { check_3_bytes(mut st, i.pat) }
+                    builtins.byte_number(n).map(|x| x.0) ?? TErr
+                },
+                FormBytes(s) => {
+                    check_size(mut st, cx, sizes ?? fx, s, f.span)
+                    TBytes
+                },
+                FormBits(n, layout) => check_bits_form(mut st, cx, n, layout, f.span),
+            },
+        }
+        fx = check_pat(mut st, cx, fx, t, i.pat)
+    }
+    fx
+}
+
+// A literal for a number of 3 bytes, whose type has room for 4.
+fn check_3_bytes(mut st: env.State, p: ast.Pat) {
+    match p.desc {
+        PInt(n) if n > 16777215 => st.report(diag.error("E0201", p.span, "{n} does not fit in 3 bytes")),
+        POr(ps) => {
+            for q in ps {
+                check_3_bytes(mut st, q)
+            }
+        },
+        PAs(q, _, _) => check_3_bytes(mut st, q),
+        _ => {},
+    }
+}
+
+// The type of `Flags` or `Head(u16_be)`: a `bits` type of as many bits as
+// the number it is read as.
+fn check_bits_form(mut st: env.State, cx: env.Cx, n: Str, layout: Option[Str], sp: ast.Span) -> types.Ty {
+    let Some(d) = cx.structs.get(n) else {
+        if cx.enums.contains(n) {
+            st.report(diag.error("E0201", sp, "`{n}` is not a `bits` type, so a byte pattern cannot read it").note("read the number, and match on it"))
+        } else {
+            st.did_you_mean(diag.error("E0102", sp, "unknown `bits` type `{n}`"), n, env.keys_in_order(cx.structs).filter(|k| cx.structs[k].bits.is_some()))
+        }
+        return TErr
+    }
+    st.deprecated_use(cx, env.short(n), n, sp)
+    st.plat_use(cx, env.short(n), n, sp)
+    if d.bits.is_none() {
+        st.report(diag.error("E0201", sp, "`{env.short(n)}` is not a `bits` type, so a byte pattern cannot read it").note("read its parts one by one, `x: u8, y: u16_be`"))
+        return TErr
+    }
+    let bits = d.bits.map(|b| b.width) ?? 8
+    let short = env.short(n)
+    match layout.flat_map(builtins.byte_number) {
+        None if bits != 8 => st.report(diag.error("E0201", sp, "`{short}` has {bits / 8} bytes, so their order has to be said: `{short}(u{bits}_be)` or `{short}(u{bits}_le)`")),
+        Some((t, size)) if t != TFixed(false, bits) || size * 8 != bits => st.report(diag.error("E0201", sp, "`{short}` is a `UInt{bits}`, which `{layout ?? ""}` does not read").note(if bits == 8 { "write `{short}` alone" } else { "write `{short}(u{bits}_be)` or `{short}(u{bits}_le)`" })),
+        _ => {},
+    }
+    TNamed(n, [])
+}
+
+// A size: its variables hold integers, and it is small enough to be worked
+// out in an Int whatever they hold (ast.size_growth).
+fn check_size(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Size, sp: ast.Span) {
+    for (n, at) in ast.size_names(s) {
+        if !fx.is_local(n) {
+            st.report(diag.error("E0101", at, "no variable `{n}` here").note("a size in a byte pattern can use the variables around the `match` and the names the pattern binds before it; after a `..`, those bound before the `..`"))
+            continue
+        }
+        let e = st.node(EVar(n), at)
+        let t = unrefined(st, check_expr(mut st, cx, fx, e))
+        match st.subst.repr(t) {
+            TInt | TFixed(_, _) | TErr => {},
+            TVar(_) => st.unify_at(at, TInt, t),
+            other => st.report(diag.error("E0201", at, "a size is a whole number, but `{n}` is `{st.show(other)}`")),
+        }
+    }
+    if ast.size_growth(s) > 29 {
+        st.report(diag.error("E0201", sp, "the numbers in this size are too large").note("they and their products go up to about 500 million"))
     }
 }
 

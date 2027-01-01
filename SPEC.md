@@ -1328,6 +1328,7 @@ Used in `match` arms, and in `if let`, `while let` and `let` (section 6):
 | `(p1, p2)` | a tuple, matching each item |
 | `[]`, `[p1, p2]` | a list of exactly that length, matching each item |
 | `[p1, ..]`, `[.., pn]`, `[p1, ..rest]` | a list at least that long; `..rest` binds the items it skips, as a list |
+| `bytes[0x82, len: u8, body: bytes(len), ..rest]` | a `Bytes` that is laid out so, from its first byte to its last |
 | `p1 \| p2` | either pattern: an or-pattern |
 | `Point { x, y: 0 }`, `Point { x, .. }` | a struct or a `bits` type, matching the fields it names; `geo.Point { ... }` for another module's |
 | `p as name` | what `p` matches, binding the whole value to `name` as well |
@@ -1353,6 +1354,41 @@ match tokens {
     [first, ..rest] => "{first}, then {rest.len()} more",
 }
 ```
+
+**Byte patterns.** `bytes[...]` matches a `Bytes` whose bytes are its items, one after another, with nothing left over:
+
+```
+match frame {
+    bytes["PING", id: u32_be] => pong(id),
+    bytes[0x82, len: u8, body: bytes(len), ..rest] => message(body, rest),
+    _ => wait_for_more(),
+}
+```
+
+| Item | Bytes | Value |
+| --- | --- | --- |
+| `p` | 1 | a `UInt8`, matched against the pattern `p`: `0x82`, `_`, `kind`, `1 \| 2 as n` |
+| `"text"` | the string's | |
+| `p: u8`, `p: i8`, `p: u16_be`, `p: u16_le`, ... `p: i64_le` | 1 to 8 | what the method of `Bytes` of that name reads (section 11), with its type: `len: u16_be` is a `UInt16` |
+| `p: u24_be`, `p: u24_le` | 3 | a `UInt32` |
+| `p: bytes(size)` | `size` | a `Bytes`, which `p` can take apart with a byte pattern of its own |
+| `p: Flags`, `p: Head(u16_be)` | the type's | a value of a `bits` type (section 4); one of more than a byte says how its integer is laid out |
+| `..`, `..rest` | the others | a `Bytes`; one per pattern, and items may follow it, `bytes[..body, crc: u32_be]` |
+
+- **A pattern that does not fit does not match.** Nothing is read past the end, and no bytes, whatever they are, make a pattern panic.
+- **A size** is a whole number: numbers, variables that hold an integer of any type, `+`, `-`, `*` by a number, and parentheses, as in `bytes(len - 4)` and `bytes(16 * count)`. The variables are those around the `match` and the names the pattern binds before the item; for an item after a `..`, those bound before the `..`. It is worked out as an `Int`, not in the variables' types. One that is negative or more than the bytes that are left does not match.
+- Parts of a byte are fields of a `bits` type: `bytes[Head { fin: true, opcode, .. }: Head, ..]`.
+- A `Bytes` that gets a name, `body` or `rest`, is a new one with a copy of its bytes, as `slice` makes; a part without a name is not copied. When every arm is a byte pattern or `_`, `match buf.slice(at, buf.len()) { ... }` copies nothing either: the patterns read `buf` from `at` on. A loop over the messages in a buffer is best written so:
+
+```
+while let bytes[len: u16_be, body: bytes(len), ..] = buf.slice(at, buf.len()) {
+    messages.push(body)
+    at = at + 2 + len.to_int()
+}
+```
+
+- Only `bytes[..]` and `bytes[..rest]` match every `Bytes`, so a `match` with other byte patterns needs a `_` or a name.
+- `bytes` is no keyword: it is still the function that makes a `Bytes` from a list.
 
 **Struct patterns.** `Point { x: 0, y }` matches a `Point` whose `x` is `0`, binding its `y`. Each field is `name: pattern`, or `name` alone for `name: name`, which binds the field to a variable of its own name. Every field must be named (E0206), unless the pattern ends with `..`, which matches any value of the fields left out: `Point { x: 0, .. }`. In another module than the struct's, `..` is needed when the struct has private fields or may gain some (section 18). `..` comes last, once. A field named twice is E0106, one the struct does not have E0103 (only the struct's own fields: one promoted from an embedded struct is matched through the embedded field, `Admin { User: User { name, .. }, .. }`), and an enum's or an unknown name E0102. They nest like the other patterns, `Line { from: Point { x, .. }, to }`, and a struct of another module is named as in a type, `geo.Point { x, .. }`. A struct has one shape, so for exhaustiveness its fields are checked like a tuple's items: `Point { x: 0, .. }` and `Point { x: _, .. }` together cover every `Point`.
 
@@ -2120,6 +2156,8 @@ These change the bytes in place, so the receiver must be a `mut` place (E0205), 
 | `put_u8(at, x)`, `put_i8(at, x)` | writes a `UInt8`, `Int8` at `at` |
 | `put_u16_be(at, x)` ... `put_i64_le(at, x)` | writes the value of each read above, same names with `put_`, same types (`put_i64_be` takes an `Int`) |
 | `put_simd(at, v)` | writes the lanes of the `Simd` `v` at `at`, little-endian, as memory holds them (a `Bool` lane as 0 or 1); `simd(b, at)` reads them back (section 11) |
+
+Byte patterns (section 7) take a `Bytes` apart with its lengths checked: `bytes[kind, len: u16_be, body: bytes(len)]`.
 
 A read or a `put_` that does not fit inside the bytes panics with `4 bytes at offset 6 are out of range for bytes of length 8`: `put_` overwrites, it never grows the bytes, so append first (`b.push_all(bytes_of(0, 4))`) and write after.
 
@@ -2959,7 +2997,14 @@ alt        = "_" | IDENT | [ "-" ] INT | STRING | "true" | "false"
            | IDENT [ "." IDENT [ "." IDENT ] ] [ "(" items ")" ]
            | [ IDENT "." ] UPPER "{" [ fpat { sep fpat } [ sep ".." ] [ "," ] | ".." [ "," ] ] "}"   (* a struct *)
            | "(" items ")"                       (* a tuple, or one pattern in parentheses *)
-           | "[" [ items ] "]" ;                (* a list *)
+           | "[" [ items ] "]"                  (* a list *)
+           | "bytes" "[" [ byteitem { sep byteitem } [ "," ] ] "]" ;   (* a Bytes; at most one ".." *)
+byteitem   = pattern [ ":" form ] | ".." [ IDENT ] ;
+form       = IDENT | "bytes" "(" size ")"        (* `u8`, `u16_be`, ...; so many bytes *)
+           | [ IDENT "." ] UPPER [ "(" IDENT ")" ] ;   (* a `bits` type *)
+size       = product { ( "+" | "-" ) product } ;
+product    = factor { "*" factor } ;            (* a variable on one side at most *)
+factor     = INT | IDENT | "(" size ")" ;
 items      = item { sep item } [ "," ] ;        (* at most one ".." *)
 item       = pattern | ".." [ IDENT ] ;         (* `..name` only in a list *)
 fpat       = IDENT [ ":" pattern ] ;            (* `x` alone is `x: x` *)

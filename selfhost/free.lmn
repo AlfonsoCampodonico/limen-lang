@@ -14,6 +14,7 @@ pub fn pat_binds(p: ast.Pat, acc: List[Str]) -> List[Str] {
         PVariant(_, _, args) | PTuple(args) | PList(args) | POr(args) => args.fold(acc, |got, a| pat_binds(a, got)),
         PStruct(_, _, fields, _) => fields.fold(acc, |got, f| pat_binds(f.pat, got)),
         PAs(q, n, _) => pat_binds(q, [n] + acc),
+        PBytes(items) => items.fold(acc, |got, i| pat_binds(i.pat, got)),
         _ => acc,
     }
 }
@@ -54,6 +55,7 @@ fn fv(bound: List[Str], acc: List[Str], e: ast.Expr) -> List[Str] {
         EIfLet(..) => panic("conditions with a `let` are expanded when modules load"),
         EMatch(s, arms) => arms.fold(go(acc, s), |acc, a| {
             let inner = pat_binds(a.pat, bound)
+            let acc = ast.size_uses(a.pat).fold(acc, |acc, u| if bound.contains(u.0) || acc.contains(u.0) { acc } else { [u.0] + acc })
             let acc = match a.guard {
                 Some(g) => fv(inner, acc, g),
                 None => acc,

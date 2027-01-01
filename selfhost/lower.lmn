@@ -150,6 +150,11 @@ pub struct Lx {
     // the last variable and guard numbers given
     pub vars: Int,
     pub guards: Int,
+    // the parts of a Bytes that stand for one, by the variable they go by
+    // (lower_scrutinee), and while a byte pattern is tested, the names its
+    // sizes use
+    windows: Map[Int, Window],
+    only: Option[List[Str]],
     pub cur: Frame,
     pub parents: List[Frame],
     // variables never reassigned that hold a pure function: a pure closure
@@ -2145,7 +2150,7 @@ fn no_arm_matched(mut self: Lx, sp: ast.Span) {
 }
 
 fn lower_match(mut self: Lx, e: ast.Expr, s: ast.Expr, arms: List[ast.Arm], ty: types.Ty) -> ir.Atom {
-    let sa = self.lower(s)
+    let sa = self.lower_scrutinee(s, arms)
     let st = self.tyof(s)
     let r = self.fresh_var("$m", ty)
     self.emit(Decl(r))
@@ -2190,7 +2195,7 @@ fn match_chain(mut self: Lx, e: ast.Expr, sa: ir.Atom, st: types.Ty, r: ir.Var, 
                 }
                 return
             }
-            let t = self.tmp(TBool, PatTest(sa, st, plain_pat(self.ro, arm.pat)))
+            let t = self.test_pat(sa, st, arm.pat)
             let saved = self.open()
             self.arm_body(sa, st, r, arm)
             let (b1, d1) = self.close(saved)
@@ -2217,7 +2222,11 @@ fn try_arm(mut self: Lx, sa: ir.Atom, st: types.Ty, k: ir.Var, i: Int, arm: ast.
     match arm.guard {
         None => self.emit(Set(k, Use(AInt(i)), false)),
         Some(g) => {
+            // a guard that does not read a part of the bytes costs no copy
+            let outer = self.only
+            self.only = Some(free.expr([], g) + sizes_of(arm.pat))
             self.bind_pat(sa, st, arm.pat)
+            self.only = outer
             let ga = self.lower(g)
             let saved = self.open()
             self.emit(Set(k, Use(AInt(i)), false))
@@ -2230,7 +2239,7 @@ fn try_arm(mut self: Lx, sa: ir.Atom, st: types.Ty, k: ir.Var, i: Int, arm: ast.
         self.emit_all(b)
         return
     }
-    let t = self.tmp(TBool, PatTest(sa, st, plain_pat(self.ro, arm.pat)))
+    let t = self.test_pat(sa, st, arm.pat)
     self.emit(If(t, b, []))
 }
 
@@ -2439,6 +2448,10 @@ fn bind_pat(mut self: Lx, a: ir.Atom, t: types.Ty, p: ast.Pat) {
             self.bind(n, v)
             self.bind_pat(a, t, q)
         },
+        PBytes(_) if has_bind(p) => {
+            let w = self.window_of(a, p.span)
+            self.bind_window(w, p)
+        },
         PList(ps) if has_bind(p) => self.bind_list(a, t, p, ps),
         POr(alts) if has_bind(p) => self.bind_or(a, t, p, alts),
         _ => {},
@@ -2481,7 +2494,7 @@ fn bind_item(mut self: Lx, a: ir.Atom, t: types.Ty, el: types.Ty, i: ir.Atom, su
 // The names come from whichever alternative matched: each gets a variable
 // declared here, set in the branch for that alternative.
 fn bind_or(mut self: Lx, a: ir.Atom, t: types.Ty, p: ast.Pat, alts: List[ast.Pat]) {
-    let names = free.pat_binds(p, []).sort().distinct()
+    let names = free.pat_binds(p, []).sort().distinct().filter(|n| self.wants(n))
     let mut outs: Map[Str, ir.Var] = map()
     let mut branches: List[(ast.Pat, List[ir.Stmt])] = []
     for alt in alts {
@@ -2516,13 +2529,657 @@ fn or_chain(mut self: Lx, a: ir.Atom, t: types.Ty, branches: List[(ast.Pat, List
         [] => {},
         [(_, b)] => self.emit_all(b),
         [(alt, b), ..rest] => {
-            let c = self.tmp(TBool, PatTest(a, t, plain_pat(self.ro, alt)))
+            let c = self.test_pat(a, t, alt)
             let saved = self.open()
             self.or_chain(a, t, rest)
             let (other, _) = self.close(saved)
             self.emit(If(c, b, other))
         },
     }
+}
+
+// ---------- byte patterns ----------
+//
+// `bytes[len: u16_be, body: bytes(len), ..rest]` becomes reads of the Bytes
+// it matches. Testing it asks how many bytes there are once for each run of
+// items whose sizes are known, then reads what has to be compared and what
+// a size needs; nothing is read before it is known to be there. Binding,
+// once it has matched, reads each named item where it is. Neither makes a
+// Bytes of a part unless it has a name.
+
+// The bytes of `b` from `lo` up to `hi`, which are within it.
+struct Window {
+    b: ir.Atom,
+    lo: Place,
+    hi: ir.Atom,
+}
+
+// A place in the bytes: so many after `base`, or after the first byte.
+struct Place {
+    base: Option[ir.Atom],
+    off: Int,
+}
+
+fn after(p: Place, n: Int) -> Place {
+    { p with off: p.off + n }
+}
+
+// What is left to test, in order.
+enum Goal {
+    // that a value matches a pattern
+    GoalPat(ir.Atom, types.Ty, ast.Pat),
+    // that the bytes of a window match a pattern of a Bytes
+    GoalWindow(Window, ast.Pat),
+    GoalItems(Items),
+    // nothing: bind the names of a pattern that matched, for the sizes
+    // after it
+    GoalBind(ir.Atom, types.Ty, ast.Pat),
+    GoalBindWindow(Window, ast.Pat),
+}
+
+// The items still to match, from the start of `w` to its end: whether the
+// run of known size they start with was seen to fit, and the sizes of the
+// `bytes(...)` items after a `..`, worked out already.
+struct Items {
+    w: Window,
+    items: List[ast.ByteItem],
+    fits: Bool,
+    sizes: List[ir.Atom],
+}
+
+fn has_bytes(p: ast.Pat) -> Bool {
+    match p.desc {
+        PBytes(_) => true,
+        PVariant(_, _, ps) | PTuple(ps) | PList(ps) | POr(ps) => ps.any(has_bytes),
+        PStruct(_, _, fields, _) => fields.any(|f| has_bytes(f.pat)),
+        PAs(q, _, _) => has_bytes(q),
+        _ => false,
+    }
+}
+
+// The names every size in `p` uses.
+fn sizes_of(p: ast.Pat) -> List[Str] {
+    match p.desc {
+        PBytes(items) => items.flat_map(|i| (ast.size_of(i).map(ast.size_names) ?? []).map(|n| n.0) + sizes_of(i.pat)),
+        PVariant(_, _, ps) | PTuple(ps) | PList(ps) | POr(ps) => ps.flat_map(sizes_of),
+        PStruct(_, _, fields, _) => fields.flat_map(|f| sizes_of(f.pat)),
+        PAs(q, _, _) => sizes_of(q),
+        _ => [],
+    }
+}
+
+// `p` with `_` for each part that holds a byte pattern and is tested apart.
+fn without_bytes(p: ast.Pat) -> ast.Pat {
+    match p.desc {
+        PBytes(_) => { p with desc: PWild },
+        POr(_) if has_bytes(p) => { p with desc: PWild },
+        PVariant(q, v, ps) => { p with desc: PVariant(q, v, ps.map(without_bytes)) },
+        PTuple(ps) => { p with desc: PTuple(ps.map(without_bytes)) },
+        PList(ps) => { p with desc: PList(ps.map(without_bytes)) },
+        PStruct(n, sp, fields, rest) => { p with desc: PStruct(n, sp, fields.map(|f| { f with pat: without_bytes(f.pat) }), rest) },
+        PAs(q, _, _) => without_bytes(q),
+        _ => p,
+    }
+}
+
+// What a `match` looks at. `match b.slice(i, j)` whose arms are all byte
+// patterns or `_` reads them from `b` itself: the atom given stands for the
+// window, and no variable holds the slice.
+fn lower_scrutinee(mut self: Lx, s: ast.Expr, arms: List[ast.Arm]) -> ir.Atom {
+    let only_bytes = |p: ast.Pat| exhaust.alternatives(p).all(|q| match q.desc {
+        PBytes(_) | PWild => true,
+        _ => false,
+    })
+    match s.desc {
+        EMethod(recv, "slice", _, [i, j]) if self.tyof(recv) == TBytes && arms.all(|a| only_bytes(a.pat)) && arms.any(|a| has_bytes(a.pat)) => {
+            let xs = self.lower_args([recv, i, j])
+            let sp = s.span
+            let len = self.tmp(TInt, Prim("bytes_len", TBytes, [xs[0]], sp))
+            let lo = self.tmp(TInt, Prim("int_max", TInt, [xs[1], AInt(0)], sp))
+            let lo = self.tmp(TInt, Prim("int_min", TInt, [lo, len], sp))
+            let hi = self.tmp(TInt, Prim("int_min", TInt, [xs[2], len], sp))
+            let hi = self.tmp(TInt, Prim("int_max", TInt, [hi, lo], sp))
+            let v = self.fresh_var("$window", TBytes)
+            self.windows[v.id] = Window { b: xs[0], lo: Place { base: Some(lo), off: 0 }, hi }
+            V(v)
+        },
+        _ => self.lower(s),
+    }
+}
+
+// The bytes `a` holds.
+fn window_of(mut self: Lx, a: ir.Atom, sp: ast.Span) -> Window {
+    if let V(v) = a && let Some(w) = self.windows.get(v.id) {
+        return w
+    }
+    let hi = self.tmp(TInt, Prim("bytes_len", TBytes, [a], sp))
+    Window { b: a, lo: Place { base: None, off: 0 }, hi }
+}
+
+// Whether `a`, of type `t`, matches `p`.
+fn test_pat(mut self: Lx, a: ir.Atom, t: types.Ty, p: ast.Pat) -> ir.Atom {
+    if !has_bytes(p) {
+        return self.tmp(TBool, PatTest(a, t, plain_pat(self.ro, p)))
+    }
+    let ok = self.fresh_var("$ok", TBool)
+    self.emit(Let(ok, Use(ABool(false))))
+    let outer = self.only
+    self.only = Some(sizes_of(p))
+    let saved = self.open()
+    self.test_goals([GoalPat(a, t, p)], ok)
+    let (b, _) = self.close(saved)
+    self.only = outer
+    self.emit_all(b)
+    V(ok)
+}
+
+// Whether the sizes of the pattern being tested use a name `p` binds.
+fn sized_by(self: Lx, p: ast.Pat) -> Bool {
+    let names = self.only ?? []
+    !names.is_empty() && free.pat_binds(p, []).any(|n| names.contains(n))
+}
+
+// Set `ok` when all of `goals` hold.
+fn test_goals(mut self: Lx, goals: List[Goal], ok: ir.Var) {
+    let [first, ..rest] = goals else {
+        self.emit(Set(ok, Use(ABool(true)), false))
+        return
+    }
+    match first {
+        GoalPat(a, t, p) => {
+            let bound = if self.sized_by(p) { [GoalBind(a, t, p)] + rest } else { rest }
+            if !has_bytes(p) {
+                if exhaust.irrefutable(p) {
+                    self.test_goals(bound, ok)
+                } else {
+                    let c = self.tmp(TBool, PatTest(a, t, plain_pat(self.ro, p)))
+                    self.when([c], bound, ok)
+                }
+                return
+            }
+            match p.desc {
+                PBytes(_) => {
+                    let w = self.window_of(a, p.span)
+                    self.test_goals([GoalWindow(w, p)] + rest, ok)
+                },
+                PAs(q, _, _) => self.test_goals([GoalPat(a, t, q)] + bound, ok),
+                POr(alts) => {
+                    let c = self.any_of(alts.map(|q| GoalPat(a, t, q)))
+                    self.when([c], bound, ok)
+                },
+                _ => self.test_parts(a, t, p, rest, ok),
+            }
+        },
+        GoalWindow(w, p) => {
+            let bound = if self.sized_by(p) { [GoalBindWindow(w, p)] + rest } else { rest }
+            match p.desc {
+                PBytes(items) => self.test_goals([GoalItems(Items { w, items, fits: false, sizes: [] })] + rest, ok),
+                PAs(q, _, _) => self.test_goals([GoalWindow(w, q)] + bound, ok),
+                POr(alts) => {
+                    let c = self.any_of(alts.map(|q| GoalWindow(w, q)))
+                    self.when([c], bound, ok)
+                },
+                _ => self.test_goals(bound, ok),
+            }
+        },
+        GoalItems(x) => self.test_items(x, rest, ok),
+        GoalBind(a, t, p) => {
+            self.bind_pat(a, t, p)
+            self.test_goals(rest, ok)
+        },
+        GoalBindWindow(w, p) => {
+            self.bind_window(w, p)
+            self.test_goals(rest, ok)
+        },
+    }
+}
+
+// Test `goals` where every one of `conds` is true.
+fn when(mut self: Lx, conds: List[ir.Atom], goals: List[Goal], ok: ir.Var) {
+    let [c, ..more] = conds else {
+        self.test_goals(goals, ok)
+        return
+    }
+    let saved = self.open()
+    self.when(more, goals, ok)
+    let (b, _) = self.close(saved)
+    self.emit(If(c, b, []))
+}
+
+// Whether one of `goals` holds, each tried when those before it did not.
+fn any_of(mut self: Lx, goals: List[Goal]) -> ir.Atom {
+    let found = self.fresh_var("$any", TBool)
+    self.emit(Let(found, Use(ABool(false))))
+    for (i, g) in goals.with_index() {
+        let saved = self.open()
+        self.test_goals([g], found)
+        let (b, _) = self.close(saved)
+        if i == 0 {
+            self.emit_all(b)
+        } else {
+            let pending = self.tmp(TBool, Flip(V(found)))
+            self.emit(If(pending, b, []))
+        }
+    }
+    V(found)
+}
+
+// A variant, tuple, struct or list pattern with byte patterns inside: the
+// rest of it first, then the parts that have one.
+fn test_parts(mut self: Lx, a: ir.Atom, t: types.Ty, p: ast.Pat, rest: List[Goal], ok: ir.Var) {
+    let plain = plain_pat(self.ro, without_bytes(p))
+    let conds = if exhaust.irrefutable(plain) { [] } else { [self.tmp(TBool, PatTest(a, t, plain))] }
+    let saved = self.open()
+    let mut goals: List[Goal] = []
+    let get = |i: Int| Get(a, t, [PField(i)])
+    let parts: List[(ast.Pat, types.Ty, ir.Rhs)] = match p.desc {
+        PVariant(_, vn, args) => {
+            let tag = tag_of(self.ro, t, vn)
+            let ptys = variants(self.ro, t).find(|v| v.0 == vn).map(|v| v.1) ?? []
+            exhaust.fill_rest(args, ptys.len()).zip(ptys).with_index().map(|x| (x.1.0, x.1.1, Payload(a, t, tag, x.0)))
+        },
+        PTuple(ps) => {
+            let fts = field_types(self.ro, t)
+            exhaust.fill_rest(ps, fts.len()).zip(fts).with_index().map(|x| (x.1.0, x.1.1.1, get(x.0)))
+        },
+        // in the order they are written, which sizes see
+        PStruct(_, _, fields, _) => {
+            let fts = field_types(self.ro, t)
+            fields.map(|f| {
+                let i = index_of(f.name, fts.map(|x| x.0))
+                (f.pat, fts[i].1, get(i))
+            })
+        },
+        PList(ps) => {
+            let TList(el) = t else { panic("test_parts: list") }
+            let (before, _, end) = exhaust.list_parts(ps)
+            let n = if end.is_empty() { AInt(0) } else { self.tmp(TInt, Prim("list_len", t, [a], p.span)) }
+            let mut out = before.with_index().map(|x| (x.1, el, Get(a, t, [PIndexU(AInt(x.0))])))
+            for (i, q) in end.with_index() {
+                if has_bytes(q) || self.sized_by(q) {
+                    let at = self.tmp(TInt, Bin(WrapSub, TInt, n, AInt(end.len() - i), p.span))
+                    out.push((q, el, Get(a, t, [PIndexU(at)])))
+                }
+            }
+            out
+        },
+        _ => panic("test_parts"),
+    }
+    for (q, qt, from) in parts {
+        if has_bytes(q) {
+            goals.push(GoalPat(self.tmp(qt, from), qt, q))
+        } else if self.sized_by(q) {
+            goals.push(GoalBind(self.tmp(qt, from), qt, q))
+        }
+    }
+    self.test_goals(goals + rest, ok)
+    let (b, _) = self.close(saved)
+    match conds {
+        [c, ..] => self.emit(If(c, b, [])),
+        [] => self.emit_all(b),
+    }
+}
+
+// How many bytes an item has, when the pattern says; None for `bytes(n)`
+// and for `..`.
+fn item_bytes(ro: Ro, i: ast.ByteItem) -> Option[Int] {
+    match i.form {
+        Some(f) => match f.desc {
+            FormNum(n) => builtins.byte_number(n).map(|x| x.1),
+            FormBytes(s) => if ast.size_names(s).is_empty() && ast.size_value(s) >= 0 { Some(ast.size_value(s)) } else { None },
+            FormBits(n, _) => (ro.structs.get(n)?).bits.map(|b| b.width / 8),
+        },
+        None => match i.pat.desc {
+            PRest(_) => None,
+            PStr(s) => Some(s.len()),
+            _ => Some(1),
+        },
+    }
+}
+
+// The bytes an item must be, when it is a literal.
+fn item_literal(i: ast.ByteItem) -> Option[List[Int]] {
+    match (i.pat.desc, i.form) {
+        (PStr(s), None) => Some(s.bytes()),
+        (PInt(n), None) => Some([n]),
+        (PInt(n), Some(ast.Form { desc: FormNum(form), .. })) => {
+            let (_, size) = builtins.byte_number(form)?
+            let low_first = (0..<size).map(|k| n >> (8 * k) & 255)
+            Some(if form.ends_with("_be") { low_first.reverse() } else { low_first })
+        },
+        _ => None,
+    }
+}
+
+fn test_items(mut self: Lx, x: Items, rest: List[Goal], ok: ir.Var) {
+    if !x.fits {
+        let conds = self.run_fits(x)
+        self.when(conds, [GoalItems({ x with fits: true })] + rest, ok)
+        return
+    }
+    let w = x.w
+    // literals side by side are compared together
+    let mut same: List[Int] = []
+    let mut k = 0
+    while k < x.items.len() && let Some(bs) = item_literal(x.items[k]) {
+        same = same + bs
+        k = k + 1
+    }
+    if k > 0 {
+        let next = { x with items: x.items.skip(k), w: { w with lo: after(w.lo, same.len()) } }
+        self.test_literal(w, 0, same, x.items[0].pat.span, [GoalItems(next)] + rest, ok)
+        return
+    }
+    let [i, ..more] = x.items else {
+        self.test_goals(rest, ok)
+        return
+    }
+    let sp = i.pat.span
+    if ast.is_rest(i.pat) {
+        let bound = if self.sized_by(i.pat) { [GoalBindWindow(w, i.pat)] + rest } else { rest }
+        if more.is_empty() {
+            self.test_goals(bound, ok)
+        } else {
+            self.test_end(w, more, bound, ok)
+        }
+        return
+    }
+    match item_bytes(self.ro, i) {
+        Some(n) => {
+            let next = GoalItems({ x with items: more, w: { w with lo: after(w.lo, n) } })
+            match i.form {
+                Some(ast.Form { desc: FormBytes(_), .. }) => {
+                    let hi = self.place_atom(after(w.lo, n), sp)
+                    self.test_goals([GoalWindow({ w with hi }, i.pat), next] + rest, ok)
+                },
+                _ => {
+                    if exhaust.irrefutable(i.pat) && !self.sized_by(i.pat) {
+                        self.test_goals([next] + rest, ok)
+                    } else {
+                        let (v, t) = self.read_item(w, i)
+                        self.test_goals([GoalPat(v, t, i.pat), next] + rest, ok)
+                    }
+                },
+            }
+        },
+        // `bytes(n)`: what follows it starts where it ends
+        None => {
+            let (n, conds, sizes) = match x.sizes {
+                [n, ..left] => (n, [], left),
+                [] => {
+                    let mut conds: List[ir.Atom] = []
+                    let n = self.item_size(w, i, mut conds)
+                    (n, conds, [])
+                },
+            }
+            let start = self.place_atom(w.lo, sp)
+            let end = self.tmp(TInt, Bin(WrapAdd, TInt, start, n, sp))
+            let next = Items { w: { w with lo: Place { base: Some(end), off: 0 } }, items: more, fits: false, sizes }
+            self.when(conds, [GoalWindow({ w with hi: end }, i.pat), GoalItems(next)] + rest, ok)
+        },
+    }
+}
+
+// Whether the items up to the next whose size is not known fit in what is
+// left, and when nothing comes after them, fill it.
+fn run_fits(mut self: Lx, x: Items) -> List[ir.Atom] {
+    let w = x.w
+    let sp = x.items.get(0).map(|i| i.pat.span) ?? ast.made()
+    let mut n = 0
+    let mut ends = true
+    for i in x.items {
+        match item_bytes(self.ro, i) {
+            Some(k) => {
+                n = n + k
+            },
+            None => {
+                ends = false
+                // those after a `..` need room too
+                if !ast.is_rest(i.pat) {
+                    break
+                }
+            },
+        }
+    }
+    if !ends && n == 0 {
+        return []
+    }
+    let left = match w.lo.base {
+        Some(b) => self.tmp(TInt, Bin(WrapSub, TInt, w.hi, b, sp)),
+        None => w.hi,
+    }
+    [self.tmp(TBool, Bin(if ends { Eq } else { Ge }, TInt, left, AInt(w.lo.off + n), sp))]
+}
+
+// The items after a `..`: their sizes first, which say where they start.
+fn test_end(mut self: Lx, w: Window, items: List[ast.ByteItem], rest: List[Goal], ok: ir.Var) {
+    let sp = items[0].pat.span
+    let mut conds: List[ir.Atom] = []
+    let mut sizes: List[ir.Atom] = []
+    for i in items {
+        if item_bytes(self.ro, i).is_none() {
+            let n = self.item_size(w, i, mut conds)
+            sizes.push(n)
+        }
+    }
+    let lo = self.end_start(w, items, sizes)
+    if !sizes.is_empty() {
+        let first = self.place_atom(w.lo, sp)
+        let start = self.place_atom(lo, sp)
+        conds.push(self.tmp(TBool, Bin(Ge, TInt, start, first, sp)))
+    }
+    self.when(conds, [GoalItems(Items { w: { w with lo }, items, fits: true, sizes })] + rest, ok)
+}
+
+// Where the items after a `..` start, given the sizes of their `bytes(n)`.
+fn end_start(mut self: Lx, w: Window, items: List[ast.ByteItem], sizes: List[ir.Atom]) -> Place {
+    let mut at = w.hi
+    for n in sizes {
+        at = self.tmp(TInt, Bin(WrapSub, TInt, at, n, items[0].pat.span))
+    }
+    Place { base: Some(at), off: -items.map(|i| item_bytes(self.ro, i) ?? 0).sum() }
+}
+
+// The size of a `bytes(n)` item, and in `conds` what has to hold for it to
+// be one: it is not negative, and there are that many bytes left in `w`.
+fn item_size(mut self: Lx, w: Window, i: ast.ByteItem, mut conds: List[ir.Atom]) -> ir.Atom {
+    let size = ast.size_of(i) ?? SizeNum(0)
+    let sp = i.pat.span
+    let n = self.size_atom(size, ast.size_growth(size), sp, mut conds)
+    conds.push(self.tmp(TBool, Bin(Ge, TInt, n, AInt(0), sp)))
+    let start = self.place_atom(w.lo, sp)
+    let left = self.tmp(TInt, Bin(WrapSub, TInt, w.hi, start, sp))
+    conds.push(self.tmp(TBool, Bin(Le, TInt, n, left, sp)))
+    n
+}
+
+// The number `s` is, as an Int. What it is made of may be any 64-bit number
+// that came with the bytes, so a part of a sum too large for the sum to be
+// right (`grows`: ast.size_growth) adds to `conds` that it is not.
+fn size_atom(mut self: Lx, s: ast.Size, grows: Int, sp: ast.Span, mut conds: List[ir.Atom]) -> ir.Atom {
+    match s {
+        SizeNum(n) => AInt(n),
+        SizeName(n, _) => {
+            let Some(v) = self.lookup(n) else { panic("size_atom " + n) }
+            let (a, signed, small) = match v.ty {
+                TFixed(signed, bits) => (self.tmp(TInt, Prim("fixed_to_int", v.ty, [V(v)], sp)), signed, bits < 64),
+                _ => (V(v), true, false),
+            }
+            if grows > 0 && !small {
+                let most = AInt(1 << (61 - grows))
+                conds.push(self.tmp(TBool, Bin(Lt, TInt, a, most, sp)))
+                // a UInt64 past the largest Int is negative here
+                let least = if signed { -(1 << (61 - grows)) } else { -1 }
+                conds.push(self.tmp(TBool, Bin(Gt, TInt, a, AInt(least), sp)))
+            }
+            a
+        },
+        SizeOp(op, a, b) => {
+            let x = self.size_atom(a, grows, sp, mut conds)
+            let y = self.size_atom(b, grows, sp, mut conds)
+            let op: ast.BinOp = match op {
+                Add => WrapAdd,
+                Sub => WrapSub,
+                _ => WrapMul,
+            }
+            self.tmp(TInt, Bin(op, TInt, x, y, sp))
+        },
+    }
+}
+
+fn place_atom(mut self: Lx, p: Place, sp: ast.Span) -> ir.Atom {
+    match p.base {
+        None => AInt(p.off),
+        Some(b) => if p.off == 0 { b } else { self.tmp(TInt, Bin(WrapAdd, TInt, b, AInt(p.off), sp)) },
+    }
+}
+
+// The bytes of `w` from its `at`th on are `same`, compared 8, 4, 2 and 1 at
+// a time.
+fn test_literal(mut self: Lx, w: Window, at: Int, same: List[Int], sp: ast.Span, goals: List[Goal], ok: ir.Var) {
+    let left = same.len() - at
+    if left == 0 {
+        self.test_goals(goals, ok)
+        return
+    }
+    let (name, size) = if left >= 8 { ("i64_le", 8) } else if left >= 4 { ("u32_le", 4) } else if left >= 2 { ("u16_le", 2) } else { ("u8", 1) }
+    let mut n = 0
+    for k in 0..<size {
+        n = n | same[at + k] << (8 * k)
+    }
+    let (v, t) = self.read_number(w.b, after(w.lo, at), name, sp)
+    let c = self.tmp(TBool, Bin(Eq, t, v, AInt(n), sp))
+    let saved = self.open()
+    self.test_literal(w, at + size, same, sp, goals, ok)
+    let (b, _) = self.close(saved)
+    self.emit(If(c, b, []))
+}
+
+fn read_number(mut self: Lx, b: ir.Atom, at: Place, name: Str, sp: ast.Span) -> (ir.Atom, types.Ty) {
+    let (t, size) = builtins.byte_number(name) ?? (TInt, 8)
+    if size != 3 {
+        let i = self.place_atom(at, sp)
+        return (self.tmp(t, Prim("bytes_" + name, TBytes, [b, i], sp)), t)
+    }
+    // 3 bytes: the two of one end, and the one of the other
+    let big = name == "u24_be"
+    let (two, _) = self.read_number(b, at, if big { "u16_be" } else { "u16_le" }, sp)
+    let (one, _) = self.read_number(b, after(at, 2), "u8", sp)
+    let two = self.tmp(t, Prim("fixed_to_uint32", TFixed(false, 16), [two], sp))
+    let one = self.tmp(t, Prim("fixed_to_uint32", TFixed(false, 8), [one], sp))
+    let (high, low, by) = if big { (two, one, 8) } else { (one, two, 16) }
+    let high = self.tmp(t, Bin(Shl, t, high, AInt(by), sp))
+    (self.tmp(t, Bin(BitOr, t, high, low, sp)), t)
+}
+
+// The value of an item that is a number or a `bits` type, at the start of
+// `w`.
+fn read_item(mut self: Lx, w: Window, i: ast.ByteItem) -> (ir.Atom, types.Ty) {
+    let sp = i.pat.span
+    match i.form {
+        Some(ast.Form { desc: FormNum(n), .. }) => self.read_number(w.b, w.lo, n, sp),
+        Some(ast.Form { desc: FormBits(n, layout), .. }) => {
+            let (raw, _) = self.read_number(w.b, w.lo, layout ?? "u8", sp)
+            let t = TNamed(n, [])
+            (self.tmp(t, MkStruct(t, [raw])), t)
+        },
+        _ => self.read_number(w.b, w.lo, "u8", sp),
+    }
+}
+
+// Whether name `n` is wanted: every name is, but while a pattern is tested
+// only those its sizes use, and before a guard those the guard reads too.
+fn wants(self: Lx, n: Str) -> Bool {
+    match self.only {
+        Some(names) => names.contains(n),
+        None => true,
+    }
+}
+
+fn bind_slice(mut self: Lx, w: Window, n: Str, sp: ast.Span) {
+    if !self.wants(n) {
+        return
+    }
+    let lo = self.place_atom(w.lo, sp)
+    let v = self.fresh_var(n, TBytes)
+    self.emit(Let(v, Prim("bytes_slice", TBytes, [w.b, lo, w.hi], sp)))
+    self.bind(n, v)
+}
+
+// Bind the names of `p`, which the bytes of `w` match.
+fn bind_window(mut self: Lx, w: Window, p: ast.Pat) {
+    match p.desc {
+        PBind(n) | PRest(Some(n)) => self.bind_slice(w, n, p.span),
+        PAs(q, n, _) => {
+            self.bind_slice(w, n, p.span)
+            self.bind_window(w, q)
+        },
+        PBytes(items) => self.bind_items(w, items),
+        POr(_) if has_bind(p) => {
+            let v = self.fresh_var("$window", TBytes)
+            self.windows[v.id] = w
+            self.bind_pat(V(v), TBytes, p)
+        },
+        _ => {},
+    }
+}
+
+fn bind_items(mut self: Lx, w: Window, items: List[ast.ByteItem]) {
+    let mut w = w
+    let mut sizes: List[ir.Atom] = []
+    for (k, i) in items.with_index() {
+        let sp = i.pat.span
+        // nothing after this has a name
+        if !items.skip(k).any(|x| has_bind(x.pat)) {
+            return
+        }
+        if ast.is_rest(i.pat) {
+            let more = items.skip(k + 1)
+            for x in more {
+                if item_bytes(self.ro, x).is_none() {
+                    sizes.push(self.bound_size(x))
+                }
+            }
+            let lo = self.end_start(w, more, sizes)
+            let hi = if more.is_empty() { w.hi } else { self.place_atom(lo, sp) }
+            self.bind_window({ w with hi }, i.pat)
+            w = { w with lo }
+            continue
+        }
+        let next = match item_bytes(self.ro, i) {
+            Some(n) => after(w.lo, n),
+            None => {
+                let n = match sizes {
+                    [n, ..left] => {
+                        sizes = left
+                        n
+                    },
+                    [] => self.bound_size(i),
+                }
+                let start = self.place_atom(w.lo, sp)
+                Place { base: Some(self.tmp(TInt, Bin(WrapAdd, TInt, start, n, sp))), off: 0 }
+            },
+        }
+        if has_bind(i.pat) {
+            match i.form {
+                Some(ast.Form { desc: FormBytes(_), .. }) => {
+                    let hi = self.place_atom(next, sp)
+                    self.bind_window({ w with hi }, i.pat)
+                },
+                _ => {
+                    let (v, t) = self.read_item(w, i)
+                    self.bind_pat(v, t, i.pat)
+                },
+            }
+        }
+        w = { w with lo: next }
+    }
+}
+
+// The size of an item of a pattern that matched.
+fn bound_size(mut self: Lx, i: ast.ByteItem) -> ir.Atom {
+    let mut conds: List[ir.Atom] = []
+    self.size_atom(ast.size_of(i) ?? SizeNum(0), 0, i.pat.span, mut conds)
 }
 
 // ---------- devices ----------
@@ -3985,7 +4642,7 @@ pub fn lacks(self: Decls, roots: Option[List[Str]]) -> Bool {
 pub fn lower_unit(ds: Decls, tests: Bool, unit: Option[Str], roots: Option[List[Str]] = None, part: Option[List[(Str, Str, List[(Str, types.Ty)])]] = None, exports: List[Str] = [], copies: Bool = false, one: Option[(Str, Groups)] = None) -> (ir.Program, Ro, Uses) {
     let ro = ds.ro
     let prelude_fns = ds.prelude_fns
-    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), one, requests: [], copies }
+    let mut lx = Lx { ro, instances: map(), queue: [], next_job: 0, out: [], counter: 0, job: "", used: map(), vars: 0, guards: 0, windows: map(), only: None, cur: new_frame([], TUnit), parents: [], pure_fns: [], unit, prelude_fns, externs: [], extern_names: [], shared_part: part.is_some(), one, requests: [], copies }
     let field = |d: ast.FnDecl, p: ast.Param| match p.ty.desc {
         TyName("Fs", _) => if d.virtual.contains("Fs") { "virtual fs" } else { "fs" },
         TyName("Rand", _) => "rand",

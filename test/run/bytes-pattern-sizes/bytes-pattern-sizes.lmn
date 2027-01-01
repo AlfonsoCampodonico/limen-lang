@@ -1,0 +1,84 @@
+// The sizes of `bytes(...)`: what they are made of, and that one that is
+// negative, past the end or too large for an Int never matches or panics.
+fn frame(x: Bytes) -> Str {
+    match x {
+        bytes[len: u8, body: bytes(len), ..rest] => "{body} then {rest}",
+        _ => "short",
+    }
+}
+
+// a length that counts itself, as in Postgres
+fn message(x: Bytes) -> Str {
+    match x {
+        bytes[tag, len: i32_be, body: bytes(len - 4)] => "{tag}: {body}",
+        _ => "no",
+    }
+}
+
+fn wide(x: Bytes) -> Str {
+    match x {
+        bytes[len: u64_be, body: bytes(len)] => "u64 {body}",
+        bytes[len: u64_be, body: bytes(len + 1)] => "u64+1 {body}",
+        bytes[len: i64_be, body: bytes(len - 4)] => "i64-4 {body}",
+        bytes[len: i64_be, body: bytes(4 - len)] => "4-i64 {body}",
+        bytes[len: u64_be, body: bytes(8 * (len - 1)), ..] => "8* {body}",
+        _ => "no",
+    }
+}
+
+fn table(x: Bytes) -> Str {
+    match x {
+        bytes[rows, cols, cells: bytes(2 * 3 * rows), names: bytes(cols + rows), ..] => "{cells} {names}",
+        _ => "no",
+    }
+}
+
+fn around(x: Bytes, n: Int) -> Str {
+    let mut k = n
+    k = k + 1
+    let f = |y: Bytes| match y {
+        bytes[first: bytes(n), n: u8, second: bytes(n), ..] => "{first} {n} {second}",
+        _ => "no",
+    }
+    let g = match x {
+        bytes[a: bytes(k), ..] => "{a}",
+        _ => "no",
+    }
+    f(x) + ", " + g
+}
+
+fn ends(x: Bytes) -> Str {
+    match x {
+        bytes[n: u8, ..middle, tail: bytes(n), crc: u16_be] => "{middle} {tail} {crc}",
+        _ => "no",
+    }
+}
+
+fn long(n: Int, more: List[Int]) -> Bytes {
+    let mut out = bytes_of(0, 8)
+    out.put_i64_be(0, n)
+    out.push_all(bytes(more))
+    out
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for x in [[], [0], [2, 7, 8, 9], [3, 7, 8, 9], [4, 7, 8, 9]] {
+        out.print(frame(bytes(x)))
+    }
+    for x in [[82, 0, 0, 0, 6, 1, 2], [82, 0, 0, 0, 4], [82, 0, 0, 0, 3], [82, 0, 0, 0, 0, 1], [82, 255, 255, 255, 255, 1], [82, 128, 0, 0, 0, 1], [82, 127, 255, 255, 255, 1]] {
+        out.print(message(bytes(x)))
+    }
+    let most = 9223372036854775807
+    for (n, more) in [(2, [1, 2]), (2, [1, 2, 3]), (6, [1, 2]), (-1, [1, 2, 3, 4, 5]), (-1, []), (most, [1]), (-most - 1, [1]), (most - 2, []), (2, [1, 2, 3, 4, 5, 6, 7, 8, 9]), (1 << 61, [1]), ((1 << 61) + 2, [1, 2, 3, 4, 5, 6, 7, 8]), (1 << 60, [])] {
+        out.print(wide(long(n, more)))
+    }
+    out.print(table(bytes([1, 2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])))
+    out.print(table(bytes([1, 2, 1, 2, 3, 4, 5, 6, 7, 8])))
+    out.print(around(bytes([10, 1, 11, 12]), 1))
+    out.print(around(bytes([10, 3, 11, 12]), 1))
+    out.print(around(bytes([10]), -1))
+    for x in [[1, 9, 1, 2], [1, 1, 2], [0, 1, 2], [2, 5, 6, 7, 8, 0, 1], [255, 5, 6, 7, 8, 0, 1]] {
+        out.print(ends(bytes(x)))
+    }
+}

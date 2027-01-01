@@ -749,6 +749,7 @@ fn part_of(mut self: Cg, r: ir.Rhs) -> (Str, types.Ty) {
 // The C condition for value `e` of type `t` matching pattern `p`.
 fn pat_cond(mut self: Cg, e: Str, t: types.Ty, p: ast.Pat) -> Str {
     match p.desc {
+        PBytes(_) => panic("a byte pattern becomes reads in lowering"),
         PWild | PBind(_) | PRest(_) => "true",
         PInt(n) => if n == -9223372036854775807 - 1 { "({e} == INT64_MIN)" } else { "({e} == INT64_C({n}))" },
         PBool(b) => "({e} == {if b { "true" } else { "false" }})",

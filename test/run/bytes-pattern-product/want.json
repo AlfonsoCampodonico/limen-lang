@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "bytes-pattern-product.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0003",
+  "says": "multiply by a number only"
+}

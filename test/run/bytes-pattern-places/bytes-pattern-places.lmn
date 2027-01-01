@@ -1,0 +1,143 @@
+// Byte patterns inside other patterns, and where they can stand.
+struct Packet {
+    from: Int,
+    data: Bytes,
+}
+
+enum Event {
+    Data(Int, Bytes),
+    Closed,
+}
+
+fn event(e: Event) -> Str {
+    match e {
+        Data(0, bytes[]) => "nothing",
+        Data(n, bytes[1, x: u16_be]) | Data(n, bytes[2, _, x: u16_be]) => "{n}: {x}",
+        Data(n, bytes[3, body: bytes(n), ..]) if body.len() > 1 => "{n} of {body}",
+        Data(_, bytes["hi", ..]) | Closed => "bye",
+        Data(_, other) => "{other}",
+    }
+}
+
+fn option(o: Option[Bytes]) -> Str {
+    match o {
+        Some(bytes[a, b]) if a == b => "twins",
+        Some(bytes[a, ..] as all) => "{a} of {all.len()}",
+        Some(_) => "empty",
+        None => "none",
+    }
+}
+
+fn pair(p: (Bytes, Int, List[Bytes])) -> Str {
+    match p {
+        (bytes[n, ..], 1, [bytes[x: bytes(n)], ..]) => "first {x}",
+        (bytes[n, ..], 2, [.., bytes[_, x: bytes(n), ..rest]]) => "last {x} {rest}",
+        (_, k, _) => "{k}",
+    }
+}
+
+fn packet(p: Packet) -> Str {
+    let Packet { from, data: bytes[kind, ..body] } = p else { return "no data" }
+    "{from} {kind} {body}"
+}
+
+// A frame inside a frame
+fn layers(x: Bytes) -> Str {
+    match x {
+        bytes[n, bytes[kind, m, inner: bytes(m), ..left]: bytes(n), after: bytes(m), ..] => "{kind} {inner} {left} {after}",
+        bytes[n, (bytes[9, ..] | bytes[] as inner): bytes(n), ..] => "nine or none {inner}",
+        bytes[n, bytes[8, k] | bytes[7, _, k]: bytes(n), y: bytes(k)] => "{k} {y}",
+        _ => "no",
+    }
+}
+
+// Messages one after another: no copy of what is left is made for a `slice`
+fn all(buf: Bytes) -> List[Str] {
+    let mut at = 0
+    let mut out: List[Str] = []
+    while let bytes[len: u8, body: bytes(len), ..] = buf.slice(at, buf.len()) {
+        out.push(body.to_str())
+        at = at + 1 + len.to_int()
+    }
+    match buf.slice(at, at + 2) {
+        bytes[] => out.push("end"),
+        bytes[a] => out.push("left {a}"),
+        bytes[a, b] => out.push("left {a} {b}"),
+        _ => out.push("no"),
+    }
+    out
+}
+
+fn messages(buf: Bytes) -> Iter[Int] {
+    let mut buf = buf
+    while let bytes[n: u16_be, ..rest] = buf {
+        yield n.to_int()
+        buf = rest
+    }
+}
+
+fn clamp(b: Bytes, i: Int, j: Int) -> Str {
+    match b.slice(i, j) {
+        bytes[..all] => "{all}",
+    }
+}
+
+// A guard that changes what is matched sees the bytes as they were
+fn guarded(b: Bytes) -> Str {
+    let mut b = b
+    match b {
+        bytes[a, ..rest] if a > 5 => {
+            b = rest
+            "{a} {b}"
+        },
+        bytes[.., z] => "{z}",
+        _ => "none",
+    }
+}
+
+// Names that only the body reads, in alternatives and beside a guard
+fn unread(x: Bytes) -> Str {
+    match x {
+        bytes[n, bytes[8, k, ..r] | bytes[7, k, ..r]: bytes(n), y: bytes(k)] => "{k} {r} {y}",
+        bytes[1, a, ..r] | bytes[2, _, a, ..r] if a > 9 => "{a} {r}",
+        bytes[3, ..r] if r.len() == 2 => "{r}",
+        bytes[a, ..r] if (|| a == 4)() => "four, {r}",
+        _ => "no",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for e in [Data(0, bytes([])), Data(5, bytes([1, 1, 0])), Data(6, bytes([2, 9, 1, 1])), Data(2, bytes([3, 4, 5, 6])), Data(1, bytes([3, 4, 5])), Data(1, "hi there".to_bytes()), Closed] {
+        out.print(event(e))
+    }
+    for o in [Some(bytes([4, 4])), Some(bytes([4, 5])), Some(bytes([])), None] {
+        out.print(option(o))
+    }
+    out.print(pair((bytes([2]), 1, [bytes([5, 6]), bytes([1])])))
+    out.print(pair((bytes([2]), 1, [bytes([5, 6, 7])])))
+    out.print(pair((bytes([1, 0]), 2, [bytes([]), bytes([5, 6, 7])])))
+    out.print(pair((bytes([]), 2, [])))
+    out.print(packet(Packet { from: 3, data: bytes([1, 2, 3]) }))
+    out.print(packet(Packet { from: 3, data: bytes([]) }))
+    for x in [[5, 1, 2, 7, 8, 9, 4, 5], [2, 9, 9], [0, 9], [2, 8, 1, 6], [3, 7, 0, 2], [3, 7, 9, 2, 6, 6], [3, 7, 9, 2, 6]] {
+        out.print(layers(bytes(x)))
+    }
+    out.print("{all("\u{2}ab\u{0}\u{1}c".to_bytes())}")
+    out.print("{all("\u{2}ab\u{5}c".to_bytes())}")
+    for n in messages(bytes([0, 1, 1, 0, 9])) {
+        out.print("{n}")
+    }
+    for x in [[3, 8, 1, 5, 6], [3, 7, 2, 5, 6, 6], [1, 10, 3], [2, 1, 11, 4, 5], [1, 9], [3, 1, 2], [3, 1], [4, 5]] {
+        out.print(unread(bytes(x)))
+    }
+    let b = bytes([1, 2, 3])
+    out.print([clamp(b, -1, 2), clamp(b, 1, 9), clamp(b, 2, 1), clamp(b, 7, 9)].join(" "))
+    out.print([guarded(bytes([9, 1, 2])), guarded(bytes([1, 2])), guarded(bytes([]))].join(", "))
+    if let bytes["ok", code: u8] = "ok!".to_bytes() && code == 33 {
+        out.print("if let")
+    }
+    // `bytes` is still a function, and can be a variable
+    let bytes = [1, 2]
+    out.print("{bytes[1]}")
+}
