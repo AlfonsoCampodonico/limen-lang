@@ -1087,7 +1087,7 @@ fn caps_json(cx: Ctx, file: Str) -> Int {
         let pure = i.caps.is_empty() && !i.callbacks && !i.shares
         let later = if i.later.is_empty() { "" } else { "\"later\":[{strs(i.later.map(|l| l.cap))}]," }
         let libs = if i.caps.contains("Foreign") { i.libs } else { [] }
-        "\{\"name\":{diag.jstr(i.name)},\"caps\":[{strs(i.caps)}],\"via\":\{{via}},{later}\"callbacks\":{i.callbacks},{cb_via}\"shares\":{i.shares},\"pure\":{pure},\"pure_if\":[{strs(i.pure_if)}],\"libs\":[{strs(libs)}]{if i.platforms == "" { "" } else { ",\"platforms\":" + diag.jstr(i.platforms) }}}"
+        "\{\"name\":{diag.jstr(i.name)},\"caps\":[{strs(i.caps)}],\"via\":\{{via}},{later}\"callbacks\":{i.callbacks},{cb_via}{if i.asks.is_empty() { "" } else { "\"asks\":[{strs(i.asks)}]," }}\"shares\":{i.shares},\"pure\":{pure},\"pure_if\":[{strs(i.pure_if)}],\"libs\":[{strs(libs)}]{if i.platforms == "" { "" } else { ",\"platforms\":" + diag.jstr(i.platforms) }}}"
     }
     let emb = |e: rename.Embedded| "\{\"module\":{diag.jstr(e.module)},\"path\":{diag.jstr(e.path)},\"bytes\":{e.size}}"
     let roots = (f.loaded.manifest.map(|m| m.embed_roots) ?? []).map(|r| diag.jstr(r.0))
@@ -3643,7 +3643,7 @@ fn plan_skips(p: loader.Program, dev: Bool, tests: Bool, tables: Bool, kept: Map
     // (with one of them by another name, `Declared.converts` would not say it,
     // nor does it of a call on a gRPC client)
     let named = p.std_modules.filter(|x| mods.contains(x.1))
-    if kept.is_empty() || !dev && named.any(|x| x.1 == "grpc" || x.0 != x.1) {
+    if kept.is_empty() || typecheck.has_effects(p.items) || !dev && named.any(|x| x.1 == "grpc" || x.0 != x.1) {
         return (skipped, skip)
     }
     let us = units_of(p.items, p.files, p, tests, ran.values, mut memo, mut known, dev)
@@ -3817,8 +3817,9 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
 fn whole(cx: Ctx, m: Mode, c: typecheck.Checked, f: Front, us: Units, slot: stamp.Slot, copied: List[Str], groups: List[Group]) -> List[Str] {
     let p = f.loaded
     let libs = ffi.libs(c.items)
-    // (shape descriptions are written for the whole program)
-    let alone = m.on.is_none() && p.only == "" && !p.placed.is_empty() && !p.std_modules.any(|x| x.0 != x.1 || x.1 == "shape" || !m.dev && x.1 == "grpc") && !libs.contains(native.ui_lib())
+    // (shape descriptions are written for the whole program, and what a
+    // function does with a closure is another's matter where there are effects)
+    let alone = m.on.is_none() && !typecheck.has_effects(p.items) && p.only == "" && !p.placed.is_empty() && !p.std_modules.any(|x| x.0 != x.1 || x.1 == "shape" || !m.dev && x.1 == "grpc") && !libs.contains(native.ui_lib())
     let inputs = match p.inputs {
         Some(i) if alone => i,
         _ => {
@@ -4579,7 +4580,7 @@ fn schemas_of(cx: Ctx, file: Str) -> Option[List[loader.Tables]] {
 // the bodies units get copies of. `again`: the files of the units made again.
 fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: List[diag.Source], want: Map[Int, Bool], full: Map[Int, Bool], again: Map[Int, Bool], copies: Bool, dev: Bool) -> Option[Part] {
     let std = sources.std()
-    if platforms.mentioned(p.items) {
+    if platforms.mentioned(p.items) || typecheck.has_effects(p.items) {
         return None
     }
     let mut skip: Map[Int, Bool] = map()

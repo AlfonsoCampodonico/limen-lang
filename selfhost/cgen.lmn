@@ -116,7 +116,7 @@ struct Cg {
     dyns: List[DynBox],
     // types of owned locals, which need a drop-through-pointer function
     // what `catch` returns, with the type inside its Ok, once per C name
-    catch_tys: List[(types.Ty, types.Ty)],
+    catch_tys: List[(types.Ty, types.Ty, Bool)],
     catch_names: Map[Str, Bool],
     cell_tys: List[types.Ty],
     // the C names of cell_tys, so a new local's type is found in one lookup
@@ -1547,12 +1547,18 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
             let some = self.mk_enum(ot, 0, ["sel{id}_v{i}"])
             self.set(ind, dst, "(sel{id}_ops[{i}].ok ? {some} : {none})")
         },
-        Catch(clo, rt) => {
+        Catch(clo, rt, cell) => {
             // run the closure under a panic boundary: Ok(value), or Err(message)
             let n = self.cname(t)
-            if self.catch_names.get(n).is_none() {
-                self.catch_names[n] = true
-                self.catch_tys.push((t, rt))
+            let key = (if cell.is_some() { "h_" } else { "" }) + n
+            if self.catch_names.get(key).is_none() {
+                self.catch_names[key] = true
+                self.catch_tys.push((t, rt, cell.is_some()))
+            }
+            if let Some(k) = cell {
+                let c = self.atom(k)
+                self.line(ind, "{dst} = w_try_h_{n}({var(atom_var(clo))}, {c});")
+                return
             }
             self.line(ind, "{dst} = w_try_{n}({var(atom_var(clo))});")
         },
@@ -2356,6 +2362,7 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("atomic_add", _) => self.set(ind, dst, "w_atomic_add({arg(0)}, {arg(1)})"),
         ("atomic_swap", _) => self.set(ind, dst, "w_atomic_swap({arg(0)}, {arg(1)})"),
         ("atomic_compare_and_set", _) => self.set(ind, dst, "w_atomic_cas({arg(0)}, {arg(1)}, {arg(2)})"),
+        ("shared_stop", _) => self.line(ind, "w_stop_unwind({arg(0)});"),
         ("shared_new", TShared(el)) => {
             // the value is the Shared's own reference, switched to shared:
             // any task may read it
@@ -3440,7 +3447,7 @@ fn guard_landed(mut self: Cg, ind: Str, g: Str, handler: List[ir.Stmt]) {
     self.line(ind, "    char m_[1024] = \"\", w_[512] = \"\";")
     self.line(ind, "    if (!cancel_) \{ snprintf(m_, sizeof m_, \"%s\", {g}.msg); snprintf(w_, sizeof w_, \"%s\", {g}.where); free({g}.msg); free({g}.where); }")
     self.stmts(ind + "    ", handler)
-    self.line(ind, "    if (cancel_) w_cancel_unwind();")
+    self.line(ind, "    if (cancel_) w_pass_on(cancel_, {g}.to);")
     self.line(ind, "    w_panic_c(m_, w_);")
 }
 
@@ -5062,8 +5069,8 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
     // `catch`: a function of its own, since a call of setjmp keeps the C
     // compiler from optimizing the function it is in (and in WebAssembly
     // makes every call there check for it)
-    for (t, rt) in c.catch_tys {
-        dynbuf.push(try_fn(mut c, t, rt))
+    for (t, rt, handles) in c.catch_tys {
+        dynbuf.push(try_fn(mut c, t, rt, handles))
     }
     for d in c.dyns {
         let ct = c.ctype(d.ty)
@@ -5401,10 +5408,15 @@ fn enc(mut self: Cg, mut x: Crossing, t: types.Ty, e: Str) -> List[Str] {
     ["w_enc_{n}(out, {e});"]
 }
 
-fn try_fn(mut c: Cg, t: types.Ty, rt: types.Ty) -> Str {
+fn try_fn(mut c: Cg, t: types.Ty, rt: types.Ty, handles: Bool) -> Str {
     let ct = c.ctype(rt)
     let n = c.cname(t)
-    "static W_NOINLINE {c.ctype(t)} w_try_{n}(WClo* f_) \{
+    let (head, landed) = if handles {
+        ("w_try_h_{n}(WClo* f_, void *cell_)", "  if (w_stopped(&c_, cell_)) return {c.mk_enum(t, 1, ["Str_from(\"\", 0)"])};\n")
+    } else {
+        ("w_try_{n}(WClo* f_)", "")
+    }
+    "static W_NOINLINE {c.ctype(t)} {head} \{
   WCatch c_;
   w_catch_init(&c_);
   WCatch **slot_ = w_catch_slot();
@@ -5417,7 +5429,7 @@ fn try_fn(mut c: Cg, t: types.Ty, rt: types.Ty) -> Str {
     return {c.mk_enum(t, 0, ["r_"])};
   }
   w_catch_release(&c_);
-  if (c_.cancel) w_cancel_unwind();   /* a cancellation passes through `catch` */
+{landed}  if (c_.cancel) w_pass_on(c_.cancel, c_.to);   /* a cancellation passes through `catch` */
   WStr *m_ = Str_from(c_.msg, (int64_t)strlen(c_.msg));
   free(c_.msg); w_caught_at(c_.where);
   return {c.mk_enum(t, 1, ["m_"])};

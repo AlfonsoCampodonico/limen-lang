@@ -215,6 +215,11 @@ pub enum ExprDesc {
     EStruct(Str, Span, List[FieldInit]),
     // `group g interleaved until clock.after(ms) { ... }`
     EGroup(Str, Bool, Option[Until], Block),
+    // `handle ok: Approve { ask(what) => answer } in e`: the checker
+    // rewrites it (effects.lmn)
+    EHandle(Handling),
+    // `stop e`, in an arm of a `handle`; rewritten with it
+    EStop(Expr),
     ESelect(List[SelArm]),
     // `x |> f(a)`, kept as written; it becomes `f(x, a)` when modules load
     EPipe(Expr, Expr),
@@ -274,6 +279,28 @@ pub fn until_exprs(u: Option[Until]) -> List[Expr] {
         Some(URecv(ch)) => [ch],
         None => [],
     }
+}
+
+// `handle name: effect { arms } in body`
+pub struct Handling {
+    pub name: Name,
+    pub effect: TyExpr,
+    pub arms: List[HandleArm],
+    // the `}` after the arms
+    pub close: Span,
+    pub body: Expr,
+}
+
+// `ask(what) => e`: the operation, and what answers it, a closure of its
+// parameters (an EClosure).
+pub struct HandleArm {
+    pub op: Name,
+    pub answer: Expr,
+}
+
+// The expressions of a `handle`, in written order.
+pub fn handle_exprs(h: Handling) -> List[Expr] {
+    h.arms.map(|a| a.answer) + [h.body]
 }
 
 pub struct Arm {
@@ -552,6 +579,9 @@ pub struct StructDecl {
     // address; or `chip Rp2350 { uart0: Uart at 0x4007_0000 }`: the devices
     // of a chip, a device at address 0
     pub device: Option[Device],
+    // `effect Approve { fn ask(self, what: Str) -> Bool }`: its operations
+    // as written; each is also a field holding a function
+    pub effect: Option[List[Method]],
     // `@must_finish`: each value must be finished with (selfhost/finish.lmn);
     // the attribute's span
     pub must: Option[Span],
@@ -695,6 +725,8 @@ pub struct Variant {
     pub name: Str,
     pub span: Span,
     pub payload: List[TyExpr],
+    // the type it makes, `-> Expr[Int]`, when it says so (narrow.lmn)
+    pub makes: Option[TyExpr],
     // `@field(n)`: the variant's number in protobuf, and the attribute's
     // span; without it the number is the variant's index. In a protobuf
     // oneof every variant carries one value and has a number, its field's

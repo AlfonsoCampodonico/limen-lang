@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "gadt-derive.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0132",
+  "says": "says the type it makes"
+}

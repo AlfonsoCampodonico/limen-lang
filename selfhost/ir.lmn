@@ -125,7 +125,9 @@ pub enum Rhs {
     // the Option a receive in select [n], operation [i], produced
     SelGot(Int, Int, types.Ty),
     // call a closure (borrowed) under a panic boundary; its result type
-    Catch(Atom, types.Ty),
+    // with a cell, a `handle`'s: a `stop` with that cell ends it, as
+    // Err(""), and a panic passes through
+    Catch(Atom, types.Ty, Option[Atom]),
     // method index, parameters, result, receiver, arguments (values
     // consumed, places borrowed and changed). The receiver is a value,
     // borrowed, or for a `mut self` method a place
@@ -348,7 +350,8 @@ pub fn borrowed(r: Rhs) -> List[Atom] {
         CallMut(_, args) => arg_borrows(args),
         CallClo(c, args) => [c] + arg_borrows(args),
         CallDyn(_, _, _, recv, args) => arg_values([recv]) + arg_borrows([recv] + args),
-        Catch(c, _) => [c],
+        Catch(c, _, None) => [c],
+        Catch(c, _, Some(k)) => [c, k],
         Select(_, ops, _, _) => ops.flat_map(|op| match op {
             SSend(c, _, _, g) | SRecv(c, _, g) => [c, g],
             SAfter(c, ms, g) => [c, ms, g],

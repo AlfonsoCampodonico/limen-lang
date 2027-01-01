@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "gadt-arms.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "0 [] [] (1, \"p\")\n7 Some(4) Some(3) a!b,c empty 2 3 1 z\n8 abab (1, \"q\")\n1 2 3 4\ndial 5 wait 2 big int 2 str 3 flip\nSome(5) Some(0) None\n",
+  "stderr": ""
+}

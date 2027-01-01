@@ -238,11 +238,11 @@ fn said(structs: Map[Str, ast.StructDecl], enums: Map[Str, ast.EnumDecl], convs:
         let mut to: Map[Str, Bool] = map()
         let mut variants: List[Str] = []
         for v in e.variants {
-            let ast.Variant { name, span: _, payload, num, kind, deprecated: _, value } = v
+            let ast.Variant { name, span: _, payload, num, kind, deprecated: _, value, makes } = v
             for t in payload {
                 names_in(t, mut to)
             }
-            variants.push("{name} {payload.map(deriving.show_ty)} {num.map(|k| k.0)} {kind} {value.map(|k| k.0)}")
+            variants.push("{name} {payload.map(deriving.show_ty)} {num.map(|k| k.0)} {kind} {value.map(|k| k.0)} {makes.map(deriving.show_ty)}")
         }
         texts[n] = "enum {n} {e.generics} {ast.derived(e.derive).map(|d| d.0)}\n" + variants.join("\n")
         leads[n] = to
@@ -402,7 +402,7 @@ pub fn field_ty(env: List[(Str, types.Ty)], t: ast.TyExpr) -> Result[types.Ty, S
         TyName("Map", [k, v]) => Ok(TMap(field_ty(env, k)?, field_ty(env, v)?)),
         TyName("Simd", [l, n]) if lanes_of(env, n).is_some() => Ok(TSimd(field_ty(env, l)?, lanes_of(env, n) ?? TErr)),
         TyName(n, _) if builtins.cap_names().contains(n) => Err("`{n}`"),
-        TyName("#errors", _) => Err("an error set"),
+        TyName("#errors", _) => Err("a union"),
         TyName(n, _) if ["Array", "dyn", "Chan", "Atomic", "Shared", "Group"].contains(n) => Err("`{n}`"),
         TyName(n, args) => {
             let mut out: List[types.Ty] = []
@@ -724,6 +724,15 @@ fn fields_of(g: Gen, env: List[(Str, types.Ty)], tys: List[ast.TyExpr]) -> Resul
     Ok(out)
 }
 
+// What a variant holds. One that says the type it makes (narrow.lmn) has no
+// conversion: what is read could be a variant the type asked for cannot be.
+fn variant_fields(g: Gen, env: List[(Str, types.Ty)], v: ast.Variant) -> Result[List[types.Ty], Fail] {
+    if v.makes.is_some() {
+        return Err(unsupported(g, "an enum whose variant `{v.name}` says the type it makes"))
+    }
+    fields_of(g, env, v.payload)
+}
+
 // A part's Value, encoded as before
 fn enc_of(g: Gen, a: types.Ty, e: ast.Expr) -> ast.Expr {
     call(g, names_of(g, a).0, [e])
@@ -983,7 +992,7 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
             let env = ed.generics.zip(args)
             let mut vs: List[(Str, List[types.Ty])] = []
             for vr in ed.variants {
-                vs.push((vr.name, fields_of(g, env, vr.payload)?))
+                vs.push((vr.name, variant_fields(g, env, vr)?))
             }
             let g = need(g, vs.flat_map(|p| p.1))?
             let mut arms: List[ast.Arm] = []
@@ -1227,7 +1236,7 @@ fn writer(g0: Gen, t: types.Ty) -> Result[(Str, Gen), Fail] {
             let env = ed.generics.zip(args)
             let mut arms: List[ast.Arm] = []
             for vr in ed.variants {
-                let ts = fields_of(g, env, vr.payload)?
+                let ts = variant_fields(g, env, vr)?
                 let names = names_for(ts.len())
                 let body = if ts.is_empty() {
                     put_known(g, json_text(vr.name))
@@ -1490,7 +1499,7 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
             let mut arms: List[ast.Arm] = []
             let closed = do_(g, call(g, jf(g, "closed"), [r]))
             for (i, vr) in ed.variants.with_index() {
-                let ts = fields_of(g, env, vr.payload)?
+                let ts = variant_fields(g, env, vr)?
                 let body = if ts.is_empty() {
                     call(g, "Some", [ex(g, EField(var(g, n), vr.name, g.sp))])
                 } else if ts.len() == 1 {
@@ -1841,7 +1850,7 @@ fn proto_oneof(g: Gen, ft: types.Ty) -> Option[(Str, List[Choice])] {
         _ => { return None },
     }
     let ed = g.enums[n]
-    if ed.variants.is_empty() || ed.variants.any(|v| v.num.is_none() || v.payload.len() != 1) {
+    if ed.variants.is_empty() || ed.variants.any(|v| v.num.is_none() || v.payload.len() != 1 || v.makes.is_some()) {
         return None
     }
     let env = ed.generics.zip(args)
@@ -2016,6 +2025,9 @@ fn proto_elem(g: Gen, top: types.Ty, a: types.Ty, mut seen: Map[Str, Bool]) -> R
         (Some((n, args)), _) => proto_message(g, top, a, n, args, mut seen),
         (None, Some((n, _))) => {
             for v in g.enums[n].variants {
+                if v.makes.is_some() {
+                    return Err("variant `{v.name}` of {quoted(g, a)} says the type it makes")
+                }
                 if !v.payload.is_empty() {
                     return Err("variant `{v.name}` of {quoted(g, a)} has a payload")
                 }

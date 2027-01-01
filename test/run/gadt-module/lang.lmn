@@ -1,0 +1,6 @@
+pub enum Expr[T] {
+    Num(Int) -> Expr[Int],  // a number
+    Flag(Bool) -> Expr[Bool],
+    None_ -> Expr[List[Expr[Int]]],
+    Old -> Expr[Str] @deprecated("old"),
+}

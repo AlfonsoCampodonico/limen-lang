@@ -1,0 +1,70 @@
+// A `stop` that leaves a group cancels its tasks and waits for them, and
+// one a group's deadline cancelled ends as it would.
+effect Ask {
+    fn ask(self, what: Str) -> Int
+}
+
+fn grouped(a: Ask, out: Stdout, clock: Clock) -> Int {
+    let got = group g {
+        g.go(|| {
+            defer out.print("task left")
+            clock.sleep(60s)
+            1
+        })
+        clock.sleep(5ms)
+        a.ask("in a group")
+    }
+    got.len()
+}
+
+fn late(a: Ask, out: Stdout, clock: Clock) -> Int {
+    let got = group g until clock.after(60s) {
+        g.go(|| {
+            defer out.print("late left")
+            clock.sleep(60s)
+            1
+        })
+        clock.sleep(5ms)
+        a.ask("with a deadline")
+    }
+    got.len()
+}
+
+// an arm may wait
+fn waits(clock: Clock) -> Int {
+    let ch = channel(0)
+    let got = group g {
+        g.go(|| ch.send(4))
+        g.go(|| {
+            handle a: Ask { ask(_) => ch.recv() ?? 0 } in a.ask("x") + 1
+        })
+    }
+    got[0]
+}
+
+fn cancelled(out: Stdout, clock: Clock) -> Int {
+    let got = group g until clock.after(20ms) {
+        g.go(|| {
+            handle a: Ask {
+                ask(w) => {
+                    clock.sleep(60s)
+                    stop 1
+                },
+            } in {
+                defer out.print("cancelled")
+                a.ask("x")
+            }
+        })
+    }
+    got.len()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let clock = root.clock
+    let from = clock.now_ms()
+    let x = handle a: Ask { ask(w) => stop w.len() } in grouped(a, out, clock)
+    let y = handle a: Ask { ask(w) => stop w.len() } in late(a, out, clock)
+    out.print("{x} {y} {waits(clock)} {cancelled(out, clock)}")
+    out.print("{clock.now_ms() - from < 20s}")
+}

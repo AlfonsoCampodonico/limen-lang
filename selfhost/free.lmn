@@ -64,6 +64,8 @@ fn fv(bound: List[Str], acc: List[Str], e: ast.Expr) -> List[Str] {
         }),
         EBlock(b) => fv_block(bound, acc, b),
         EClosure(ps, body) => fv(ps.map(|p| p.name) + bound, acc, body),
+        EStop(x) => go(acc, x),
+        EHandle(h) => fv([h.name.text] + bound, h.arms.fold(acc, |acc, a| go(acc, a.answer)), h.body),
         EStruct(_, _, fs) => fs.fold(acc, |acc, f| go(acc, f.value)),
         EWith(b, fs) => fs.fold(go(acc, b), |acc, f| go(acc, f.value)),
         ESafe(b, x, rest) => fv([x] + bound, go(acc, b), rest),
@@ -133,6 +135,8 @@ pub fn has_escape(e: ast.Expr) -> Bool {
     match e.desc {
         ETry(..) => true,
         EClosure(..) => false,
+        EStop(x) => has_escape(x),
+        EHandle(h) => has_escape(h.body),
         EVar(_) | EInt(_) | EFloat(_) | EMeasure(..) | EBool(_) | EUnit => false,
         EGroup(_, _, until, b) => ast.until_exprs(until).any(has_escape) || block_escape(b),
         EStr(ps) => ps.any(|p| match p {

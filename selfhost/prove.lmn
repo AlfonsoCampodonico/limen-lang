@@ -1683,6 +1683,11 @@ fn eval(mut self: Prover, s: State, e: ast.Expr) -> List[(State, Int)] {
             }
             self.few_values(out, t)
         },
+        // written as what it does once checked (checker.write_handle)
+        EHandle(_) | EStop(_) => {
+            self.total = false
+            one(s, self.fresh(t))
+        },
         ESafe(base, n, rest) => {
             let inner = match self.plain(self.ty(base)) {
                 TNamed("Option", [a]) => a,

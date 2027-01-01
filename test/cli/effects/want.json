@@ -1,0 +1,106 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "caps",
+      "run": [
+        "limen",
+        "caps",
+        "caps.lmn"
+      ],
+      "exit": 0,
+      "stdout": "clean     Fs (via Approve.disk) + asks Approve\npure_one  Fs (via Approve.disk) + asks Approve\ncount     pure\nmain      Root\n"
+    },
+    {
+      "name": "fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "fmt.lmn"
+      ],
+      "exit": 0,
+      "stdout": "// Ask first.\npub effect Approve[T] {\n    // may `what` go?\n    fn ask(self, what: Str) -> Bool\n    fn tell(self, x: T)   // told\n    fn done(self)\n}\n\neffect None1 {}\n\nfn f(out: Stdout) -> Int {\n    let n = handle ok: Approve[Int] {\n        ask(w) => w == \"a\",\n        tell(x) => { out.print(\"{x}\") },\n        // all done\n        done() => stop 3,  // now\n        // end\n    } in {\n        ok.tell(3)\n        ok.done()\n        4\n    }\n    let stop = 4\n    n + stop - 1 + (handle a: None1 {} in 2)\n}\n"
+    },
+    {
+      "write": {
+        "fmt2.lmn": "// Ask first.\npub effect Approve[T] {\n    // may `what` go?\n    fn ask(self, what: Str) -> Bool\n    fn tell(self, x: T)   // told\n    fn done(self)\n}\n\neffect None1 {}\n\nfn f(out: Stdout) -> Int {\n    let n = handle ok: Approve[Int] {\n        ask(w) => w == \"a\",\n        tell(x) => { out.print(\"{x}\") },\n        // all done\n        done() => stop 3,  // now\n        // end\n    } in {\n        ok.tell(3)\n        ok.done()\n        4\n    }\n    let stop = 4\n    n + stop - 1 + (handle a: None1 {} in 2)\n}\n"
+      }
+    },
+    {
+      "name": "fmt again",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "fmt2.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "builds",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "build.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "runs",
+      "run": [
+        "./app"
+      ],
+      "exit": 0,
+      "stdout": "16\n"
+    },
+    {
+      "write": {
+        "lib.lmn": "pub fn twice(f: fn() -> Int) -> Int {\n    let kept = [f]\n    kept[0]()\n}\n"
+      }
+    },
+    {
+      "name": "the function called now keeps the closure",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "build.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0182",
+        "`twice` may keep"
+      ]
+    },
+    {
+      "write": {
+        "lib.lmn": "pub fn twice(f: fn() -> Int) -> Int {\n    f() - f()\n}\n"
+      }
+    },
+    {
+      "name": "and no more",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "build.lmn",
+        "-o",
+        "app"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "runs again",
+      "run": [
+        "./app"
+      ],
+      "exit": 0,
+      "stdout": "0\n"
+    }
+  ]
+}

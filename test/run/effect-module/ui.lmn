@@ -1,0 +1,9 @@
+// Asks before something is done.
+pub effect Confirm {
+    // may `what` be done?
+    fn ask(self, what: Str) -> Bool
+}
+
+pub fn short(s: Str) -> Bool {
+    s.len() < 3
+}

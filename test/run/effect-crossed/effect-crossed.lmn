@@ -1,0 +1,45 @@
+// What runs under a `handle` may be unwound by a `stop`, so its arms and it
+// are left only by their values.
+effect Two {
+    fn a(self) -> Int
+    fn b(self, x: Int)
+}
+
+fn early(t: Two) -> Result[Int, Str] {
+    let x = handle v: Two { a() => Err("x")?, b(_) => {} } in v.a()
+    let y = handle v: Two { a() => { return Ok(1) }, b(_) => {} } in {
+        let q = Err("x")?
+        v.a()
+    }
+    Ok(x + y)
+}
+
+fn bad(t: Two, out: Stdout) {
+    stop 3
+    let mut n = 0
+    let u = handle v: Two { a() => n, b(x) => { n = x } } in {
+        v.b(3)
+        n
+    }
+    let u = handle v: Two { a() => 1, b(x) => { out.print("{n}") } } in {
+        n = 2
+        v.a()
+    }
+    let u = handle v: Two {
+        a() => {
+            let k = || stop 2
+            k()
+        },
+        b(x) => {
+            group g {
+                stop 3
+            }
+            ()
+        },
+    } in 1
+    for i in [1] {
+        let u = handle v: Two { a() => { break }, b(x) => {} } in { continue }
+    }
+}
+
+fn main() {}

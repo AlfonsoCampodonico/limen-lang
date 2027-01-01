@@ -1,0 +1,120 @@
+// `stop` ends the `handle`: what was running is unwound, as for a
+// cancellation.
+effect Ask {
+    fn ask(self, what: Str) -> Int
+}
+
+fn deep(a: Ask, out: Stdout, n: Int) -> Int {
+    defer out.print("left {n}")
+    errdefer out.print("undone {n}")
+    if n == 0 { a.ask("bottom") } else { deep(a, out, n - 1) + 1 }
+}
+
+// `catch` sees a panic, never a `stop`
+fn caught(a: Ask, out: Stdout) -> Int {
+    match catch(|| a.ask("x")) {
+        Ok(v) => v,
+        Err(m) => {
+            out.print("caught {m}")
+            -1
+        },
+    }
+}
+
+fn forward(outer: Ask) -> Int {
+    handle inner: Ask { ask(what) => outer.ask("fwd {what}") + 1 } in inner.ask("q")
+}
+
+// a `handle` in deferred code, while another's `stop` is on its way
+fn nested(a: Ask, out: Stdout) -> Int {
+    defer {
+        let v = handle b: Ask { ask(_) => stop 7 } in b.ask("z")
+        out.print("inner {v}")
+    }
+    a.ask("outer")
+}
+
+// a second `stop`, from deferred code, is the one that counts
+fn again(a: Ask) -> Int {
+    defer {
+        let _ = a.ask("second")
+    }
+    a.ask("first")
+}
+
+// so is a panic
+fn breaks(a: Ask) -> Int {
+    defer assert(false)
+    a.ask("first")
+}
+
+// the variables either side changed keep what they had
+fn total(out: Stdout) -> Int {
+    let mut sum = 0
+    let mut asked: List[Str] = []
+    let r = handle a: Ask {
+        ask(what) => {
+            asked.push(what)
+            if what == "3" {
+                stop -1
+            }
+            what.len()
+        },
+    } in {
+        for i in 1..<10 {
+            sum = sum + i * a.ask("{i}")
+        }
+        sum
+    }
+    out.print("{sum} {asked}")
+    r
+}
+
+fn clean(a: Ask, names: List[Str]) -> Result[List[Int], Str] {
+    let mut got: List[Int] = []
+    for n in names {
+        got.push(a.ask(n))
+    }
+    Ok(got)
+}
+
+fn first_empty(names: List[Str]) -> Result[List[Int], Str] {
+    handle a: Ask { ask(w) => if w == "" { stop Err("an empty name") } else { w.len() } } in clean(a, names)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let x = handle a: Ask { ask(w) => stop w.len() } in deep(a, out, 2)
+    let y = handle a: Ask { ask(w) => w.len() } in deep(a, out, 2)
+    out.print("{x} {y}")
+    let x = handle a: Ask { ask(_) => stop 9 } in caught(a, out)
+    let y = handle a: Ask {
+        ask(w) => {
+            assert(w != "x")
+            1
+        },
+    } in caught(a, out)
+    out.print("{x} {y}")
+    let x = handle a: Ask { ask(w) => stop w.len() } in forward(a)
+    let y = handle a: Ask { ask(w) => w.len() } in forward(a)
+    out.print("{x} {y}")
+    let x = handle a: Ask { ask(_) => stop 1 } in nested(a, out)
+    let y = handle a: Ask { ask(w) => stop w.len() } in again(a)
+    out.print("{x} {y}")
+    out.print("{catch(|| (handle a: Ask { ask(_) => stop 1 } in breaks(a)))}")
+    out.print("{total(out)}")
+    out.print("{first_empty(["a", "bcd"])} {first_empty(["a", "", "bcd"])}")
+    // the outer one, past the inner
+    let x = handle a: Ask { ask(w) => stop w.len() } in handle b: Ask { ask(w) => stop 0 - w.len() } in {
+        if a.ask("outer") > 0 { b.ask("inner") } else { 0 }
+    }
+    let y = handle a: Ask { ask(w) => stop w.len() } in (handle b: Ask { ask(w) => stop 0 - w.len() } in b.ask("inn")) + 100
+    out.print("{x} {y}")
+    // a value of a few words, and none
+    let t = handle a: Ask { ask(w) => stop (w, [1, 2], Some(2.5)) } in ("{a.ask("big")}", [], None)
+    handle a: Ask { ask(_) => stop () } in {
+        let _ = a.ask("nothing")
+        out.print("never")
+    }
+    out.print("{t}")
+}

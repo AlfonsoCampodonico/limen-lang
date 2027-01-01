@@ -1,0 +1,79 @@
+// Variants that say the type they make (SPEC.md section 4): in `enum
+// Expr[T] { Num(Int) -> Expr[Int], ... }` a `Num` is always an `Expr[Int]`.
+// So a pattern `Num(n)` for an `Expr[T]` says that `T` is `Int` in its arm,
+// and no `Expr[Bool]` is ever a `Num`.
+//
+// What an arm knows is in the substitution (types.Subst.given), which the
+// checker sets for the arm (checker.check_match) and the check of missing
+// arms for each variant it looks into (exhaust.lmn). Generic functions are
+// compiled once for each type they are used with, so an arm whose variant
+// makes another type is left out there (lower.lower_match).
+use env
+use types
+
+// What a value of some type says of a variant.
+pub enum Fit {
+    // the type has no such variant
+    Misfit,
+    // the type is not known well enough to say
+    Unsure,
+    // it may be one, and then these type parameters are known
+    When(types.Subst),
+}
+
+// The types variant `v` of enum `n` gives the enum's type parameters, None
+// for one it leaves open; none at all for an ordinary variant.
+pub fn fixed(cx: env.Cx, n: Str, v: Str) -> List[Option[types.Ty]] {
+    cx.narrow.get(n + "." + v) ?? []
+}
+
+// Whether any variant of enum `n` says the type it makes.
+pub fn any_fixed(cx: env.Cx, n: Str) -> Bool {
+    (cx.variants.get(n) ?? []).any(|v| !fixed(cx, n, v.0).is_empty())
+}
+
+// Whether an `n[args]` can be a `v`.
+pub fn fit(cx: env.Cx, s: types.Subst, n: Str, v: Str, args: List[types.Ty]) -> Fit {
+    let mut s = s
+    for (arg, f) in args.zip(fixed(cx, n, v)) {
+        if let Some(t) = f {
+            match same(s, arg, t) {
+                When(next) => {
+                    s = next
+                },
+                other => {
+                    return other
+                },
+            }
+        }
+    }
+    When(s)
+}
+
+// Whether `a` can be `b`, which has no type parameters.
+fn same(s: types.Subst, a: types.Ty, b: types.Ty) -> Fit {
+    match (s.repr(a), b) {
+        (TErr, _) | (_, TErr) => When(s),
+        (TVar(_), _) => Unsure,
+        (TParam(g), _) => When(s.giving(g, b)),
+        (x, y) if s.head(x) != s.head(y) => Misfit,
+        (x, y) => {
+            let (xs, ys) = (s.children(x), s.children(y))
+            if xs.len() != ys.len() {
+                return Misfit
+            }
+            let mut s = s
+            for (p, q) in xs.zip(ys) {
+                match same(s, p, q) {
+                    When(next) => {
+                        s = next
+                    },
+                    other => {
+                        return other
+                    },
+                }
+            }
+            When(s)
+        },
+    }
+}

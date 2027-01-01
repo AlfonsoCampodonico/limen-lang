@@ -1,0 +1,3 @@
+effect Ask { fn ask(self) -> Bool }
+fn f() -> Bool { handle a: Ask { ask => true } in a.ask() }
+fn main() {}

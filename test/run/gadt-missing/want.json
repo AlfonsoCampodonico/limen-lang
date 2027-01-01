@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "gadt-missing.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0204",
+  "says": "does not cover `Add(_, _)`"
+}

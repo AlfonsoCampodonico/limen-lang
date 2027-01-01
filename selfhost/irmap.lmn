@@ -72,7 +72,7 @@ pub fn rhs(self: Rewrite, r: ir.Rhs) -> ir.Rhs {
             SAfter(c, ms, g) => SAfter(at(c), at(ms), at(g)),
         }), b, sp),
         SelGot(..) | Static(..) => r,
-        Catch(c, t) => Catch(at(c), t),
+        Catch(c, t, k) => Catch(at(c), t, k.map(at)),
         CallDyn(k, ps, t, recv, xs) => CallDyn(k, ps, t, self.args([recv])[0], self.args(xs)),
         CallC(cs, xs, cbs, sp) => CallC(cs, self.args(xs), cbs.map(|c| { c with cname: (self.fname)(c.cname) }), sp),
     }

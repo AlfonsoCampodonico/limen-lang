@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "gadt-wrong.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "expected `Int`, found `Bool`"
+}

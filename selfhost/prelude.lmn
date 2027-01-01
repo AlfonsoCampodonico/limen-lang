@@ -141,7 +141,7 @@ fn error_sets() -> List[ast.Item] {
     let nowhere = ast.Span { file: -1, lo: 0, hi: 0 }
     (2..<ast.max_errors() + 1).map(|n| {
         let gen = (0..<n).map(|i| "T{i}")
-        let variants = gen.with_index().map(|p| ast.Variant { name: "{p.0 + 1}", span: nowhere, payload: [ast.TyExpr { desc: TyName(p.1, []), span: nowhere }], num: None, kind: None, deprecated: None, value: None })
+        let variants = gen.with_index().map(|p| ast.Variant { name: "{p.0 + 1}", span: nowhere, payload: [ast.TyExpr { desc: TyName(p.1, []), span: nowhere }], makes: None, num: None, kind: None, deprecated: None, value: None })
         IEnum(ast.EnumDecl { name: ast.errors_name(n), span: nowhere, generics: gen, variants, bounds: [], public: true, grows: None, deprecated: None, plat: None, derive: None, must: None })
     })
 }
@@ -152,7 +152,7 @@ pub fn numbered(name: Str, n: Int) -> ast.StructDecl {
     let nowhere = ast.Span { file: -1, lo: 0, hi: 0 }
     let gen = (0..<n).map(|i| "T{i}")
     let fields = gen.with_index().map(|p| ast.Field { name: "{p.0}", span: nowhere, ty: ast.TyExpr { desc: TyName(p.1, []), span: nowhere }, key: None, num: None, kind: None, tags: None, deprecated: None, public: true })
-    ast.StructDecl { name, span: nowhere, generics: gen, fields, bounds: [], embeds: [], public: true, grows: None, foreign: None, deprecated: None, plat: None, derive: None, tags: None, bits: None, device: None, must: None, hides: false }
+    ast.StructDecl { name, span: nowhere, generics: gen, fields, bounds: [], embeds: [], public: true, grows: None, foreign: None, deprecated: None, plat: None, derive: None, tags: None, bits: None, device: None, effect: None, must: None, hides: false }
 }
 
 // The names of the built-in methods written in Limen for type `tn`.

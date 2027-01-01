@@ -1,0 +1,101 @@
+struct Open {}
+
+struct Closed {}
+
+enum Step[S] {
+    Dial(Str) -> Step[Open],
+    Hang -> Step[Closed],
+    Wait(Int),
+}
+
+enum Ty[T] {
+    TInt -> Ty[Int],
+    TStr -> Ty[Str],
+    TList -> Ty[List[Int]],
+    TPair -> Ty[(Int, Str)],
+}
+
+enum Pick[K, V] {
+    ByInt(V) -> Pick[Int, V],
+    ByStr(V) -> Pick[Str, V],
+    Flip(K) -> Pick[K, Bool],
+}
+
+fn zero[T](t: Ty[T]) -> T {
+    match t {
+        TInt => 0,
+        TStr => "",
+        TList => [],
+        TPair => (1, "p"),
+    }
+}
+
+fn low[T: Ordered](xs: List[T]) -> Option[T] { xs.min() }
+
+fn text[T](t: Ty[T], x: T, xs: List[T]) -> Str {
+    let y = x
+    match t {
+        TInt => {
+            let f = |n: Int| n + y
+            "{f(x + 1)} {low(xs)} {low([x, 5])}"
+        },
+        TStr => {
+            if x == "" { return "empty" }
+            x + "!" + xs.join(",")
+        },
+        TList => "{x.len()} {y.sum()}",
+        TPair => "{x.0} {x.1}",
+    }
+}
+
+// nested: what the outer arm knows, the inner one does too
+fn twice[T](a: Ty[T], b: Ty[T], x: T) -> T {
+    match a {
+        TInt => match b {
+            TInt => x + x,
+        },
+        TStr => x + x,
+        _ => x,
+    }
+}
+
+fn two[T](t: Ty[T], u: Option[Ty[T]]) -> Int {
+    match (u, t) {
+        (Some(TInt), TInt) => 1,
+        (Some(TStr), _) => 2,
+        (None, _) => 3,
+        (Some(TList | TPair), _) => 4,
+    }
+}
+
+fn opened(s: Step[Open]) -> Str {
+    match s {
+        Dial(n) => "dial {n}",
+        Wait(n) => "wait {n}",
+    }
+}
+
+fn pick[K, V](p: Pick[K, V], k: K) -> Str {
+    match p {
+        ByInt(_) if k > 5 => "big",
+        ByInt(_) => "int {k + 1}",
+        ByStr(_) => "str {k.len()}",
+        Flip(_) => "flip",
+    }
+}
+
+fn maybe[T](t: Ty[T], x: T) -> Option[Int] {
+    if let TInt = t { return Some(x + 1) }
+    let TStr = t else { return None }
+    Some(0)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print("{zero(TInt)} [{zero(TStr)}] {zero(TList)} {zero(TPair)}")
+    out.print("{text(TInt, 3, [9, 4])} {text(TStr, "a", ["b", "c"])} {text(TStr, "", [])} {text(TList, [1, 2], [])} {text(TPair, (1, "z"), [])}")
+    out.print("{twice(TInt, TInt, 4)} {twice(TStr, TStr, "ab")} {twice(TPair, TPair, (1, "q"))}")
+    out.print("{two(TInt, Some(TInt))} {two(TStr, Some(TStr))} {two(TStr, None)} {two(TList, Some(TList))}")
+    out.print("{opened(Dial("5"))} {opened(Wait(2))} {pick(ByInt("v"), 7)} {pick(ByInt("v"), 1)} {pick(ByStr(2), "abc")} {pick(Flip(3), 3)}")
+    out.print("{maybe(TInt, 4)} {maybe(TStr, "x")} {maybe(TList, [])}")
+}

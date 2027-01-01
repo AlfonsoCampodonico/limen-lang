@@ -5,6 +5,7 @@
 // never cover their type.
 use ast
 use env
+use narrow
 use types
 
 // ---------- patterns ----------
@@ -152,6 +153,14 @@ pub fn missing_arms(cx: env.Cx, s: types.Subst, file: Int, t: types.Ty, pats: Li
                 let payload = vp.1
                 // a member of an error set is written by its type's name
                 let shown = if ast.is_errors_name(n) { member_name(cx, s, env, payload, file) } else { v }
+                // a variant that makes another type is not missing
+                let s = match narrow.fit(cx, s, n, v, args) {
+                    Misfit => {
+                        return []
+                    },
+                    Unsure => s,
+                    When(known) => known,
+                }
                 let rows = pats.flat_map(|p| match p.desc {
                     PVariant(_, w, a) if w == v => {
                         let a = fill_rest(a, payload.len())
@@ -275,7 +284,7 @@ pub fn useful(cx: env.Cx, s: types.Subst, file: Int, unknown: Bool, rows: List[L
         },
         [] => [],
     })
-    let go = |matches: fn(ast.Pat) -> Option[List[ast.Pat]], args: List[types.Ty]| {
+    let go_as = |s: types.Subst, matches: fn(ast.Pat) -> Option[List[ast.Pat]], args: List[types.Ty]| {
         let n = args.len()
         if is_wild(qh) {
             useful(cx, s, file, unknown, special(matches, n), wilds(n) + qr, args + rest_tys)
@@ -286,6 +295,7 @@ pub fn useful(cx: env.Cx, s: types.Subst, file: Int, unknown: Bool, rows: List[L
             }
         }
     }
+    let go = |matches: fn(ast.Pat) -> Option[List[ast.Pat]], args: List[types.Ty]| go_as(s, matches, args)
     // a `_` against constructors the rows do not all name: the rows that
     // start with `_` decide, since some value has a constructor no other
     // row matches (this also keeps a recursive type from being unfolded
@@ -333,9 +343,16 @@ pub fn useful(cx: env.Cx, s: types.Subst, file: Int, unknown: Bool, rows: List[L
         TNamed(n, targs) if cx.variants.contains(n) => {
             let env = (cx.enums.get(n).map(|e| e.generics) ?? []).zip(targs)
             let vs = cx.variants.get(n) ?? []
+            // what the rest of the row is, once this is a `v`, narrowed too
+            let known = |v: Str| match narrow.fit(cx, s, n, v, targs) {
+                Misfit => None,
+                Unsure => Some(s),
+                When(k) => Some(k),
+            }
             let one = |v: Str, payload: List[types.Ty]| {
                 let ptys = payload.map(|p| s.subst(env, p))
-                go(|p| match p.desc {
+                let Some(k) = known(v) else { return false }
+                go_as(k, |p| match p.desc {
                     PVariant(_, w, a) if w == v => Some(fill_rest(a, ptys.len())),
                     _ => None,
                 }, ptys)
@@ -350,7 +367,7 @@ pub fn useful(cx: env.Cx, s: types.Subst, file: Int, unknown: Bool, rows: List[L
                     None => unknown,
                 },
                 // a variant the enum may gain is one no row names
-                _ if is_wild(qh) => if vs.all(|x| named(x.0)) && !may_gain(cx, file, n) { vs.any(|x| one(x.0, x.1)) } else { default() },
+                _ if is_wild(qh) => if vs.all(|x| named(x.0) || known(x.0).is_none()) && !may_gain(cx, file, n) { vs.any(|x| one(x.0, x.1)) } else { default() },
                 _ => unknown,
             }
         },

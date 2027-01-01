@@ -1,0 +1,15 @@
+enum Expr[T] {
+    Num(Int) -> Expr[Int],
+    Flag(Bool) -> Expr[Bool],
+    Add(Expr[Int], Expr[Int]) -> Expr[Int],
+    If(Expr[Bool], Expr[T], Expr[T]),
+}
+
+fn f(e: Expr[Int]) -> Int {
+    match e {
+        Num(n) => n,
+        If(..) => 1,
+    }
+}
+
+fn main(root: Root) {}

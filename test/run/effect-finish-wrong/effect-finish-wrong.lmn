@@ -1,0 +1,28 @@
+// A value that must be finished, where a `stop` may unwind it.
+@must_finish
+struct Tx {
+    n: Int,
+}
+
+fn commit(self: Tx) {
+    let Tx { .. } = self
+}
+
+effect Ask {
+    fn ask(self, n: Int) -> Int
+    fn give(self, t: Tx)
+}
+
+fn main(root: Root) {
+    let t = handle a: Ask { ask(n) => stop Tx { n: 3 }, give(t) => t.commit() } in Tx { n: a.ask(3) }
+    t.commit()
+    let u = Tx { n: 1 }
+    handle a: Ask { ask(n) => stop (), give(t) => t.commit() } in { u.commit() }
+    let v = Tx { n: 1 }
+    handle a: Ask { ask(n) => 1, give(t) => t.commit() } in { a.give(v) }
+    handle a: Ask { ask(n) => 1, give(t) => {} } in {}
+    let w = handle a: Ask { ask(n) => 1, give(t) => t.commit() } in {
+        let w = Tx { n: 3 }
+        a.ask(2)
+    }
+}

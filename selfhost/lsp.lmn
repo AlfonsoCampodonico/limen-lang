@@ -1435,7 +1435,7 @@ fn semantic_tokens(d: Doc, p: refs.Program, occs: List[refs.Occ]) -> List[Sem] {
             },
             IEnum(e) => {
                 for v in e.variants {
-                    tes = tes + v.payload
+                    tes = tes + v.payload + (v.makes.map(|t| [t]) ?? [])
                 }
             },
             IIface(i) => {

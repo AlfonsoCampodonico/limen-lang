@@ -1,0 +1,92 @@
+struct Card {
+    last4: Str,
+}
+
+struct Transfer {
+    iban: Str,
+}
+
+enum Cash {
+    Coins(Int),
+    Notes,
+}
+
+type Payment = Card | Transfer | Cash
+
+struct Order {
+    paid: Payment,
+    ref: Int | Str,
+}
+
+struct Box[T] {
+    v: T,
+}
+
+fn show(p: Payment) -> Str {
+    match p {
+        Card(c) => "card {c.last4}",
+        Transfer { iban } => "transfer {iban}",
+        Coins(n) => "coins {n}",
+        Notes => "notes",
+    }
+}
+
+fn scalar(v: Int | Str | Bool | Float | Bytes) -> Str {
+    match v {
+        0 => "zero",
+        Int(n) => "int {n + 1}",
+        "" => "empty",
+        Str(s) => "str {s.len()}",
+        true => "yes",
+        Bool(_) => "no",
+        Float(x) => "float {x * 2.0}",
+        Bytes(b) => "bytes {b.len()}",
+    }
+}
+
+fn small(v: UInt8 | Str) -> Str {
+    match v {
+        7 => "seven",
+        UInt8(n) => "byte {n}",
+        other => "text {other}",
+    }
+}
+
+// what the arms before it leave
+fn not_cash(p: Payment) -> Option[Card | Transfer] {
+    match p {
+        Cash(_) => None,
+        rest => Some(rest),
+    }
+}
+
+fn pick(n: Int) -> Int | Str {
+    if n > 1 { n } else { "one" }
+}
+
+fn widen(x: Int | Str) -> Int | Str | Bool { x }
+
+fn same[T](x: T) -> T { x }
+
+fn main(root: Root) {
+    let out = root.stdout
+    let ps: List[Payment] = [Card { last4: "4242" }, Transfer { iban: "ES1" }, Coins(3), Notes]
+    for p in ps {
+        out.print("{show(p)} {p} {not_cash(p)}")
+    }
+    let vs: List[Int | Str | Bool | Float | Bytes] = [0, 4, "", "abc", true, false, 1.5, bytes([1, 2])]
+    out.print(vs.map(scalar).join(", "))
+    out.print("{vs}")
+    out.print("{small("x")} {small(7.to_uint8())} {small(9.to_uint8())}")
+    let o = Order { paid: Notes, ref: "a1" }
+    out.print("{o} {{ o with ref: 7 }}")
+    out.print("{pick(1)} {pick(2)} {widen(pick(2))} {pick(2) == pick(2)} {pick(1) == pick(2)}")
+    let mut seen: Map[Int | Str, Int] = map()
+    seen[pick(1)] = 1
+    seen[pick(5)] = 2
+    out.print("{seen} {seen.get(pick(5))}")
+    let n: Int | Str = 3
+    let b = Box { v: n }
+    out.print("{same(b)} {same(pick(1))}")
+    if let Str(s) = pick(0) { out.print("if let {s}") }
+}

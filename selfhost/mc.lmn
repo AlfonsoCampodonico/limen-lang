@@ -1079,7 +1079,14 @@ pub fn th_rhs(mut th: Th, r: ir.Rhs) -> ir.Rhs {
             ChanSend(x, y, th_span(mut th, sp))
         },
         MkDyn(t, k, a, ms) => MkDyn(t, k, th_atom(mut th, a, true), ms),
-        Catch(c, t) => Catch(th_atom(mut th, c, false), t),
+        Catch(c, t, k) => {
+            let c = th_atom(mut th, c, false)
+            let k = match k {
+                Some(k) => Some(th_atom(mut th, k, false)),
+                None => None,
+            }
+            Catch(c, t, k)
+        },
         CallDyn(k, ps, rt, recv, xs) => {
             let rv = th_args(mut th, [recv], false)[0]
             CallDyn(k, ps, rt, rv, th_args(mut th, xs, true))
@@ -4233,7 +4240,14 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
             let d = self.pair(k, v)
             plan("w_map_from", [look(xs), PutSym(e), PutNum(self.lay.fields(item)[1].offset), PutSym(d)], false)
         },
-        Catch(clo, rt) if !self.lay.is_boxed(t) => {
+        Prim("shared_stop", _, [c], _) => plan("w_stop_call", [look(c)], true),
+        Catch(clo, rt, Some(cell)) if !self.lay.is_boxed(t) => {
+            let k = self.glue_sym(rt, 12)
+            // three offsets in one word, as more arguments would not go in registers
+            let places = self.lay.payload(t, 0)[0].offset | self.lay.payload(t, 1)[0].offset << 20 | self.lay.tag_offset(t) << 40
+            plan("w_handle_call", [look(clo), PutSym(k), PutNum(places), look(cell)], true)
+        },
+        Catch(clo, rt, None) if !self.lay.is_boxed(t) => {
             let k = self.glue_sym(rt, 12)
             plan("w_catch_call", [look(clo), PutSym(k), PutNum(self.lay.payload(t, 0)[0].offset), PutNum(self.lay.payload(t, 1)[0].offset), PutNum(self.lay.tag_offset(t))], true)
         },

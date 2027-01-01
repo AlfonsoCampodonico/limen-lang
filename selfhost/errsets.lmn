@@ -1,4 +1,5 @@
-// Error sets, `IoError | ParseError` (SPEC.md section 4): inside the
+// Unions, `Int | Str`, and the error sets among them, `IoError | ParseError`
+// (SPEC.md section 4): inside the
 // compiler a set is a built-in generic enum, `#errors2` to `#errors16`
 // (prelude.lmn), with the variants `1`, `2`, ..., one for each member, in
 // the order of the members' names. What a program writes in a pattern (a
@@ -59,6 +60,13 @@ fn place(ns: List[Str], p: fn(Str) -> Bool) -> Option[Int] {
     ns.with_index().find(|x| p(x.1)).map(|x| x.0)
 }
 
+fn is_integer(t: types.Ty) -> Bool {
+    match t {
+        TInt | TFixed(..) => true,
+        _ => false,
+    }
+}
+
 // ---------- patterns ----------
 
 // `found`, places in `heads`, without IoError's when there is another.
@@ -98,6 +106,12 @@ fn for_member(cx: env.Cx, s: types.Subst, ms: List[types.Ty], p: ast.Pat) -> Opt
         },
         PStruct(n, _, _, _) => place(heads, |h| h == n).map(|i| wrap(i, [p])),
         PStr(_) => place(heads, |h| h == "Str").map(|i| wrap(i, [p])),
+        PBool(_) => place(heads, |h| h == "Bool").map(|i| wrap(i, [p])),
+        // a number is an `Int`, or the only integer type there is
+        PInt(_) => match (0..<ms.len()).filter(|i| is_integer(s.repr(ms[i]))) {
+            [i] => Some(wrap(i, [p])),
+            is => is.find(|i| heads[i] == "Int").map(|i| wrap(i, [p])),
+        },
         _ => None,
     }
 }
@@ -107,7 +121,7 @@ fn for_member(cx: env.Cx, s: types.Subst, ms: List[types.Ty], p: ast.Pat) -> Opt
 // is none.
 pub fn pattern(cx: env.Cx, s: types.Subst, t: types.Ty, p: ast.Pat) -> Option[ast.Pat] {
     match p.desc {
-        PWild | PBind(_) | PInt(_) | PBool(_) | PRest(_) | PMask(_) | PBytes(_) => {
+        PWild | PBind(_) | PRest(_) | PMask(_) | PBytes(_) => {
             return None
         },
         PAs(q, n, nsp) => {

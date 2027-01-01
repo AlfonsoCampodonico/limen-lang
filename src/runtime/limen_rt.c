@@ -801,7 +801,7 @@ W_TLS_FN uint64_t w_hash_outer(WHashFn f, void *o) {
 #undef w_hash_cap
 /* Start a boundary's list; its parent is the current innermost boundary. */
 W_RT void w_catch_init(WCatch *c) {
-  c->msg = NULL; c->where = NULL; c->unwinding = 0; c->cancel = 0;
+  c->msg = NULL; c->where = NULL; c->unwinding = 0; c->cancel = 0; c->to = NULL;
   c->objs.prev = c->objs.next = &c->objs;
   WCatch **slot = w_catch_slot();
   c->prev = slot ? *slot : NULL;
@@ -982,6 +982,7 @@ __attribute__((noreturn)) W_RT void w_panic_c(const char *msg, const char *where
   WCatch **slot = w_catch_slot();
   if (slot && *slot) {
     WCatch *c = *slot;
+    w_mark_stops(0);
     c->msg = w_strdup(msg);
     c->where = w_strdup(where);
     w_unwind_to(slot, c);
@@ -999,6 +1000,34 @@ __attribute__((noreturn)) W_RT void w_cancel_unwind(void) {
   w_mark_unwinding();
   (*slot)->cancel = 1;
   w_unwind_to(slot, *slot);
+}
+/* `stop`, in an arm of a `handle`: its value is in `cell`, and the code
+   that asked unwinds, as for a cancellation, to the handle's boundary. */
+__attribute__((noreturn)) W_RT void w_stop_unwind(void *cell) {
+  WCatch **slot = w_catch_slot();
+  if (!slot || !*slot) w_fatal_c("internal: stop outside a handle", "?");
+  w_mark_stops(1);
+  (*slot)->cancel = 2;
+  (*slot)->to = cell;
+  w_unwind_to(slot, *slot);
+}
+/* On from a boundary that is not its own: a cancellation, or a `stop`. */
+__attribute__((noreturn)) W_RT void w_pass_on(int cancel, void *to) {
+  if (cancel == 2) w_stop_unwind(to);
+  w_cancel_unwind();
+}
+/* What landed on a handle's boundary c, which is released: true for a `stop`
+   with its cell. A panic goes on from here. */
+W_RT bool w_stopped(WCatch *c, void *cell) {
+  if (c->cancel) {
+    bool mine = c->cancel == 2 && c->to == cell;
+    if (mine) w_mark_stops(0);
+    return mine;
+  }
+  char m[1024], w[512];
+  snprintf(m, sizeof m, "%s", c->msg); snprintf(w, sizeof w, "%s", c->where);
+  free(c->msg); free(c->where);
+  w_panic_c(m, w);
 }
 /* Where the panic that `catch` stopped last on this thread happened, for
    std's supervisor (limen_panic_where), which asks right after its catch:
@@ -6149,6 +6178,7 @@ __attribute__((noinline)) W_RT WCatch **w_catch_slot(void) {
   return &w->current->catch_top;
 }
 W_RT void w_mark_unwinding(void) { w_self()->current->unwinding = 1; }
+W_RT void w_mark_stops(int on) { w_self()->current->stops = on; }
 W_RT void w_prepare_park(void) { __atomic_store_n(&w_current()->park_state, W_PARKING, __ATOMIC_RELEASE); }
 W_RT void w_park_commit(void *p) {
   WFiber *f = (WFiber *)p;
@@ -6866,7 +6896,7 @@ W_RT void w_scope_pop(WScope *sc) {
    cancellation or an outer deadline passes on. */
 W_RT void w_scope_land(WCatch *c, WScope *sc) {
   WFiber *f = w_current();
-  int mine = c->cancel && __atomic_load_n(sc->stop, __ATOMIC_ACQUIRE) && !__atomic_load_n(&f->cancelled, __ATOMIC_ACQUIRE) && !w_scopes_stopped(sc->prev);
+  int mine = c->cancel == 1 && __atomic_load_n(sc->stop, __ATOMIC_ACQUIRE) && !__atomic_load_n(&f->cancelled, __ATOMIC_ACQUIRE) && !w_scopes_stopped(sc->prev);
   if (mine) {
     f->unwinding = 0;   /* the body has stopped; the code after the group runs as usual */
     for (;;) {
@@ -6883,7 +6913,7 @@ W_RT void w_scope_land(WCatch *c, WScope *sc) {
   }
   w_catch_end(c);
   w_scope_pop(sc);
-  if (c->cancel) w_cancel_unwind();
+  if (c->cancel) w_pass_on(c->cancel, c->to);
   char m[1024], w[512];
   snprintf(m, sizeof m, "%s", c->msg); snprintf(w, sizeof w, "%s", c->where);
   free(c->msg); free(c->where);
@@ -6904,7 +6934,7 @@ W_RT void w_bound_landed(WBound *b) {
   free(b->c.msg); free(b->c.where);
 }
 __attribute__((noreturn)) W_RT void w_bound_pass(WBound *b) {
-  if (b->c.cancel) w_cancel_unwind();
+  if (b->c.cancel) w_pass_on(b->c.cancel, b->c.to);
   w_panic_c(b->m, b->w);
 }
 W_RT void w_bound_scope_landed(WBound *b) { w_scope_land(&b->c, &b->sc); }
@@ -7132,7 +7162,7 @@ W_RT void *w_group_boxes(WGroup *g, const WElem *e, int64_t size, int64_t at, in
   w_group_release_tasks(g);
   return l;
 }
-W_RT void w_catch_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t at, int64_t err, int64_t tag) {
+static void w_try_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t at, int64_t err, int64_t tag, void *cell) {
   WCatch c;
   w_catch_init(&c);
   WCatch **slot = w_catch_slot();
@@ -7146,11 +7176,24 @@ W_RT void w_catch_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_
     return;
   }
   w_catch_release(&c);
-  if (c.cancel) w_cancel_unwind();   /* a cancellation passes through `catch` */
+  if (cell && w_stopped(&c, cell)) {
+    *(WStr **)((char *)out + err) = Str_from("", 0);
+    *(int32_t *)((char *)out + tag) = 1;
+    return;
+  }
+  if (c.cancel) w_pass_on(c.cancel, c.to);   /* a cancellation passes through `catch` */
   WStr *m = Str_from(c.msg, (int64_t)strlen(c.msg));
   free(c.msg); w_caught_at(c.where);
   *(WStr **)((char *)out + err) = m;
   *(int32_t *)((char *)out + tag) = 1;
+}
+W_RT void w_catch_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t at, int64_t err, int64_t tag) {
+  w_try_call(out, fn, call, at, err, tag, NULL);
+}
+__attribute__((noreturn)) W_RT void w_stop_call(void *out, void *cell) { (void)out; w_stop_unwind(cell); }
+W_RT void w_handle_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t places, void *cell) {
+  /* where its value, its message and its tag go, 20 bits each */
+  w_try_call(out, fn, call, places & 0xfffff, places >> 20 & 0xfffff, places >> 40, cell);
 }
 /* Wait for every task, then take the deadline off the timer thread (after
    this, nothing else touches the group). A cancelled joiner stops waiting
@@ -7204,10 +7247,11 @@ W_RT void w_group_wait(WGroup *g, int cancellable) {
   w_live_remove(g);
   w_out_unlock();
 }
-/* Joining a group whose code is being abandoned (a panic, or the task
-   running it was cancelled): a cancellation reaches its tasks too. */
+/* Joining a group whose code is being abandoned (a panic, a `stop`, or the
+   task running it was cancelled): a cancellation reaches its tasks too, and
+   a `stop` cancels them. */
 W_RT void w_group_cleanup(WGroup *g) {
-  if (w_is_cancelled()) w_group_cancel(g);
+  if (w_is_cancelled() || w_current()->stops) w_group_cancel(g);
   w_group_wait(g, 0);
 }
 W_RT void w_group_release_tasks(WGroup *g) {
@@ -12924,6 +12968,7 @@ __attribute__((noinline)) W_RT WCatch **w_catch_slot(void) {
   return &w->current->catch_top;
 }
 W_RT void w_mark_unwinding(void) { w_self()->current->unwinding = 1; }
+W_RT void w_mark_stops(int on) { w_self()->current->stops = on; }
 
 #ifdef LIMEN_WASM
 /* A panic or a cancellation leaves for c. An update between here and there

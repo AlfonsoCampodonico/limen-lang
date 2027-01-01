@@ -1,0 +1,67 @@
+// An agent's tool that asks before it deletes. `clean` says in its
+// signature that it asks, and not who answers: here a person at the
+// terminal, in the test below a list, and for a dry run nobody.
+//
+//     limen run examples/ask_first.lmn --grant fs=DIR -- --dry-run
+
+effect Confirm {
+    // may `what` be done?
+    fn ask(self, what: Str) -> Bool
+}
+
+// Deletes the files named `.tmp` and returns those that are gone.
+fn clean(ok: Confirm, dir: Fs) -> Result[List[Str], IoError] {
+    let mut gone: List[Str] = []
+    for name in (dir.list("")?).sort() {
+        if name.ends_with(".tmp") && ok.ask("delete {name}") {
+            dir.remove(name)?
+            gone.push(name)
+        }
+    }
+    Ok(gone)
+}
+
+// Asks a person: `y`, `n`, or `q` to go no further.
+fn at_terminal(dir: Fs, out: Stdout, lines: Stdin) -> Result[List[Str], IoError] {
+    handle ok: Confirm {
+        ask(what) => {
+            out.print("{what}? [y/n/q]")
+            match lines.read_line() {
+                Some("y") => true,
+                Some("n") => false,
+                _ => stop Ok([]),
+            }
+        },
+    } in clean(ok, dir)
+}
+
+// What it would ask, with nothing deleted.
+fn plan(dir: Fs) -> Result[List[Str], IoError] {
+    let mut asked: List[Str] = []
+    let r = handle ok: Confirm {
+        ask(what) => {
+            asked.push(what)
+            false
+        },
+    } in clean(ok, dir)
+    r.map(|_| asked)
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let dir = root.fs
+    let done = if root.args().contains("--dry-run") { plan(dir)? } else { at_terminal(dir, out, root.stdin)? }
+    for d in done {
+        out.print(d)
+    }
+    Ok(())
+}
+
+test "only what was allowed goes" (dir: virtual Fs) {
+    for n in ["a.tmp", "b.txt", "c.tmp"] {
+        assert(dir.write(n, "x").is_ok())
+    }
+    assert(plan(dir) == Ok(["delete a.tmp", "delete c.tmp"]))
+    let gone = handle ok: Confirm { ask(what) => what.contains("c") } in clean(ok, dir)
+    assert(gone == Ok(["c.tmp"]))
+}

@@ -70,6 +70,11 @@ out on iOS.
   and a warning says what type goes there.
 - After 0.9.32, for operators: a CustomResourceDefinition written from its
   Limen types (`limen gen app.lmn -o crd.yaml`).
+- After 0.9.32: unions, `Card | Transfer` and `Int | Str`: what error sets
+  were, for any struct, enum, number, `Bool`, `Str` or `Bytes`. And variants
+  that fix a type, `Num(Int) -> Expr[Int]` (GADTs). And effects: a function
+  asks (`effect Confirm`), and whoever called it answers or stops the work
+  (`handle`, `stop`).
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
   WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
   `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,

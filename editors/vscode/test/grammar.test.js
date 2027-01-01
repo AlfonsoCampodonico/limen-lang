@@ -160,6 +160,13 @@ pub type Pair[T] = (T, T)
   const di = tokenize(grammar, "type UserId = distinct Int\nlet distinct = 1\n");
   check("distinct type", scopeOf(di, "distinct") === "storage.modifier.distinct.limen", scopeOf(di, "distinct"));
   check("distinct as a name", scopeOf(di, "distinct", 1) !== "storage.modifier.distinct.limen", scopeOf(di, "distinct", 1));
+  // an effect, `handle name:` and `stop v`; the words are names elsewhere
+  const ef = tokenize(grammar, "pub effect Ask { fn ask(self) -> Int }\nlet n = handle a: Ask { ask() => stop 1 } in 2\nlet handle = stop - 1\n");
+  check("effect", scopeOf(ef, "effect") === "storage.type.effect.limen", scopeOf(ef, "effect"));
+  check("handle", scopeOf(ef, "handle") === "keyword.control.limen", scopeOf(ef, "handle"));
+  check("stop", scopeOf(ef, "stop") === "keyword.control.limen", scopeOf(ef, "stop"));
+  check("handle as a name", scopeOf(ef, "handle", 1) !== "keyword.control.limen", scopeOf(ef, "handle", 1));
+  check("stop as a name", scopeOf(ef, "stop", 1) !== "keyword.control.limen", scopeOf(ef, "stop", 1));
   // `mut` before a parameter and before an argument
   const mp = tokenize(grammar, "fn f(mut n: Int) { g(mut n) }\n");
   check("mut parameter", scopeOf(mp, "mut") === "storage.modifier.limen", scopeOf(mp, "mut"));

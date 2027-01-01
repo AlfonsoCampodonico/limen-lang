@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "gadt-make.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "has type `Expr[Int]`"
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "effect-panic.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(4)\nErr(\"division by zero\")\nOk(3)\n[3, 0, 4]\nthen [1, 0]\nErr(\"division by zero\")\n",
+  "stderr": ""
+}

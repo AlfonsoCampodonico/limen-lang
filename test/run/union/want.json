@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "union.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "card 4242 Card { last4: \"4242\" } Some(Card { last4: \"4242\" })\ntransfer ES1 Transfer { iban: \"ES1\" } Some(Transfer { iban: \"ES1\" })\ncoins 3 Coins(3) None\nnotes Notes None\nzero, int 5, empty, str 3, yes, no, float 3.0, bytes 2\n[0, 4, \"\", \"abc\", true, false, 1.5, bytes([1, 2])]\ntext x seven byte 9\nOrder { paid: Notes, ref: \"a1\" } Order { paid: Notes, ref: 7 }\none 2 2 true false\n{\"one\": 1, 5: 2} Some(2)\nBox { v: 3 } one\nif let one\n",
+  "stderr": ""
+}

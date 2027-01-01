@@ -1,0 +1,32 @@
+effect Approve {
+    fn ask(self, what: Str) -> Bool
+    fn disk(self) -> Fs
+}
+
+pub fn clean(ok: Approve, name: Str) -> Result[Bool, IoError] {
+    if ok.ask(name) {
+        ok.disk().remove(name)?
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+pub fn pure_one(a: Approve) -> Bool { a.ask("x") }
+
+pub fn count(n: Int) -> Int {
+    let mut c = 0
+    handle a: Approve { ask(_) => { c = c + 1
+        true }, disk() => panic("no") } in {
+        let _ = pure_one(a)
+    }
+    c + n
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let fs = root.fs.under("tmp")
+    let out = root.stdout
+    let r = handle a: Approve { ask(w) => { out.print(w)
+        true }, disk() => fs } in clean(a, "nope")
+    out.print("{r} {count(3)}")
+    Ok(())
+}

@@ -1181,6 +1181,7 @@ pub fn lower(mut self: Lx, e: ast.Expr) -> ir.Atom {
         EClosure(ps, body) => self.lower_closure(ps, body, ty),
         EPipe(..) => panic("pipes are expanded when modules load"),
         EIfLet(..) => panic("conditions with a `let` are expanded when modules load"),
+        EHandle(_) | EStop(_) => panic("the checker rewrites `handle` and `stop`"),
         ESafe(base, x, rest) => {
             // `a?.b`: if a is Some(v), the rest of the chain on v (wrapped in
             // Some unless it is an Option already), else None
@@ -1442,6 +1443,7 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
             let xs = [self.lower(args[0]), self.lower(args[1])]
             self.mmio("limen_irq_handle", [Fixed(false, 32), Fn([], Unit)], xs, ty, sp)
         },
+        EVar(n) if ["#cell", "#none", "#peek", "#clear", "#put", "#stop", "#try", "#never"].contains(n) => self.cell_primitive(n, args, ty, sp),
         EVar(n) if n.starts_with("#mmio_") => self.mmio_primitive(n, args[0], ty, sp),
         EVar(n) if ["#bits", "#raw", "#flag", "#get", "#set"].contains(n) => self.bits_primitive(n, args, ty, sp),
         EVar(n) => {
@@ -1486,7 +1488,7 @@ fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr],
                             TFn(_, r) => r,
                             _ => TUnit,
                         }
-                        return self.tmp(ty, Catch(c, inner))
+                        return self.tmp(ty, Catch(c, inner, None))
                     },
                     "keep" => {
                         let x = self.lower(args[0])
@@ -1756,6 +1758,65 @@ fn assigns(n: Str, b: ast.Block) -> Bool {
         SWhile(_, body) | SFor(_, _, _, body) | SForPat(_, _, body) | SDefer(_, body) => assigns(n, body),
         _ => false,
     })
+}
+
+// What checker.write_handle writes for a `handle`: its cells, and the
+// boundary a `stop` ends at.
+fn cell_primitive(mut self: Lx, name: Str, args: List[ast.Expr], ty: types.Ty, sp: ast.Span) -> ir.Atom {
+    let held = |t: types.Ty| match t {
+        TShared(o) => o,
+        _ => TUnit,
+    }
+    match name {
+        "#cell" => {
+            let x = self.lower(args[0])
+            let o = held(ty)
+            let some = self.tmp(o, MkEnum(o, 0, [x]))
+            self.tmp(ty, Prim("shared_new", ty, [some], sp))
+        },
+        "#none" => {
+            let o = held(ty)
+            let none = self.tmp(o, MkEnum(o, 1, []))
+            self.tmp(ty, Prim("shared_new", ty, [none], sp))
+        },
+        "#peek" => {
+            let c = self.lower(args[0])
+            self.tmp(ty, Prim("shared_get", self.tyof(args[0]), [c], sp))
+        },
+        "#clear" | "#put" => {
+            let c = self.lower(args[0])
+            let t = self.tyof(args[0])
+            let o = held(t)
+            let v = if name == "#put" {
+                let x = self.lower(args[1])
+                self.tmp(o, MkEnum(o, 0, [x]))
+            } else {
+                self.tmp(o, MkEnum(o, 1, []))
+            }
+            self.tmp(TUnit, Prim("shared_set", t, [c, v], sp))
+        },
+        "#try" => {
+            let run = self.lower(args[0])
+            let c = self.lower(args[1])
+            let inner = match self.tyof(args[0]) {
+                TFn(_, r) => r,
+                _ => TUnit,
+            }
+            self.tmp(ty, Catch(run, inner, Some(c)))
+        },
+        "#stop" => {
+            let c = self.lower(args[0])
+            let _ = self.tmp(TUnit, Prim("shared_stop", self.tyof(args[0]), [c], sp))
+            let r = self.tmp(ty, Panic(AStr("internal: a `stop` went on"), sp))
+            self.set_dead()
+            r
+        },
+        _ => {
+            let r = self.tmp(ty, Panic(AStr("internal: a `handle`'s value is gone"), sp))
+            self.set_dead()
+            r
+        },
+    }
 }
 
 // A call of a closure value.
@@ -2172,9 +2233,47 @@ fn no_arm_matched(mut self: Lx, sp: ast.Span) {
     self.set_dead()
 }
 
+// Whether a value of type `t` can match `p`, going by the types that
+// variants make (narrow.lmn).
+fn can_match(ro: Ro, t: types.Ty, p: ast.Pat) -> Bool {
+    let all = |ts: List[types.Ty], ps: List[ast.Pat]| exhaust.fill_rest(ps, ts.len()).zip(ts).all(|x| can_match(ro, x.1, x.0))
+    match p.desc {
+        PVariant(_, vn, args) => makes(ro, t, vn) && all(variants(ro, t).find(|v| v.0 == vn).map(|v| v.1) ?? [], args),
+        PTuple(ps) if !ps.is_empty() => all(field_types(ro, t).map(|f| f.1), ps),
+        PStruct(_, _, fields, _) if !is_bits(ro, t) => {
+            let fts = field_types(ro, t)
+            fields.all(|f| fts.find(|x| x.0 == f.name).map(|x| can_match(ro, x.1, f.pat)) ?? true)
+        },
+        PList(ps) => match t {
+            TList(el) => ps.all(|q| ast.is_rest(q) || can_match(ro, el, q)),
+            _ => true,
+        },
+        POr(alts) => alts.any(|q| can_match(ro, t, q)),
+        PAs(q, _, _) => can_match(ro, t, q),
+        _ => true,
+    }
+}
+
+// Whether a `t`, an enum's type, can be a `v`.
+fn makes(ro: Ro, t: types.Ty, v: Str) -> Bool {
+    match t {
+        TNamed(n, args) => match ro.enums[n].variants.find(|x| x.name == v).flat_map(|x| x.makes) {
+            Some(te) => {
+                let env = ro.enums[n].generics.zip(args)
+                resolve(env + ro.refined, te) == t
+            },
+            None => true,
+        },
+        _ => true,
+    }
+}
+
 fn lower_match(mut self: Lx, e: ast.Expr, s: ast.Expr, arms: List[ast.Arm], ty: types.Ty) -> ir.Atom {
     let sa = self.lower_scrutinee(s, arms)
     let st = self.tyof(s)
+    // an arm for a variant that makes another type never runs here, and its
+    // body has the types of that other one
+    let arms = arms.filter(|a| can_match(self.ro, st, a.pat))
     let r = self.fresh_var("$m", ty)
     self.emit(Decl(r))
     if arms.all(|a| a.guard.is_none()) {

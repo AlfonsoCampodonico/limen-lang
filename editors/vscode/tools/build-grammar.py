@@ -97,7 +97,7 @@ grammar = {
             },
         },
         "type-decl": {
-            "match": rf"\b(struct|enum|interface)\s+({ID})",
+            "match": rf"\b(struct|enum|interface|effect)\s+({ID})",
             "captures": {
                 "1": {"name": "storage.type.$1.limen"},
                 "2": {"name": "entity.name.type.limen"},
@@ -158,6 +158,8 @@ grammar = {
         "keyword": {"patterns": [
             {"match": r"\b(if|else|match|for|in|while|return|break|continue|select|defer|errdefer|group|until)\b",
              "name": "keyword.control.limen"},
+            {"match": rf"\b(handle)\b(?=\s+{ID}\s*:)", "name": "keyword.control.limen"},
+            {"match": r"\b(stop)\b(?=[ \t]+[A-Za-z0-9_\"(\[{])", "name": "keyword.control.limen"},
             {"match": r"\b(let|fn|struct|enum|interface)\b", "name": "storage.type.limen"},
             {"match": r"\b(mut|pub|dyn)\b", "name": "storage.modifier.limen"},
             {"match": r"\b(with|as)\b", "name": "keyword.other.with.limen"},

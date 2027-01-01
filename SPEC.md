@@ -187,6 +187,40 @@ fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
 - Types can be recursive through an enum, a `List` or a `Map`, which hold their contents indirectly: `struct Node { value: Int, next: Option[Node] }`, `enum Tree { Leaf, Node(Tree, Tree) }`, `struct Dir { files: List[Dir] }`. A struct stores its fields inline, so one that contains itself through structs, tuples or arrays alone would be infinitely large (E0114). There is no `box`: those types are the indirection.
 - A struct or enum that holds itself, directly or through other types, holds itself with its own type parameters or with fixed ones: `enum Tree[T] { Leaf(T), Node(List[Tree[T]]) }`, or `S[T]` holding `Option[S[Int]]`. One whose type arguments grow at each level, `enum Nested[T] { Leaf(T), More(Option[Nested[List[T]]]) }`, or `A[T]` holding `B[T]` that holds `A[List[T]]`, is E0117: a `Nested[Int]` holds a `Nested[List[Int]]`, which holds a `Nested[List[List[Int]]]`, a new type at each level, and the compiler makes code for each type it uses. The error is on the field or variant whose arguments grow.
 
+### Variants that fix a type
+
+A variant of a generic enum can say which type it makes, with `->` after it:
+
+```
+enum Expr[T] {
+    Num(Int) -> Expr[Int],
+    Flag(Bool) -> Expr[Bool],
+    Add(Expr[Int], Expr[Int]) -> Expr[Int],
+    Eq(Expr[Int], Expr[Int]) -> Expr[Bool],
+    If(Expr[Bool], Expr[T], Expr[T]),
+}
+
+fn eval[T](e: Expr[T]) -> T {
+    match e {
+        Num(n) => n,                          // here `T` is `Int`
+        Flag(b) => b,                         // and here `Bool`
+        Add(a, b) => eval(a) + eval(b),
+        Eq(a, b) => eval(a) == eval(b),
+        If(c, a, b) => if eval(c) { eval(a) } else { eval(b) },
+    }
+}
+
+eval(If(Eq(Num(1), Num(1)), Num(10), Num(20)))   // 10, an Int
+```
+
+`Num(1)` is always an `Expr[Int]`, so `Add(Flag(true), Num(1))` is a type error where it is written, and `eval` has no case for it. Other languages call these GADTs. They suit an interpreter, a query builder, or a protocol whose states are types.
+
+- **The type** after `->` is the enum itself (E0180). In place of each type parameter it has that parameter, left open, or a type without type parameters: `Int`, `List[Str]`, `Expr[Int]`. A variant without `->` leaves them all open.
+- **In an arm** whose pattern names such a variant, the type parameters are what the variant says, for everything in scope: with `x: T`, `Num(n) => n + x` is right. It ends with the arm. A guard and a nested `match` know it too; an arm of several alternatives, `A | B`, does not.
+- **Exhaustive** means the variants the type can have: a `match` on an `Expr[Int]` needs no arm for `Flag`, and one that has it is E0181. Of two values, `match (a, b)` with `a` and `b` both `Expr[T]`, a `(Num(_), Flag(_))` cannot be, and is not asked for.
+- **The type must be known**: a closure parameter that nothing gives a type, matched with such a variant, is E0181. A `match` whose arms give different types, as `eval`'s do, needs its type from outside: a function's result, or the annotation of a `let`.
+- It prints and compares as any enum does, and can `@derive(eq, ord, hash, show)`. It has no default, no shape and no JSON (E0132, E0212), which could make a variant that the type cannot have, and an `@export` function cannot take one (E0334).
+
 ### Contracts
 
 A function can say what it needs and what it promises, between its signature and its body: `requires c` and `ensures c`, each followed by a condition, a `Bool`, one a line, as many as needed, in any order. The body's `{` then goes on a line of its own.
@@ -418,7 +452,7 @@ fn swap[T](p: Pair[T]) -> Pair[T] {
 - An alias can take type parameters, and must be given exactly that many (E0109). `pub type` exports it; other modules write `shapes.Path`. Its body is read as its own file reads it, so a package can export another of its files' types under its own name: `pub type Ctx = web.Ctx`.
 - It cannot contain itself, directly or through other aliases (E0116): `type Tree = List[Tree]` would never end; declare an enum for that.
 - It cannot reuse the name of another type or item in its module, or of a built-in type (E0106).
-- A method declared on an alias is a method on the type it stands for: `fn total(self: Counts)` is a method on `Map[Str, Int]`, private to its file like any method on a built-in type. An error set, `type LoadError = IoError | ParseError`, cannot have methods (below).
+- A method declared on an alias is a method on the type it stands for: `fn total(self: Counts)` is a method on `Map[Str, Int]`, private to its file like any method on a built-in type. A union, `type LoadError = IoError | ParseError`, cannot have methods (below).
 
 ### Refined types
 
@@ -831,6 +865,57 @@ for s in shapes {
 - A `mut self` method of the interface changes the `dyn` value it is called on, which must be a `mut` place: `let mut d: dyn Sink = Buf { items: [] }` and then `d.write("x")`, or a parameter `mut d: dyn Sink`. A `dyn` value is copied on write, like a list: one that shares its box with another value is copied before the call, so the other keeps what it held, and one held once is changed in place.
 - A generic interface is `dyn` with its arguments: `let bags: List[dyn Container[Str]] = [a, b]`. `dyn Container[Int]` and `dyn Container[Str]` are different types.
 
+### Effects
+
+An effect is something a function asks of whoever called it, however far up, and a `handle` answers it. A tool that deletes files asks before each one, without knowing whether a person, a test or a rule answers:
+
+```
+effect Confirm {
+    fn ask(self, what: Str) -> Bool
+}
+
+fn clean(ok: Confirm, dir: Fs, names: List[Str]) -> Result[Int, IoError] {
+    let mut gone = 0
+    for n in names {
+        if ok.ask(n) {
+            dir.remove(n)?
+            gone = gone + 1
+        }
+    }
+    Ok(gone)
+}
+
+let gone = handle ok: Confirm {
+    ask(what) => what.ends_with(".tmp"),
+} in clean(ok, dir, names)
+```
+
+- **`effect`** declares operations, written as an interface's methods with `self`, no `mut` and no body. It can be generic (`effect State[T]`) and `pub`. A function that asks takes the effect as a parameter, so its signature says so, as it says which capabilities it uses, and `limen caps` lists it: `clean  Fs + asks Confirm`. An operation that returns a capability is listed as the way to it, `Fs (via Approve.disk)`.
+- **`handle name: E { ... } in e`** gives its value to `e` under `name`. Each operation has one arm (E0183), `op(a, b) => answer`, whose value is what the asker gets. Asking is a call: the arm runs, and the function goes on with the answer. The arms see the variables around the `handle` and can change them, so a log, a counter or a state is a `let mut` outside:
+
+```
+let mut n = 0
+handle s: State[Int] {
+    get() => n,
+    set(v) => { n = v },
+} in count_words(s, text)
+out.print("{n}")
+```
+
+- **`stop v`**, in an arm, ends the whole `handle`, whose value is `v`. Everything between it and the asker is left as in a cancellation: each `defer` and `errdefer` runs, the tasks of a `group` are cancelled and waited for, and `catch` does not see it. An `errdefer tx.rollback()` therefore covers a `@must_finish` value too. `v` has the type of `e`:
+
+```
+let r = handle ok: Confirm { ask(what) => stop Err("asked about {what}") } in find(ok, names)
+```
+
+- An operation asked of an outer effect from an inner arm goes to the outer `handle`, and its `stop` ends both. A panic in an arm is a panic where it was asked. Under deferred code that a `stop` is running, a `handle` of its own works as anywhere; a `stop` of the same or an outer `handle` there takes the first one's place, and so does a panic.
+- **An effect never outlives its `handle`** (E0182). It is asked, or passed to a function with a parameter of its type; it is not stored, returned, sent, given to a task, or taken by a generator. A closure may use it where the closure is only called: as the argument of a list, map or option method, of `catch`, or of a function that does nothing with that parameter but call it or pass it on to another such.
+- **Both sides are left by their values** (E0184): no `return`, `?`, `break` or `continue` crosses a `handle`, and a variable that an arm changes is not used after `in`, nor the other way round. For `?`, make the `handle`'s value a Result: `(handle ... in e)?`.
+- A `handle` with a `stop` cannot have a `@must_finish` value as its own, nor finish one from outside it after `in` (E0177): a `stop` could come first. One without a `stop` can.
+- There is no way to keep what was running and go on with it later, or twice. An arm that has to wait, for a person or a channel, waits, and its task with it.
+- `effect`, `handle` and `stop` are words only where these forms are, so a variable can have those names. Inside a string's braces a `handle` needs parentheses, since a `:` there starts a format.
+- Asking costs about what calling a closure does. A `handle` with no `stop` in it adds nothing to that, and one with a `stop` what a `catch` does.
+
 ### Embedding
 
 A struct can embed another struct by writing its type without a field name. The embedded struct's fields and methods can then be used on the outer struct directly:
@@ -910,9 +995,43 @@ fn load(fs: Fs) -> Result[Config, dyn Error] {
 }
 ```
 
-### Error sets
+### Unions
 
-`Result[T, IoError | ParseError]` says exactly which errors a function can return. `A | B` is a type, an error set: a value of it is one of its errors, and a `match` on it is checked like one on an enum.
+`A | B` is a type, a union: a value of it is a value of one of its types, and a `match` on it is checked like one on an enum.
+
+```
+struct Card {
+    last4: Str,
+}
+
+struct Transfer {
+    iban: Str,
+}
+
+type Payment = Card | Transfer
+
+fn label(p: Payment) -> Str {
+    match p {
+        Card(c) => "card {c.last4}",
+        Transfer { iban } => "from {iban}",
+    }
+}
+
+fn id(x: Int | Str) -> Str {
+    match x {
+        0 => "none",
+        Int(n) => "#{n}",
+        Str(s) => s,
+    }
+}
+
+label(Card { last4: "4242" })     // nothing to wrap the value in
+id(7)
+```
+
+Use one where the types exist already, or where several functions take different selections of them. An enum is better when the cases belong together and have no life of their own, since its variants can hold anything.
+
+A union of errors is an **error set**. `Result[T, IoError | ParseError]` says exactly which errors a function can return:
 
 ```
 struct ParseError {
@@ -940,16 +1059,16 @@ fn load_or_default(fs: Fs) -> Result[Config, ParseError] {
 }
 ```
 
-- **Members** are structs, enums and `Str`, each satisfying `Error`. Anything else is E0168: a type parameter (which errors a set holds must be known where it is written), `dyn Error` (which holds any error by itself), a function, a list or a capability. So are two types that differ only in their type arguments, `Bad[Int] | Bad[Str]`, and more than 16 members.
-- **Order and repeats do not matter**: `A | B`, `B | A` and `A | B | A` are one type, and messages show its members by name. An alias or a set inside a set adds its members: with `LoadError` above, `LoadError | Str` is `IoError | ParseError | Str`. `A | A` is `A`.
-- **Going into a set** needs nothing written: one of its errors, or a smaller set, becomes the set where the set is expected (an argument, a field, a `let` with its type, a returned value, `Err(e)`, an item of a list), and `?` does the same with the error it returns (section 5). A whole `Result` does not change its type: with `r: Result[Int, ParseError]`, write `Ok(r?)`.
-- **Matching** names one of the errors, with a pattern for its value: `Err(IoError(e))`, `Err(grpc.Status(s))`, `Err(ParseError(_))`. A struct pattern works alone, `Err(ParseError { line })`, and so does a variant that only one of the set's enums has, `Err(Denied(why))`; one that several have is E0104. `IoError` gives way, since it may gain variants: with an enum of the program that also has a `NotFound`, `Err(NotFound(p))` is that enum's, and `Err(IoError(NotFound(p)))` the other. A `match` that leaves out an error, or a variant of one, is E0204 and names it.
-- **The errors left.** In a `match`, a name that takes the rest holds only the errors that no arm before it took: `other` above is a `ParseError`, and with two left it would be the set of those two. An arm with a guard takes nothing, and neither does a pattern that matches only some of an error's values. Inside an or-pattern, and in `if let`, `while let` and `let ... else`, a name holds the whole set.
-- **A set satisfies `Error`**: `e.message()` and `e.cause()` are those of the error it holds, `?` turns it into `dyn Error`, it can be the argument for `[E: Error]`, and `main` can return it. It has no other methods, and none can be declared on it (E0110).
-- **It prints** as the error it holds, `ParseError { line: 3 }`. Two values of a set are equal when they hold the same error with equal values.
+- **Members** are structs, enums, the number types, `Bool`, `Str` and `Bytes`. Anything else is E0168: a type parameter (which types a union holds must be known where it is written), `dyn Error` (which holds any error by itself), a refined or distinct type, an `Option`, a tuple, a list, a function or a capability. Put one of those in a struct or an enum's variant. So are two types that differ only in their type arguments, `Bad[Int] | Bad[Str]`, and more than 16 members.
+- **Order and repeats do not matter**: `A | B`, `B | A` and `A | B | A` are one type, and messages show its members by name. An alias or a union inside a union adds its members: with `LoadError` above, `LoadError | Str` is `IoError | ParseError | Str`. `A | A` is `A`.
+- **Going into a union** needs nothing written: a value of one of its types, or of a smaller union, becomes the union where the union is expected (an argument, a field, a `let` with its type, a returned value, `Err(e)`, an item of a list), and `?` does the same with the error it returns (section 5). A number literal is an `Int` or a `Float`: for another number type, write the conversion, `7.to_uint8()`. A whole `Result` does not change its type: with `r: Result[Int, ParseError]`, write `Ok(r?)`.
+- **Matching** names one of the types, with a pattern for its value: `Int(n)`, `Card(c)`, `Err(IoError(e))`, `Err(grpc.Status(s))`, `Err(ParseError(_))`. A struct pattern works alone, `Err(ParseError { line })`, so does a literal (`0`, `""`, `true`), and so does a variant that only one of the union's enums has, `Err(Denied(why))`; one that several have is E0104. `IoError` gives way, since it may gain variants: with an enum of the program that also has a `NotFound`, `Err(NotFound(p))` is that enum's, and `Err(IoError(NotFound(p)))` the other. A `match` that leaves out a type, or a variant of one, is E0204 and names it.
+- **What is left.** In a `match`, a name that takes the rest holds only the types that no arm before it took: `other` above is a `ParseError`, and with two left it would be the set of those two. An arm with a guard takes nothing, and neither does a pattern that matches only some of a type's values. Inside an or-pattern, and in `if let`, `while let` and `let ... else`, a name holds the whole set.
+- **A union satisfies `Error`** when each of its members does: `e.message()` and `e.cause()` are those of the error it holds, `?` turns it into `dyn Error`, it can be the argument for `[E: Error]`, and `main` can return it. It has no other methods, and none can be declared on it (E0110).
+- **It prints** as the value it holds, `ParseError { line: 3 }`. Two values of a union are equal when they hold the same type with equal values. It has an order, is a map key and can be sent to a task when each of its members can.
 - **Where it is written**: the first `|` is on the line of the type before it. Between a closure's bars a set needs parentheses, `|e: (IoError | ParseError)| e.message()`, since a bare `|` ends the parameters. In a function's result it takes the rest of the type, `fn(Str) -> IoError | ParseError`.
 
-Use a set when a caller can act on the errors, and `dyn Error` when it only reports them, or adds context: `x? "reading config"` returns a `dyn Error`.
+Use an error set when a caller can act on the errors, and `dyn Error` when it only reports them, or adds context: `x? "reading config"` returns a `dyn Error`.
 
 ### main
 
@@ -1398,7 +1517,7 @@ Used in `match` arms, and in `if let`, `while let` and `let` (section 6):
 | `Variant` (uppercase) | a payload-less variant |
 | `Variant(p1, p2)` | a variant, matching its payload against sub-patterns |
 | `Enum.Variant(...)`, `geo.Variant(...)`, `geo.Enum.Variant(...)` | a variant, qualified by its enum, its module or both |
-| `ParseError(p)`, `grpc.Status(p)` | one of the errors of an error set, by the name of its type, matching it against `p` (section 4) |
+| `Card(p)`, `Int(p)`, `grpc.Status(p)` | one of the types of a union, by its name, matching the value against `p` (section 4) |
 | `(p1, p2)` | a tuple, matching each item |
 | `[]`, `[p1, p2]` | a list of exactly that length, matching each item |
 | `[p1, ..]`, `[.., pn]`, `[p1, ..rest]` | a list at least that long; `..rest` binds the items it skips, as a list |
@@ -2886,7 +3005,7 @@ String interpolation and `to_str()` use these rules. At the top level a `Str` pr
 | capability | `<Net>` |
 | `secret.Secret` | `***`, and by itself in a string it is error E0201 (section 19, secret) |
 
-An error in an error set prints as it would by itself.
+A value in a union prints as it would by itself.
 
 ## 14. Optimizations that affect observable behavior
 
@@ -3000,7 +3119,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0165 | a `unit` declaration that is not one: built in, counted in itself, less than 1 or too large (section 4) |
 | E0166 | a `bits` type that is not one: a base other than `UInt8` to `UInt64`, no fields, two that share a bit, one past the end, or one of a type that bits cannot be (section 4, Bits types) |
 | E0167 | a number written for a field of a `bits` type that has more bits than the field |
-| E0168 | an error set, `A \| B`, with a member that is not an error known by name, two types of one name, or more than 16 members (section 4) |
+| E0168 | a union, `A \| B`, with a member that cannot be in one, two types of one name, or more than 16 members (section 4) |
 | E0169 | something a microcontroller or a virtual machine has not, in a program for one (section 17, Microcontrollers, Virtual machines), or `root.chip` in a program for a computer |
 | E0170 | a `device` or `chip` that is not one: a register that overlaps another, is not at a multiple of its size or is of a type a register cannot hold; or a device used as a struct; or an interrupt whose number is taken or that the board has not (section 4, Devices, Interrupts) |
 | E0171 | a function that runs in an interrupt and takes memory, waits, or calls what is not known where it is given (section 4, Interrupts) |
@@ -3010,6 +3129,11 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0175 | a call not shown to keep a `requires`, in a function marked `@proven` or with `limen check --prove` (section 4, Contracts) |
 | E0176 | a function not shown to keep its own `ensures`, in the same places |
 | E0177 | a `@must_finish` value where it could be copied or dropped, or taken apart outside the file of its type |
+| E0180 | the type after a variant's `->` is not the enum itself, or has a type parameter inside another type (section 4, Variants that fix a type) |
+| E0181 | a pattern for a variant that the value's type cannot have, or whose type is not known where the variant says something of it (section 4) |
+| E0182 | an effect that could outlive its `handle`: stored, returned, sent, given to a task, or used in a closure that may be kept (section 4, Effects) |
+| E0183 | a `handle` that does not answer each operation of an effect once, or answers something that is not an effect (section 4, Effects) |
+| E0184 | `return` or `?` leaving a `handle`, a `stop` outside an arm, or a variable changed on one side of a `handle` and used on the other (section 4, Effects) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -3077,7 +3201,7 @@ A panic unwinds the stack up to the boundary: everything the abandoned code owne
 EBNF. `NL` is a newline, as described in section 2. `UPPER` is an `IDENT` that starts with a capital letter. A character-level version for constrained decoding, with the newline rules spelled out, is in [grammar/limen.gbnf](grammar/limen.gbnf). `{ x }` means zero or more, and `[ x ]` means optional.
 
 ```
-program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | alias | unit ) | test | bench | fuzz | foreign } ;
+program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | effect | alias | unit ) | test | bench | fuzz | foreign } ;
 attr       = "@" IDENT [ "(" literal { "," literal } ")" ] ;   (* no space after "@"; section 4 lists the set *)
            | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
@@ -3091,6 +3215,7 @@ range      = bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) boun
 bound      = [ "-" ] INT ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
+effect     = "effect" IDENT [ bgenerics ] "{" { "fn" IDENT "(" "self" { "," param } ")" [ "->" type ] ( "," | NL ) } "}" ;
 test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" | forall | "for" "all" "orders" ] block ;
 forall     = "for" "all" "(" param { "," param } [ "," ] ")" ;
 fuzz       = "fuzz" STRING [ "(" [ tparams ] ")" ] forall [ "from" "[" expr { "," expr } [ "," ] "]" ] block ;
@@ -3109,8 +3234,8 @@ struct     = "struct" IDENT [ bgenerics ] "{" [ field { sep field } [ sep ".." ]
 field      = { attr } [ "pub" ] IDENT ":" type { attr }   (* the attributes after it on the type's line *)
            | [ "pub" ] [ IDENT "." ] UPPER [ "[" typearg { "," typearg } "]" ] ;   (* an embedded struct *)
 enum       = "enum" IDENT [ bgenerics ] "{" [ variant { sep variant } [ sep ".." ] [ "," ] | ".." [ "," ] ] "}" ;
-variant    = { attr } IDENT [ "(" type { "," type } ")" ] { attr } ;   (* on the variant's line *)
-type       = type1 { "|" type1 } ;               (* an error set; the first "|" on the same line *)
+variant    = { attr } IDENT [ "(" type { "," type } ")" ] [ "->" type ] { attr } ;   (* on the variant's line *)
+type       = type1 { "|" type1 } ;               (* a union; the first "|" on the same line *)
 type1      = "dyn" bound                          (* an interface value *)
            | "(" type "," type { "," type } ")"     (* a tuple *)
            | IDENT [ "." IDENT ] [ "[" typearg { "," typearg } "]" ]
@@ -3154,11 +3279,14 @@ primary    = ( INT | FLOAT ) [ IDENT ]             (* a unit right after a numbe
            | "match" expr_ns "{" { pattern [ "if" expr ] "=>" expr ( "," | NL ) } "}"
            | "select" "{" { selarm ( "," | NL ) } "}"
            | "|" [ cparam { "," cparam } ] "|" expr | "||" expr
-           | "group" IDENT [ "interleaved" ] [ "until" expr ] block ;   (* until clock.after(ms) or ch.recv() *)
+           | "group" IDENT [ "interleaved" ] [ "until" expr ] block   (* until clock.after(ms) or ch.recv() *)
+           | "handle" IDENT ":" type "{" { IDENT "(" [ hname { "," hname } [ "," ] ] ")" "=>" expr ( "," | NL ) } "}" "in" expr
+           | "stop" expr ;                      (* in an arm of a `handle`; the expression starts on its line *)
+hname      = IDENT ;                            (* an operation's parameter, or `_` *)
 selarm     = ( IDENT "=" expr | expr | "_" ) [ "if" expr ] "=>" expr ;
                                                 (* ch.recv(), ch.send(v) or clock.after(ms) *)
 init       = IDENT [ ":" expr ] ;
-cparam     = IDENT [ ":" type ] | "mut" IDENT ":" type ;   (* a `mut` closure parameter has its type; an error set in parentheses *)
+cparam     = IDENT [ ":" type ] | "mut" IDENT ":" type ;   (* a `mut` closure parameter has its type; a union in parentheses *)
 pattern    = alt { "|" alt } [ "as" IDENT ] ;  (* an or-pattern, named; not in `let`, `for` or a table test *)
 alt        = "_" | IDENT | [ "-" ] INT | STRING | "true" | "false"
            | IDENT [ "." IDENT [ "." IDENT ] ] [ "(" items ")" ]

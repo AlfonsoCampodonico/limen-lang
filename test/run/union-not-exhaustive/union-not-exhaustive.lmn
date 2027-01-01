@@ -1,0 +1,11 @@
+fn f(x: Int | Str | Bool) -> Int {
+    match x {
+        1 => 1,
+        Str(_) => 2,
+        true => 3,
+    }
+}
+
+fn main(root: Root) {
+    root.stdout.print("{f(1)}")
+}

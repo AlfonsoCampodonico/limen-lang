@@ -1,0 +1,64 @@
+enum Expr[T] {
+    Num(Int) -> Expr[Int],
+    Flag(Bool) -> Expr[Bool],
+    Add(Expr[Int], Expr[Int]) -> Expr[Int],
+    Eq(Expr[Int], Expr[Int]) -> Expr[Bool],
+    If(Expr[Bool], Expr[T], Expr[T]),
+}
+
+fn eval[T](e: Expr[T]) -> T {
+    match e {
+        Num(n) => n,
+        Flag(b) => b,
+        Add(a, b) => eval(a) + eval(b),
+        Eq(a, b) => eval(a) == eval(b),
+        If(c, a, b) => if eval(c) { eval(a) } else { eval(b) },
+    }
+}
+
+fn show[T](e: Expr[T]) -> Str {
+    match e {
+        Num(n) => "{n}",
+        Flag(b) => "{b}",
+        Add(a, b) => "({show(a)} + {show(b)})",
+        Eq(a, b) => "({show(a)} == {show(b)})",
+        If(c, a, b) => "if {show(c)} then {show(a)} else {show(b)}",
+    }
+}
+
+// only what an `Expr[Int]` can be
+fn constant(e: Expr[Int]) -> Option[Int] {
+    match e {
+        Num(n) => Some(n),
+        Add(a, b) => Some(constant(a)? + constant(b)?),
+        If(..) => None,
+    }
+}
+
+fn same[T](a: Expr[T], b: Expr[T]) -> Bool {
+    match (a, b) {
+        (Num(x), Num(y)) => x == y,
+        (Flag(x), Flag(y)) => x == y,
+        (Add(a, b), Add(c, d)) | (Eq(a, b), Eq(c, d)) => same(a, c) && same(b, d),
+        (If(a, b, c), If(d, e, f)) => same(a, d) && same(b, e) && same(c, f),
+        _ => false,
+    }
+}
+
+fn both[T](a: Expr[T], b: Expr[T]) -> Str {
+    match (a, b) {
+        (Num(x), Num(y)) => "{x + y}",
+        (Flag(x), Flag(y)) => "{x && y}",
+        (Num(_), Add(..) | If(..)) | (Flag(_), Eq(..) | If(..)) => "left",
+        (Add(..) | Eq(..) | If(..), _) => "other",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let e = If(Eq(Add(Num(1), Num(2)), Num(3)), Num(10), Num(20))
+    out.print("{show(e)} = {eval(e)}")
+    let b = Eq(e, Num(20))
+    out.print("{show(b)} = {eval(b)} {constant(Add(Num(1), Num(4)))} {constant(e)}")
+    out.print("{same(e, e)} {same(b, Flag(true))} {both(Num(1), Num(2))} {both(Flag(true), b)} {e}")
+}

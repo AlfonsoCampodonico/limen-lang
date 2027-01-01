@@ -763,9 +763,27 @@ fn no_generic(mut self: Walk, cx: env.Cx, mut st: env.State, name: Str, e: ast.E
     }
 }
 
+// A call that the compiler wrote for a `handle` (checker.write_handle).
+fn cell_call(st: env.State, e: ast.Expr) -> Option[(Str, List[ast.Expr])] {
+    match env.form(st.rewrites, e) {
+        ECall(ast.Expr { desc: EVar(n), .. }, args) if n.starts_with("#") => Some((n, args)),
+        _ => None,
+    }
+}
+
 // `e` as a value that goes on to what it is part of, or is the result.
 fn flow(mut self: Walk, cx: env.Cx, mut st: env.State, e: ast.Expr) {
     let t = st.type_of(e)
+    if let Some((name, args)) = cell_call(st, e) {
+        if (name == "#none" || name == "#cell") && let Misplaced(what, _) = kind(cx, st, t) {
+            self.say(mut st, diag.error("E0177", e.span, "a `{what}` must be finished, so a `handle` with a `stop` cannot give one, nor change a variable that has one").note("finish it under the `handle`, and give what is left"))
+        }
+        // (the cell comes first, but for `#try`)
+        for a in if name == "#try" { args.take(1) } else { args.skip(1) } {
+            self.flow(cx, mut st, a)
+        }
+        return
+    }
     if let Misplaced(what, by) = kind(cx, st, t) {
         self.say(mut st, misplaced(e.span, what, by))
         if !self.quiet {
@@ -938,8 +956,8 @@ fn flow(mut self: Walk, cx: env.Cx, mut st: env.State, e: ast.Expr) {
             self.pop_frame(cx, mut st)
             self.meet(mut st, before, self.now)
         },
-        // expanded when modules load
-        EPipe(..) | EIfLet(..) => {},
+        // expanded when modules load, or once checked (checker.write_handle)
+        EPipe(..) | EIfLet(..) | EHandle(_) | EStop(_) => {},
     }
 }
 

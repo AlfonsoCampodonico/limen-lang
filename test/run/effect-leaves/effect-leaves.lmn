@@ -1,0 +1,52 @@
+// An effect lasts as long as its `handle`, so nothing may keep one.
+use list
+
+effect Ask {
+    fn ask(self, what: Str) -> Int
+}
+
+struct S {
+    a: Ask,
+}
+
+enum E {
+    A(Ask),
+}
+
+fn ret(a: Ask) -> Ask { a }
+
+fn keep(f: fn() -> Int) -> List[fn() -> Int] { [f] }
+
+fn call(f: fn() -> Int) -> Int { f() }
+
+fn pass(f: fn() -> Int) -> Int { call(f) }
+
+fn gen(a: Ask) -> Iter[Int] {
+    yield a.ask("x")
+}
+
+fn id[T](x: T) -> T { x }
+
+// closures that are only called may use one
+fn fine(a: Ask) -> Int {
+    pass(|| a.ask("p")) + (list.find_index([1], |x| x == a.ask("")) ?? 0) + [1].map(|x| a.ask("")).sum()
+}
+
+fn bad(a: Ask, ch: Chan[Int]) {
+    let b = a
+    let c = [a]
+    let d = a.ask
+    let f = || a.ask("x")
+    let g = keep(|| a.ask("x"))
+    let h = id(a)
+    let t = group g {
+        g.go(|| a.ask("t"))
+    }
+    let m = Ask { ask: |w| 1 }
+    let z: List[Ask] = []
+    let it = [1, 2].iter().map(|x| a.ask("x"))
+    let fs = [fine]
+    let r = handle v: Ask { ask(_) => 1 } in v
+}
+
+fn main() {}
