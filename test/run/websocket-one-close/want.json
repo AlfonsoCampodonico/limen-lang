@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "websocket-one-close.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1"],
+  "args": [],
+  "stdout": "Ok(\"/messages bytes([136, 2, 3, 232])\")\nOk(\"/messages bytes([136, 2, 3, 232])\")\nOk(\"/fold bytes([136, 2, 3, 232])\")\nOk(\"/fold bytes([136, 2, 3, 232])\")\nOk(\"/answer bytes([136, 2, 3, 232])\")\nOk(\"/answer bytes([136, 2, 3, 232])\")\n",
+  "stderr": "",
+  "exit": 0
+}

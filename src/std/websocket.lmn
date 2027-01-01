@@ -35,6 +35,9 @@ pub struct Socket {
     // writes frames, one task at a time: a pong of the one that receives
     // must not meet a message that another sends
     write: fn(Str) -> Result[(), IoError],
+    // true the first time it is asked: an end sends one close, and a close
+    // that answers its own gets none
+    may_close: fn() -> Bool,
     // what the server sent right behind its handshake
     early: Str,
     protocol: Str,
@@ -49,7 +52,8 @@ fn socket(conn: Conn, rand: Option[Rand], early: Str = "", protocol: Str = "", p
         defer turn.recv()
         conn.write(frames)
     }
-    Socket { conn, rand, write, early, protocol, packed }
+    let closes = atomic(0)
+    Socket { conn, rand, write, may_close: || closes.swap(1) == 0, early, protocol, packed }
 }
 
 // The protocol both ends agreed on, "" for none.
@@ -280,8 +284,11 @@ pub fn ping(self: Socket, data: Str = "") -> Result[(), IoError] {
 }
 
 // Start closing: tell the other end, which answers, and `fold_messages`
-// then ends. 1000 is a normal close.
+// then ends. 1000 is a normal close. Closing again does nothing.
 pub fn close(self: Socket, code: Int = 1000, reason: Str = "") -> Result[(), IoError] {
+    if !(self.may_close)() {
+        return Ok(())
+    }
     let mut payload = bytes_of(0, 2)
     payload.put_u16_be(0, code.to_uint16())
     payload.push_all(reason.to_bytes())
@@ -390,10 +397,7 @@ fn fold_frames[T](ws: Socket, stop: Option[Chan[()]], init: T, f: fn(T, Message)
             },
             Ping(p) => ws.frame(10, p)?,
             Closing(p) => {
-                // the answer to the close this end sent gets none
-                if stop.is_none() || watching.is_some() {
-                    let _ = ws.frame(8, p.slice(0, 2.min(p.len())))
-                }
+                answer_close(ws, p)
                 ws.conn.close()
                 return Ok(f(acc, closed_by(p)))
             },
@@ -439,7 +443,7 @@ pub fn next(mut self: Messages) -> Result[Option[Message], IoError] {
             Ping(p) => self.ws.frame(10, p)?,
             Closing(p) => {
                 self.over = true
-                let _ = self.ws.frame(8, p.slice(0, 2.min(p.len())))
+                answer_close(self.ws, p)
                 self.ws.conn.close()
                 return Ok(Some(closed_by(p)))
             },
@@ -471,6 +475,14 @@ fn broken[T](ws: Socket, code: Int, why: Str) -> Result[T, IoError] {
     let _ = ws.close(code, why)
     ws.conn.close()
     Err(Failed("websocket: the other end sent {why}"))
+}
+
+// A close of the other end is answered with its code, unless it is itself the
+// answer to this end's.
+fn answer_close(ws: Socket, p: Bytes) {
+    if (ws.may_close)() {
+        let _ = ws.frame(8, p.slice(0, 2.min(p.len())))
+    }
 }
 
 fn closed_by(p: Bytes) -> Message {
@@ -568,7 +580,7 @@ fn answer_frames(ws: Socket, stop: Option[Chan[()]], f: fn(Message, mut Replies)
             },
             Ping(p) => put_frame(mut to.out, to.rand, 10, p),
             Closing(p) => {
-                if stop.is_none() || watching.is_some() {
+                if (ws.may_close)() {
                     put_frame(mut to.out, to.rand, 8, p.slice(0, 2.min(p.len())))
                 }
                 let _ = to.write(ws)

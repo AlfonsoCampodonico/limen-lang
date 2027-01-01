@@ -1,0 +1,65 @@
+// An end sends one close: the other end's answer to it gets none.
+use http
+use websocket
+
+// The close frames in what a server sends to one that says "bye", or that
+// closes first.
+fn closes(net: Net, port: Int, path: Str, first: Str) -> Result[Str, IoError] {
+    let c = net.connect("127.0.0.1:{port}")?
+    c.write("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")?
+    let mut got = ""
+    while !got.contains("\r\n\r\n") {
+        got = got + c.read()?
+    }
+    got = got.slice((got.index_of("\r\n\r\n") ?? 0) + 4, got.len())
+    c.write(first)?
+    if first != close() {
+        while got.len() < 4 {
+            got = got + c.read()?
+        }
+        c.write(close())?
+    }
+    while let Ok(more) = c.read() && more != "" {
+        got = got + more
+    }
+    Ok("{path} {got.to_bytes()}")
+}
+
+fn close() -> Str {
+    bytes([0x88, 130, 0, 0, 0, 0, 3, 232]).to_str()
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let l = root.listen.on("127.0.0.1:0")?
+    let port = l.port()
+    let bye = bytes([0x81, 131, 0, 0, 0, 0, 98, 121, 101]).to_str()
+    let _ = group g {
+        g.go(|| {
+            let _ = http.accept_forever(l, |c| http.serve_stream(c, |r, conn| {
+                let ws = websocket.accept(r, conn)?
+                if r.path == "/messages" {
+                    let mut ms = websocket.messages(ws)
+                    while let Some(m) = ms.next()? {
+                        if let Text(_) = m { ws.close()? }
+                    }
+                    Ok(())
+                } else if r.path == "/fold" {
+                    websocket.fold_messages(ws, (), |_, m| if let Text(_) = m {
+                        let _ = ws.close()
+                    })
+                } else {
+                    websocket.answer_messages(ws, |m, mut _out: websocket.Replies| if let Text(_) = m {
+                        let _ = ws.close()
+                    })
+                }
+            }))
+        })
+        for path in ["/messages", "/fold", "/answer"] {
+            for first in [bye, close()] {
+                root.stdout.print("{closes(root.net, port, path, first)}")
+            }
+        }
+        l.close()
+    }
+    Ok(())
+}
