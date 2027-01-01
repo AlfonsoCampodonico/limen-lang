@@ -1,0 +1,30 @@
+struct Db {
+    url: Str,
+}
+
+fn exec(self: Db, q: Str) -> Result[Int, Str] { Ok(q.len()) }
+
+@must_finish
+struct Tx {
+    Db,
+}
+
+fn commit(self: Tx) -> Result[(), Str] {
+    let Tx { .. } = self
+    Ok(())
+}
+
+fn rollback(self: Tx) {
+    let Tx { .. } = self
+}
+
+fn begin(self: Db) -> Tx { Tx { Db: self } }
+
+fn pay(db: Db) -> Result[(), Str] {
+    let tx = db.begin()
+    tx.exec("UPDATE a")?
+    tx.exec("UPDATE b")?
+    tx.commit()
+}
+
+fn main() {}

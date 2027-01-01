@@ -24,8 +24,6 @@ keep what was done and why, release by release.
 
 The language, the library and the tools:
 
-- Contracts proven when the program builds, where they are mostly checked
-  when it runs today.
 - Distinct types that need no range (`type UserId = Int` is an alias today).
 
 ### Waiting
@@ -62,7 +60,9 @@ out on iOS.
   `limen audit`, which finds packages with known security problems,
   requests to an API that are carried out once however often they are sent
   (`once` in `api`, and `idempotency`), an `http` client that asks a
-  failing server again and leaves one alone that keeps failing (`http.guard`).
+  failing server again and leaves one alone that keeps failing
+  (`http.guard`), and contracts proven when the program builds (`@proven`,
+  `limen check --prove`), which a release build then does not check.
   A Kubernetes operator builds again in 0.2 to 0.5 s after most edits, where
   it took 1.6 to 3 s. `xs.par_map(f)` is a `map` on every core, and tests can
   try every order of their tasks (`for all orders`).
@@ -705,6 +705,12 @@ of it breaks code, so it can land in a 1.x.
   half-finished work (a pod created, a stream opened) without the flag that
   `defer if !done { ... }` needs. Left out: handing the error to the cleanup
   (Zig's `errdefer |e|`), since a panic or a cancellation has none.
+- Values that must be finished, done: `@must_finish` on a struct or an enum,
+  and a program that can lose a value of it does not compile (SPEC.md section
+  4). `db.begin()` of `sql`, `postgres` and `mysql` gives such a transaction,
+  for steps that do not fit in `db.transaction`'s closure. Left for later: such
+  values in lists and channels, and a closure that the compiler knows runs
+  once.
 - Error sets, done: `Result[T, IoError | ParseError]` names the errors a
   function returns, `?` puts each into the set, and a `match` is checked
   for all of them (SPEC.md section 4). After arms for some, a name holds

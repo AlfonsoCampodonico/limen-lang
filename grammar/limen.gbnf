@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat stag ("pub" sp1)? struct | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat (must asep (dep asep)? | dep asep must asep) ("pub" sp1)? (struct | enum) | plat stag ("pub" sp1)? struct | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (proven asep (dep asep)? | dep asep proven asep) ("pub" sp1)? fn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`, or a new one:
 # `type Port = Int where 1..=65535`, `type UserId = distinct Int`
@@ -64,6 +64,8 @@ contract ::= (sp1 | sp "\n" ws) ("requires" | "ensures") sp1 expr
 # which the checker says (E0162)
 const    ::= "@const"
 constfn  ::= "fn" sp1 ident sp bgenerics? sp "(" ws (nsparam (isep dparam)* (ws ",")?)? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)
+# a function or a method whose contracts the compiler has to prove
+proven   ::= "@proven"
 # a parameter with a default value, a constant: `sep: Str = ", "`
 # a function marked `@encode` or `@decode`, which is not a method: its first
 # parameter is not `self`
@@ -115,7 +117,7 @@ valfd    ::= value sp1 vnd2 | vnum sp1 vald | dep sp1 valf
 value    ::= "@value(" ws int (ws ",")? ws ")"
 
 # ---------- attributes ----------
-# Only the ten the compiler knows: `@deprecated("msg")` before a
+# Only those the compiler knows: `@deprecated("msg")` before a
 # declaration (on its line or the lines above), a field or a variant;
 # `@key("k")` before a field, each with one plain one-line
 # string; `@field(n)` before a field or a variant with at most one value,
@@ -124,6 +126,8 @@ value    ::= "@value(" ws int (ws ",")? ws ")"
 # `@encode` or `@decode`, without arguments, before a function that is not a
 # method; `@export`, without arguments, before such a function too;
 # `@const`, without arguments, before one that takes nothing;
+# `@proven`, without arguments, before a function or a method;
+# `@must_finish`, without arguments, before a struct or an enum;
 # `@derive(...)` before a struct or an enum, with the names of what
 # the compiler writes for it, each at most once (which a grammar does not
 # count); `@tag(...)` before a struct or after a field's type, with plain
@@ -175,6 +179,7 @@ vafd     ::= vaf ad? | ad vaf?
 conv     ::= "@encode" | "@decode"
 # a struct's `@tag`, with the others that go before one, in any order
 stag     ::= tag asep (der asep (dep asep)? | dep asep (der asep)?)? | der asep (tag asep (dep asep)? | dep asep tag asep) | dep asep (tag asep (der asep)? | der asep tag asep)
+must     ::= "@must_finish"
 der      ::= "@derive(" ws dname (isep dname)* (ws ",")? ws ")"
 dname    ::= "eq" | "ord" | "hash" | "show" | "default" | "shape"
 asep     ::= sp1 | sp "\n" ws

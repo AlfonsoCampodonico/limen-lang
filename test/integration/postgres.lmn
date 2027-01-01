@@ -20,6 +20,21 @@ fn login(root: Root, address: Str, weak: Bool) -> Str {
     }
 }
 
+// Changes the note of sample 1 with `q` in the same transaction, which it
+// commits although `q` may fail when `go_on`.
+fn renamed(db: postgres.Db, note: Str, q: postgres.Query, go_on: Bool) -> Result[Option[Sample], IoError] {
+    let tx = db.begin()?
+    errdefer tx.rollback()
+    tx.exec(postgres"UPDATE samples SET note = {note} WHERE id = {1}")?
+    let ran = tx.exec(q)
+    if !go_on {
+        let _ = ran?
+    }
+    let s: Option[Sample] = tx.one(postgres"SELECT * FROM samples WHERE id = {1}")?
+    tx.commit()?
+    Ok(s)
+}
+
 fn main(root: Root) -> Result[(), IoError] {
     root.stdout.print("md5 refused: {login(root, "postgres://mduser:mdpw@127.0.0.1:PGPORT/app?sslmode=disable", false)}")
     root.stdout.print("cleartext refused: {login(root, "postgres://plain:plainpw@127.0.0.1:PGPORT/app?sslmode=disable", false)}")
@@ -79,6 +94,19 @@ fn main(root: Root) -> Result[(), IoError] {
     root.stdout.print("one more: {first()} {first()}")
     db.exec(postgres"DISCARD ALL")?
     root.stdout.print("discarded: {first()} {first()}, kept {kept()}")
+
+    // a transaction the program finishes itself
+    let note_of = || db.query_one(postgres"SELECT note FROM samples WHERE id = {1}").map(|r| r.map(|r| r.text("note")))
+    root.stdout.print("{renamed(db, "one", postgres"SELECT 1", false).map(|s| s.map(|s| s.note))} {note_of()}")
+    root.stdout.print("{renamed(db, "two", postgres"SELECT nothing", false).is_ok()} {note_of()}")
+    root.stdout.print("{renamed(db, "three", postgres"SELECT nothing", true).is_ok()} {note_of()}")
+    // a statement in it failed, so Postgres rolls back what it is told to commit
+    let tx = db.begin()?
+    let _ = tx.exec(postgres"SELECT nothing")
+    root.stdout.print("{tx.commit()}")
+    root.stdout.print("{db.transaction(|| Ok(db.exec(postgres"SELECT nothing").is_ok()))}")
+    let tx = db.begin()?
+    root.stdout.print("{db.begin().map(|t| t.rollback())} {tx.rollback()}")
 
     // the pool: 20 tasks share 4 connections
     let pool = postgres.pool(root.net, root.rand, address, 4)?

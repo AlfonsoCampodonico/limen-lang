@@ -1,0 +1,6 @@
+interface Shape {
+    @proven
+    fn area(self) -> Int
+}
+
+fn main() {}

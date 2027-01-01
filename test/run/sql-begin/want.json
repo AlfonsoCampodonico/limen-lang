@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "sql-begin.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "Ok(70) [Account { name: \"ana\", cents: 70 }, Account { name: \"bo\", cents: 30 }]\nErr(NotFound(\"cy\")) [Account { name: \"ana\", cents: 70 }, Account { name: \"bo\", cents: 30 }]\nErr(Failed(\"sql: exec: CHECK constraint failed: cents >= 0\")) [Account { name: \"ana\", cents: 70 }, Account { name: \"bo\", cents: 30 }]\nOk(0) [Account { name: \"ana\", cents: 70 }, Account { name: \"bo\", cents: 30 }]\nErr(Failed(\"sql: a transaction is already open on this connection\"))\nErr(Failed(\"sql: a transaction is already open on this connection\"))\nOk(())\nErr(Failed(\"sql: FOREIGN KEY constraint failed\"))\nOk(())\n",
+  "stderr": "",
+  "exit": 0
+}

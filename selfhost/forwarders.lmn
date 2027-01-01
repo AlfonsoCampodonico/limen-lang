@@ -237,6 +237,21 @@ fn forwarder(structs: Map[Str, ast.StructDecl], s: ast.StructDecl, path: List[St
     Some((f, id + 2))
 }
 
+// Whether the compiler writes `d` anew for each type it is called with, as
+// `db.all(q)` of std's `sql` (derive.lmn): its body only says so. A
+// forwarder would call it with no type known; `tx.all(q)` still calls it
+// through the field, and no interface has a generic method to satisfy.
+fn converts(d: ast.FnDecl) -> Bool {
+    let says = |x: ast.Expr| match x.desc {
+        ECall(_, [arg]) => match arg.desc {
+            EStr([SPLit(t)]) => t.contains(": the compiler writes this for each "),
+            _ => false,
+        },
+        _ => false,
+    }
+    !d.generics.is_empty() && d.body.tail.map(says) ?? false
+}
+
 // The forwarders for every method promoted onto a struct of `items`, and
 // the next free expression id.
 pub fn forwarders(items: List[ast.Item], next: Int) -> (List[ast.Item], Int) {
@@ -247,7 +262,7 @@ pub fn forwarders(items: List[ast.Item], next: Int) -> (List[ast.Item], Int) {
             IStruct(s) => {
                 structs[s.name] = s
             },
-            IFn(d) if d.test.is_none() && d.name.contains(":") && !d.name.ends_with("$") => {
+            IFn(d) if d.test.is_none() && d.name.contains(":") && !d.name.ends_with("$") && !converts(d) => {
                 methods[d.name] = d
             },
             _ => {},

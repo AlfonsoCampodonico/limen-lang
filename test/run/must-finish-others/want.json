@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "must-finish-others.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "3 4\n(5, \"five\")\n6 2\nlent!! lease.Lease { name: \"lent!!\" }\n4 10\np!! p!!+1\n3\n1 2\ny1 x1\n5 10 23 22\n8 [0, 1, 2]\n7 None Some(4) 18\n",
+  "stderr": "",
+  "exit": 0
+}

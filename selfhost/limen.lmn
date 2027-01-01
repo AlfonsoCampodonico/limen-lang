@@ -230,18 +230,18 @@ fn main(root: Root) -> Int {
     let tm = phases.timer(root.env, err, root.clock)
     let cx = Ctx { out: root.stdout, err, fs: root.fs, place, git, tm, stamps: stamp.config(root.env, place, tm), platform: |on| target.platform(on, root.exec, root.env), vm: false, tasks: root.env.get("PATH").is_some() }
     match args {
-        ["check"] => check_project(cx, None, false, false),
-        ["check", "--json"] => check_project(cx, None, true, false),
-        ["check", file] if file != "--strict" => check(cx, file),
-        ["check", ..rest] if rest.contains("--strict") => {
-            let files = rest.filter(|a| a != "--strict" && a != "--json")
-            if let Some(a) = rest.find(|a| a.starts_with("-") && a != "--strict" && a != "--json") {
+        ["check"] => check_project(cx, None, false, false, false),
+        ["check", "--json"] => check_project(cx, None, true, false, false),
+        ["check", file] if file != "--strict" && file != "--prove" => check(cx, file),
+        ["check", ..rest] if rest.contains("--strict") || rest.contains("--prove") => {
+            let files = rest.filter(|a| !a.starts_with("-"))
+            if let Some(a) = rest.find(|a| a.starts_with("-") && a != "--strict" && a != "--json" && a != "--prove") {
                 return die_usage(err, "unknown check option " + a)
             }
             if files.len() > 1 {
                 return die_usage(err, "check takes at most one FILE")
             }
-            check_project(cx, files.get(0), rest.contains("--json"), true)
+            check_project(cx, files.get(0), rest.contains("--json"), rest.contains("--strict"), rest.contains("--prove"))
         },
         ["caps", ..rest] if rest.contains("--diff") => caps_diff_args(cx, root.exec, root.env, root.rand, rest),
         ["caps", ..rest] => {
@@ -640,7 +640,7 @@ fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How, called: List[Str
                 // only the files with a conversion or a use of one are not as
                 // they were
                 let kept = c.parts.filter(|k, _| !x.changed.contains(k))
-                (p, typecheck.check(p, methods, { how with written: true, declared: Some(c.declared), kept }))
+                (p, { typecheck.check(p, methods, { how with written: true, declared: Some(c.declared), kept }) with shown: c.shown })
             },
         },
         _ => (p, c),
@@ -881,7 +881,10 @@ fn no_project(err: Stderr, what: Str) -> Int {
 // every check that only finds mistakes runs too, and any of them fails the
 // command: the checker's warnings and `limen lint`'s default rules count as
 // errors.
-fn check_project(cx: Ctx, file: Option[Str], json: Bool, strict: Bool) -> Int {
+//
+// With `prove` (`check --prove`), a contract that is not shown to hold is an
+// error (selfhost/prove.lmn), and the last line says how many were.
+fn check_project(cx: Ctx, file: Option[Str], json: Bool, strict: Bool, prove: Bool) -> Int {
     let files = match file {
         Some(f) => [f],
         None => match project_files(cx) {
@@ -897,12 +900,17 @@ fn check_project(cx: Ctx, file: Option[Str], json: Bool, strict: Bool) -> Int {
     let mut bad = 0
     let mut said: List[Str] = []
     let mut callers: List[Str] = []
+    let mut shown: Map[Str, Int] = map()
     for file in files {
         if !cx.fs.exists(cx.place.locate(file)) {
             cx.err.print("limen: {file}: No such file or directory")
             return 2
         }
-        let f = with_consts(cx, file, front(cx, file))
+        let p = loader.load(cx.fs, sources.std(), cx.place, file, loading(cx))
+        let f = with_consts(cx, file, checked_with(cx, p, { typecheck.everything() with prove }))
+        for (at, n) in f.checked.map(|c| c.shown) ?? [] {
+            shown[at] = n
+        }
         let lints = if strict && f.errors.is_empty() { lints_of(f, false) } else { [] }
         if !f.errors.is_empty() || strict && !(f.warnings + lints).is_empty() {
             bad = bad + 1
@@ -943,7 +951,8 @@ fn check_project(cx: Ctx, file: Option[Str], json: Bool, strict: Bool) -> Int {
         if warnings > 0 {
             cx.err.print(count(warnings, "warning"))
         }
-        cx.out.print("ok ({count(files.len(), "file")})")
+        let proofs = if prove { ", {count(shown.values().sum(), "contract")} proven" } else { "" }
+        cx.out.print("ok ({count(files.len(), "file")}{proofs})")
         for l in callers {
             cx.out.print(l)
         }

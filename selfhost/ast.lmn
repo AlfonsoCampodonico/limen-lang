@@ -455,6 +455,9 @@ pub struct FnDecl {
     // `@const`: the compiler runs it, and calls get the value it worked
     // out (selfhost/consts.lmn); the attribute's span
     pub konst: Option[Span],
+    // `@proven`: its contracts, and those of what it calls, must be shown to
+    // hold when it is built (selfhost/prove.lmn)
+    pub proven: Option[Span],
 }
 
 // Whether a function's body (its span) is short enough that a release build
@@ -549,6 +552,9 @@ pub struct StructDecl {
     // address; or `chip Rp2350 { uart0: Uart at 0x4007_0000 }`: the devices
     // of a chip, a device at address 0
     pub device: Option[Device],
+    // `@must_finish`: each value must be finished with (selfhost/finish.lmn);
+    // the attribute's span
+    pub must: Option[Span],
     // std's `secret.Secret`, which shows as `***` wherever a value prints
     // (rename.lmn sets it: no other struct can have it)
     pub hides: Bool,
@@ -717,6 +723,8 @@ pub struct EnumDecl {
     pub plat: Option[(Plat, List[Span])],
     // as StructDecl's
     pub derive: Option[(List[(Str, Span)], Span)],
+    // as StructDecl's
+    pub must: Option[Span],
 }
 
 // The names a `@derive` gives, each with where it is written.

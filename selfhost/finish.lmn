@@ -1,0 +1,1587 @@
+// Values a program must finish with (SPEC 4): those of a struct or an enum
+// marked `@must_finish`, such as a transaction that is to be committed or
+// rolled back. Once a function's types are known, this follows each such
+// value through its body, and refuses a way out that leaves one unfinished
+// (E0173), a use of one that is finished (E0174), and a place that could
+// copy or drop one (E0177).
+//
+// A value is finished with by handing it on: as a plain argument or receiver,
+// as the function's result, in an `Ok`, a `Some` or a tuple, or by taking it
+// apart, which only the file that declares its type may do. `mut` lends it.
+//
+// A `defer` or `errdefer` that finishes a variable covers the ways out after
+// it. It runs only while the variable is not finished yet, which the program
+// keeps in a variable of its own, `open$1`, written into the tree here:
+//
+//   errdefer tx.rollback()        let mut open$1 = true
+//                                 errdefer { if open$1 { tx.rollback() } }
+//   tx.commit()                   { open$1 = false; tx }.commit()
+use ast
+use diag
+use env
+use types
+use walk
+
+// What is known of a variable that must be finished, on the way the program
+// took to get here.
+enum Fin {
+    Open,
+    // where it was handed on
+    Done(ast.Span),
+    // done on some of the ways here: only with a cleanup to cover the others
+    Maybe(ast.Span),
+}
+
+struct Var {
+    name: Str,
+    ty: types.Ty,
+    span: ast.Span,
+    // a `mut` parameter: the caller's, lent for the call
+    lent: Bool,
+}
+
+// A `defer` or `errdefer` that finishes variable `of`, and the variable that
+// says whether it still has to.
+struct Cover {
+    of: Int,
+    when: ast.Cleanup,
+    flag: Str,
+    span: ast.Span,
+}
+
+// The names of a block, and the cleanups written in it. A name that is no
+// such value hides an outer one that is.
+struct Frame {
+    names: List[(Str, Option[Int])],
+    covers: List[Cover],
+    // a closure's: what is outside it is out of reach
+    closure: Bool,
+}
+
+// What a loop's `break`s and `continue`s leave behind, and its body's frame.
+struct Loop {
+    frame: Int,
+    breaks: List[Ways],
+    continues: List[Ways],
+}
+
+// Each variable in reach, or that no way leads here.
+struct Ways {
+    fins: Map[Int, Fin],
+    dead: Bool,
+}
+
+// `label$outer` set to 1 (break) or 2 (continue), and where.
+struct Jump {
+    flag: Str,
+    to: Int,
+    span: ast.Span,
+    // whether the next `break` leaves a loop inside the one meant
+    more: Bool,
+}
+
+struct Walk {
+    // where the function returns an `Err` or a `None`, if it can
+    ret: types.Ty,
+    vars: List[Var],
+    now: Ways,
+    // outermost first
+    frames: List[Frame],
+    loops: List[Loop],
+    // `break outer` and `continue outer` are written with a variable when
+    // modules load (rename.lmn, jump): the jump being read, by what its
+    // variable is set to, and those that have left the loops inside so far
+    jump: Option[Jump],
+    jumps: List[(Jump, Ways)],
+    // how many ways out of the function or a loop were met
+    exits: Int,
+    // the variables named in the cleanup being read
+    named: List[Int],
+    cleanup: Bool,
+    flags: Int,
+    temps: Int,
+    said: List[Str],
+    // the variables finished on some way, for what an error says
+    ever: List[Int],
+    // inside a place already refused (E0177)
+    quiet: Bool,
+}
+
+// How a function is left: with an error or `None`, without, or either.
+enum Leaving {
+    Fails,
+    Returns,
+    Breaks,
+}
+
+// ---------- types ----------
+
+// Whether a type's values must be finished with.
+enum Kind {
+    Plain,
+    Must,
+    // one is held where it could be copied or dropped: the value's type, and
+    // what holds it
+    Misplaced(Str, Str),
+}
+
+fn kind(cx: env.Cx, st: env.State, t: types.Ty) -> Kind {
+    match st.subst.repr(t) {
+        TNamed(n, args) => {
+            let inner = first_kind(cx, st, args)
+            let passes = n == "Option" || n == "Result" || ast.is_tuple_name(n)
+            match inner {
+                Must if !passes => Misplaced(must_in(cx, st, args), "a `{env.short(n)}`"),
+                Plain if cx.must.contains(n) => Must,
+                k => k,
+            }
+        },
+        TList(a) => held(cx, st, a, "a list"),
+        TMap(k, v) => match held(cx, st, v, "a map") {
+            Plain => held(cx, st, k, "a map"),
+            x => x,
+        },
+        TArray(a, _) => held(cx, st, a, "an array"),
+        TChan(a) => held(cx, st, a, "a channel"),
+        TShared(a) => held(cx, st, a, "a `Shared`"),
+        TGroup(a) => held(cx, st, a, "a task's result"),
+        TDyn(i, args) => match first_kind(cx, st, args) {
+            Must => Misplaced(must_in(cx, st, args), "a `dyn {env.short(i)}`"),
+            k => k,
+        },
+        _ => Plain,
+    }
+}
+
+fn held(cx: env.Cx, st: env.State, t: types.Ty, by: Str) -> Kind {
+    match kind(cx, st, t) {
+        Must => Misplaced(must_in(cx, st, [t]), by),
+        k => k,
+    }
+}
+
+fn first_kind(cx: env.Cx, st: env.State, ts: List[types.Ty]) -> Kind {
+    let mut found = Plain
+    for t in ts {
+        match kind(cx, st, t) {
+            Plain => {},
+            Must => {
+                found = Must
+            },
+            k => {
+                return k
+            },
+        }
+    }
+    found
+}
+
+// The first type marked `@must_finish` in `ts`, by name.
+fn must_in(cx: env.Cx, st: env.State, ts: List[types.Ty]) -> Str {
+    must_named(cx, st, ts) ?? "?"
+}
+
+fn must_named(cx: env.Cx, st: env.State, ts: List[types.Ty]) -> Option[Str] {
+    for t in ts {
+        let found = st.subst.find_map(t, |u| match st.subst.repr(u) {
+            TNamed(n, _) if cx.must.contains(n) => Some(n),
+            _ => None,
+        })
+        if found.is_some() {
+            return found
+        }
+    }
+    None
+}
+
+fn is_must(cx: env.Cx, st: env.State, t: types.Ty) -> Bool {
+    match kind(cx, st, t) {
+        Must => true,
+        _ => false,
+    }
+}
+
+// The methods that finish with a `n`: those that take it whole and give none
+// back, which code in `file` can call.
+fn finishers(cx: env.Cx, st: env.State, n: Str, file: Int) -> List[Str] {
+    let pre = n + "::"
+    let mut out: List[Str] = []
+    for key in env.keys_in_order(cx.method_owner) {
+        if key.starts_with(pre) && !cx.forwarders.contains(key) && !cx.mut_self(key) && !key.contains("$") {
+            let reach = match cx.method_owner.get(key) {
+                Some((public, home)) => public || home == file,
+                None => false,
+            }
+            let gives = match cx.fns.get(key) {
+                Some(s) => must_named(cx, st, [s.ret]) == Some(n),
+                None => true,
+            }
+            if reach && !gives {
+                out.push(key.slice(pre.len(), key.len()))
+            }
+        }
+    }
+    out
+}
+
+// "`commit` or `rollback`"
+fn either(names: List[Str]) -> Str {
+    let shown = names.map(|n| "`{n}`")
+    match shown {
+        [] => "a function that takes it",
+        [a] => a,
+        _ => shown.take(shown.len() - 1).join(", ") + " or " + shown[shown.len() - 1],
+    }
+}
+
+// The one a cleanup calls: the one named for giving up, if there is one.
+fn gives_up(cx: env.Cx, n: Str, names: List[Str]) -> Option[Str] {
+    let alone = names.filter(|m| (cx.param_names.get(n + "::" + m) ?? []).len() == 1)
+    let best = ["rollback", "roll_back", "cancel", "abort", "discard", "release", "close", "stop"].find(|w| alone.contains(w))
+    match best {
+        Some(m) => Some(m),
+        None => alone.get(0),
+    }
+}
+
+// ---------- declarations ----------
+
+// A value that must be finished with is held by nothing that could copy or
+// drop it: not by a field of a type that need not be finished, nor in a
+// list, a map or a channel in a field or a signature.
+pub fn declarations(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
+    if cx.must.len() == 0 {
+        return
+    }
+    for i in items {
+        match i {
+            IStruct(s) => {
+                no_derive(cx, mut st, s.name, s.derive)
+                for (f, t) in s.fields.zip(cx.sfields.get(s.name) ?? []) {
+                    field(cx, mut st, s.name, f.ty.span, t.1)
+                }
+            },
+            IEnum(e) => {
+                no_derive(cx, mut st, e.name, e.derive)
+                for (v, ts) in e.variants.zip(cx.variants.get(e.name) ?? []) {
+                    for (p, t) in v.payload.zip(ts.1) {
+                        field(cx, mut st, e.name, p.span, t)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+fn no_derive(cx: env.Cx, mut st: env.State, n: Str, d: Option[(List[(Str, ast.Span)], ast.Span)]) {
+    if cx.must.contains(n) && let Some((_, sp)) = d {
+        st.report(diag.error("E0177", sp, "`{env.short(n)}` is `@must_finish`, so nothing can be derived for it").note("what `@derive` writes takes the value whole, and would be where it ends"))
+    }
+}
+
+fn field(cx: env.Cx, mut st: env.State, n: Str, sp: ast.Span, t: types.Ty) {
+    match kind(cx, st, t) {
+        Must if !cx.must.contains(n) => {
+            let what = must_in(cx, st, [t])
+            st.report(diag.error("E0177", sp, "`{env.short(n)}` holds a `{what}`, which must be finished, so it must be finished too").note("mark `{env.short(n)}` with `@must_finish`, and finish the `{what}` in the method that ends it"))
+        },
+        Misplaced(what, by) => st.report(misplaced(sp, what, by)),
+        _ => {},
+    }
+}
+
+fn misplaced(sp: ast.Span, what: Str, by: Str) -> diag.Diag {
+    diag.error("E0177", sp, "a `{what}` must be finished, so it cannot be in {by}, which could copy or drop it").note("it can be in a variable, a parameter, a result, an `Option`, a `Result`, a tuple, or a field of another `@must_finish` type")
+}
+
+// The types of a function's parameters and its result.
+pub fn signature(cx: env.Cx, mut st: env.State, d: ast.FnDecl, s: env.Sig) {
+    if cx.must.len() == 0 {
+        return
+    }
+    for (p, t) in d.params.zip(s.params) {
+        if let Misplaced(what, by) = kind(cx, st, t) {
+            st.report(misplaced(p.ty.span, what, by))
+        }
+    }
+    if let (Misplaced(what, by), Some(r)) = (kind(cx, st, s.ret), d.ret) {
+        st.report(misplaced(r.span, what, by))
+    }
+    if let Some(sp) = d.konst && is_must(cx, st, s.ret) {
+        st.report(diag.error("E0177", sp, "a `@const` function cannot give a `{must_in(cx, st, [s.ret])}`: every call would have the same one, and each must be finished"))
+    }
+}
+
+// ---------- bodies ----------
+
+// Checks the body of `d`, whose types are known, and keeps what the
+// rewritten tree needs (env.State's `ends` and `guards`).
+pub fn body(cx: env.Cx, mut st: env.State, d: ast.FnDecl, s: env.Sig) {
+    if cx.must.len() == 0 || !concerned(cx, st, d, s) {
+        return
+    }
+    // a contract only reads, and a forwarder passes its receiver's field on
+    if contract(d.name) || cx.forwarders.contains(d.name) {
+        return
+    }
+    let mut w = Walk { ret: s.ret, vars: [], now: Ways { fins: map(), dead: false }, frames: [], loops: [], jump: None, jumps: [], exits: 0, named: [], cleanup: false, flags: 0, temps: 0, said: [], ever: [], quiet: false }
+    w.push_frame(false)
+    for (p, t) in d.params.zip(s.params) {
+        w.declare(cx, st, p.name, t, p.span, p.mutable)
+    }
+    w.function_block(cx, mut st, d.body)
+}
+
+fn contract(name: Str) -> Bool {
+    name.ends_with("$requires") || name.ends_with("$ensures")
+}
+
+// Whether anything in `d` is a value that must be finished with.
+fn concerned(cx: env.Cx, st: env.State, d: ast.FnDecl, s: env.Sig) -> Bool {
+    let plain = |t: types.Ty| match kind(cx, st, t) {
+        Plain => true,
+        _ => false,
+    }
+    !s.params.all(plain) || !plain(s.ret) || walk.block(d.body).any(|e| !plain(st.type_of(e)))
+}
+
+// ---------- the walk's own state ----------
+
+fn push_frame(mut self: Walk, closure: Bool) {
+    self.frames.push(Frame { names: [], covers: [], closure })
+}
+
+// A new variable; one that is no such value only hides.
+fn declare(mut self: Walk, cx: env.Cx, st: env.State, name: Str, t: types.Ty, span: ast.Span, lent: Bool) {
+    let last = self.frames.len() - 1
+    if !is_must(cx, st, t) {
+        self.frames[last].names.push((name, None))
+        return
+    }
+    let id = self.vars.len()
+    self.vars.push(Var { name, ty: t, span, lent })
+    self.frames[last].names.push((name, Some(id)))
+    if !self.now.dead && !lent {
+        self.now.fins[id] = Open
+    }
+}
+
+// The variable `name` stands for, and whether a closure is in between.
+fn find(self: Walk, name: Str) -> Option[(Int, Bool)] {
+    let mut crossed = false
+    for f in self.frames.reverse() {
+        for (n, id) in f.names.reverse() {
+            if n == name {
+                return id.map(|k| (k, crossed))
+            }
+        }
+        crossed = crossed || f.closure
+    }
+    None
+}
+
+fn cover_of(self: Walk, id: Int, from: Int) -> Option[Cover] {
+    for f in self.frames.skip(from).reverse() {
+        if let Some(c) = f.covers.find(|c| c.of == id) {
+            return Some(c)
+        }
+    }
+    None
+}
+
+// Where the innermost function or closure begins.
+fn bottom(self: Walk) -> Int {
+    let mut k = self.frames.len() - 1
+    while k > 0 && !self.frames[k].closure {
+        k = k - 1
+    }
+    k
+}
+
+fn say(mut self: Walk, mut st: env.State, d: diag.Diag) {
+    let key = "{d.code} {d.span.file} {d.span.lo}"
+    if !self.now.dead && !self.said.contains(key) && !(self.quiet && d.code == "E0177") {
+        self.said.push(key)
+        st.report(d)
+    }
+}
+
+fn line(cx: env.Cx, sp: ast.Span) -> Int {
+    diag.line_col(cx.files, sp.file, sp.lo).0
+}
+
+fn shown(name: Str) -> Str {
+    if name.contains("$") { "this value" } else { "`{name}`" }
+}
+
+// What ends a variable, for the note of an error about it.
+fn how_to_end(self: Walk, cx: env.Cx, st: env.State, id: Int, file: Int) -> Str {
+    let v = self.vars[id]
+    let n = must_in(cx, st, [v.ty])
+    let names = finishers(cx, st, n, file)
+    "a `{n}` must be finished before it is gone, with {either(names)}"
+}
+
+fn cover_hint(self: Walk, cx: env.Cx, st: env.State, id: Int, file: Int) -> Option[Str] {
+    let v = self.vars[id]
+    match (st.subst.repr(v.ty), v.name.contains("$")) {
+        (TNamed(n, _), false) if cx.must.contains(n) => gives_up(cx, n, finishers(cx, st, n, file)).map(|m| "`errdefer {v.name}.{m}()` after line {line(cx, v.span)} finishes it whenever this function fails"),
+        _ => None,
+    }
+}
+
+// ---------- ways in and out ----------
+
+// Two ways that meet: what is done on one of them alone needs a cleanup that
+// covers the other.
+fn meet(mut self: Walk, mut st: env.State, a: Ways, b: Ways) {
+    if a.dead || b.dead {
+        self.now = if a.dead { b } else { a }
+        return
+    }
+    self.now = a
+    for (id, x) in a.fins.entries() {
+        let y = b.fins.get(id) ?? Open
+        let at = match (x, y) {
+            (Open, Open) | (Done(_), Done(_)) => {
+                continue
+            },
+            (Open, Done(sp)) | (Open, Maybe(sp)) | (Done(sp), _) | (Maybe(sp), _) => sp,
+        }
+        if self.cover_of(id, 0).is_some() {
+            self.now.fins[id] = Maybe(at)
+        } else {
+            let v = self.vars[id]
+            self.say(mut st, diag.error("E0173", at, "{shown(v.name)} is finished here, and not on another way to the same place").note("finish it on each of them, or leave the function on the others"))
+            self.now.fins[id] = Done(at)
+        }
+    }
+}
+
+// The program leaves every frame from `from` on, at `sp`. What is unfinished
+// and was made there must have a cleanup that runs then.
+fn leave(mut self: Walk, cx: env.Cx, mut st: env.State, from: Int, how: Leaving, sp: ast.Span, what: Str) {
+    if self.now.dead {
+        return
+    }
+    self.exits = self.exits + 1
+    for f in self.frames.skip(from) {
+        for (_, id) in f.names {
+            let id = match id {
+                Some(k) => k,
+                None => {
+                    continue
+                },
+            }
+            let open = match self.now.fins.get(id) {
+                Some(Open) | Some(Maybe(_)) => true,
+                _ => false,
+            }
+            if !open {
+                continue
+            }
+            let c = self.cover_of(id, from)
+            let covered = match (c.map(|c| c.when), how) {
+                (Some(Always), _) | (Some(OnFailure), Fails) => true,
+                _ => false,
+            }
+            if covered {
+                continue
+            }
+            let v = self.vars[id]
+            let mut d = diag.error("E0173", sp, if what == "" { "the function ends here with {shown(v.name)} unfinished" } else { "{what} can leave with {shown(v.name)} unfinished" }).note(self.how_to_end(cx, st, id, sp.file))
+            match (c, how) {
+                (Some(c), Returns) => {
+                    d = d.note("the `errdefer` on line {line(cx, c.span)} runs when the function fails, and not when it returns a value")
+                },
+                (None, Fails) => if let Some(h) = self.cover_hint(cx, st, id, sp.file) {
+                    d = d.note(h)
+                },
+                _ => {},
+            }
+            // one `?` stands for all those after it
+            let once = "{sp.file} {v.name} {v.span.lo} ?"
+            if how == Fails && c.is_none() {
+                if self.said.contains(once) {
+                    continue
+                }
+                self.said.push(once)
+            }
+            self.say(mut st, d)
+        }
+    }
+}
+
+// The `defer`s of the frames from `from` on have run.
+fn cleaned(mut self: Walk, from: Int) {
+    for f in self.frames.skip(from) {
+        for c in f.covers {
+            if c.when == Always && self.now.fins.contains(c.of) {
+                self.now.fins[c.of] = Done(c.span)
+            }
+        }
+    }
+}
+
+// The end of the innermost block.
+fn pop_frame(mut self: Walk, cx: env.Cx, mut st: env.State) {
+    let last = self.frames.len() - 1
+    self.cleaned(last)
+    for (_, id) in self.frames[last].names {
+        if let Some(id) = id {
+            match self.now.fins.get(id) {
+                Some(Open) | Some(Maybe(_)) => {
+                    let v = self.vars[id]
+                    let mut d = diag.error("E0173", v.span, "{shown(v.name)} is never finished").note(self.how_to_end(cx, st, id, v.span.file))
+                    if self.ever.contains(id) {
+                        d = diag.error("E0173", v.span, "{shown(v.name)} is not finished on every way to the end of its block").note(self.how_to_end(cx, st, id, v.span.file))
+                    } else if let Some(c) = self.cover_of(id, 0) {
+                        d = d.note("the `errdefer` on line {line(cx, c.span)} runs when the function fails, and not when this block ends")
+                    }
+                    self.say(mut st, d)
+                },
+                _ => {},
+            }
+            let _ = self.now.fins.remove(id)
+        }
+    }
+    self.frames.truncate(last)
+}
+
+// ---------- variables used ----------
+
+// The variable `n` read where it stays what it is: lent, or a field of it
+// read.
+fn use_var(mut self: Walk, cx: env.Cx, mut st: env.State, n: Str, sp: ast.Span) {
+    let _ = self.reach(cx, mut st, n, sp)
+}
+
+// The variable `n` names, if it is a value to finish that can be used here.
+fn reach(mut self: Walk, cx: env.Cx, mut st: env.State, n: Str, sp: ast.Span) -> Option[Int] {
+    let (id, crossed) = self.find(n)?
+    let v = self.vars[id]
+    if crossed {
+        self.say(mut st, diag.error("E0177", sp, "a closure cannot use {shown(n)}: it could run twice, or after {shown(n)} is finished").note("do this outside the closure, or take what the closure needs out of {shown(n)} first"))
+        return None
+    }
+    if self.cleanup {
+        self.named.push(id)
+    }
+    match self.now.fins.get(id) {
+        Some(Done(at)) => {
+            let same = at.file == sp.file && at.lo == sp.lo
+            let d = if same {
+                diag.error("E0174", sp, "{shown(n)} is finished in a loop that can come here again")
+            } else {
+                diag.error("E0174", sp, "{shown(n)} is used after it is finished").note("it was handed on, and finished, on line {line(cx, at)}")
+            }
+            self.say(mut st, d)
+            None
+        },
+        Some(Maybe(at)) => {
+            self.say(mut st, diag.error("E0174", sp, "{shown(n)} may be finished already").note("it is on line {line(cx, at)}, on one of the ways here"))
+            None
+        },
+        _ => Some(id),
+    }
+}
+
+// The variable `n` handed on, and the variable that says so to its cleanup.
+fn take(mut self: Walk, cx: env.Cx, mut st: env.State, n: Str, sp: ast.Span) -> Option[Str] {
+    let id = self.reach(cx, mut st, n, sp)?
+    let v = self.vars[id]
+    if v.lent {
+        self.say(mut st, diag.error("E0174", sp, "{shown(n)} is lent by the caller, so it cannot be finished or handed on here").note("take it without `mut`, and the caller hands it over"))
+        return None
+    }
+    if self.now.dead {
+        return None
+    }
+    self.now.fins[id] = Done(sp)
+    self.ever.push(id)
+    self.cover_of(id, 0).map(|c| c.flag)
+}
+
+// ---------- what the rewritten tree gets ----------
+
+fn made(mut st: env.State, desc: ast.ExprDesc, sp: ast.Span, t: types.Ty) -> ast.Expr {
+    let e = st.node(desc, sp)
+    st.set_type(e, t)
+    e
+}
+
+// `flag = false`
+fn lower_flag(mut st: env.State, flag: Str, sp: ast.Span) -> ast.Stmt {
+    let v = made(mut st, EVar(flag), sp, TBool)
+    let no = made(mut st, EBool(false), sp, TBool)
+    ast.Stmt { desc: SAssign(v, no), span: sp }
+}
+
+// `e` as it is now under a new id, with what is known of it.
+fn again(mut st: env.State, e: ast.Expr) -> ast.Expr {
+    let x = st.node(st.ends.get(e.id) ?? env.form(st.rewrites, e), e.span)
+    st.set_type(x, st.type_of(e))
+    if let Some(i) = st.insts.get(e.id) {
+        st.insts[x.id] = i
+    }
+    if let Some(i) = st.defaults.get(e.id) {
+        st.defaults[x.id] = i
+    }
+    if let Some(i) = st.vias.get(e.id) {
+        st.vias[x.id] = i
+    }
+    if let Some(i) = st.nested.get(e.id) {
+        st.nested[x.id] = i
+    }
+    x
+}
+
+// `e`, then the flags down.
+fn flags_after(mut self: Walk, mut st: env.State, e: ast.Expr, flags: List[Str]) {
+    self.temps = self.temps + 1
+    let name = "fin${self.temps}"
+    let x = again(mut st, e)
+    let mut stmts = [ast.Stmt { desc: SLet(false, name, e.span, None, x), span: e.span }]
+    for f in flags {
+        let s = lower_flag(mut st, f, e.span)
+        stmts.push(s)
+    }
+    let v = made(mut st, EVar(name), e.span, st.type_of(e))
+    st.ends[e.id] = EBlock(ast.Block { stmts, tail: Some(v), span: e.span })
+}
+
+// The flag down, then `e`, which is a variable.
+fn flag_before(mut st: env.State, e: ast.Expr, flag: Str) {
+    let x = again(mut st, e)
+    let s = lower_flag(mut st, flag, e.span)
+    st.ends[e.id] = EBlock(ast.Block { stmts: [s], tail: Some(x), span: e.span })
+}
+
+// Whether working out `e` can do nothing but give its value.
+fn still(st: env.State, e: ast.Expr) -> Bool {
+    match env.form(st.rewrites, e) {
+        EInt(_) | EFloat(_) | EBool(_) | EUnit | EVar(_) | EClosure(..) | EMut(_) => true,
+        EStr(parts) => parts.all(|p| match p {
+            SPLit(_) => true,
+            SPExpr(_) => false,
+        }),
+        EField(a, _, _) | EDyn(a, _) => still(st, a),
+        _ => false,
+    }
+}
+
+// ---------- expressions ----------
+
+// The parts of a call or a literal, in the order they run. A value handed on
+// is the callee's once all of them are known: until then its cleanup still
+// has it to finish, and nothing may leave.
+fn parts(mut self: Walk, cx: env.Cx, mut st: env.State, xs: List[ast.Expr]) {
+    let mut flags: List[(Int, Str)] = []
+    let mut waiting: Option[ast.Expr] = None
+    for (i, x) in xs.with_index() {
+        let before = self.exits
+        match env.form(st.rewrites, x) {
+            EVar(n) if is_must(cx, st, st.type_of(x)) => if let Some(f) = self.take(cx, mut st, n, x.span) {
+                flags.push((i, f))
+            },
+            _ => self.flow(cx, mut st, x),
+        }
+        if let Some(y) = waiting && self.exits > before {
+            self.say(mut st, diag.error("E0173", x.span, "this can leave before the value in front of it, which must be finished, is handed on").note("work this out on a line of its own first"))
+        }
+        if waiting.is_none() && is_must(cx, st, st.type_of(x)) && !is_mut_place(st, x) {
+            waiting = Some(x)
+        }
+    }
+    if flags.is_empty() {
+        return
+    }
+    // the last part that does anything, if it is after one of them
+    let mut last = -1
+    for (i, x) in xs.with_index() {
+        if !still(st, x) {
+            last = i
+        }
+    }
+    let early = flags.filter(|f| f.0 < last).map(|f| f.1)
+    for (i, f) in flags {
+        if i > last {
+            flag_before(mut st, xs[i], f)
+        }
+    }
+    if !early.is_empty() {
+        self.flags_after(mut st, xs[last], early)
+    }
+}
+
+fn is_mut_place(st: env.State, e: ast.Expr) -> Bool {
+    match env.form(st.rewrites, e) {
+        EMut(_) => true,
+        _ => false,
+    }
+}
+
+// `e` read where it stands, as the value a field or a method is taken of.
+fn look(mut self: Walk, cx: env.Cx, mut st: env.State, e: ast.Expr) {
+    let t = st.type_of(e)
+    match env.form(st.rewrites, e) {
+        EVar(n) => if is_must(cx, st, t) { self.use_var(cx, mut st, n, e.span) },
+        EField(a, _, _) => self.look(cx, mut st, a),
+        EIndex(a, i) => {
+            self.look(cx, mut st, a)
+            self.flow(cx, mut st, i)
+        },
+        EMut(p) => self.look(cx, mut st, p),
+        _ => {
+            self.flow(cx, mut st, e)
+            if is_must(cx, st, t) {
+                self.say(mut st, diag.error("E0173", e.span, "this `{st.show(t)}` is used and then lost, unfinished").note("give it a name with `let` first, and finish it"))
+            }
+        },
+    }
+}
+
+// The methods of `Option` and `Result` that hand their value on, whole and
+// once: to the function they are given, or as their result.
+fn hands_on(name: Str) -> Bool {
+    ["Option::map", "Option::flat_map", "Result::map", "Result::flat_map", "Result::map_error", "Result::ok"].contains(name)
+}
+
+// Nothing else generic, and nothing built in, can have a value that must be
+// finished: it could copy or drop it.
+fn no_generic(mut self: Walk, cx: env.Cx, mut st: env.State, name: Str, e: ast.Expr, sp: ast.Span) {
+    if let Some(inst) = st.insts.get(e.id) && !cx.owners.contains(name) && !hands_on(name) {
+        for (_, t) in inst {
+            if is_must(cx, st, t) {
+                let what = must_in(cx, st, [t])
+                let shown = name.split("::").last() ?? name
+                self.say(mut st, diag.error("E0177", sp, "`{env.short(shown)}` works with any type, so it could copy or drop a `{what}`, which must be finished").note("call it with something else, or write a function that takes the `{what}`"))
+                return
+            }
+        }
+    }
+}
+
+// `e` as a value that goes on to what it is part of, or is the result.
+fn flow(mut self: Walk, cx: env.Cx, mut st: env.State, e: ast.Expr) {
+    let t = st.type_of(e)
+    if let Misplaced(what, by) = kind(cx, st, t) {
+        self.say(mut st, misplaced(e.span, what, by))
+        if !self.quiet {
+            self.quiet = true
+            self.flow(cx, mut st, e)
+            self.quiet = false
+            return
+        }
+    }
+    let must = is_must(cx, st, t)
+    match env.form(st.rewrites, e) {
+        EInt(_) | EFloat(_) | EBool(_) | EUnit => {},
+        EVar(n) => {
+            if must {
+                if let Some(f) = self.take(cx, mut st, n, e.span) {
+                    flag_before(mut st, e, f)
+                }
+            } else {
+                self.no_generic(cx, mut st, n, e, e.span)
+            }
+        },
+        EStr(ps) => {
+            for p in ps {
+                if let SPExpr(x) = p {
+                    self.look(cx, mut st, x)
+                }
+            }
+        },
+        EMeasure(a, _) | EUn(_, a) | ENamed(_, _, a) => self.flow(cx, mut st, a),
+        EMut(a) => self.look(cx, mut st, a),
+        EDyn(a, i) => {
+            self.flow(cx, mut st, a)
+            if is_must(cx, st, st.type_of(a)) {
+                self.say(mut st, misplaced(a.span, must_in(cx, st, [st.type_of(a)]), "a `dyn {env.short(i)}`"))
+            }
+        },
+        EList(xs) => self.parts(cx, mut st, xs),
+        EBin(op, a, b) => {
+            self.flow(cx, mut st, a)
+            match op {
+                And | Or | Else => {
+                    let before = self.now
+                    self.flow(cx, mut st, b)
+                    let after = self.now
+                    self.meet(mut st, before, after)
+                },
+                _ => {
+                    self.flow(cx, mut st, b)
+                    for x in [a, b] {
+                        if is_must(cx, st, st.type_of(x)) {
+                            self.say(mut st, diag.error("E0177", x.span, "a `{st.show(st.type_of(x))}` must be finished, so it cannot be compared: nothing would be left of it").note("compare one of its fields"))
+                        }
+                    }
+                },
+            }
+        },
+        // a part of a value taken apart, `let (a, b) = e` (rename.lmn)
+        EField(a, _, _) if self.is_apart(st, a) => {},
+        // an enum's variant, `Ticket.Gone`
+        EField(a, _, _) if self.is_type(cx, a) => {},
+        EField(a, _, _) => {
+            if must {
+                self.say(mut st, diag.error("E0177", e.span, "this would be a second copy of a value that must be finished").note(match st.subst.repr(st.type_of(a)) {
+                    TNamed(n, _) if ast.is_tuple_name(n) => "give each part a name, as in `let (a, b) = pair`",
+                    TNamed(n, _) => "only taking the whole `{n}` apart gives its parts, as in `let {env.short(n)} \{ .. } = x`, in the file that declares it",
+                    _ => "give it a name of its own first",
+                }))
+            }
+            self.look(cx, mut st, a)
+        },
+        EIndex(a, i) => {
+            self.look(cx, mut st, a)
+            self.flow(cx, mut st, i)
+        },
+        ECall(f, args) => self.call(cx, mut st, e, f, args),
+        EMethod(r, m, nsp, args) => self.method(cx, mut st, e, r, m, nsp, args),
+        ETry(a, context) => {
+            self.flow(cx, mut st, a)
+            if let Some(c) = context {
+                self.flow(cx, mut st, c)
+            }
+            self.leave(cx, mut st, self.bottom(), Fails, { e.span with lo: a.span.hi.min(e.span.hi) }, "this `?`")
+        },
+        EIf(c, b, None) if jumped(st, c).is_some() => {
+            let (flag, to) = jumped(st, c) ?? ("", None)
+            let (here, others) = self.jumps.partition(|j| j.0.flag == flag && (to == None || to == Some(j.0.to)))
+            let before = self.now
+            self.jumps = others
+            for (j, ways) in here {
+                self.now = ways
+                self.jump = Some({ j with more: to == None })
+                self.block(cx, mut st, b)
+            }
+            self.jump = None
+            self.now = before
+        },
+        EIf(c, b, other) => {
+            self.flow(cx, mut st, c)
+            let before = self.now
+            self.block(cx, mut st, b)
+            let one = self.now
+            self.now = before
+            if let Some(x) = other {
+                self.flow(cx, mut st, x)
+            }
+            self.meet(mut st, one, self.now)
+        },
+        EMatch(s, arms) => self.arms(cx, mut st, s, arms, false),
+        EBlock(b) => self.block(cx, mut st, b),
+        EClosure(ps, b) => self.closure(cx, mut st, t, ps, b),
+        EStruct(_, _, fs) => self.parts(cx, mut st, fs.map(|f| f.value)),
+        EWith(base, fs) => {
+            if must {
+                self.parts(cx, mut st, [base] + fs.map(|f| f.value))
+                for f in fs {
+                    if is_must(cx, st, st.type_of(f.value)) {
+                        self.say(mut st, diag.error("E0177", f.span, "`with` would lose the `{f.name}` that is there, which must be finished").note("take the value apart instead, and finish what is not kept"))
+                    }
+                }
+            } else {
+                self.look(cx, mut st, base)
+                for f in fs {
+                    self.flow(cx, mut st, f.value)
+                }
+            }
+        },
+        EGroup(name, _, until, b) => {
+            for x in ast.until_exprs(until) {
+                self.flow(cx, mut st, x)
+            }
+            self.push_frame(false)
+            self.frames[self.frames.len() - 1].names.push((name, None))
+            self.block(cx, mut st, b)
+            self.pop_frame(cx, mut st)
+        },
+        ESelect(arms) => {
+            for a in arms {
+                for x in walk.sel_op(a.op) {
+                    self.flow(cx, mut st, x)
+                }
+                if let Some(g) = a.guard {
+                    self.flow(cx, mut st, g)
+                }
+            }
+            let before = self.now
+            let mut all = Ways { fins: map(), dead: true }
+            for a in arms {
+                self.now = before
+                self.push_frame(false)
+                if let SelRecv(Some(n), _) = a.op {
+                    self.frames[self.frames.len() - 1].names.push((n.text, None))
+                }
+                self.flow(cx, mut st, a.body)
+                self.pop_frame(cx, mut st)
+                self.meet(mut st, all, self.now)
+                all = self.now
+            }
+            self.now = all
+        },
+        ESafe(a, n, rest) => {
+            self.flow(cx, mut st, a)
+            let before = self.now
+            let inside = match st.subst.repr(st.type_of(a)) {
+                TNamed("Option", [x]) => x,
+                _ => TErr,
+            }
+            self.push_frame(false)
+            self.declare(cx, st, n, inside, a.span, false)
+            self.flow(cx, mut st, rest)
+            self.pop_frame(cx, mut st)
+            self.meet(mut st, before, self.now)
+        },
+        // expanded when modules load
+        EPipe(..) | EIfLet(..) => {},
+    }
+}
+
+fn call(mut self: Walk, cx: env.Cx, mut st: env.State, e: ast.Expr, f: ast.Expr, args: List[ast.Expr]) {
+    let name = match env.form(st.rewrites, f) {
+        EVar(n) => n,
+        _ => "",
+    }
+    // a contract's check reads what the call was given, and keeps nothing
+    if contract(name) {
+        return
+    }
+    if name == "Result::ok" && let (Some(x), TNamed(_, [_, err])) = (args.get(0), args.get(0).map(|x| st.subst.repr(st.type_of(x))) ?? TErr) && is_must(cx, st, err) {
+        self.say(mut st, diag.error("E0173", x.span, "`ok` drops the error, a `{st.show(err)}`, which must be finished"))
+    }
+    let local = name != "" && self.frames.any(|fr| fr.names.any(|x| x.0 == name))
+    if name == "" {
+        self.look(cx, mut st, f)
+    } else {
+        self.no_generic(cx, mut st, name, f, e.span)
+    }
+    self.parts(cx, mut st, args)
+    if name != "" && !local && !cx.fns.contains(name) && !cx.owners.contains(name) {
+        for a in args {
+            if is_must(cx, st, st.type_of(a)) {
+                self.say(mut st, diag.error("E0177", a.span, "`{env.short(name)}` takes any value, and would drop this one, which must be finished"))
+            }
+        }
+    }
+    if !local && (name == "#panic" || name == "panic" && !cx.fns.contains("panic")) {
+        self.now.dead = true
+    }
+}
+
+fn method(mut self: Walk, cx: env.Cx, mut st: env.State, e: ast.Expr, r: ast.Expr, m: Str, nsp: ast.Span, args: List[ast.Expr]) {
+    if contract(m) {
+        return
+    }
+    let t = st.subst.repr(st.type_of(r))
+    self.no_generic(cx, mut st, m, e, nsp)
+    if is_mut_place(st, r) {
+        self.look(cx, mut st, r)
+        self.parts(cx, mut st, args)
+        return
+    }
+    if !is_must(cx, st, t) {
+        self.look(cx, mut st, r)
+        self.parts(cx, mut st, args)
+        return
+    }
+    match t {
+        // the built-in methods of `Option` and `Result` that only ask, and
+        // the one that leaves the value as it is
+        TNamed("Option" | "Result", _) if ["is_some", "is_none", "is_ok", "is_err"].contains(m) => self.look(cx, mut st, r),
+        TNamed(n, _) if hands_on(n + "::" + m) => self.parts(cx, mut st, [r] + args),
+        TNamed(n, _) if cx.must.contains(n) => self.parts(cx, mut st, [r] + args),
+        _ => {
+            self.parts(cx, mut st, [r] + args)
+            self.say(mut st, diag.error("E0177", nsp, "`{m}` works with any type, so it could copy or drop a `{must_in(cx, st, [t])}`, which must be finished").note("take the value out first, with `?`, `match` or `let ... else`"))
+        },
+    }
+}
+
+fn closure(mut self: Walk, cx: env.Cx, mut st: env.State, t: types.Ty, ps: List[ast.ClosureParam], b: ast.Expr) {
+    let (ts, ret) = match st.subst.repr(t) {
+        TFn(ts, r) => (ts, r),
+        _ => ([], TErr),
+    }
+    let (now, loops, exits, was) = (self.now, self.loops, self.exits, self.ret)
+    self.loops = []
+    self.ret = ret
+    self.push_frame(true)
+    for (i, p) in ps.with_index() {
+        match ts.get(i) {
+            Some(TMut(x)) => self.declare(cx, st, p.name, x, p.span, true),
+            Some(x) => self.declare(cx, st, p.name, x, p.span, false),
+            None => self.declare(cx, st, p.name, TErr, p.span, false),
+        }
+    }
+    self.result(cx, mut st, b)
+    self.pop_frame(cx, mut st)
+    self.now = now
+    self.loops = loops
+    self.exits = exits
+    self.ret = was
+}
+
+// ---------- the value of a function ----------
+
+fn function_block(mut self: Walk, cx: env.Cx, mut st: env.State, b: ast.Block) {
+    self.push_frame(false)
+    for s in b.stmts {
+        self.stmt(cx, mut st, b, s)
+    }
+    match b.tail {
+        Some(x) => self.result(cx, mut st, x),
+        None => {
+            // its own variables are said to be never finished, not the end
+            self.cleaned(self.frames.len() - 1)
+        },
+    }
+    self.pop_frame(cx, mut st)
+}
+
+// `e` is the value the function returns: each branch of it is a way out.
+fn result(mut self: Walk, cx: env.Cx, mut st: env.State, e: ast.Expr) {
+    match env.form(st.rewrites, e) {
+        EBlock(b) => self.function_block(cx, mut st, b),
+        EIf(c, b, Some(other)) => {
+            self.flow(cx, mut st, c)
+            let before = self.now
+            self.function_block(cx, mut st, b)
+            let one = self.now
+            self.now = before
+            self.result(cx, mut st, other)
+            self.meet(mut st, one, self.now)
+        },
+        EMatch(s, arms) => self.arms(cx, mut st, s, arms, true),
+        _ => {
+            self.flow(cx, mut st, e)
+            self.leave(cx, mut st, self.bottom(), self.leaving(st, e), e.span, "")
+            self.now.dead = true
+        },
+    }
+}
+
+// How a function whose value is `e` is left, as far as it says so.
+fn leaving(self: Walk, st: env.State, e: ast.Expr) -> Leaving {
+    let fails = |d: ast.ExprDesc| match d {
+        EVar("None") => true,
+        ECall(f, _) => match f.desc {
+            EVar("Err") => true,
+            _ => false,
+        },
+        _ => false,
+    }
+    let can = match st.subst.repr(self.ret) {
+        TNamed("Option" | "Result", _) => true,
+        _ => false,
+    }
+    if can && (fails(e.desc) || fails(env.form(st.rewrites, e))) { Fails } else { Returns }
+}
+
+// ---------- match ----------
+
+fn arms(mut self: Walk, cx: env.Cx, mut st: env.State, s: ast.Expr, arms: List[ast.Arm], is_result: Bool) {
+    let t = st.type_of(s)
+    if is_must(cx, st, t) { self.flow(cx, mut st, s) } else { self.look(cx, mut st, s) }
+    let before = self.now
+    let was = self.quiet
+    let mut refused = false
+    let mut all = Ways { fins: map(), dead: true }
+    for (i, a) in arms.with_index() {
+        self.now = before
+        self.push_frame(false)
+        let whole = match a.pat.desc {
+            PWild => covered(cx, st, t, arms.take(i)),
+            _ => false,
+        }
+        if !whole {
+            // where it cannot be taken apart, the first arm says so
+            self.quiet = was || refused
+            self.pattern(cx, mut st, a.pat, t, if ast.is_made(a.pat.span) { s.span } else { a.pat.span })
+            refused = true
+        }
+        self.quiet = was
+        if let Some(g) = a.guard {
+            let held = self.now.fins
+            self.flow(cx, mut st, g)
+            for (id, f) in held.entries() {
+                if let (Open, Some(Done(at))) = (f, self.now.fins.get(id)) {
+                    self.say(mut st, diag.error("E0173", at, "a guard cannot finish {shown(self.vars[id].name)}: when it is false, the next arm still has it"))
+                }
+            }
+        }
+        if is_result { self.result(cx, mut st, a.body) } else { self.flow(cx, mut st, a.body) }
+        self.pop_frame(cx, mut st)
+        self.meet(mut st, all, self.now)
+        all = self.now
+    }
+    self.now = all
+}
+
+// Whether what is left for a `_` after `before` has nothing to finish: each
+// variant that holds such a value was taken, whole.
+fn covered(cx: env.Cx, st: env.State, t: types.Ty, before: List[ast.Arm]) -> Bool {
+    match st.subst.repr(t) {
+        TNamed(n, args) if cx.variants.contains(n) && !cx.must.contains(n) => payloads(cx, st, n, args).all(|v| !v.1.any(|x| is_must(cx, st, x)) || before.any(|a| a.guard.is_none() && takes(a.pat, v.0))),
+        _ => !is_must(cx, st, t),
+    }
+}
+
+fn takes(p: ast.Pat, v: Str) -> Bool {
+    match p.desc {
+        PVariant(_, name, ps) => env.short(name) == v && ps.all(always),
+        POr(alts) => alts.any(|a| takes(a, v)),
+        _ => false,
+    }
+}
+
+// A pattern that matches whatever it is given.
+fn always(p: ast.Pat) -> Bool {
+    match p.desc {
+        PWild | PBind(_) | PRest(_) => true,
+        PTuple(ps) => ps.all(always),
+        PStruct(_, _, fs, _) => fs.all(|f| always(f.pat)),
+        PAs(x, _, _) => always(x),
+        _ => false,
+    }
+}
+
+// The variants of enum `n`, each with its payload's types for these
+// arguments.
+fn payloads(cx: env.Cx, st: env.State, n: Str, args: List[types.Ty]) -> List[(Str, List[types.Ty])] {
+    let gen = cx.enums.get(n).map(|e| e.generics) ?? []
+    let inst = gen.zip(args)
+    (cx.variants.get(n) ?? []).map(|v| (v.0, v.1.map(|t| st.subst.subst(inst, t))))
+}
+
+// The names `p` gives to a value of type `t`, each a variable of its own.
+// `at`: where to say that it drops one.
+fn pattern(mut self: Walk, cx: env.Cx, mut st: env.State, p: ast.Pat, t: types.Ty, at: ast.Span) {
+    let t = st.subst.repr(t)
+    let must = is_must(cx, st, t)
+    let home = |sp: ast.Span| match t {
+        TNamed(n, _) if cx.must.contains(n) => {
+            let file = cx.structs.get(n).map(|s| s.span.file) ?? (cx.enums.get(n).map(|e| e.span.file) ?? sp.file)
+            if file == sp.file { None } else { Some(n) }
+        },
+        _ => None,
+    }
+    match p.desc {
+        PBind(n) => self.declare(cx, st, n, t, p.span, false),
+        _ if !must => {
+            for (n, sp) in ast.pat_names(p) {
+                self.declare(cx, st, n, TErr, sp, false)
+            }
+        },
+        PWild | PRest(_) => self.say(mut st, diag.error("E0173", at, "this drops a `{st.show(t)}`, which must be finished").note("give it a name and finish it: a `_` matches it and loses it")),
+        PVariant(_, v, ps) => {
+            if let Some(n) = home(p.span) {
+                self.say(mut st, diag.error("E0177", p.span, "only the file that declares `{n}` can take one apart").note("finish it with {either(finishers(cx, st, must_in(cx, st, [t]), p.span.file))}"))
+            }
+            let (n, args) = match t {
+                TNamed(n, args) => (n, args),
+                _ => ("", []),
+            }
+            let ts = payloads(cx, st, n, args).find(|x| x.0 == env.short(v)).map(|x| x.1) ?? []
+            self.items(cx, mut st, ps, ts, p.span)
+        },
+        PTuple(ps) => if let TNamed(_, args) = t {
+            self.items(cx, mut st, ps, args, p.span)
+        },
+        PStruct(_, _, fs, rest) => {
+            if let Some(n) = home(p.span) {
+                self.say(mut st, diag.error("E0177", p.span, "only the file that declares `{n}` can take one apart").note("finish it with {either(finishers(cx, st, must_in(cx, st, [t]), p.span.file))}"))
+            }
+            if let TNamed(n, args) = t {
+                for (f, ft) in fields_of(cx, st, n, args) {
+                    match fs.find(|x| x.name == f) {
+                        Some(x) => self.pattern(cx, mut st, x.pat, ft, x.span),
+                        None => if is_must(cx, st, ft) {
+                            self.say(mut st, diag.error("E0173", p.span, "this drops the field `{f}`, which must be finished").note("name it in the pattern, and finish it"))
+                        },
+                    }
+                }
+            }
+        },
+        // (of bytes, which are never such a value)
+        PBytes(_) => {},
+        PAs(_, n, sp) => {
+            // `let T { a, .. } = e` (rename.lmn)
+            if n.starts_with("struct$") && let Some(h) = home(p.span) {
+                self.say(mut st, diag.error("E0177", p.span, "only the file that declares `{h}` can take one apart").note("finish it with {either(finishers(cx, st, must_in(cx, st, [t]), p.span.file))}"))
+            }
+            self.declare(cx, st, n, t, sp, false)
+            if !n.contains("$") && !ast.pat_names(p).filter(|x| x.0 != n).is_empty() {
+                self.say(mut st, diag.error("E0177", sp, "`as {n}` would be a second copy of a value that must be finished").note("name the whole or its parts, not both"))
+            }
+        },
+        POr(alts) => {
+            // they bind the same names, so the first's stand for all
+            for (i, a) in alts.with_index() {
+                if i == 0 {
+                    self.pattern(cx, mut st, a, t, at)
+                } else {
+                    let (frames, now) = (self.frames, self.now)
+                    self.push_frame(false)
+                    self.pattern(cx, mut st, a, t, at)
+                    self.frames = frames
+                    self.now = now
+                }
+            }
+        },
+        PInt(_) | PStr(_) | PBool(_) | PList(_) | PMask(_) => {},
+    }
+}
+
+// The items of a tuple or of a variant's payload, `..` for those left out.
+fn items(mut self: Walk, cx: env.Cx, mut st: env.State, ps: List[ast.Pat], ts: List[types.Ty], at: ast.Span) {
+    let gap = ts.len() - (ps.len() - 1)
+    let mut k = 0
+    for p in ps {
+        match p.desc {
+            PRest(_) => {
+                for j in k..<k + gap {
+                    if let Some(t) = ts.get(j) {
+                        self.pattern(cx, mut st, p, t, p.span)
+                    }
+                }
+                k = k + gap
+            },
+            _ => {
+                self.pattern(cx, mut st, p, ts.get(k) ?? TErr, p.span)
+                k = k + 1
+            },
+        }
+    }
+}
+
+// Whether `c` is the check after a loop for a jump further out, `label$outer
+// == 1` or `label$outer != 0`: the variable, and the number if it is one.
+fn jumped(st: env.State, c: ast.Expr) -> Option[(Str, Option[Int])] {
+    match env.form(st.rewrites, c) {
+        EBin(op, ast.Expr { desc: EVar(n), .. }, ast.Expr { desc: EInt(k), .. }) if n.starts_with("label$") => Some((n, if op == Eq { Some(k) } else { None })),
+        _ => None,
+    }
+}
+
+// ---------- statements ----------
+
+fn block(mut self: Walk, cx: env.Cx, mut st: env.State, b: ast.Block) {
+    self.push_frame(false)
+    for s in b.stmts {
+        self.stmt(cx, mut st, b, s)
+    }
+    if let Some(x) = b.tail {
+        self.flow(cx, mut st, x)
+    }
+    self.pop_frame(cx, mut st)
+}
+
+fn stmt(mut self: Walk, cx: env.Cx, mut st: env.State, b: ast.Block, s: ast.Stmt) {
+    match s.desc {
+        SLet(_, n, nsp, _, e) => {
+            self.flow(cx, mut st, e)
+            let t = st.type_of(e)
+            if n == "_" {
+                self.dropped(cx, mut st, e)
+            } else if n.starts_with("$recv") && is_must(cx, st, t) {
+                // `l.keep` as a function value (checker.lmn, method_value)
+                self.frames[self.frames.len() - 1].names.push((n, None))
+                self.say(mut st, diag.error("E0177", e.span, "a method of a `{st.show(t)}` cannot be a function value, which could be called twice or never: the value must be finished").note("call it here, or write a function that takes the `{st.show(t)}`"))
+            } else if is_apart_name(n) && is_must(cx, st, t) && !uses_whole(st, b, n) {
+                self.taken_apart(cx, mut st, b, n, nsp, e)
+            } else {
+                self.declare(cx, st, n, t, nsp, false)
+            }
+        },
+        SLetPat(p, e) => {
+            self.flow(cx, mut st, e)
+            self.pattern(cx, mut st, p, st.type_of(e), p.span)
+        },
+        SExpr(e) => {
+            self.flow(cx, mut st, e)
+            self.dropped(cx, mut st, e)
+        },
+        SAssign(ast.Expr { desc: EVar(n), .. }, ast.Expr { desc: EInt(to), .. }) if n.starts_with("label$") => {
+            // (set back to 0 it goes on with `continue`, for the same jump)
+            if to != 0 {
+                self.jump = Some(Jump { flag: n, to, span: s.span, more: true })
+            }
+        },
+        SAssign(a, e) => {
+            self.flow(cx, mut st, e)
+            self.assign(cx, mut st, a)
+        },
+        SReturn(x) => {
+            match x {
+                Some(e) => self.result(cx, mut st, e),
+                None => self.leave(cx, mut st, self.bottom(), Returns, s.span, "this `return`"),
+            }
+            self.now.dead = true
+        },
+        SYield(e) => {
+            self.flow(cx, mut st, e)
+            for (id, f) in self.now.fins.entries() {
+                if f == Open {
+                    self.say(mut st, diag.error("E0173", s.span, "{shown(self.vars[id].name)} is unfinished at this `yield`, and a generator may be dropped there").note("finish it before, or keep it in the code that reads the values"))
+                }
+            }
+        },
+        SWhile(c, b) => self.loop_(cx, mut st, None, Some(c), b),
+        SFor(n, nsp, e, b) => {
+            self.flow(cx, mut st, e)
+            self.loop_(cx, mut st, Some(ast.Pat { desc: PBind(n), span: nsp }), None, b)
+        },
+        SForPat(p, e, b) => {
+            self.flow(cx, mut st, e)
+            self.loop_(cx, mut st, Some(p), None, b)
+        },
+        SBreak | SContinue => if let Some(l) = self.loops.get(self.loops.len() - 1) {
+            let (jump, k) = (self.jump, self.loops.len() - 1)
+            self.jump = None
+            let (word, sp) = match jump {
+                Some(j) => (if j.to == 1 { "this `break`" } else { "this `continue`" }, j.span),
+                None => (if s.desc == SBreak { "this `break`" } else { "this `continue`" }, s.span),
+            }
+            self.leave(cx, mut st, l.frame, Breaks, sp, word)
+            self.cleaned(l.frame)
+            match jump {
+                // on to the check after this loop
+                Some(j) if j.more => self.jumps.push((j, self.now)),
+                _ => if s.desc == SBreak { self.loops[k].breaks.push(self.now) } else { self.loops[k].continues.push(self.now) },
+            }
+            self.now.dead = true
+        },
+        SDefer(when, b) => self.cleanup(cx, mut st, s, when, b),
+        // expanded when modules load
+        SLetElse(..) | SWhileLet(..) | SLabelled(..) | SBreakTo(..) | SContinueTo(..) => {},
+    }
+}
+
+// The temporaries `let (a, b) = e`, `let T { a, .. } = e` and `(a, b) = e`
+// are written with when modules load (rename.lmn): the statements after one
+// read its parts, each once.
+fn is_apart_name(n: Str) -> Bool {
+    n.starts_with("tuple$") || n.starts_with("$assign")
+}
+
+// The name of an enum, before a variant's.
+fn is_type(self: Walk, cx: env.Cx, a: ast.Expr) -> Bool {
+    match a.desc {
+        EVar(n) => cx.enums.contains(n) && !self.frames.any(|f| f.names.any(|x| x.0 == n)),
+        _ => false,
+    }
+}
+
+fn is_apart(self: Walk, st: env.State, a: ast.Expr) -> Bool {
+    match env.form(st.rewrites, a) {
+        EVar(n) => is_apart_name(n),
+        _ => false,
+    }
+}
+
+// What the statements of `b` read of the temporary `n`: a part, or all.
+fn reads(st: env.State, b: ast.Block, n: Str) -> List[Option[Str]] {
+    b.stmts.flat_map(|s| match s.desc {
+        SLet(_, _, _, _, e) | SAssign(_, e) => read_of(st, e, n),
+        _ => [],
+    })
+}
+
+fn read_of(st: env.State, e: ast.Expr, n: Str) -> List[Option[Str]] {
+    let is_it = |x: ast.Expr| match x.desc {
+        EVar(m) => m == n,
+        _ => false,
+    }
+    match e.desc {
+        EField(a, f, _) if is_it(a) => [Some(f)],
+        EMatch(x, _) => read_of(st, x, n),
+        _ => if is_it(e) { [None] } else { [] },
+    }
+}
+
+fn uses_whole(st: env.State, b: ast.Block, n: Str) -> Bool {
+    reads(st, b, n).any(|x| x.is_none())
+}
+
+// `e` is in the temporary `n`, for the statements after it in `b` to take
+// its parts: those that must be finished have to be among them.
+fn taken_apart(mut self: Walk, cx: env.Cx, mut st: env.State, b: ast.Block, n: Str, sp: ast.Span, e: ast.Expr) {
+    self.frames[self.frames.len() - 1].names.push((n, None))
+    let (name, args) = match st.subst.repr(st.type_of(e)) {
+        TNamed(name, args) => (name, args),
+        _ => ("", []),
+    }
+    let is_struct = match e.desc {
+        EMatch(_, [a]) => match a.pat.desc {
+            PAs(_, w, _) => w.starts_with("struct$"),
+            _ => false,
+        },
+        _ => false,
+    }
+    if !is_struct && !ast.is_tuple_name(name) {
+        self.dropped(cx, mut st, e)
+        return
+    }
+    let read = reads(st, b, n)
+    for (f, t) in fields_of(cx, st, name, args) {
+        if is_must(cx, st, t) && !read.contains(Some(f)) {
+            let what = if is_struct { "the field `{f}`" } else { "a `{st.show(t)}`" }
+            self.say(mut st, diag.error("E0173", sp, "this drops {what}, which must be finished").note("give it a name in the pattern, and finish it"))
+        }
+    }
+}
+
+// The fields of struct or tuple `n`, with their types for these arguments.
+fn fields_of(cx: env.Cx, st: env.State, n: Str, args: List[types.Ty]) -> List[(Str, types.Ty)] {
+    if ast.is_tuple_name(n) {
+        return args.with_index().map(|x| (x.0.to_str(), x.1))
+    }
+    let inst = (cx.structs.get(n).map(|s| s.generics) ?? []).zip(args)
+    (cx.sfields.get(n) ?? []).map(|f| (f.0, st.subst.subst(inst, f.1)))
+}
+
+// `e`'s value goes nowhere.
+fn dropped(mut self: Walk, cx: env.Cx, mut st: env.State, e: ast.Expr) {
+    let t = st.type_of(e)
+    if is_must(cx, st, t) {
+        let n = must_in(cx, st, [t])
+        self.say(mut st, diag.error("E0173", e.span, "this `{st.show(t)}` is dropped, unfinished").note("give it a name, and finish it with {either(finishers(cx, st, n, e.span.file))}"))
+    }
+}
+
+fn assign(mut self: Walk, cx: env.Cx, mut st: env.State, a: ast.Expr) {
+    let form = env.form(st.rewrites, a)
+    if !is_must(cx, st, st.type_of(a)) {
+        match form {
+            EVar(_) => {},
+            _ => self.look(cx, mut st, a),
+        }
+        return
+    }
+    let found = match form {
+        EVar(n) => self.find(n),
+        _ => None,
+    }
+    let id = match found {
+        Some((id, false)) => id,
+        _ => {
+            self.say(mut st, diag.error("E0177", a.span, "assigning here would lose the value that is there, which must be finished").note("make a new value of the whole instead"))
+            return
+        },
+    }
+    let v = self.vars[id]
+    if v.lent {
+        self.say(mut st, diag.error("E0177", a.span, "assigning to {shown(v.name)} would lose the value the caller lent, which must be finished"))
+        return
+    }
+    match self.now.fins.get(id) {
+        Some(Done(_)) => if let Some(c) = self.cover_of(id, 0) {
+            self.say(mut st, diag.error("E0177", a.span, "the cleanup on line {line(cx, c.span)} is for the first value of {shown(v.name)}, not for a second one").note("give the new value a name of its own"))
+        } else {
+            self.now.fins[id] = Open
+        },
+        Some(_) => self.say(mut st, diag.error("E0173", a.span, "assigning to {shown(v.name)} here loses the value it has, unfinished").note(self.how_to_end(cx, st, id, a.span.file))),
+        None => {},
+    }
+}
+
+// A loop: what it finishes of the code around it, it would finish again the
+// next time round.
+fn loop_(mut self: Walk, cx: env.Cx, mut st: env.State, each: Option[ast.Pat], cond: Option[ast.Expr], b: ast.Block) {
+    let before = self.now
+    let frame = self.frames.len()
+    self.loops.push(Loop { frame, breaks: [], continues: [] })
+    let mut out = before
+    if let Some(c) = cond {
+        self.flow(cx, mut st, c)
+        out = match c.desc {
+            EBool(true) => Ways { fins: map(), dead: true },
+            _ => self.now,
+        }
+    }
+    self.push_frame(false)
+    if let Some(p) = each {
+        for (n, _) in ast.pat_names(p) {
+            self.frames[frame].names.push((n, None))
+        }
+    }
+    self.block(cx, mut st, b)
+    self.pop_frame(cx, mut st)
+    let k = self.loops.len() - 1
+    let l = self.loops[k]
+    self.loops.truncate(k)
+    for back in l.continues + [self.now] {
+        if back.dead {
+            continue
+        }
+        self.now = before
+        for (id, f) in before.fins.entries() {
+            match (f, back.fins.get(id) ?? Open) {
+                (Open, Done(at)) | (Open, Maybe(at)) => self.say(mut st, diag.error("E0174", at, "{shown(self.vars[id].name)} is finished in a loop that can come here again").note("it is from outside the loop: finish it after the loop, or leave the loop once it is finished")),
+                (Done(_), Open) => self.say(mut st, diag.error("E0173", self.vars[id].span, "{shown(self.vars[id].name)} is given a new value in a loop, and is unfinished when the loop goes round").note("give each value a name of its own, inside the loop")),
+                _ => {},
+            }
+        }
+    }
+    for w in l.breaks {
+        self.meet(mut st, out, w)
+        out = self.now
+    }
+    self.now = out
+}
+
+// ---------- defer and errdefer ----------
+
+fn cleanup(mut self: Walk, cx: env.Cx, mut st: env.State, s: ast.Stmt, when: ast.Cleanup, b: ast.Block) {
+    let word = ast.cleanup_word(when)
+    let (before, was, named, exits, ever) = (self.now, self.cleanup, self.named, self.exits, self.ever)
+    self.cleanup = true
+    self.named = []
+    self.block(cx, mut st, b)
+    let after = self.now
+    let used = self.named.filter(|id| before.fins.contains(id) || self.vars[id].lent).distinct()
+    self.now = before
+    self.cleanup = was
+    self.named = named
+    self.exits = exits
+    self.ever = ever
+    if before.dead {
+        return
+    }
+    let ended = if after.dead { [] } else {
+        used.filter(|id| match (before.fins.get(id), after.fins.get(id)) {
+            (Some(Open), Some(Done(_))) => true,
+            _ => false,
+        })
+    }
+    for id in used {
+        let v = self.vars[id]
+        if !ended.contains(id) && !v.lent {
+            self.say(mut st, diag.error("E0174", s.span, "this `{word}` uses {shown(v.name)}, and may run after it is finished").note("take what it needs out of {shown(v.name)} first, with a `let` before the `{word}`"))
+        }
+    }
+    match ended {
+        [] => {},
+        [id] => {
+            let v = self.vars[id]
+            if let Some(c) = self.cover_of(id, 0) {
+                self.say(mut st, diag.error("E0174", s.span, "{shown(v.name)} has a cleanup that finishes it already, on line {line(cx, c.span)}"))
+                return
+            }
+            self.flags = self.flags + 1
+            let flag = "open${self.flags}"
+            self.frames[self.frames.len() - 1].covers.push(Cover { of: id, when, flag, span: s.span })
+            let first = made(mut st, EBool(true), s.span, TBool)
+            let cond = made(mut st, EVar(flag), s.span, TBool)
+            let whole = made(mut st, EUnit, s.span, TUnit)
+            st.guards[env.guard_key(s.span)] = env.Guard { flag, first, cond, whole }
+        },
+        _ => self.say(mut st, diag.error("E0174", s.span, "this `{word}` finishes more than one value, and runs only while its value is unfinished").note("write a `{word}` for each")),
+    }
+}

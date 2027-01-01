@@ -266,6 +266,7 @@ fn fn_attrs(text: Str, d: ast.FnDecl) -> Str {
     if let Some((_, sp)) = d.convert { spans.push(sp) }
     if let Some(sp) = d.export { spans.push(sp) }
     if let Some(sp) = d.konst { spans.push(sp) }
+    if let Some(sp) = d.proven { spans.push(sp) }
     spans.sort_by(|sp| sp.lo).map(|sp| slice(text, sp) + "\n").join("")
 }
 

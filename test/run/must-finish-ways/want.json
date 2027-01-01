@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "must-finish-ways.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "  begin\n  one\n  two\n  three\n  commit\nOk(())\n  begin\n  one\n  two\n  bad\n  rollback after 3\nErr(\"bad query\")\n  begin\n  one\n  two\n  three\n  commit\nErr(\"commit failed\")\nErr(\"no connection\")\n  begin\n  one\n  commit\nOk(3)\n  begin\n  one\n  rollback after 0\nOk(3)\n  begin\n  one\n  commit\nErr(\"commit failed\")\n  begin\n  one\n  rollback after 0\nOk(3)\n  begin\n  rollback after 0\nErr(\"nothing to do\")\n  begin\n  commit\nOk(\"done 1\")\n  begin\n  rollback after 40\nOk(\"done 2\")\n  begin\n  rollback after 0\nOk(\"done 3\")\n  begin\n  commit\nOk(\"big\")\n  begin\n  a\n  commit\n  begin\n  bad\n  rollback after 0\n  begin\n  b\n  commit\n  begin\n  stop\n  commit\n2 0\n  begin\n  first\n  commit\nOk(5)\n  begin\n  n\n  commit\ncommitted 1 no transaction\n  begin\n  commit\nOk(())\nnone\n  begin\n  try 1\n  try 2\n  commit\nOk(3)\n  begin\n  begin\n  both\n  commit\n  rollback after 0\nOk(())\n  begin\n  checked 1\n  commit\nOk(Ok(()))\n  begin\n  commit\nOk(-1)\n  begin\n  commit\nOk(7)\nOk(3) Ok(0)\n  begin\n  rollback after 0\n  begin\n  commit\n  begin\n  rollback after 0\n  begin\n  rollback after 0\nOk(5)\n  begin\n  commit\n  begin\n  commit\n  begin\n  commit\nOk(5)\n",
+  "stderr": "",
+  "exit": 0
+}
