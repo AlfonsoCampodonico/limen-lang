@@ -19,6 +19,7 @@ update	Update project dependencies.	[NAME[@VERSION]...]
 remove	Remove a dependency from limen.toml.	NAME
 deps	Show the dependency tree or what pulls in NAME.	[NAME]
 audit	Find packages with known security problems.	[--ignore ID]...
+compat	Say what breaks programs that use this package, against its last version.	[DIR] [--from VERSION] [--to VERSION] [--json]
 index entry	Print the index entry for a tagged package.	[DIR]
 Inspect and integrate
 doc	Generate API documentation.	FILE|MODULE... [--std] [--all] [--html] [-o OUT]

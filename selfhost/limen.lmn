@@ -28,6 +28,7 @@ use caps
 use cbind
 use cgen
 use clocks
+use compat
 use consts
 use coverage
 use deploy
@@ -278,9 +279,10 @@ fn main(root: Root) -> Int {
             }
             pkgcmds.audit(index_cx(cx, root.env), ignored)
         },
-        ["index", "entry"] => registry.entry(index_cx(cx, root.env), place.absolute(place.cwd)),
-        ["index", "entry", dir] => registry.entry(index_cx(cx, root.env), dir),
+        ["index", "entry"] => index_entry(index_cx(cx, root.env), place.absolute(place.cwd)),
+        ["index", "entry", dir] => index_entry(index_cx(cx, root.env), dir),
         ["index", ..] => die_usage(err, "index takes `entry`, and optionally the package's directory"),
+        ["compat", ..rest] => compat_args(cx, root.env, rest),
         ["eval", file] => eval_cmd(cx, root, file, []),
         ["repl", ..rest] => repl_cmd(cx, root, rest),
         ["derive", file] => derive_cmd(cx, file),
@@ -684,9 +686,52 @@ fn index_cx(cx: Ctx, env: Env) -> registry.Ctx {
         if !f.errors.is_empty() {
             return Err(f.errors.map(|d| d.render(f.files)).join(""))
         }
-        Ok(registry.Examined { items: f.loaded.items, infos: f.checked.map(|c| c.infos) ?? [], packages: f.loaded.packages, warnings: f.loaded.warnings })
+        match f.checked {
+            Some(c) => Ok(registry.Examined { items: f.loaded.items, infos: c.infos, packages: f.loaded.packages, warnings: f.loaded.warnings, cx: c.cx, st: c.state, files: f.files }),
+            None => Err("it was not checked\n"),
+        }
     }
     registry.Ctx { out: cx.out, err: cx.err, fs, place, git, index: env.get("LIMEN_INDEX") ?? "", tmp: env.get("TMPDIR") ?? "/tmp", check }
+}
+
+fn index_entry(cx: registry.Ctx, dir: Str) -> Int {
+    let status = registry.entry(cx, dir)
+    if status == 0 {
+        compat.warn(cx, dir)
+    }
+    status
+}
+
+// `compat [DIR] [--from VERSION] [--to VERSION] [--json]`
+fn compat_args(cx: Ctx, env: Env, args: List[Str]) -> Int {
+    let mut o = compat.Opts { dir: cx.place.absolute(cx.place.cwd), from: None, to: None, json: false }
+    let mut dirs: List[Str] = []
+    let mut rest = args
+    while let [a, ..more] = rest {
+        rest = more
+        match (a, more) {
+            ("--json", _) => { o.json = true },
+            ("--from" | "--to", [v, ..after]) if v != "" && !v.starts_with("-") => {
+                if a == "--from" { o.from = Some(v) } else { o.to = Some(v) }
+                rest = after
+            },
+            ("--from" | "--to", _) => {
+                return die_usage(cx.err, "{a} takes a version, as in `limen compat {a} v1.2.0`")
+            },
+            _ if a.starts_with("-") => {
+                return die_usage(cx.err, "unknown compat option " + a)
+            },
+            _ => dirs.push(a),
+        }
+    }
+    match dirs {
+        [] => {},
+        [d] => { o.dir = d },
+        _ => {
+            return die_usage(cx.err, "compat takes at most one DIR, a package's directory")
+        },
+    }
+    compat.run(index_cx(cx, env), o)
 }
 
 // Load `file`, saying what is wrong with it: the warnings, then (when

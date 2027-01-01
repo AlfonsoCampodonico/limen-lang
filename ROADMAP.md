@@ -518,6 +518,10 @@ kubeconfig.
   `limen remove` takes a package out, `limen deps` shows them as a tree.
   A package that uses one it does not list is E0401 (done; it was
   warning W0005 before 1.0).
+- Saying when a new version of a package breaks the programs that use it.
+  Done: `limen compat` compares a package with its last version by its
+  types, and `limen index entry` warns when a version that `limen update`
+  would take without asking breaks one (SPEC 18).
 - Limits on what each module of a program's own may reach, as `caps` does
   for dependencies. Done: `[modules]` in limen.toml, `pricing = []`,
   `"handlers/*" = ["net"]` or `"*" = []` for every module with no line of
