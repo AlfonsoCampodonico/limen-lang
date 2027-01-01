@@ -1,5 +1,5 @@
 #!/bin/sh
-# What `limen update`, `limen remove` and `limen deps` print and write, on
+# What `limen update`, `limen remove`, `limen deps` and `limen audit` print and write, on
 # git repositories made here. selfhost/check.sh compares it with expected.txt.
 #   sh selfhost/tests/pkgcmds/run.sh LIMEN DIR
 # LIMEN is the compiler written in Limen behind `limen`; DIR is a new
@@ -128,3 +128,68 @@ run update color@v1.2.0
 rm "$w/app/limen.toml" && touch "$w/app/limen.toml"
 run deps
 run remove color
+
+# ---------- audit, with an index that knows `color` and `fetch` ----------
+
+mkdir -p "$w/index/advisories"
+LIMEN_INDEX="$w/index"
+export LIMEN_INDEX
+# entry NAME TAG: in the index, with an URL spelled otherwise
+entry() {
+  printf '[[package]]\nname = "%s"\ngit = "file://%s/"\ntag = "%s"\ncommit = "%s"\n\n' "$1" "$w/$1" "$2" "$(git -C "$w/$1" rev-parse "$2^{commit}")" >> "$w/index/$1.toml"
+}
+for t in v1.0.0 v1.2.0 v1.10.0 v2.0.0; do entry color $t; done
+for t in v1.0.0 v1.1.0; do entry fetch $t; done
+# advisory ID PACKAGE AFFECTED SEVERITY TITLE
+advisory() {
+  printf '[[advisory]]\nid = "%s"\npackage = "%s"\naffected = %s\nseverity = "%s"\ntitle = "%s"\nlater = "a field of a later version"\n' "$@" > "$w/index/advisories/$1.toml"
+}
+audited='[dependencies]
+fetch = { git = "@/fetch", tag = "v1.0.0" }
+
+[caps]
+socket = ["net"]
+'
+app "$audited"
+run audit
+advisory T-1 color '["..<v1.10.0"]' medium 'Names keep escape codes'
+echo 'url = "https://example.com/T-1"' >> "$w/index/advisories/T-1.toml"
+run audit
+advisory T-2 color '["v1.1.0..=v1.10.0"]' critical 'Any name runs as a command'
+advisory T-3 fetch '["v1.0.0.."]' low 'Redirects are followed for ever'
+advisory T-4 color '["v2.0.0.."]' high 'Not in the version used'
+run audit
+run audit --ignore T-3 --ignore T-4
+run audit --ignore T-1 --ignore T-2 --ignore T-3
+advisory T-4 color '["..<v2.0.1"]' high 'Fixed after all the index has'
+run audit --ignore T-2 --ignore T-3
+rm "$w/index/advisories/T-4.toml"
+run audit --ignore T-3
+run update color@v2.0.0
+# by commit: one the index has, one it does not
+app '[dependencies]
+color = { git = "@/color", commit = "'"$commit"'" }
+'
+run audit
+short=$(git -C "$w/color" rev-parse v1.11.0-rc.1 | cut -c1-12)
+app '[dependencies]
+color = { git = "@/color", commit = "'"$(git -C "$w/color" rev-parse v1.11.0-rc.1)"'" }
+'
+run audit
+app '[dependencies]
+color = { git = "@/color", tag = "nightly" }
+'
+run audit
+# `add` warns; a file it cannot read stops `audit` and not `add`
+app ''
+run add color@v1.2.0
+advisory T-5 color '["before v1.2"]' high 'No range'
+run audit
+app ''
+run add color
+app '[dependencies]
+here = { path = "here" }
+'
+mkdir -p "$w/app/here"
+printf "$F" > "$w/app/here/here.lmn"
+run audit

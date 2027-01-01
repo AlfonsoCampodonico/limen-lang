@@ -1,11 +1,13 @@
-// `limen update [NAME[@VERSION]...]`, `limen remove NAME` and `limen deps
-// [NAME]`: changing the packages of a program, and showing them. They are in
+// `limen update [NAME[@VERSION]...]`, `limen remove NAME`, `limen deps
+// [NAME]` and `limen audit`: changing the packages of a program, showing
+// them, and finding those with known security problems. They are in
 // Limen only. `limen add` is in selfhost/registry.lmn, and which versions a
 // program gets in selfhost/choose.lmn.
 //
 // `update` and `remove` write limen.toml and limen.lock once everything is
 // known to fit, and nothing when something is wrong. Neither ever grants: a
 // new version that takes more is named, with the line that would allow it.
+use advisories
 use choose
 use diag
 use loader
@@ -463,6 +465,98 @@ fn why(cx: registry.Ctx, p: Program, m: package.Manifest, name: Str) -> List[Str
         chains = next
     }
     if out.len() < 100 { out } else { out.take(100) + ["and more"] }
+}
+
+// ---------- audit ----------
+
+// Status 1 when a package has a known problem that `ignored` does not name.
+pub fn audit(cx: registry.Ctx, ignored: List[Str]) -> Int {
+    match audit_it(cx, ignored) {
+        Ok(false) => 1,
+        r => registry.finish(cx, r),
+    }
+}
+
+fn count(n: Int, one: Str) -> Str {
+    "{n} {one}{if n == 1 { "" } else { "s" }}"
+}
+
+// The command that takes `d` to the first version after its own (the latest
+// when its own is not known) that no advisory is about, or what there is
+// instead.
+fn cure(d: package.Dep, k: registry.Known, all: List[advisories.Advisory]) -> Str {
+    let from = k.version ?? ""
+    let about = all.filter(|a| k.versions.any(|e| e.name == a.package))
+    let good = k.versions.map(|e| e.tag).filter(|t| !versions.prerelease(t) && versions.compare_tags(t, from) > 0 && about.all(|a| a.affects(t) == Some(false)))
+    // versions are latest first
+    if let Some(t) = good.get(if from == "" { 0 } else { good.len() - 1 }) {
+        let breaks = if from == "" || versions.compatible(from, t) { "" } else { " (not compatible with {from})" }
+        return "to fix it: limen update {d.name}@{t}{breaks}"
+    }
+    let fixes = k.problems.flat_map(|a| a.fixed_in(from).map(|t| [t]) ?? [])
+    let last = latest(fixes, fixes.get(0) ?? "")
+    if fixes.len() == k.problems.len() && !k.versions.any(|e| versions.compare_tags(e.tag, last) >= 0) {
+        return "fixed in {last}, which the index does not have yet"
+    }
+    "no version in the index fixes {if k.problems.len() == 1 { "it" } else { "all of these" }}"
+}
+
+fn audit_it(cx: registry.Ctx, ignored: List[Str]) -> Result[Bool, Str] {
+    let p = program(cx)?
+    let m = packages(cx, p.toml, p.text, p.own, false)?
+    let fetched = m.deps.flat_map(|d| d.git.map(|g| [(d, g)]) ?? [])
+    if fetched.is_empty() {
+        cx.out.print("{p.toml} has no packages from git, so there is nothing to check")
+        return Ok(true)
+    }
+    let index = registry.load(cx)?
+    let all = index.advisories?
+    let mut bad = 0
+    let mut left_out: List[Str] = []
+    let mut unknown: List[Str] = []
+    for (d, g) in fetched {
+        let k = registry.known(index.entries, all, g)
+        if k.versions.is_empty() {
+            unknown.push(d.name)
+            continue
+        }
+        left_out = left_out + k.problems.map(|a| a.id).filter(|id| ignored.contains(id))
+        let k = { k with problems: k.problems.filter(|a| !ignored.contains(a.id)) }
+        if k.problems.is_empty() {
+            continue
+        }
+        bad = bad + 1
+        cx.out.print(named(d))
+        for a in k.problems {
+            cx.out.print("  {a.severity}: {a.title} ({a.id})")
+            if a.url != "" {
+                cx.out.print("    " + a.url)
+            }
+        }
+        if k.version.is_none() {
+            cx.out.print("  it may have {if k.problems.len() == 1 { "this" } else { "these" }}: the index does not say which version {package.version_text(d)} is")
+        }
+        if !d.listed {
+            cx.out.print("  {package.brought_by(d)} it")
+        }
+        cx.out.print("  " + cure(d, k, all))
+    }
+    for id in ignored {
+        if !left_out.contains(id) {
+            cx.err.print("limen: --ignore {id}: no package of the program has that problem")
+        }
+    }
+    let checked = fetched.len() - unknown.len()
+    let but = if left_out.is_empty() { "" } else { ", leaving out " + left_out.join(", ") }
+    if bad > 0 {
+        cx.out.print("{bad} of {count(checked, "package")} {if bad == 1 { "has" } else { "have" }} known security problems{but}")
+    } else if checked > 0 {
+        cx.out.print("no known security problems in {count(checked, "package")}{but} (the index lists {all.len()} in all)")
+    }
+    if !unknown.is_empty() {
+        cx.out.print("not in the index, so nothing is known of {if unknown.len() == 1 { "it" } else { "them" }}: {unknown.join(", ")}")
+    }
+    Ok(bad == 0)
 }
 
 test "the tag of a dependency is set where it is" {

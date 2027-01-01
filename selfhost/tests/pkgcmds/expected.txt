@@ -311,3 +311,142 @@ $ limen remove color
 limen: `color` is not a dependency in @/app/limen.toml
 exit 1
 
+$ limen audit
+no known security problems in 2 packages (the index lists 0 in all)
+not in the index, so nothing is known of it: socket
+exit 0
+
+$ limen audit
+color v1.2.0
+  medium: Names keep escape codes (T-1)
+    https://example.com/T-1
+  `fetch` brings it
+  to fix it: limen update color@v1.10.0
+1 of 2 packages has known security problems
+not in the index, so nothing is known of it: socket
+exit 1
+
+$ limen audit
+fetch v1.0.0
+  low: Redirects are followed for ever (T-3)
+  no version in the index fixes it
+color v1.2.0
+  critical: Any name runs as a command (T-2)
+  medium: Names keep escape codes (T-1)
+    https://example.com/T-1
+  `fetch` brings it
+  no version in the index fixes all of these
+2 of 2 packages have known security problems
+not in the index, so nothing is known of it: socket
+exit 1
+
+$ limen audit --ignore T-3 --ignore T-4
+color v1.2.0
+  critical: Any name runs as a command (T-2)
+  medium: Names keep escape codes (T-1)
+    https://example.com/T-1
+  `fetch` brings it
+  no version in the index fixes all of these
+limen: --ignore T-4: no package of the program has that problem
+1 of 2 packages has known security problems, leaving out T-3
+not in the index, so nothing is known of it: socket
+exit 1
+
+$ limen audit --ignore T-1 --ignore T-2 --ignore T-3
+no known security problems in 2 packages, leaving out T-3, T-2, T-1 (the index lists 4 in all)
+not in the index, so nothing is known of it: socket
+exit 0
+
+$ limen audit --ignore T-2 --ignore T-3
+color v1.2.0
+  high: Fixed after all the index has (T-4)
+  medium: Names keep escape codes (T-1)
+    https://example.com/T-1
+  `fetch` brings it
+  fixed in v2.0.1, which the index does not have yet
+1 of 2 packages has known security problems, leaving out T-3, T-2
+not in the index, so nothing is known of it: socket
+exit 1
+
+$ limen audit --ignore T-3
+color v1.2.0
+  critical: Any name runs as a command (T-2)
+  medium: Names keep escape codes (T-1)
+    https://example.com/T-1
+  `fetch` brings it
+  to fix it: limen update color@v2.0.0 (not compatible with v1.2.0)
+1 of 2 packages has known security problems, leaving out T-3
+not in the index, so nothing is known of it: socket
+exit 1
+
+$ limen update color@v2.0.0
+limen: error[E0325]: two versions of `color` are needed, and they are not compatible
+  --> @/app/limen.toml:3:1
+   |
+ 3 | color = { git = "@/color", tag = "v2.0.0" }
+   | ^
+  = note: limen.toml asks for color v2.0.0
+  = note: fetch v1.0.0 asks for color v1.2.0
+  = note: a program has one version of each package: try versions of `color` and `fetch` that agree, or choose one for everybody in limen.toml: color = { git = "@/color", commit = "COMMIT" }
+
+exit 1
+
+$ limen audit
+color COMMIT
+  medium: Names keep escape codes (T-1)
+    https://example.com/T-1
+  to fix it: limen update color@v2.0.0 (not compatible with v1.0.0)
+1 of 1 package has known security problems
+exit 1
+
+$ limen audit
+color COMMIT
+  critical: Any name runs as a command (T-2)
+  medium: Names keep escape codes (T-1)
+    https://example.com/T-1
+  it may have these: the index does not say which version COMMIT is
+  to fix it: limen update color@v2.0.0
+1 of 1 package has known security problems
+exit 1
+
+$ limen audit
+color nightly
+  critical: Any name runs as a command (T-2)
+  medium: Names keep escape codes (T-1)
+    https://example.com/T-1
+  it may have these: the index does not say which version nightly is
+  to fix it: limen update color@v2.0.0
+1 of 1 package has known security problems
+exit 1
+
+$ limen add color@v1.2.0
+added color v1.2.0 (@/color/) to @/app/limen.toml
+color may use no capabilities: it is pure
+limen: warning: color v1.2.0 has a known security problem, critical: Any name runs as a command (T-2); `limen audit` says what to do
+limen: warning: color v1.2.0 has a known security problem, medium: Names keep escape codes (T-1); `limen audit` says what to do
+exit 0
+--- limen.toml
+[dependencies]
+color = { git = "@/color/", tag = "v1.2.0", caps = [] }
+--- limen.lock
+color tag:v1.2.0
+
+$ limen audit
+limen: @/index/advisories/T-5.toml:4: `before v1.2` is no range of versions: write `v1.0.0..<v1.2.1`, `v1.0.0..=v1.2.0`, `v1.0.0..` or `v1.0.0`
+exit 1
+
+$ limen add color
+added color v2.0.0 (@/color/) to @/app/limen.toml
+color may use no capabilities: it is pure
+limen: cannot tell whether it has known security problems: @/index/advisories/T-5.toml:4: `before v1.2` is no range of versions: write `v1.0.0..<v1.2.1`, `v1.0.0..=v1.2.0`, `v1.0.0..` or `v1.0.0`
+exit 0
+--- limen.toml
+[dependencies]
+color = { git = "@/color/", tag = "v2.0.0", caps = [] }
+--- limen.lock
+color tag:v2.0.0
+
+$ limen audit
+@/app/limen.toml has no packages from git, so there is nothing to check
+exit 0
+
