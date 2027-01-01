@@ -41,7 +41,6 @@ The language, the library and the tools:
 - Children added to a supervisor while it runs.
 - Tests that try every order of a program's tasks.
 - `limen test` skips what can't have changed since it last passed.
-- Faster reading of TOML.
 
 ### Waiting
 
@@ -69,7 +68,8 @@ out on iOS.
 ### Done since 2026-12-30
 
 - After 0.9.32: SQL checked against the database's tables when the program
-  builds (`[sql]` in limen.toml).
+  builds (`[sql]` in limen.toml), and TOML read in one pass, into structs
+  more than twice as fast.
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
   WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
   `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,
