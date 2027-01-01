@@ -1,0 +1,3777 @@
+// Contracts shown to hold before the program runs (SPEC 4, Contracts).
+//
+// `function` walks one function's body the way it would run, with unknown
+// values in place of the real ones. What it finds are the calls whose
+// `requires` hold however the program gets there, and whether the function's
+// own `ensures` hold wherever it returns. Lowering leaves those checks out of
+// a release build (selfhost/lower.lmn), and `@proven` or `limen check
+// --prove` makes one that is not shown an error (E0175, E0176,
+// selfhost/typecheck.lmn).
+//
+// Terms. A value is a number, the index of its `Node` in `Prover.nodes`. Two
+// equal nodes have one number, so equal numbers are equal values. Limen's
+// values never change, so a node means the same value for good: an assignment
+// gives the variable another node, and what is known of the old one stays
+// true. That is why nothing here is ever forgotten, only left behind.
+//
+// States. A `State` is one way to get to a place: what each variable holds,
+// and what must be true to be there. A branch makes two of it. More than
+// `most_states` are joined into one, which knows only what all of them did.
+//
+// Facts. Integers are kept as sums, `c + a*x + b*y`, and a fact is such a sum
+// that is at most 0. Whether facts show a goal is asked the other way round:
+// the facts and the goal's opposite together must be impossible, found by
+// eliminating one unknown after another (Fourier and Motzkin), each sum
+// rounded to whole numbers. `+`, `-` and `*` panic when they overflow, so
+// after one the sum is the true one.
+//
+// Loops. What a loop changes is unknown inside it, except for guesses that
+// hold when it starts and that each round keeps (`guesses`): a counter and a
+// list grow together, an index stays inside its bounds, an `assert` at the
+// top of the body holds.
+//
+// Everything is counted, in steps and never in time, and past the limits
+// nothing is shown: the same program always gives the same answer.
+use ast
+use builtins
+use env
+use naming
+use types
+use walk
+use wrapping
+
+// ---------- what it is given, and what it finds ----------
+
+pub struct World {
+    pub cx: env.Cx,
+    // the checked functions, by name, and those declared more than once, one
+    // for each platform: which contract a call meets is not known
+    pub fns: Map[Str, ast.FnDecl],
+    pub twice: Map[Str, Bool],
+    pub types: Map[Int, types.Ty],
+    pub insts: Map[Int, List[(Str, types.Ty)]],
+    pub vias: Map[Int, (Str, List[types.Ty])],
+    pub defaults: Map[Int, (Str, List[types.Ty])],
+    pub nested: Map[Int, Bool],
+    pub subst: types.Subst,
+}
+
+// A condition that was not shown.
+pub struct Miss {
+    // the call, or for an `ensures` the condition
+    pub at: ast.Span,
+    // the function called, or None for the function's own `ensures`
+    pub callee: Option[Str],
+    pub cond: ast.Span,
+    // the `return` it was not shown at, if it was one
+    pub leaving: Option[ast.Span],
+    // it is false there, not only unknown
+    pub broken: Bool,
+    // what is known of the values it reads
+    pub known: List[Str],
+}
+
+pub struct Proof {
+    // the calls, by id, whose `requires` all hold
+    pub calls: Map[Int, Bool],
+    // whether every `ensures` holds wherever the function returns
+    pub ensures: Bool,
+    pub misses: List[Miss],
+    // how many conditions were looked at
+    pub asked: Int,
+    // the function was too much to follow, so nothing was shown
+    pub gave_up: Bool,
+}
+
+pub fn nothing() -> Proof {
+    Proof { calls: map(), ensures: false, misses: [], asked: 0, gave_up: false }
+}
+
+// The limits. A release may raise them, never lower them: what is shown stays
+// shown.
+fn most_steps() -> Int { 60000 }
+
+fn most_work() -> Int { 3000000 }
+
+fn most_states() -> Int { 12 }
+
+fn most_sums() -> Int { 90 }
+
+// ---------- terms ----------
+
+// c + k1*x1 + k2*x2 + ..., the unknowns in order, no k being 0.
+struct Sum {
+    c: Int,
+    ts: List[(Int, Int)],
+}
+
+enum Node {
+    // an unknown, by number
+    Free(Int),
+    Num(Sum),
+    Bit(Bool),
+    // the sum is at most 0
+    AtMost(Sum),
+    // the sum is 0
+    Zero(Sum),
+    Opposite(Int),
+    Text(Str),
+    // the value is this variant
+    Is(Int, Str),
+    // a variant and what it holds
+    Variant(Str, List[Int]),
+    // a struct or a tuple
+    Fields(List[(Str, Int)]),
+    // a struct with one field another value
+    With(Int, Str, Int),
+    Items(List[Int]),
+    // a function of its parts that gives the same for the same
+    App(Str, List[Int]),
+}
+
+struct State {
+    // each name's slot, and what each slot holds
+    names: Map[Str, Int],
+    vals: Map[Int, Int],
+    // sums at most 0, and sums that are not 0
+    facts: List[Sum],
+    apart: List[Sum],
+    // the Bools that are known, and the values whose variant is
+    truth: Map[Int, Bool],
+    variant: Map[Int, Str],
+    // what has been worked out on the way here, so it can be again
+    seen: Map[Int, Bool],
+}
+
+// Where a loop's `break` and `continue` go.
+struct Jumps {
+    breaks: List[State],
+    continues: List[State],
+}
+
+struct Prover {
+    w: World,
+    nodes: List[Node],
+    // the nodes by `node_id`
+    index: Map[Int, Int],
+    // of a whole number, its type's smallest and largest value
+    range: Map[Int, (Int, Int)],
+    unknowns: Int,
+    slots: Int,
+    slot_ty: Map[Int, types.Ty],
+    steps: Int,
+    work: Int,
+    // above 0, nothing found is kept: a loop's first rounds, a body read for
+    // what it gives
+    quiet: Int,
+    depth: Int,
+    // working out a condition to be shown, and whether all of it is sure to
+    // give a value rather than panic
+    goal: Bool,
+    total: Bool,
+    jumps: List[Jumps],
+    // what the closures or short functions being read return, innermost last
+    rets: List[List[(State, Int)]],
+    // the slots the function's `defer`s assign, and the names its body does
+    deferred: List[Int],
+    assigned: List[Str],
+    // the function: its module, its `ensures`, its parameters and the slots
+    // and first values they have
+    module: Str,
+    ensures: List[ast.Expr],
+    params: List[(Str, Int, Int)],
+    done: Map[Int, Bool],
+    misses: List[Miss],
+    asked: Map[(Int, Int, Int), Bool],
+    ensured: Bool,
+}
+
+fn max_int() -> Int { 9223372036854775807 }
+
+fn min_int() -> Int { -9223372036854775807 - 1 }
+
+// No list, text or map is as long: a machine has less memory, and pushing
+// that often takes decades. So one more than a length is no overflow.
+fn longest() -> Int { 1 << 60 }
+
+// a + b and a * b, or None when they do not fit
+fn plus(a: Int, b: Int) -> Option[Int] {
+    if b > 0 && a > max_int() - b || b < 0 && a < min_int() - b { None } else { Some(a + b) }
+}
+
+fn small(x: Int) -> Bool {
+    x > -2147483648 && x < 2147483648
+}
+
+fn times(a: Int, b: Int) -> Option[Int] {
+    if small(a) && small(b) {
+        Some(a * b)
+    } else if a == 0 || b == 0 {
+        Some(0)
+    } else if a == 1 {
+        Some(b)
+    } else if b == 1 {
+        Some(a)
+    } else if a == -1 && b != min_int() {
+        Some(-b)
+    } else if b == -1 && a != min_int() {
+        Some(-a)
+    } else {
+        None
+    }
+}
+
+fn constant(c: Int) -> Sum {
+    Sum { c, ts: [] }
+}
+
+// j*a + k*b
+fn mix(a: Sum, j: Int, b: Sum, k: Int) -> Option[Sum] {
+    let c = plus(times(j, a.c)?, times(k, b.c)?)?
+    let mut ts: List[(Int, Int)] = []
+    let mut x = 0
+    let mut y = 0
+    while x < a.ts.len() || y < b.ts.len() {
+        let left = y >= b.ts.len() || x < a.ts.len() && a.ts[x].0 < b.ts[y].0
+        let right = x >= a.ts.len() || y < b.ts.len() && b.ts[y].0 < a.ts[x].0
+        let (id, n) = if left {
+            (a.ts[x].0, times(j, a.ts[x].1)?)
+        } else if right {
+            (b.ts[y].0, times(k, b.ts[y].1)?)
+        } else {
+            (a.ts[x].0, plus(times(j, a.ts[x].1)?, times(k, b.ts[y].1)?)?)
+        }
+        if n != 0 {
+            ts.push((id, n))
+        }
+        if !right {
+            x = x + 1
+        }
+        if !left {
+            y = y + 1
+        }
+    }
+    Some(Sum { c, ts })
+}
+
+fn less(a: Sum, b: Sum) -> Option[Sum] {
+    mix(a, 1, b, -1)
+}
+
+// 1 - a: at most 0 exactly when `a` is not
+fn beyond(a: Sum) -> Option[Sum] {
+    mix(constant(1), 1, a, -1)
+}
+
+fn gcd(a: Int, b: Int) -> Int {
+    let mut x = a
+    let mut y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    if x < 0 && x != min_int() { -x } else { x }
+}
+
+// The same fact over whole numbers, as tight as it gets: 2x - 3 <= 0 is
+// x - 1 <= 0.
+fn tightened(a: Sum) -> Sum {
+    let mut g = 0
+    for t in a.ts {
+        g = gcd(t.1, g)
+    }
+    if g <= 1 {
+        return a
+    }
+    let by = g
+    Sum { c: a.c / by + (if a.c % by > 0 { 1 } else { 0 }), ts: a.ts.map(|t| (t.0, t.1 / by)) }
+}
+
+fn stir(h: Int, x: Int) -> Int {
+    let a = wrapping.mul(h ^ x, -7046029254386353131)
+    a ^ (a >> 29)
+}
+
+fn stir_text(h: Int, t: Str) -> Int {
+    let mut h = stir(h, t.len())
+    for b in t.to_bytes().to_list() {
+        h = stir(h, b)
+    }
+    h
+}
+
+fn stir_all(h: Int, xs: List[Int]) -> Int {
+    let mut h = stir(h, xs.len())
+    for x in xs {
+        h = stir(h, x)
+    }
+    h
+}
+
+// A number for the unknowns of a sum and how often it has each. Two sums can
+// have one: what is found by it is compared.
+fn terms_id(h: Int, ts: List[(Int, Int)]) -> Int {
+    let mut h = h
+    for (x, k) in ts {
+        h = stir(stir(h, x), k)
+    }
+    h
+}
+
+fn node_id(n: Node) -> Int {
+    match n {
+        Free(x) => stir(1, x),
+        Num(a) => stir(terms_id(2, a.ts), a.c),
+        Bit(b) => stir(3, if b { 1 } else { 0 }),
+        AtMost(a) => stir(terms_id(4, a.ts), a.c),
+        Zero(a) => stir(terms_id(5, a.ts), a.c),
+        Opposite(x) => stir(6, x),
+        Text(t) => stir_text(7, t),
+        Is(x, v) => stir_text(stir(8, x), v),
+        Variant(v, xs) => stir_all(stir_text(9, v), xs),
+        Fields(fs) => fs.fold(10, |h, f| stir(stir_text(h, f.0), f.1)),
+        With(x, f, v) => stir(stir_text(stir(11, x), f), v),
+        Items(xs) => stir_all(12, xs),
+        App(f, xs) => stir_all(stir_text(13, f), xs),
+    }
+}
+
+// The node `n`, made once.
+fn node(mut self: Prover, n: Node) -> Int {
+    let id = node_id(n)
+    let i = self.nodes.len()
+    match self.index.get(id) {
+        Some(k) if self.nodes[k] == n => {
+            return k
+        },
+        // two nodes with one id: the second is made each time it is met,
+        // and then equal values are not known to be
+        Some(_) => {},
+        None => {
+            self.index[id] = i
+        },
+    }
+    self.nodes.push(n)
+    i
+}
+
+fn int(mut self: Prover, c: Int) -> Int {
+    self.node(Num(constant(c)))
+}
+
+fn bit(mut self: Prover, b: Bool) -> Int {
+    self.node(Bit(b))
+}
+
+fn unit(mut self: Prover) -> Int {
+    self.node(Fields([]))
+}
+
+fn number(mut self: Prover, a: Sum) -> Int {
+    match a.ts {
+        [(x, 1)] if a.c == 0 => x,
+        _ => self.node(Num(a)),
+    }
+}
+
+// A whole number's sum; None for any other value.
+fn sum_of(self: Prover, v: Int) -> Option[Sum] {
+    match self.nodes[v] {
+        Num(a) => Some(a),
+        _ => if self.range.contains(v) { Some(Sum { c: 0, ts: [(v, 1)] }) } else { None },
+    }
+}
+
+// ---------- types ----------
+
+// A type as code sees it: a refined type or a number's unit is its base.
+fn plain(self: Prover, t: types.Ty) -> types.Ty {
+    match self.w.subst.repr(t) {
+        TRefined(_, b) | TDistinct(_, b) => self.plain(b),
+        TUnits(b, _) => self.plain(b),
+        u => u,
+    }
+}
+
+fn ty(self: Prover, e: ast.Expr) -> types.Ty {
+    self.w.subst.repr(self.w.types.get(e.id) ?? TErr)
+}
+
+// The values a whole number's type has; None for another type, and for
+// UInt64, which has larger ones than an Int.
+fn range_of(self: Prover, t: types.Ty) -> Option[(Int, Int)] {
+    match self.w.subst.repr(t) {
+        TInt => Some((min_int(), max_int())),
+        TFixed(false, 64) => None,
+        TFixed(true, n) => Some((-(1 << (n - 1)), (1 << (n - 1)) - 1)),
+        TFixed(false, n) => Some((0, (1 << n) - 1)),
+        TUnits(b, _) => self.range_of(b),
+        TRefined(n, b) | TDistinct(n, b) => {
+            let (lo, hi) = self.range_of(b)?
+            match self.w.cx.refined.get(n) {
+                Some((_, r)) if !r.len => Some((lo.max(r.lo ?? lo), hi.min(r.hi ?? hi))),
+                _ => Some((lo, hi)),
+            }
+        },
+        _ => None,
+    }
+}
+
+// The node `n`, whose value has type `t`, and so what its type says of it.
+fn typed(mut self: Prover, n: Node, t: types.Ty) -> Int {
+    let v = self.node(n)
+    match self.range_of(t) {
+        Some(r) => {
+            self.range[v] = match self.range.get(v) {
+                Some(old) => (old.0.max(r.0), old.1.min(r.1)),
+                None => r,
+            }
+        },
+        None => if let TRefined(name, _) | TDistinct(name, _) = self.w.subst.repr(t) {
+            if let Some((_, r)) = self.w.cx.refined.get(name) && r.len {
+                let l = self.node(App("len", [v]))
+                self.range[l] = ((r.lo ?? 0).max(0), (r.hi ?? max_int()).min(longest()))
+            }
+        },
+    }
+    v
+}
+
+fn fresh(mut self: Prover, t: types.Ty) -> Int {
+    self.unknowns = self.unknowns + 1
+    self.typed(Free(self.unknowns), t)
+}
+
+// Whether a value of type `t` can be unequal to itself: NaN can.
+fn may_be_nan(self: Prover, t: types.Ty) -> Bool {
+    let mut seen: List[Str] = []
+    self.holds_float(t, mut seen)
+}
+
+fn holds_float(self: Prover, t: types.Ty, mut seen: List[Str]) -> Bool {
+    match self.w.subst.repr(t) {
+        TInt | TBool | TStr | TBytes | TFixed(..) | TUnit | TLen(_) => false,
+        TRefined(_, b) | TDistinct(_, b) | TUnits(b, _) | TList(b) | TArray(b, _) => self.holds_float(b, mut seen),
+        TMap(k, v) => self.holds_float(k, mut seen) || self.holds_float(v, mut seen),
+        TNamed(n, args) => {
+            for a in args {
+                if self.holds_float(a, mut seen) {
+                    return true
+                }
+            }
+            if seen.contains(n) {
+                return false
+            }
+            seen.push(n)
+            let parts = (self.w.cx.sfields.get(n) ?? []).map(|f| f.1) + (self.w.cx.variants.get(n) ?? []).flat_map(|v| v.1)
+            for p in parts {
+                let known = match p {
+                    TParam(_) => false,
+                    _ => self.holds_float(p, mut seen),
+                }
+                if known {
+                    return true
+                }
+            }
+            false
+        },
+        _ => true,
+    }
+}
+
+// The type of a struct's field, or of a tuple's.
+fn field_ty(self: Prover, t: types.Ty, f: Str) -> types.Ty {
+    match self.plain(t) {
+        TNamed(n, args) => {
+            if ast.is_tuple_name(n) {
+                return match f.parse_int() {
+                    Some(k) if k >= 0 && k < args.len() => args[k],
+                    _ => TErr,
+                }
+            }
+            let gen = self.w.cx.structs.get(n).map(|s| s.generics) ?? []
+            match (self.w.cx.sfields.get(n) ?? []).find(|x| x.0 == f) {
+                Some(x) => self.w.subst.subst(gen.zip(args), x.1),
+                None => TErr,
+            }
+        },
+        _ => TErr,
+    }
+}
+
+// What variant `v` of type `t` holds.
+fn held(self: Prover, t: types.Ty, v: Str) -> List[types.Ty] {
+    match self.plain(t) {
+        TNamed("Option", [a]) => if v == "Some" { [a] } else { [] },
+        TNamed("Result", [a, e]) => if v == "Ok" { [a] } else { [e] },
+        TNamed(n, args) => {
+            let gen = self.w.cx.enums.get(n).map(|s| s.generics) ?? []
+            match (self.w.cx.variants.get(n) ?? []).find(|x| x.0 == v) {
+                Some(x) => x.1.map(|p| self.w.subst.subst(gen.zip(args), p)),
+                None => [],
+            }
+        },
+        _ => [],
+    }
+}
+
+fn is_plain_struct(self: Prover, t: types.Ty) -> Bool {
+    match self.plain(t) {
+        TNamed(n, _) => ast.is_tuple_name(n) || match self.w.cx.structs.get(n) {
+            Some(s) => s.bits.is_none() && s.device.is_none(),
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+// Whether reading a field of `t` twice may give two values: a register's.
+fn is_device(self: Prover, t: types.Ty) -> Bool {
+    match self.plain(t) {
+        TNamed(n, _) => env.device_of(self.w.cx, n).is_some(),
+        _ => false,
+    }
+}
+
+// ---------- values made of others ----------
+
+fn len(mut self: Prover, v: Int) -> Int {
+    match self.nodes[v] {
+        Items(xs) => self.int(xs.len()),
+        Text(s) => self.int(s.len()),
+        App("+", [a, b]) => {
+            let (x, y) = (self.len(a), self.len(b))
+            match (self.sum_of(x), self.sum_of(y)) {
+                (Some(p), Some(q)) => match mix(p, 1, q, 1) {
+                    Some(r) => self.number(r),
+                    None => self.len_node(v),
+                },
+                _ => self.len_node(v),
+            }
+        },
+        App("push", [a, _]) => {
+            let x = self.len(a)
+            match self.sum_of(x).flat_map(|p| mix(p, 1, constant(1), 1)) {
+                Some(r) => self.number(r),
+                None => self.len_node(v),
+            }
+        },
+        App("put", [a, _, _]) => self.len(a),
+        App("cut", [_, n]) => n,
+        _ => self.len_node(v),
+    }
+}
+
+fn len_node(mut self: Prover, v: Int) -> Int {
+    let l = self.node(App("len", [v]))
+    if !self.range.contains(l) {
+        self.range[l] = (0, longest())
+    }
+    l
+}
+
+// `len` of a value whose type may say it.
+fn len_of(mut self: Prover, v: Int, t: types.Ty) -> Int {
+    match self.plain(t) {
+        TArray(_, n) => match self.w.subst.repr(n) {
+            TLen(k) => self.int(k),
+            _ => self.len(v),
+        },
+        _ => self.len(v),
+    }
+}
+
+fn item(mut self: Prover, v: Int, i: Int, t: types.Ty) -> Int {
+    match (self.nodes[v], self.nodes[i]) {
+        (Items(xs), Num(k)) if k.ts.is_empty() && k.c >= 0 && k.c < xs.len() => {
+            return xs[k.c]
+        },
+        (App("put", [_, j, x]), _) if j == i => {
+            return x
+        },
+        (App("push", [a, x]), _) => {
+            let l = self.len(a)
+            if l == i {
+                return x
+            }
+        },
+        _ => {},
+    }
+    self.typed(App("item", [v, i]), t)
+}
+
+fn field(mut self: Prover, v: Int, f: Str, t: types.Ty) -> Int {
+    match self.nodes[v] {
+        Fields(fs) => if let Some(x) = fs.find(|x| x.0 == f) {
+            return x.1
+        },
+        With(b, g, x) => {
+            return if f == g { x } else { self.field(b, f, t) }
+        },
+        // an item of `xs.with_index()`: where it is, and the item of `xs`
+        App("item", [a, i]) => if let App("List::with_index", [xs]) = self.nodes[a] {
+            return if f == "0" { i } else { self.item(xs, i, t) }
+        },
+        _ => {},
+    }
+    self.typed(App("." + f, [v]), t)
+}
+
+fn with(mut self: Prover, v: Int, f: Str, x: Int) -> Int {
+    match self.nodes[v] {
+        Fields(fs) if fs.any(|y| y.0 == f) => self.node(Fields(fs.map(|y| if y.0 == f { (f, x) } else { y }))),
+        With(b, g, _) if f == g => self.node(With(b, f, x)),
+        _ => self.node(With(v, f, x)),
+    }
+}
+
+fn is(mut self: Prover, v: Int, name: Str) -> Int {
+    match self.nodes[v] {
+        Variant(n, _) => self.bit(n == name),
+        _ => self.node(Is(v, name)),
+    }
+}
+
+fn payload(mut self: Prover, v: Int, name: Str, k: Int, t: types.Ty) -> Int {
+    match self.nodes[v] {
+        Variant(_, xs) if k < xs.len() => xs[k],
+        App("List.get", [xs, i]) => self.item(xs, i, t),
+        _ => self.typed(App("{name} {k}", [v]), t),
+    }
+}
+
+fn at_most(mut self: Prover, a: Sum) -> Int {
+    if a.ts.is_empty() { self.bit(a.c <= 0) } else { self.node(AtMost(tightened(a))) }
+}
+
+fn zero(mut self: Prover, a: Sum) -> Int {
+    if a.ts.is_empty() {
+        return self.bit(a.c == 0)
+    }
+    let a = if a.ts[0].1 < 0 { mix(a, -1, constant(0), 0) ?? a } else { a }
+    self.node(Zero(a))
+}
+
+fn opposite(mut self: Prover, v: Int) -> Int {
+    match self.nodes[v] {
+        Bit(b) => self.bit(!b),
+        Opposite(x) => x,
+        _ => self.node(Opposite(v)),
+    }
+}
+
+// Whether a < b (`strict`) or a <= b, of two values of type `t`.
+fn before(mut self: Prover, a: Int, b: Int, strict: Bool) -> Int {
+    if let (Some(x), Some(y)) = (self.sum_of(a), self.sum_of(b)) {
+        if let Some(d) = less(x, y) {
+            if let Some(d) = mix(d, 1, constant(if strict { 1 } else { 0 }), 1) {
+                return self.at_most(d)
+            }
+        }
+    }
+    self.node(App(if strict { "<" } else { "<=" }, [a, b]))
+}
+
+fn equal(mut self: Prover, a: Int, b: Int, t: types.Ty) -> Int {
+    if let (Some(x), Some(y)) = (self.sum_of(a), self.sum_of(b)) {
+        if let Some(d) = less(x, y) {
+            return self.zero(d)
+        }
+    }
+    match (self.nodes[a], self.nodes[b]) {
+        (Bit(x), _) => {
+            return if x { b } else { self.opposite(b) }
+        },
+        (_, Bit(x)) => {
+            return if x { a } else { self.opposite(a) }
+        },
+        (Text(x), Text(y)) => {
+            return self.bit(x == y)
+        },
+        (Variant(x, _), Variant(y, _)) if x != y => {
+            return self.bit(false)
+        },
+        (Variant(x, []), _) => {
+            return self.is(b, x)
+        },
+        (_, Variant(y, [])) => {
+            return self.is(a, y)
+        },
+        _ => {},
+    }
+    if a == b && !self.may_be_nan(t) {
+        return self.bit(true)
+    }
+    self.node(App("==", [a.min(b), a.max(b)]))
+}
+
+// ---------- what a state knows ----------
+
+fn add_fact(mut s: State, a: Sum) {
+    if !a.ts.is_empty() && !s.facts.contains(a) {
+        s.facts.push(a)
+    }
+}
+
+// `s` with Bool `v` being `yes`; none when it cannot be.
+fn assume(mut self: Prover, s: State, v: Int, yes: Bool) -> List[State] {
+    let mut s = s
+    match self.nodes[v] {
+        Bit(b) => if b == yes { [s] } else { [] },
+        Opposite(x) => self.assume(s, x, !yes),
+        AtMost(a) => {
+            if yes {
+                add_fact(mut s, a)
+            } else if let Some(b) = beyond(a) {
+                add_fact(mut s, b)
+            }
+            [s]
+        },
+        Zero(a) => {
+            if yes {
+                add_fact(mut s, a)
+                if let Some(b) = mix(a, -1, constant(0), 0) {
+                    add_fact(mut s, b)
+                }
+            } else if !s.apart.contains(a) {
+                s.apart.push(a)
+            }
+            [s]
+        },
+        Is(x, name) => {
+            if let Some(n) = s.variant.get(x) {
+                return if (n == name) == yes { [s] } else { [] }
+            }
+            if !yes {
+                if s.truth.get(v) == Some(true) {
+                    return []
+                }
+                s.truth[v] = false
+                let other = match name {
+                    "Some" => "None",
+                    "None" => "Some",
+                    "Ok" => "Err",
+                    "Err" => "Ok",
+                    _ => {
+                        return [s]
+                    },
+                }
+                return self.is_variant(s, x, other)
+            }
+            if s.truth.get(v) == Some(false) { [] } else { self.is_variant(s, x, name) }
+        },
+        _ => match s.truth.get(v) {
+            Some(b) => if b == yes { [s] } else { [] },
+            None => {
+                s.truth[v] = yes
+                [s]
+            },
+        },
+    }
+}
+
+// `s` with value `x` being variant `name`, and what that says.
+fn is_variant(mut self: Prover, s: State, x: Int, name: Str) -> List[State] {
+    let mut s = s
+    s.variant[x] = name
+    if name != "Some" {
+        return [s]
+    }
+    match self.nodes[x] {
+        App("List.get", [xs, i]) => {
+            let (low, l) = (self.int(0), self.len(xs))
+            let (p, q) = (self.before(low, i, false), self.before(i, l, true))
+            self.assume_both(s, p, q)
+        },
+        App("List.first", [xs]) | App("List.last", [xs]) => {
+            let (low, l) = (self.int(0), self.len(xs))
+            let p = self.before(low, l, true)
+            self.assume(s, p, true)
+        },
+        App("Map.get", [m, k]) => {
+            let c = self.node(App("Map.contains", [m, k]))
+            self.assume(s, c, true)
+        },
+        App("Str.index_of", [t, u]) | App("Str.last_index_of", [t, u]) => {
+            let at = self.payload(x, "Some", 0, TInt)
+            let (low, l, n) = (self.int(0), self.len(t), self.len(u))
+            let p = self.before(low, at, false)
+            let past = self.added(at, n, 1)
+            let q = self.before(past, l, false)
+            self.assume_both(s, p, q)
+        },
+        _ => [s],
+    }
+}
+
+fn assume_both(mut self: Prover, s: State, p: Int, q: Int) -> List[State] {
+    let mut out: List[State] = []
+    for x in self.assume(s, p, true) {
+        out = out + self.assume(x, q, true)
+    }
+    out
+}
+
+// a + k*b, of whole numbers; an unknown when it does not fit.
+fn added(mut self: Prover, a: Int, b: Int, k: Int) -> Int {
+    if let (Some(x), Some(y)) = (self.sum_of(a), self.sum_of(b)) {
+        if let Some(r) = mix(x, 1, y, k) {
+            return self.number(r)
+        }
+    }
+    self.fresh(TInt)
+}
+
+// Put `a <= 0` with the sums of `cs`; true when they are now impossible.
+fn put(mut cs: Map[Int, Sum], a: Sum) -> Bool {
+    let a = tightened(a)
+    if a.ts.is_empty() {
+        return a.c > 0
+    }
+    let id = terms_id(0, a.ts)
+    match cs.get(id) {
+        // (of two sums with one id the first stays: that shows less)
+        Some(b) if b.c >= a.c || b.ts != a.ts => {},
+        _ => {
+            cs[id] = a
+        },
+    }
+    false
+}
+
+// Is it impossible for every sum of `start` to be at most 0?
+fn impossible(mut self: Prover, start: List[Sum]) -> Bool {
+    let mut cs: Map[Int, Sum] = map()
+    for a in start {
+        if put(mut cs, a) {
+            return true
+        }
+    }
+    // a sum that is 0 says what one of its unknowns is: put that in the
+    // others, which are then fewer and not more
+    for a in cs.values() {
+        let Some((x, k)) = a.ts.find(|t| t.1 == 1 || t.1 == -1) else { continue }
+        let Some(b) = mix(a, -1, constant(0), 0) else { continue }
+        let (id, other) = (terms_id(0, a.ts), terms_id(0, b.ts))
+        if cs.get(id) != Some(a) || cs.get(other) != Some(b) {
+            continue
+        }
+        let mut rest: Map[Int, Sum] = map()
+        self.work = self.work + cs.len()
+        for (at, c) in cs.entries() {
+            if at == id || at == other {
+                continue
+            }
+            match c.ts.find(|t| t.0 == x) {
+                Some((_, n)) => if let Some(d) = times(-n, k).flat_map(|m| mix(c, 1, a, m)) {
+                    if put(mut rest, d) {
+                        return true
+                    }
+                },
+                None => if put(mut rest, c) {
+                    return true
+                },
+            }
+        }
+        cs = rest
+    }
+    let mut sums = cs.values()
+    while !sums.is_empty() {
+        if sums.len() > most_sums() {
+            return false
+        }
+        let mut count: Map[Int, (Int, Int)] = map()
+        for a in sums {
+            for (x, k) in a.ts {
+                let (u, d) = count.get(x) ?? (0, 0)
+                count[x] = if k > 0 { (u + 1, d) } else { (u, d + 1) }
+            }
+        }
+        // the unknown that leaves the fewest sums when it goes; one that is
+        // only ever added, or only taken away, goes with all it is in
+        let mut best = -1
+        let mut cost = 0
+        let mut loose: Map[Int, Bool] = map()
+        for (x, n) in count.entries() {
+            let (u, d) = n
+            if u == 0 || d == 0 {
+                loose[x] = true
+            } else {
+                let c = u * d - u - d
+                if best < 0 || c < cost || c == cost && x < best {
+                    best = x
+                    cost = c
+                }
+            }
+        }
+        self.work = self.work + sums.len()
+        if !loose.is_empty() {
+            let gone = loose
+            sums = sums.filter(|a| !a.ts.any(|t| gone.contains(t.0)))
+            continue
+        }
+        let mut up: List[(Int, Sum)] = []
+        let mut down: List[(Int, Sum)] = []
+        let mut rest: Map[Int, Sum] = map()
+        for a in sums {
+            let mut k = 0
+            for t in a.ts {
+                if t.0 == best {
+                    k = t.1
+                }
+            }
+            if k > 0 {
+                up.push((k, a))
+            } else if k < 0 {
+                down.push((k, a))
+            } else {
+                rest[terms_id(0, a.ts)] = a
+            }
+        }
+        self.work = self.work + up.len() * down.len()
+        if self.work > most_work() {
+            return false
+        }
+        for (k, a) in up {
+            for (n, b) in down {
+                let g = gcd(k, n)
+                // one that does not fit is left out, which shows less
+                if let Some(c) = mix(a, -(n / g), b, k / g) {
+                    if put(mut rest, c) {
+                        return true
+                    }
+                }
+            }
+        }
+        sums = rest.values()
+    }
+    false
+}
+
+// The facts about `of`'s unknowns, and about those the facts found name, to
+// `steps` steps away, with what the types say of each.
+fn about(self: Prover, s: State, of: List[Sum], steps: Int) -> List[Sum] {
+    let mut names: Map[Int, Bool] = map()
+    for a in of {
+        for t in a.ts {
+            names[t.0] = true
+        }
+    }
+    let mut out = of
+    let mut left = s.facts
+    for _ in 0..<steps {
+        let known = names
+        let near = left.filter(|a| a.ts.any(|t| known.contains(t.0)))
+        if near.is_empty() {
+            break
+        }
+        left = left.filter(|a| !a.ts.any(|t| known.contains(t.0)))
+        for a in near {
+            out.push(a)
+            for t in a.ts {
+                names[t.0] = true
+            }
+        }
+    }
+    for x in names.keys() {
+        if let Some((lo, hi)) = self.range.get(x) {
+            if lo != min_int() {
+                out.push(Sum { c: lo, ts: [(x, -1)] })
+            }
+            if hi != max_int() && hi != min_int() {
+                out.push(Sum { c: -hi, ts: [(x, 1)] })
+            }
+        }
+    }
+    out
+}
+
+// Can `goal`, sums at most 0, not be in `s`?
+fn refuted(mut self: Prover, s: State, goal: List[Sum]) -> Bool {
+    let mut before = 0
+    for steps in [1, 3, 9] {
+        let near = self.about(s, goal, steps)
+        // no more is known than what was not enough
+        if near.len() == before {
+            return false
+        }
+        before = near.len()
+        if self.impossible(near) {
+            return true
+        }
+        let mut names: Map[Int, Bool] = map()
+        for a in near {
+            for t in a.ts {
+                names[t.0] = true
+            }
+        }
+        let known = names
+        let apart = s.apart.filter(|a| a.ts.all(|t| known.contains(t.0))).take(3)
+        if !apart.is_empty() && self.split(near, apart) {
+            return true
+        }
+    }
+    false
+}
+
+// `impossible`, each of `apart` being below 0 or above it.
+fn split(mut self: Prover, cs: List[Sum], apart: List[Sum]) -> Bool {
+    match apart {
+        [] => self.impossible(cs),
+        [a, ..rest] => match (mix(a, 1, constant(1), 1), beyond(a)) {
+            (Some(below), Some(above)) => self.split(cs + [below], rest) && self.split(cs + [above], rest),
+            _ => self.split(cs, rest),
+        },
+    }
+}
+
+fn holds_sum(mut self: Prover, s: State, a: Sum) -> Bool {
+    if a.ts.is_empty() {
+        return a.c <= 0
+    }
+    match beyond(a) {
+        Some(b) => self.refuted(s, [b]),
+        None => false,
+    }
+}
+
+// Is Bool `v` sure to be `yes` in `s`?
+fn sure(mut self: Prover, s: State, v: Int, yes: Bool) -> Bool {
+    match self.nodes[v] {
+        Bit(b) => b == yes,
+        Opposite(x) => self.sure(s, x, !yes),
+        AtMost(a) => if yes { self.holds_sum(s, a) } else {
+            match beyond(a) {
+                Some(b) => self.holds_sum(s, b),
+                None => false,
+            }
+        },
+        Zero(a) => match mix(a, -1, constant(0), 0) {
+            None => false,
+            Some(b) => if yes { self.holds_sum(s, a) && self.holds_sum(s, b) } else { s.apart.contains(a) || self.refuted(s, [a, b]) },
+        },
+        Is(x, name) => match s.variant.get(x) {
+            Some(n) => (n == name) == yes,
+            None => s.truth.get(v) == Some(yes),
+        },
+        _ => s.truth.get(v) == Some(yes),
+    }
+}
+
+// Is `s` a state the program is never in?
+fn never(mut self: Prover, s: State) -> Bool {
+    for a in s.facts {
+        if self.refuted(s, [a]) {
+            return true
+        }
+    }
+    false
+}
+
+fn sure_before(mut self: Prover, s: State, a: Int, b: Int, strict: Bool) -> Bool {
+    let v = self.before(a, b, strict)
+    self.sure(s, v, true)
+}
+
+// Is the whole number `v` sure to be from `lo` to `hi`? Near the ends of Int
+// the facts themselves would not fit, so what stays far from them, or moves
+// an Int away from one, is enough there.
+fn inside(mut self: Prover, s: State, v: Int, lo: Int, hi: Int) -> Bool {
+    let Some(a) = self.sum_of(v) else { return false }
+    let (up, down) = match a.ts {
+        [] => (a.c >= lo, a.c <= hi),
+        [(_, 1)] => (lo == min_int() && a.c >= 0, hi == max_int() && a.c <= 0),
+        _ => (false, false),
+    }
+    let (l, h) = (self.int(if lo == min_int() { -(1 << 62) } else { lo }), self.int(hi))
+    (up || self.sure_before(s, l, v, false)) && (down || self.sure_before(s, v, h, false))
+}
+
+// After something that panics unless `v`: it holds. In a condition to be
+// shown, it must be sure to.
+fn needs(mut self: Prover, s: State, v: Int) -> List[State] {
+    if self.goal && self.total && !self.sure(s, v, true) {
+        self.total = false
+    }
+    self.assume(s, v, true)
+}
+
+// `v`, which could have panicked instead: it did not, if it was worked out
+// before; in a condition to be shown, it must have been.
+fn partial(mut self: Prover, s: State, v: Int) -> State {
+    let mut s = s
+    if self.goal {
+        if !s.seen.contains(v) {
+            self.total = false
+        }
+    } else {
+        s.seen[v] = true
+    }
+    s
+}
+
+// `v`, which an operator gave for type `t` or panicked: it fits the type. Its
+// range is not the node's, since a wider type's operator can give the same.
+fn fitted(mut self: Prover, s: State, v: Int, t: types.Ty) -> State {
+    let mut s = self.partial(s, v)
+    if let Some((lo, hi)) = self.range_of(self.plain(t)) {
+        if hi != max_int() {
+            let (l, h) = (self.int(lo), self.int(hi))
+            s = self.know(s, l, v)
+            s = self.know(s, v, h)
+        }
+    }
+    s
+}
+
+// What to call an operator whose value depends on how many bits `t` has.
+fn sized_name(self: Prover, name: Str, t: types.Ty) -> Str {
+    match self.range_of(self.plain(t)) {
+        Some((lo, hi)) => "{name} {lo} {hi}",
+        None => name + " " + self.w.subst.show(t),
+    }
+}
+
+// The sum `a` of type `t`, which panics when it is out of its range.
+fn summed(mut self: Prover, s: State, a: Option[Sum], t: types.Ty) -> List[(State, Int)] {
+    let sum = match a {
+        Some(x) => x,
+        None => {
+            self.total = false
+            return [(s, self.fresh(t))]
+        },
+    }
+    let v = self.number(sum)
+    if self.goal && self.total && !s.seen.contains(v) {
+        let (lo, hi) = self.range_of(self.plain(t)) ?? (min_int(), max_int())
+        if !self.inside(s, v, lo, hi) {
+            self.total = false
+        }
+    }
+    let mut s = s
+    if !self.goal {
+        s.seen[v] = true
+    }
+    [(s, v)]
+}
+
+// ---------- states together ----------
+
+// Keep the number of states small.
+fn few(mut self: Prover, ss: List[State]) -> List[State] {
+    if ss.len() <= most_states() {
+        return ss
+    }
+    let u = self.unit()
+    self.joined(ss.map(|s| (s, u)), TUnit).map(|x| x.0)
+}
+
+fn few_values(mut self: Prover, xs: List[(State, Int)], t: types.Ty) -> List[(State, Int)] {
+    if xs.len() <= most_states() { xs } else { self.joined(xs, t) }
+}
+
+// One state that knows what every one of `xs` does, and the value there.
+fn joined(mut self: Prover, xs: List[(State, Int)], t: types.Ty) -> List[(State, Int)] {
+    if xs.len() <= 1 {
+        return xs
+    }
+    let first = xs[0].0
+    let others = xs.skip(1)
+    let mut s = { first with
+        facts: first.facts.filter(|a| others.all(|x| x.0.facts.contains(a))),
+        apart: first.apart.filter(|a| others.all(|x| x.0.apart.contains(a))),
+        truth: first.truth.filter(|k, b| others.all(|x| x.0.truth.get(k) == Some(b))),
+        variant: first.variant.filter(|k, n| others.all(|x| x.0.variant.get(k) == Some(n))),
+        seen: first.seen.filter(|k, _| others.all(|x| x.0.seen.contains(k))),
+    }
+    for slot in first.names.values() {
+        let old = first.vals.get(slot)
+        if others.all(|x| x.0.vals.get(slot) == old) {
+            continue
+        }
+        let now = self.fresh(self.slot_ty.get(slot) ?? TErr)
+        s.vals[slot] = now
+        s = self.between(s, now, xs.map(|x| (x.0, x.0.vals.get(slot) ?? now)))
+    }
+    if xs.all(|x| x.1 == xs[0].1) {
+        return [(s, xs[0].1)]
+    }
+    let v = self.fresh(t)
+    s = self.between(s, v, xs)
+    [(s, v)]
+}
+
+// What is known of `now`, one of the values of `xs`: a bound they all keep,
+// or that their lengths do.
+fn between(mut self: Prover, s: State, now: Int, xs: List[(State, Int)]) -> State {
+    let numbers = self.range.contains(now)
+    let mut s = s
+    let mut marks: List[Int] = []
+    for x in xs {
+        let m = if numbers { x.1 } else { self.len(x.1) }
+        if !marks.contains(m) {
+            marks.push(m)
+        }
+    }
+    let n = if numbers { now } else { self.len(now) }
+    for m in marks {
+        for up in [true, false] {
+            let mut all = true
+            for x in xs {
+                let y = if numbers { x.1 } else { self.len(x.1) }
+                if all && y != m {
+                    all = if up { self.sure_before(x.0, y, m, false) } else { self.sure_before(x.0, m, y, false) }
+                }
+            }
+            if all {
+                let b = if up { self.before(n, m, false) } else { self.before(m, n, false) }
+                for t in self.assume(s, b, true) {
+                    s = t
+                }
+            }
+        }
+    }
+    s
+}
+
+// ---------- variables ----------
+
+fn bind(mut self: Prover, s: State, n: Str, v: Int, t: types.Ty) -> State {
+    let mut s = s
+    self.slots = self.slots + 1
+    self.slot_ty[self.slots] = t
+    s.names[n] = self.slots
+    s.vals[self.slots] = v
+    s
+}
+
+// `s` with other values in the variables that `defer`s assign.
+fn after_defers(mut self: Prover, s: State) -> State {
+    let mut s = s
+    for slot in self.deferred {
+        if s.vals.contains(slot) {
+            s.vals[slot] = self.fresh(self.slot_ty.get(slot) ?? TErr)
+        }
+    }
+    s
+}
+
+// `s` with other values in the variables `ns`.
+fn changed(mut self: Prover, s: State, ns: List[Str]) -> State {
+    let mut s = s
+    for n in ns {
+        if let Some(slot) = s.names.get(n) {
+            s.vals[slot] = self.fresh(self.slot_ty.get(slot) ?? TErr)
+        }
+    }
+    s
+}
+
+fn root_of(e: ast.Expr) -> Option[Str] {
+    match e.desc {
+        EVar(n) => Some(n),
+        EField(r, _, _) | EIndex(r, _) => root_of(r),
+        _ => None,
+    }
+}
+
+// The names that running `b` may assign, in closures too.
+fn assigned_in(b: ast.Block) -> List[Str] {
+    let mut out: List[Str] = []
+    for s in b.stmts {
+        assigned_by(mut out, s)
+    }
+    for e in walk.block(b) {
+        assigned_here(mut out, e)
+    }
+    out.distinct()
+}
+
+fn assigned_in_expr(e: ast.Expr) -> List[Str] {
+    let mut out: List[Str] = []
+    for x in walk.expr(e) {
+        assigned_here(mut out, x)
+    }
+    out.distinct()
+}
+
+fn assigned_here(mut out: List[Str], e: ast.Expr) {
+    match e.desc {
+        EBlock(b) | EIf(_, b, _) | EIfLet(_, b, _) | EGroup(_, _, _, b) => {
+            for s in b.stmts {
+                assigned_by(mut out, s)
+            }
+        },
+        EMut(p) => if let Some(n) = root_of(p) {
+            out.push(n)
+        },
+        // every built-in method that changes its receiver, whatever its type
+        EMethod(r, m, _, _) => if m == "push" || m == "push_all" || m == "truncate" || m == "clear" || m == "reserve" || m == "remove" || m.starts_with("put_") {
+            if let Some(n) = root_of(r) {
+                out.push(n)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn assigned_by(mut out: List[Str], s: ast.Stmt) {
+    match s.desc {
+        SAssign(p, _) => if let Some(n) = root_of(p) {
+            out.push(n)
+        },
+        SWhile(_, b) | SFor(_, _, _, b) | SForPat(_, _, b) | SWhileLet(_, b) | SDefer(_, b) | SLetElse(_, _, Some(b)) => {
+            for x in b.stmts {
+                assigned_by(mut out, x)
+            }
+        },
+        SLabelled(_, _, x) => assigned_by(mut out, x),
+        _ => {},
+    }
+}
+
+// The names that the indexes of place `p` read.
+fn index_names(p: ast.Expr) -> List[Str] {
+    match p.desc {
+        EField(r, _, _) => index_names(r),
+        EIndex(r, i) => index_names(r) + walk.expr(i).flat_map(|x| match x.desc {
+            EVar(n) => [n],
+            _ => [],
+        }),
+        _ => [],
+    }
+}
+
+fn index_changes(p: ast.Expr) -> List[Str] {
+    match p.desc {
+        EField(r, _, _) => index_changes(r),
+        EIndex(r, i) => index_changes(r) + assigned_in_expr(i),
+        _ => [],
+    }
+}
+
+// Whether place `p` is where it was when it was worked out, the names `ns`
+// having changed since: its indexes read none of them, and change nothing
+// themselves.
+fn settled(p: ast.Expr, ns: List[Str]) -> Bool {
+    index_changes(p).is_empty() && !index_names(p).any(|n| ns.contains(n))
+}
+
+// Put `v` in the place `p`. Its indexes have been worked out already.
+fn store(mut self: Prover, s: State, p: ast.Expr, v: Int) -> List[State] {
+    if !settled(p, []) {
+        return [self.changed(s, assigned_root(p) + index_changes(p))]
+    }
+    match p.desc {
+        EVar(n) => {
+            let mut s = s
+            if let Some(slot) = s.names.get(n) {
+                s.vals[slot] = v
+            }
+            [s]
+        },
+        EField(r, f, _) => {
+            if self.is_device(self.ty(r)) {
+                return [s]
+            }
+            if !self.is_plain_struct(self.ty(r)) {
+                return [self.changed(s, assigned_root(p))]
+            }
+            let mut out: List[State] = []
+            for (x, old) in self.eval(s, r) {
+                let now = self.with(old, f, v)
+                out = out + self.store(x, r, now)
+            }
+            out
+        },
+        EIndex(r, i) => {
+            if let EField(d, _, _) = r.desc && self.is_device(self.ty(d)) {
+                return [s]
+            }
+            let rt = self.plain(self.ty(r))
+            let mut out: List[State] = []
+            for (x, old) in self.eval(s, r) {
+                for (y, k) in self.eval(x, i) {
+                    match rt {
+                        TMap(..) => {
+                            let now = self.node(App("Map.put", [old, k, v]))
+                            let mut z = y
+                            let c = self.node(App("Map.contains", [now, k]))
+                            z.truth[c] = true
+                            z = self.lengths(z, now, old, 0, 1)
+                            out = out + self.store(z, r, now)
+                        },
+                        TList(_) | TArray(..) | TBytes => {
+                            let now = self.node(App("put", [old, k, v]))
+                            out = out + self.store(y, r, now)
+                        },
+                        _ => out.push(self.changed(y, assigned_root(p))),
+                    }
+                }
+            }
+            out
+        },
+        _ => [s],
+    }
+}
+
+fn assigned_root(p: ast.Expr) -> List[Str] {
+    match root_of(p) {
+        Some(n) => [n],
+        None => [],
+    }
+}
+
+// `s` with len(old) + lo <= len(now) <= len(old) + hi.
+fn lengths(mut self: Prover, s: State, now: Int, old: Int, lo: Int, hi: Int) -> State {
+    let (a, b) = (self.len(now), self.len(old))
+    self.within(s, a, b, lo, hi)
+}
+
+fn within(mut self: Prover, s: State, a: Int, b: Int, lo: Int, hi: Int) -> State {
+    let mut s = s
+    if let (Some(x), Some(y)) = (self.sum_of(a), self.sum_of(b)) {
+        if let Some(d) = less(x, y) {
+            if let Some(over) = mix(d, 1, constant(hi), -1) {
+                add_fact(mut s, over)
+            }
+            if let Some(under) = mix(constant(lo), 1, d, -1) {
+                add_fact(mut s, under)
+            }
+        }
+    }
+    s
+}
+
+// ---------- expressions ----------
+
+fn one(s: State, v: Int) -> List[(State, Int)] {
+    [(s, v)]
+}
+
+// The values of `es`, worked out in order.
+fn eval_all(mut self: Prover, s: State, es: List[ast.Expr]) -> List[(State, List[Int])] {
+    let mut out: List[(State, List[Int])] = [(s, [])]
+    for e in es {
+        let mut next: List[(State, List[Int])] = []
+        for (x, vs) in out {
+            let arg = match e.desc {
+                EMut(p) => p,
+                _ => e,
+            }
+            for (y, v) in self.eval(x, arg) {
+                next.push((y, vs + [v]))
+            }
+        }
+        if next.len() > most_states() * 2 {
+            // too many to tell apart: one state, and values nothing is known of
+            let u = self.unit()
+            let n = next[0].1.len()
+            let mut vs: List[Int] = []
+            for k in 0..<n {
+                let same = next.all(|x| x.1[k] == next[0].1[k])
+                let v = if same { next[0].1[k] } else { self.fresh(self.ty(es[k])) }
+                vs.push(v)
+            }
+            let all = vs
+            next = self.joined(next.map(|x| (x.0, u)), TUnit).map(|x| (x.0, all))
+        }
+        out = next
+    }
+    out
+}
+
+// Every way `e` gives a value: the state then, and the value. A way out of
+// it (`return`, `?`, `break`, a panic) gives none here.
+fn eval(mut self: Prover, s: State, e: ast.Expr) -> List[(State, Int)] {
+    self.steps = self.steps + 1
+    if self.steps > most_steps() || self.work > most_work() {
+        return []
+    }
+    let t = self.ty(e)
+    match e.desc {
+        EInt(n) => if self.range_of(t).is_some() { one(s, self.int(n)) } else { one(s, self.node(App("int {n}", []))) },
+        EFloat(x) => {
+            let text = x.to_str()
+            if text.parse_float() == Some(x) { one(s, self.node(App("float " + text, []))) } else { one(s, self.fresh(t)) }
+        },
+        EBool(b) => one(s, self.bit(b)),
+        EUnit => one(s, self.unit()),
+        EMeasure(a, _) => self.eval(s, a),
+        EStr([]) => one(s, self.node(Text(""))),
+        EStr([SPLit(x)]) => one(s, self.node(Text(x))),
+        EVar(n) => {
+            if let Some(slot) = s.names.get(n) {
+                return one(s, s.vals.get(slot) ?? self.fresh(t))
+            }
+            if self.w.fns.contains(n) {
+                return one(s, self.node(App("fn " + n, [])))
+            }
+            match t {
+                TFn(..) => one(s, self.fresh(t)),
+                _ if self.w.cx.owners.contains(n) => one(s, self.node(Variant(n, []))),
+                _ => {
+                    self.total = false
+                    one(s, self.fresh(t))
+                },
+            }
+        },
+        EList(es) => {
+            let mut out: List[(State, Int)] = []
+            for (x, vs) in self.eval_all(s, es) {
+                out.push((x, self.node(Items(vs))))
+            }
+            out
+        },
+        EBin(op, a, b) => self.binary(s, e, op, a, b, t),
+        EUn(Neg, a) => {
+            let mut out: List[(State, Int)] = []
+            for (x, v) in self.eval(s, a) {
+                match self.sum_of(v) {
+                    Some(k) => {
+                        out = out + self.summed(x, mix(k, -1, constant(0), 0), t)
+                    },
+                    None => {
+                        let r = self.node(App("neg", [v]))
+                        out.push((self.partial_int(x, r, t), r))
+                    },
+                }
+            }
+            out
+        },
+        EUn(Not, a) => {
+            let mut out: List[(State, Int)] = []
+            for (x, v) in self.eval(s, a) {
+                out.push((x, self.opposite(v)))
+            }
+            out
+        },
+        EUn(BitNot, a) => {
+            let mut out: List[(State, Int)] = []
+            for (x, v) in self.eval(s, a) {
+                out.push((x, self.typed(App(self.sized_name("~", t), [v]), t)))
+            }
+            out
+        },
+        ECall(f, args) => self.call(s, e, f, args, t),
+        EMethod(r, m, _, args) => self.method(s, e, r, m, args, t),
+        EField(r, f, _) => {
+            if self.is_enum(s, r) {
+                return match t {
+                    TFn(..) => one(s, self.fresh(t)),
+                    _ => one(s, self.node(Variant(f, []))),
+                }
+            }
+            let rt = self.ty(r)
+            let steady = match self.plain(rt) {
+                TNamed(..) => !self.is_device(rt),
+                TCap(_) => true,
+                _ => false,
+            }
+            let mut out: List[(State, Int)] = []
+            for (x, v) in self.eval(s, r) {
+                let y = if steady { self.field(v, f, t) } else {
+                    self.total = false
+                    self.fresh(t)
+                }
+                out.push((x, y))
+            }
+            out
+        },
+        EIndex(r, i) => self.indexed(s, r, i, t),
+        ETry(a, context) => self.tried(s, a, context, t),
+        EIf(c, b, other) => {
+            let mut out: List[(State, Int)] = []
+            for (x, v) in self.eval(s, c) {
+                for y in self.assume(x, v, true) {
+                    out = out + self.block(y, b)
+                }
+                for y in self.assume(x, v, false) {
+                    match other {
+                        Some(o) => {
+                            out = out + self.eval(y, o)
+                        },
+                        None => out.push((y, self.unit())),
+                    }
+                }
+            }
+            self.few_values(out, t)
+        },
+        EMatch(a, arms) => self.matched(s, a, arms, t),
+        EBlock(b) => self.block(s, b),
+        EClosure(ps, body) => {
+            let pts = match t {
+                TFn(pts, _) => pts,
+                _ => [],
+            }
+            let mut x = self.changed(s, assigned_in_expr(body))
+            for (k, p) in ps.with_index() {
+                let pt = match pts.get(k) {
+                    Some(TMut(u)) => u,
+                    Some(u) => u,
+                    None => TErr,
+                }
+                let any = self.fresh(pt)
+                x = self.bind(x, p.name, any, pt)
+            }
+            self.apart_from_here(x, body)
+            one(s, self.fresh(t))
+        },
+        EStruct(_, _, fields) => {
+            let mut out: List[(State, Int)] = []
+            let known = self.is_plain_struct(t)
+            for (x, vs) in self.eval_all(s, fields.map(|f| f.value)) {
+                let v = if known { self.node(Fields(fields.map(|f| f.name).zip(vs))) } else { self.fresh(t) }
+                out.push((x, v))
+            }
+            out
+        },
+        EWith(base, fields) => {
+            let mut out: List[(State, Int)] = []
+            let known = self.is_plain_struct(t)
+            for (x, vs) in self.eval_all(s, [base] + fields.map(|f| f.value)) {
+                let mut v = vs[0]
+                for (f, y) in fields.zip(vs.skip(1)) {
+                    v = self.with(v, f.name, y)
+                }
+                out.push((x, if known { v } else { self.fresh(t) }))
+            }
+            out
+        },
+        EGroup(name, _, until, b) => {
+            // its tasks and its block may be cancelled half way, so what
+            // they come to says nothing of what follows
+            let mut out: List[(State, Int)] = []
+            for (x, _) in self.eval_all(s, ast.until_exprs(until)) {
+                let any = self.fresh(TErr)
+                let inside = self.bind(x, name, any, TErr)
+                let body = ast.Expr { desc: EBlock(b), span: b.span, id: -1 }
+                let _ = self.eval(inside, body)
+                out.push((self.changed(x, assigned_in(b)), self.fresh(t)))
+            }
+            self.total = false
+            out
+        },
+        ESelect(arms) => {
+            let mut out: List[(State, Int)] = []
+            self.total = false
+            for a in arms {
+                for (x, _) in self.eval_all(s, walk.sel_op(a.op)) {
+                    let mut y = x
+                    if let SelRecv(Some(n), ch) = a.op {
+                        let vt = match self.plain(self.ty(ch)) {
+                            TChan(u) => types.opt(u),
+                            _ => TErr,
+                        }
+                        let got = self.fresh(vt)
+                        y = self.bind(y, n.text, got, vt)
+                    }
+                    let mut live = [y]
+                    if let Some(g) = a.guard {
+                        live = []
+                        for (z, v) in self.eval(y, g) {
+                            live = live + self.assume(z, v, true)
+                        }
+                    }
+                    for z in live {
+                        for (o, v) in self.eval(z, a.body) {
+                            out.push(({ o with names: s.names }, v))
+                        }
+                    }
+                }
+            }
+            self.few_values(out, t)
+        },
+        ESafe(base, n, rest) => {
+            let inner = match self.plain(self.ty(base)) {
+                TNamed("Option", [a]) => a,
+                _ => TErr,
+            }
+            let flat = self.w.nested.contains(e.id)
+            let mut out: List[(State, Int)] = []
+            for (x, v) in self.eval(s, base) {
+                let some = self.is(v, "Some")
+                for y in self.assume(x, some, true) {
+                    let p = self.payload(v, "Some", 0, inner)
+                    let inside = self.bind(y, n, p, inner)
+                    for (z, r) in self.eval(inside, rest) {
+                        let r = if flat { r } else { self.node(Variant("Some", [r])) }
+                        out.push(({ z with names: s.names }, r))
+                    }
+                }
+                for y in self.assume(x, some, false) {
+                    out.push((y, self.node(Variant("None", []))))
+                }
+            }
+            self.few_values(out, t)
+        },
+        // expanded when modules load, or never in a body
+        EIfLet(..) | EPipe(..) | ENamed(..) | EMut(_) => {
+            self.steps = most_steps() + 1
+            []
+        },
+        EStr(_) | EDyn(..) => {
+            // what is in it is worked out, and its value is not known
+            self.total = false
+            let mut x = [s]
+            for k in walk.below(e) {
+                let mut next: List[State] = []
+                for y in x {
+                    next = next + self.eval(y, k).map(|o| o.0)
+                }
+                x = self.few(next)
+            }
+            let ns = assigned_in_expr(e)
+            let mut out: List[(State, Int)] = []
+            for y in x {
+                out.push((self.changed(y, ns), self.fresh(t)))
+            }
+            out
+        },
+    }
+}
+
+// A closure's body, or a deferred one: it runs some other time, with the
+// values `s` has.
+fn apart_from_here(mut self: Prover, s: State, body: ast.Expr) {
+    let jumps = self.jumps
+    self.jumps = []
+    self.rets.push([])
+    let _ = self.eval(s, body)
+    self.rets.truncate(self.rets.len() - 1)
+    self.jumps = jumps
+}
+
+fn is_enum(self: Prover, s: State, r: ast.Expr) -> Bool {
+    match r.desc {
+        EVar(n) => !s.names.contains(n) && self.w.cx.enums.contains(n),
+        _ => false,
+    }
+}
+
+// `partial` for an operator: one on floats or text never panics.
+fn partial_int(mut self: Prover, s: State, v: Int, t: types.Ty) -> State {
+    match self.plain(t) {
+        TFixed(..) | TInt => self.partial(s, v),
+        TFloat | TFloat32 | TStr | TBool | TBytes | TList(_) => s,
+        _ => self.partial(s, v),
+    }
+}
+
+fn binary(mut self: Prover, s: State, e: ast.Expr, op: ast.BinOp, a: ast.Expr, b: ast.Expr, t: types.Ty) -> List[(State, Int)] {
+    let mut out: List[(State, Int)] = []
+    match op {
+        And | Or => {
+            let on = op == And
+            for (x, v) in self.eval(s, a) {
+                for y in self.assume(x, v, on) {
+                    out = out + self.eval(y, b)
+                }
+                for y in self.assume(x, v, !on) {
+                    out.push((y, self.bit(!on)))
+                }
+            }
+            return self.few_values(out, t)
+        },
+        Else => {
+            let (ok, inner) = match self.plain(self.ty(a)) {
+                TNamed("Result", [u, _]) => ("Ok", u),
+                TNamed("Option", [u]) => ("Some", u),
+                _ => ("Some", TErr),
+            }
+            for (x, v) in self.eval(s, a) {
+                let good = self.is(v, ok)
+                for y in self.assume(x, good, true) {
+                    out.push((y, self.payload(v, ok, 0, inner)))
+                }
+                for y in self.assume(x, good, false) {
+                    out = out + self.eval(y, b)
+                }
+            }
+            return self.few_values(out, t)
+        },
+        _ => {},
+    }
+    let at = self.ty(a)
+    for (x, vs) in self.eval_all(s, [a, b]) {
+        let (p, q) = (vs[0], vs[1])
+        match op {
+            Eq => out.push((x, self.equal(p, q, at))),
+            Ne => {
+                let same = self.equal(p, q, at)
+                out.push((x, self.opposite(same)))
+            },
+            Lt => out.push((x, self.before(p, q, true))),
+            Le => out.push((x, self.before(p, q, false))),
+            Gt => out.push((x, self.before(q, p, true))),
+            Ge => out.push((x, self.before(q, p, false))),
+            Range => {
+                let r = self.node(App("range", [p, q]))
+                let l = self.len(r)
+                let zero = self.int(0)
+                let mut y = x
+                if self.sure_before(x, p, q, false) {
+                    let size = self.added(q, p, -1)
+                    y = self.within(y, l, size, 0, 0)
+                } else if self.sure_before(x, q, p, false) {
+                    y = self.within(y, l, zero, 0, 0)
+                }
+                out.push((y, r))
+            },
+            _ => match (self.sum_of(p), self.sum_of(q)) {
+                (Some(i), Some(j)) if self.range_of(t).is_some() => {
+                    out = out + self.arithmetic(x, op, (p, i), (q, j), t)
+                },
+                _ => {
+                    let name = match op {
+                        Add => "+",
+                        Sub => "-",
+                        Mul => "*",
+                        Div => "/",
+                        Mod => "%",
+                        BitAnd => "&",
+                        BitOr => "|",
+                        BitXor => "^",
+                        Shl => "<<",
+                        Shr => ">>",
+                        WrapAdd => "+%",
+                        WrapSub => "-%",
+                        _ => "*%",
+                    }
+                    let plus_of = match self.plain(at) {
+                        TStr | TList(_) => name,
+                        _ => self.sized_name(name, at),
+                    }
+                    let v = self.typed(App(plus_of, [p, q]), self.plain(t))
+                    out.push((self.partial_int(x, v, t), v))
+                },
+            },
+        }
+    }
+    out
+}
+
+fn is_constant(a: Sum) -> Option[Int] {
+    if a.ts.is_empty() { Some(a.c) } else { None }
+}
+
+// An operator on two whole numbers.
+fn arithmetic(mut self: Prover, s: State, op: ast.BinOp, a: (Int, Sum), b: (Int, Sum), t: types.Ty) -> List[(State, Int)] {
+    let (p, i) = a
+    let (q, j) = b
+    let zero = self.int(0)
+    let one_ = self.int(1)
+    match op {
+        Add => self.summed(s, mix(i, 1, j, 1), t),
+        Sub => self.summed(s, mix(i, 1, j, -1), t),
+        Mul => {
+            if let Some(k) = is_constant(j) {
+                return self.summed(s, mix(i, k, constant(0), 0), t)
+            }
+            if let Some(k) = is_constant(i) {
+                return self.summed(s, mix(j, k, constant(0), 0), t)
+            }
+            let v = self.typed(App("*", [p.min(q), p.max(q)]), TInt)
+            let mut s = self.fitted(s, v, t)
+            if self.sure_before(s, zero, p, false) && self.sure_before(s, zero, q, false) {
+                s = self.know(s, zero, v)
+                if self.sure_before(s, one_, q, false) {
+                    s = self.know(s, p, v)
+                }
+                if self.sure_before(s, one_, p, false) {
+                    s = self.know(s, q, v)
+                }
+            }
+            one(s, v)
+        },
+        Div | Mod => {
+            let nil = self.zero(j)
+            let whole = self.opposite(nil)
+            let mut out: List[(State, Int)] = []
+            for x in self.needs(s, whole) {
+                out = out + self.divided(x, op, a, b, t)
+            }
+            out
+        },
+        BitAnd => {
+            let v = self.typed(App("&", [p.min(q), p.max(q)]), TInt)
+            let mut s = self.fits(s, v, t)
+            for m in [p, q] {
+                if self.sure_before(s, zero, m, false) {
+                    s = self.know(s, zero, v)
+                    s = self.know(s, v, m)
+                }
+            }
+            one(s, v)
+        },
+        Shr => {
+            let v = self.typed(App(">>", [p, q]), TInt)
+            let ranged = self.fits(s, v, t)
+            let mut now = self.counted(ranged, q)
+            if self.sure_before(now, zero, p, false) {
+                now = self.know(now, zero, v)
+                now = self.know(now, v, p)
+            }
+            if let Some(k) = is_constant(j) && k >= 0 && k < 31 {
+                // p is v times 2^k and what was dropped
+                let by = 1 << k
+                if let Some(r) = self.sum_of(v).flat_map(|x| mix(i, 1, x, -by)) {
+                    let rest = self.number(r)
+                    now = self.know(now, zero, rest)
+                    let most = self.int(by - 1)
+                    now = self.know(now, rest, most)
+                }
+            }
+            one(now, v)
+        },
+        WrapAdd | WrapSub | WrapMul => {
+            // the same as without the `%` when that fits
+            let r = match op {
+                WrapAdd => mix(i, 1, j, 1),
+                WrapSub => mix(i, 1, j, -1),
+                _ => match (is_constant(i), is_constant(j)) {
+                    (_, Some(k)) => mix(i, k, constant(0), 0),
+                    (Some(k), _) => mix(j, k, constant(0), 0),
+                    _ => None,
+                },
+            }
+            if let Some(r) = r {
+                let v = self.number(r)
+                let (lo, hi) = self.range_of(self.plain(t)) ?? (min_int(), max_int())
+                if self.inside(s, v, lo, hi) {
+                    return one(s, v)
+                }
+            }
+            let name = match op {
+                WrapAdd => "+%",
+                WrapSub => "-%",
+                _ => "*%",
+            }
+            one(s, self.typed(App(self.sized_name(name, t), [p, q]), t))
+        },
+        Shl => {
+            let v = self.typed(App(self.sized_name("<<", t), [p, q]), t)
+            one(self.counted(s, q), v)
+        },
+        _ => one(s, self.typed(App(self.sized_name(if op == BitOr { "|" } else { "^" }, t), [p, q]), t)),
+    }
+}
+
+// A shift by `q` went well: it is not below 0.
+fn counted(mut self: Prover, s: State, q: Int) -> State {
+    let zero = self.int(0)
+    let ok = self.before(zero, q, false)
+    for x in self.needs(s, ok) {
+        return x
+    }
+    s
+}
+
+// `s` knowing that `v` is one of `t`'s values.
+fn fits(mut self: Prover, s: State, v: Int, t: types.Ty) -> State {
+    let (lo, hi) = self.range_of(self.plain(t)) ?? (min_int(), max_int())
+    let (l, h) = (self.int(lo), self.int(hi))
+    let s = self.know(s, l, v)
+    self.know(s, v, h)
+}
+
+// `s` knowing a <= b.
+fn know(mut self: Prover, s: State, a: Int, b: Int) -> State {
+    let v = self.before(a, b, false)
+    for x in self.assume(s, v, true) {
+        return x
+    }
+    s
+}
+
+// a / b and a % b, b not being 0: rounded toward zero, the remainder with
+// the sign of a.
+fn divided(mut self: Prover, s: State, op: ast.BinOp, a: (Int, Sum), b: (Int, Sum), t: types.Ty) -> List[(State, Int)] {
+    let (p, i) = a
+    let (q, j) = b
+    let base = self.plain(t)
+    let zero = self.int(0)
+    let positive = self.sure_before(s, zero, p, false)
+    let negative = !positive && self.sure_before(s, p, zero, false)
+    let mut s = s
+    if let Some(k) = is_constant(j) && k != 0 && k != min_int() && k != -1 {
+        let size = k.abs()
+        let d = self.typed(App("/", [p, q]), TInt)
+        let rest = match self.sum_of(d).flat_map(|x| mix(i, 1, x, -k)) {
+            Some(r) => self.number(r),
+            None => self.fresh(base),
+        }
+        let least = self.int(-(size - 1))
+        s = self.know(s, if positive { zero } else { least }, rest)
+        let most = self.int(size - 1)
+        s = self.know(s, rest, if negative { zero } else { most })
+        s = self.fits(s, d, base)
+        return one(s, if op == Div { d } else { rest })
+    }
+    let v = self.typed(App(if op == Div { "/" } else { "%" }, [p, q]), TInt)
+    let one_ = self.int(1)
+    let above = self.sure_before(s, one_, q, false)
+    if op == Div {
+        if above && positive {
+            s = self.know(s, zero, v)
+            s = self.know(s, v, p)
+        } else if !above {
+            // the smallest by -1 does not fit
+            s = self.partial(s, v)
+        }
+        return one(self.fits(s, v, base), v)
+    }
+    if above {
+        let last = self.added(q, one_, -1)
+        s = self.know(s, v, last)
+        if positive {
+            s = self.know(s, zero, v)
+            s = self.know(s, v, p)
+        } else {
+            let first = self.added(one_, q, -1)
+            s = self.know(s, first, v)
+        }
+    } else {
+        s = self.fits(s, v, base)
+    }
+    one(s, v)
+}
+
+fn indexed(mut self: Prover, s: State, r: ast.Expr, i: ast.Expr, t: types.Ty) -> List[(State, Int)] {
+    let rt = self.plain(self.ty(r))
+    let register = match r.desc {
+        EField(d, _, _) => self.is_device(self.ty(d)),
+        _ => false,
+    }
+    let mut out: List[(State, Int)] = []
+    for (x, vs) in self.eval_all(s, [r, i]) {
+        let (v, k) = (vs[0], vs[1])
+        match rt {
+            TMap(..) => {
+                let c = self.node(App("Map.contains", [v, k]))
+                for y in self.needs(x, c) {
+                    out.push((y, self.typed(App("Map.at", [v, k]), t)))
+                }
+            },
+            TList(_) | TArray(..) | TBytes if !register => {
+                let (zero, l) = (self.int(0), self.len_of(v, rt))
+                let low = self.before(zero, k, false)
+                let high = self.before(k, l, true)
+                for y in self.needs(x, low) {
+                    for z in self.needs(y, high) {
+                        out.push((z, self.item(v, k, t)))
+                    }
+                }
+            },
+            _ => {
+                self.total = false
+                out.push((x, self.fresh(t)))
+            },
+        }
+    }
+    out
+}
+
+fn tried(mut self: Prover, s: State, a: ast.Expr, context: Option[ast.Expr], t: types.Ty) -> List[(State, Int)] {
+    let (ok, bad) = match self.plain(self.ty(a)) {
+        TNamed("Option", _) => ("Some", "None"),
+        _ => ("Ok", "Err"),
+    }
+    let mut out: List[(State, Int)] = []
+    for (x, v) in self.eval(s, a) {
+        let good = self.is(v, ok)
+        for y in self.assume(x, good, true) {
+            out.push((y, self.payload(v, ok, 0, t)))
+        }
+        for y in self.assume(x, good, false) {
+            let mut left = [y]
+            if let Some(c) = context {
+                left = self.eval(y, c).map(|o| o.0)
+            }
+            for z in left {
+                let held = if bad == "None" { [] } else { [self.fresh(TErr)] }
+                let r = self.node(Variant(bad, held))
+                self.leave(z, r, Some(a.span))
+            }
+        }
+    }
+    self.total = false
+    out
+}
+
+// ---------- blocks and statements ----------
+
+fn block(mut self: Prover, s: State, b: ast.Block) -> List[(State, Int)] {
+    let names = s.names
+    let mut live = [s]
+    for st in b.stmts {
+        // a loop is gone through many times from each state
+        let loops = match st.desc {
+            SWhile(..) | SFor(..) => true,
+            _ => false,
+        }
+        if loops && live.len() > 3 {
+            let u = self.unit()
+            live = self.joined(live.map(|x| (x, u)), TUnit).map(|x| x.0)
+        }
+        let mut next: List[State] = []
+        for x in live {
+            next = next + self.stmt(x, st)
+        }
+        live = self.few(next)
+    }
+    let mut out: List[(State, Int)] = []
+    for x in live {
+        match b.tail {
+            Some(e) => {
+                out = out + self.eval(x, e)
+            },
+            None => out.push((x, self.unit())),
+        }
+    }
+    let t = match b.tail {
+        Some(e) => self.ty(e),
+        None => TUnit,
+    }
+    let mut ends: List[(State, Int)] = []
+    for (x, v) in self.few_values(out, t) {
+        ends.push((self.after_defers({ x with names }), v))
+    }
+    ends
+}
+
+// Leave the function, or the closure or short function being read, with `v`.
+fn leave(mut self: Prover, s: State, v: Int, at: Option[ast.Span]) {
+    let s = self.after_defers(s)
+    if self.rets.is_empty() {
+        self.returned(s, v, at)
+    } else {
+        let k = self.rets.len() - 1
+        self.rets[k].push((s, v))
+    }
+}
+
+fn stmt(mut self: Prover, s: State, st: ast.Stmt) -> List[State] {
+    match st.desc {
+        SLet(_, n, _, note, e) => {
+            // the type written, when there is one, allows more than a
+            // refined value's own
+            let t = if note.is_some() { self.plain(self.ty(e)) } else { self.ty(e) }
+            let mut out: List[State] = []
+            for (x, v) in self.eval(s, e) {
+                out.push(self.bind(x, n, v, t))
+            }
+            out
+        },
+        SAssign(p, e) => {
+            let mut out: List[State] = []
+            for (x, v) in self.eval(s, e) {
+                // its indexes must be in range, which a map's need not
+                let to_map = match p.desc {
+                    EIndex(m, _) => match self.plain(self.ty(m)) {
+                        TMap(..) => true,
+                        _ => false,
+                    },
+                    _ => false,
+                }
+                let simple = match p.desc {
+                    EVar(_) => true,
+                    _ => to_map,
+                }
+                if !settled(p, assigned_in_expr(e)) {
+                    out.push(self.changed(x, assigned_root(p) + index_changes(p)))
+                } else if simple {
+                    out = out + self.store(x, p, v)
+                } else {
+                    for (y, _) in self.eval(x, p) {
+                        out = out + self.store(y, p, v)
+                    }
+                }
+            }
+            out
+        },
+        SExpr(e) => self.eval(s, e).map(|o| o.0),
+        SYield(e) => self.eval(s, e).map(|o| o.0),
+        SReturn(None) => {
+            let u = self.unit()
+            self.leave(s, u, Some(st.span))
+            []
+        },
+        SReturn(Some(e)) => {
+            for (x, v) in self.eval(s, e) {
+                self.leave(x, v, Some(st.span))
+            }
+            []
+        },
+        SBreak | SContinue => {
+            let k = self.jumps.len() - 1
+            if k >= 0 {
+                let s = self.after_defers(s)
+                match st.desc {
+                    SBreak => self.jumps[k].breaks.push(s),
+                    _ => self.jumps[k].continues.push(s),
+                }
+            }
+            []
+        },
+        SDefer(_, b) => {
+            // it runs on a way out, when any variable may have changed
+            for n in assigned_in(b) {
+                if let Some(slot) = s.names.get(n) && !self.deferred.contains(slot) {
+                    self.deferred.push(slot)
+                }
+            }
+            let x = self.changed(s, self.assigned)
+            self.apart_from_here(x, ast.Expr { desc: EBlock(b), span: b.span, id: -1 })
+            [s]
+        },
+        SWhile(c, b) => self.looped(s, While(c), b),
+        SFor(n, _, range, b) => {
+            let mut out: List[State] = []
+            match range.desc {
+                EBin(Range, lo, hi) => {
+                    for (x, vs) in self.eval_all(s, [lo, hi]) {
+                        out = out + self.looped(x, Count(n, vs[0], vs[1]), b)
+                    }
+                },
+                _ => {
+                    let xt = self.plain(self.ty(range))
+                    for (x, v) in self.eval(s, range) {
+                        let how = match xt {
+                            TList(t) | TArray(t, _) => Each(n, v, self.len_of(v, xt), t),
+                            TDyn(_, [t]) => Pulled(n, t),
+                            _ => Pulled(n, TErr),
+                        }
+                        out = out + self.looped(x, how, b)
+                    }
+                },
+            }
+            out
+        },
+        // expanded when modules load
+        SLetPat(..) | SForPat(..) | SWhileLet(..) | SLetElse(..) | SLabelled(..) | SBreakTo(..) | SContinueTo(..) => {
+            self.steps = most_steps() + 1
+            []
+        },
+    }
+}
+
+// ---------- match ----------
+
+fn matched(mut self: Prover, s: State, a: ast.Expr, arms: List[ast.Arm], t: types.Ty) -> List[(State, Int)] {
+    let at = self.ty(a)
+    let mut out: List[(State, Int)] = []
+    for (x, v) in self.eval(s, a) {
+        let mut left = [x]
+        for arm in arms {
+            let mut still: List[State] = []
+            for y in left {
+                let (yes, no) = self.pattern(y, arm.pat, v, at)
+                still = still + no
+                for z in yes {
+                    let mut live = [z]
+                    if let Some(g) = arm.guard {
+                        live = []
+                        for (o, c) in self.eval(z, g) {
+                            live = live + self.assume(o, c, true)
+                            for f in self.assume(o, c, false) {
+                                still.push({ f with names: y.names })
+                            }
+                        }
+                    }
+                    for o in live {
+                        for (r, w) in self.eval(o, arm.body) {
+                            out.push(({ r with names: s.names }, w))
+                        }
+                    }
+                }
+            }
+            left = self.few(still)
+        }
+    }
+    self.few_values(out, t)
+}
+
+// `v` of type `t` against `p`: the states where it matches, with its names
+// bound, and those where it may not.
+fn pattern(mut self: Prover, s: State, p: ast.Pat, v: Int, t: types.Ty) -> (List[State], List[State]) {
+    match p.desc {
+        PWild | PRest(_) => ([s], []),
+        PBind(n) => ([self.bind(s, n, v, t)], []),
+        PInt(n) => {
+            let k = if self.range_of(t).is_some() { self.int(n) } else { self.node(App("int {n}", [])) }
+            let same = self.equal(v, k, t)
+            self.test(s, same)
+        },
+        PStr(x) => {
+            let k = self.node(Text(x))
+            let same = self.equal(v, k, TStr)
+            self.test(s, same)
+        },
+        PBool(b) => {
+            let (yes, no) = self.test(s, v)
+            if b { (yes, no) } else { (no, yes) }
+        },
+        PAs(q, n, _) => {
+            let named = self.bind(s, n, v, t)
+            self.pattern(named, q, v, t)
+        },
+        POr(ps) => {
+            let mut yes: List[State] = []
+            let mut left = [s]
+            for q in ps {
+                let mut next: List[State] = []
+                for x in left {
+                    let (y, n) = self.pattern(x, q, v, t)
+                    yes = yes + y
+                    next = next + n.map(|z| { z with names: s.names })
+                }
+                left = self.few(next)
+            }
+            (yes, left)
+        },
+        PVariant(_, name, ps) => {
+            let ours = self.is(v, name)
+            let (yes, no) = self.test(s, ours)
+            let held = self.held(t, name)
+            let mut parts: List[(ast.Pat, Int, types.Ty)] = []
+            for (k, q) in ps.with_index() {
+                if let PRest(_) = q.desc {
+                    break
+                }
+                let pt = held.get(k) ?? TErr
+                parts.push((q, self.payload(v, name, k, pt), pt))
+            }
+            let (all, some) = self.patterns(yes, parts)
+            (all, no + some)
+        },
+        PTuple(ps) => {
+            let n = match self.plain(t) {
+                TNamed(_, args) => args.len(),
+                _ => ps.len(),
+            }
+            let mut parts: List[(ast.Pat, Int, types.Ty)] = []
+            let mut skipped = 0
+            for (k, q) in ps.with_index() {
+                if let PRest(_) = q.desc {
+                    skipped = n - ps.len()
+                    continue
+                }
+                let f = "{k + skipped}"
+                let ft = self.field_ty(t, f)
+                parts.push((q, self.field(v, f, ft), ft))
+            }
+            self.patterns([s], parts)
+        },
+        // what bytes hold is not followed
+        PBytes(_) => ([self.bind_any(s, p)], [s]),
+        PStruct(_, _, fs, _) => {
+            if !self.is_plain_struct(t) {
+                return ([self.bind_any(s, p)], [s])
+            }
+            let mut parts: List[(ast.Pat, Int, types.Ty)] = []
+            for f in fs {
+                let ft = self.field_ty(t, f.name)
+                parts.push((f.pat, self.field(v, f.name, ft), ft))
+            }
+            self.patterns([s], parts)
+        },
+        PList(ps) => {
+            let et = match self.plain(t) {
+                TList(u) | TArray(u, _) => u,
+                _ => TErr,
+            }
+            let l = self.len_of(v, t)
+            let rest = ps.with_index().find(|x| match x.1.desc {
+                PRest(_) => true,
+                _ => false,
+            }).map(|x| x.0)
+            let fixed = self.int(if rest.is_some() { ps.len() - 1 } else { ps.len() })
+            let fits = if rest.is_some() { self.before(fixed, l, false) } else { self.equal(l, fixed, TInt) }
+            let (yes, no) = self.test(s, fits)
+            let mut parts: List[(ast.Pat, Int, types.Ty)] = []
+            let mut ready: List[State] = yes
+            for (k, q) in ps.with_index() {
+                match (q.desc, rest) {
+                    (PRest(Some(n)), _) => {
+                        let tail = self.fresh(t)
+                        let tl = self.len(tail)
+                        let want = self.added(l, fixed, -1)
+                        let mut next: List[State] = []
+                        for x in ready {
+                            let sized = self.within(x, tl, want, 0, 0)
+                            let y = self.bind(sized, n, tail, t)
+                            next.push(y)
+                        }
+                        ready = next
+                    },
+                    (PRest(None), _) => {},
+                    (_, Some(r)) if k > r => {
+                        let back = self.int(ps.len() - k)
+                        let at = self.added(l, back, -1)
+                        parts.push((q, self.item(v, at, et), et))
+                    },
+                    _ => {
+                        let at = self.int(k)
+                        parts.push((q, self.item(v, at, et), et))
+                    },
+                }
+            }
+            let (all, some) = self.patterns(ready, parts)
+            (all, no + some)
+        },
+        PMask(_) => ([s], [s]),
+    }
+}
+
+// The names of `p`, holding anything.
+fn bind_any(mut self: Prover, s: State, p: ast.Pat) -> State {
+    let mut out = s
+    for n in bound(p) {
+        let any = self.fresh(TErr)
+        out = self.bind(out, n, any, TErr)
+    }
+    out
+}
+
+fn test(mut self: Prover, s: State, v: Int) -> (List[State], List[State]) {
+    let yes = self.assume(s, v, true)
+    let no = self.assume(s, v, false)
+    (yes, no)
+}
+
+fn patterns(mut self: Prover, ss: List[State], parts: List[(ast.Pat, Int, types.Ty)]) -> (List[State], List[State]) {
+    let mut yes = ss
+    let mut no: List[State] = []
+    for (p, v, t) in parts {
+        let mut next: List[State] = []
+        for x in yes {
+            let (y, n) = self.pattern(x, p, v, t)
+            next = next + y
+            no = no + n
+        }
+        yes = next
+    }
+    (yes, no)
+}
+
+fn bound(p: ast.Pat) -> List[Str] {
+    match p.desc {
+        PBind(n) => [n],
+        PAs(q, n, _) => [n] + bound(q),
+        PVariant(_, _, ps) | PTuple(ps) | PList(ps) | POr(ps) => ps.flat_map(bound),
+        PRest(Some(n)) => [n],
+        PStruct(_, _, fs, _) => fs.flat_map(|f| bound(f.pat)),
+        PBytes(items) => items.flat_map(|i| bound(i.pat)),
+        _ => [],
+    }
+}
+
+// ---------- calls ----------
+
+// The conditions of contract `name`, `f$requires` or `f$ensures`, which the
+// loader writes each as `if !(c) { return ... }`.
+pub fn conditions(fns: Map[Str, ast.FnDecl], name: Str) -> List[ast.Expr] {
+    match fns.get(name) {
+        Some(d) => d.body.stmts.flat_map(|s| match s.desc {
+            SExpr(x) => match x.desc {
+                EIf(c, _, None) => match c.desc {
+                    EUn(Not, inner) => [inner],
+                    _ => [],
+                },
+                _ => [],
+            },
+            _ => [],
+        }),
+        None => [],
+    }
+}
+
+// The places a call was given as `mut` hold something else after it.
+fn after_call(mut self: Prover, s: State, args: List[ast.Expr]) -> List[State] {
+    let ns = args.flat_map(assigned_in_expr)
+    let mut live = [s]
+    for a in args {
+        if let EMut(p) = a.desc {
+            let mut next: List[State] = []
+            for x in live {
+                if settled(p, ns) {
+                    let v = self.fresh(self.ty(p))
+                    next = next + self.store(x, p, v)
+                } else {
+                    next.push(self.changed(x, assigned_root(p) + index_changes(p)))
+                }
+            }
+            live = next
+        }
+    }
+    live
+}
+
+// What place `p`, an argument given as `mut`, holds after the call.
+fn place_now(mut self: Prover, s: State, p: ast.Expr, args: List[ast.Expr]) -> Int {
+    if settled(p, args.flat_map(assigned_in_expr)) {
+        for (_, a) in self.eval(s, p).take(1) {
+            return a
+        }
+    }
+    self.fresh(self.ty(p))
+}
+
+// A call of what is not known: its arguments, then any value.
+fn unknown_call(mut self: Prover, s: State, parts: List[ast.Expr], t: types.Ty) -> List[(State, Int)] {
+    self.total = false
+    let mut out: List[(State, Int)] = []
+    for (x, _) in self.eval_all(s, parts) {
+        for y in self.after_call(x, parts) {
+            out.push((y, self.fresh(t)))
+        }
+    }
+    out
+}
+
+fn call(mut self: Prover, s: State, e: ast.Expr, f: ast.Expr, args: List[ast.Expr], t: types.Ty) -> List[(State, Int)] {
+    match f.desc {
+        EVar(n) if s.names.contains(n) => self.unknown_call(s, [f] + args, t),
+        EVar(n) => match self.w.fns.get(n) {
+            Some(d) if d.foreign.is_some() => self.foreign_call(s, e, d, args, t),
+            Some(d) => self.known_call(s, e, n, d, self.w.insts.get(f.id) ?? [], args, t),
+            None => self.builtin_call(s, n, args, t),
+        },
+        EField(r, v, _) if self.is_enum(s, r) => self.variant_of(s, v, args),
+        _ => self.unknown_call(s, [f] + args, t),
+    }
+}
+
+fn variant_of(mut self: Prover, s: State, name: Str, args: List[ast.Expr]) -> List[(State, Int)] {
+    let mut out: List[(State, Int)] = []
+    for (x, vs) in self.eval_all(s, args) {
+        out.push((x, self.node(Variant(name, vs))))
+    }
+    out
+}
+
+fn builtin_call(mut self: Prover, s: State, n: Str, args: List[ast.Expr], t: types.Ty) -> List[(State, Int)] {
+    let name = if n.starts_with("#") { n.slice(1, n.len()) } else { n }
+    let mut out: List[(State, Int)] = []
+    match (name, args) {
+        // a refined value is its base, in the type's range
+        ("refine" | "base", [a]) => {
+            for (x, v) in self.eval(s, a) {
+                let mut y = x
+                if let Some((lo, hi)) = self.range_of(t) && self.range.contains(v) {
+                    let (l, h) = (self.int(lo), self.int(hi))
+                    let above = self.know(y, l, v)
+                    y = self.know(above, v, h)
+                }
+                out.push((y, v))
+            }
+            out
+        },
+        ("assert", [c]) => {
+            for (x, v) in self.eval(s, c) {
+                for y in self.needs(x, v) {
+                    out.push((y, self.unit()))
+                }
+            }
+            out
+        },
+        ("assert_eq", [a, b]) => {
+            for (x, vs) in self.eval_all(s, [a, b]) {
+                let same = self.equal(vs[0], vs[1], self.ty(a))
+                for y in self.needs(x, same) {
+                    out.push((y, self.unit()))
+                }
+            }
+            out
+        },
+        ("panic", [a]) => {
+            let _ = self.eval(s, a)
+            self.total = false
+            []
+        },
+        ("map", []) => {
+            let m = self.fresh(t)
+            let none = self.int(0)
+            let size = self.len(m)
+            one(self.within(s, size, none, 0, 0), m)
+        },
+        ("bytes", [a]) => {
+            self.total = false
+            for (x, v) in self.eval(s, a) {
+                let b = self.fresh(t)
+                let size = self.len(b)
+                let y = if self.range.contains(v) || self.sum_of(v).is_some() { self.within(x, size, v, 0, 0) } else { x }
+                out.push((y, b))
+            }
+            out
+        },
+        _ => {
+            if !n.starts_with("#") && self.w.cx.owners.contains(n) {
+                return self.variant_of(s, n, args)
+            }
+            self.unknown_call(s, args, t)
+        },
+    }
+}
+
+// Whether a call with arguments of these types gives the same for the same:
+// it is handed nothing that acts or changes, nor a value whose own methods
+// it may call.
+fn steady(self: Prover, d: ast.FnDecl, args: List[ast.Expr]) -> Bool {
+    if !d.bounds.is_empty() && !d.name.contains("$via") {
+        return false
+    }
+    // the method an interface's call runs is only known once the type is
+    if d.name.contains("$via") && args.any(|a| self.has_param(match a.desc {
+        EMut(p) => self.ty(p),
+        _ => self.ty(a),
+    })) {
+        return false
+    }
+    self.handed_data(args)
+}
+
+fn has_param(self: Prover, t: types.Ty) -> Bool {
+    match self.w.subst.repr(t) {
+        TParam(_) | TVar(_) | TErr | TDyn(..) => true,
+        TList(a) | TChan(a) | TGroup(a) | TMut(a) | TRefined(_, a) | TDistinct(_, a) | TUnits(a, _) => self.has_param(a),
+        TArray(a, n) | TSimd(a, n) => self.has_param(a) || self.has_param(n),
+        TMap(k, v) => self.has_param(k) || self.has_param(v),
+        TFn(ps, r) => self.has_param(r) || ps.any(|p| self.has_param(p)),
+        TNamed(_, xs) => xs.any(|x| self.has_param(x)),
+        _ => false,
+    }
+}
+
+// Whether `args` are only data: no capability, function or channel.
+fn handed_data(self: Prover, args: List[ast.Expr]) -> Bool {
+    let w = self.w
+    args.all(|a| {
+        let t = match a.desc {
+            EMut(p) => w.types.get(p.id) ?? TErr,
+            _ => w.types.get(a.id) ?? TErr,
+        }
+        w.subst.caps_in(t, []).is_empty() && !w.subst.has_fn(t) && !w.subst.has_chan(t) && !w.subst.has_dyn(t) && w.subst.repr(t) != TErr
+    })
+}
+
+fn known_call(mut self: Prover, s: State, e: ast.Expr, key: Str, d: ast.FnDecl, targs: List[(Str, types.Ty)], args: List[ast.Expr], t: types.Ty) -> List[(State, Int)] {
+    let reqs = conditions(self.w.fns, key + "$requires")
+    let enss = conditions(self.w.fns, key + "$ensures")
+    let twice = self.w.twice.contains(key)
+    let steady = self.steady(d, args)
+    let is_mut = |a: ast.Expr| match a.desc {
+        EMut(_) => true,
+        _ => false,
+    }
+    let changes = args.any(is_mut)
+    let name = if key.starts_with("List::") || key.starts_with("Map::") { key } else {
+        "call " + key + targs.map(|x| " " + self.w.subst.show(x.1)).join("") + (if key.contains("$via") { " " + self.w.subst.show(self.ty(args[0])) } else { "" })
+    }
+    let params = d.params.map(|p| p.name)
+    let mut out: List[(State, Int)] = []
+    for (x, vs) in self.eval_all(s, args) {
+        let mut live = [x]
+        if !self.goal && !reqs.is_empty() {
+            let inside = self.scoped(x, params.zip(vs))
+            let shown = self.shown(inside, reqs, x)
+            self.note(e.id, e.span, key, shown, twice)
+            // checked or shown, they hold from here
+            if !twice {
+                live = self.assumed(inside, reqs).map(|y| { y with names: x.names })
+            }
+        }
+        for y in live {
+            if key == "List::pop" && args.len() == 1 && is_mut(args[0]) {
+                out = out + self.popped(y, args[0], vs[0], t)
+                continue
+            }
+            // a short function of the same module is read for what it gives
+            if !changes && steady && reqs.is_empty() && enss.is_empty() && self.depth < 3 && self.readable(d) && !twice {
+                out = out + self.read_body(y, d, vs)
+                continue
+            }
+            for z in self.after_call(y, args) {
+                let v = if steady { self.typed(App(name, vs), t) } else { self.fresh(t) }
+                let z = self.partial(z, v)
+                // a changed place's value was another before, so the result of
+                // a function that changes one is named after that
+                if enss.is_empty() || self.goal || twice {
+                    out.push((self.sized(z, key, v, vs), v))
+                    continue
+                }
+                let mut binds: List[(Str, Int)] = [("result", v)]
+                for (k, p) in params.with_index() {
+                    let mut now = vs[k]
+                    if let EMut(pl) = args[k].desc {
+                        now = self.place_now(z, pl, args)
+                        binds.push(("old$" + p, vs[k]))
+                    }
+                    binds.push((p, now))
+                }
+                let inside = self.scoped(z, binds)
+                for o in self.assumed(inside, enss) {
+                    out.push(({ o with names: z.names }, v))
+                }
+            }
+        }
+    }
+    out
+}
+
+// Whether `d`'s body says what a call of it gives: it is short, of the
+// function's own module, and has no loop.
+fn readable(self: Prover, d: ast.FnDecl) -> Bool {
+    ast.short(d.body.span) && naming.module_of(d.name) == self.module && d.foreign.is_none() && d.konst.is_none() && !d.name.contains("$") && d.body.stmts.all(|s| match s.desc {
+        SLet(..) | SReturn(_) | SExpr(_) => true,
+        _ => false,
+    }) && !walk.block(d.body).any(|e| match e.desc {
+        EGroup(..) | ESelect(_) | EClosure(..) => true,
+        _ => false,
+    })
+}
+
+fn read_body(mut self: Prover, s: State, d: ast.FnDecl, vs: List[Int]) -> List[(State, Int)] {
+    let (jumps, deferred) = (self.jumps, self.deferred)
+    self.jumps = []
+    self.deferred = []
+    self.rets.push([])
+    self.depth = self.depth + 1
+    self.quiet = self.quiet + 1
+    let inside = self.scoped(s, d.params.map(|p| p.name).zip(vs))
+    let ends = self.block(inside, d.body)
+    self.quiet = self.quiet - 1
+    self.depth = self.depth - 1
+    let k = self.rets.len() - 1
+    let early = self.rets[k]
+    self.rets.truncate(k)
+    self.jumps = jumps
+    self.deferred = deferred
+    (ends + early).map(|x| ({ x.0 with names: s.names }, x.1))
+}
+
+// `xs.pop()`: the last item and the list without it, or None.
+fn popped(mut self: Prover, s: State, a: ast.Expr, v: Int, t: types.Ty) -> List[(State, Int)] {
+    let p = match a.desc {
+        EMut(p) => p,
+        _ => a,
+    }
+    let et = match self.plain(t) {
+        TNamed("Option", [u]) => u,
+        _ => TErr,
+    }
+    let l = self.len(v)
+    let (zero, one_) = (self.int(0), self.int(1))
+    let some = self.before(zero, l, true)
+    let mut out: List[(State, Int)] = []
+    for x in self.assume(s, some, true) {
+        let last = self.added(l, one_, -1)
+        let now = self.node(App("cut", [v, last]))
+        let top = self.item(v, last, et)
+        for y in self.store(x, p, now) {
+            out.push((y, self.node(Variant("Some", [top]))))
+        }
+    }
+    for x in self.assume(s, some, false) {
+        out.push((x, self.node(Variant("None", []))))
+    }
+    out
+}
+
+// What is known of the length of `v`, which built-in function `key` gave for
+// `vs`.
+fn sized(mut self: Prover, s: State, key: Str, v: Int, vs: List[Int]) -> State {
+    let zero = self.int(0)
+    match key {
+        "List::with_index" | "List::sort_by" | "List.reverse" | "List.sort" | "List.map" | "Map.keys" | "Map.values" | "Map.entries" | "Str.bytes" | "Str.to_bytes" | "Bytes.to_list" => self.lengths(s, v, vs[0], 0, 0),
+        "List::distinct" | "List::distinct_by" | "List::take_while" | "List::skip_while" | "List.filter" | "Str.trim" | "Map::filter" => {
+            let (a, b) = (self.len(v), self.len(vs[0]))
+            self.know(s, a, b)
+        },
+        "List::zip" => {
+            let (a, b, c) = (self.len(v), self.len(vs[0]), self.len(vs[1]))
+            let less_than_first = self.know(s, a, b)
+            self.know(less_than_first, a, c)
+        },
+        "Str.split" => {
+            let (a, one_) = (self.len(v), self.int(1))
+            self.know(s, one_, a)
+        },
+        "List.take" | "List.skip" => {
+            let (a, b, n) = (self.len(v), self.len(vs[0]), vs[1])
+            let mut s = self.know(s, a, b)
+            if self.sure_before(s, zero, n, false) {
+                if key == "List.take" {
+                    s = self.know(s, a, n)
+                }
+                if self.sure_before(s, n, b, false) {
+                    let left = self.added(b, n, -1)
+                    s = self.within(s, a, if key == "List.take" { n } else { left }, 0, 0)
+                }
+            }
+            s
+        },
+        "Str.slice" | "Bytes.slice" => {
+            let (a, b, lo, hi) = (self.len(v), self.len(vs[0]), vs[1], vs[2])
+            let mut s = self.know(s, a, b)
+            if self.sure_before(s, zero, lo, false) && self.sure_before(s, lo, hi, false) && self.sure_before(s, hi, b, false) {
+                let size = self.added(hi, lo, -1)
+                s = self.within(s, a, size, 0, 0)
+            }
+            s
+        },
+        _ => s,
+    }
+}
+
+// A C function: what it gives is known by its contract alone.
+fn foreign_call(mut self: Prover, s: State, e: ast.Expr, d: ast.FnDecl, args: List[ast.Expr], t: types.Ty) -> List[(State, Int)] {
+    self.total = false
+    let reqs = conditions(self.w.fns, d.name + "$requires")
+    let enss = conditions(self.w.fns, d.name + "$ensures")
+    let twice = self.w.twice.contains(d.name)
+    let trusted = d.foreign.map(|f| f.trusted) ?? false
+    let passed = d.params.filter(|p| match p.ty.desc {
+        TyName(n, _) => n != "Out",
+        _ => true,
+    }).map(|p| p.name)
+    let first = if trusted { 0 } else { 1 }
+    let mut out: List[(State, Int)] = []
+    for (x, vs) in self.eval_all(s, args) {
+        let binds = passed.zip(vs.skip(first))
+        let mut live = [x]
+        if !reqs.is_empty() {
+            let inside = self.scoped(x, binds)
+            let shown = self.shown(inside, reqs, x)
+            self.note(e.id, e.span, d.name, shown, twice)
+            if !twice {
+                live = self.assumed(inside, reqs).map(|y| { y with names: x.names })
+            }
+        }
+        for y in live {
+            for z in self.after_call(y, args) {
+                let v = self.fresh(t)
+                if enss.is_empty() || twice {
+                    out.push((z, v))
+                    continue
+                }
+                let mut all: List[(Str, Int)] = [("result", v)]
+                for ((p, before), a) in binds.zip(args.skip(first)) {
+                    let mut now = before
+                    if let EMut(pl) = a.desc {
+                        now = self.place_now(z, pl, args)
+                        all.push(("old$" + p, before))
+                    }
+                    all.push((p, now))
+                }
+                let inside = self.scoped(z, all)
+                for o in self.assumed(inside, enss) {
+                    out.push(({ o with names: z.names }, v))
+                }
+            }
+        }
+    }
+    out
+}
+
+fn method(mut self: Prover, s: State, e: ast.Expr, r: ast.Expr, m: Str, args: List[ast.Expr], t: types.Ty) -> List[(State, Int)] {
+    if self.is_enum(s, r) {
+        return self.variant_of(s, m, args)
+    }
+    let all = [r] + args
+    if let Some((i, _)) = self.w.vias.get(e.id) {
+        let key = i + "$" + m + "$via"
+        if let Some(d) = self.w.fns.get(key) {
+            return self.known_call(s, e, key, d, [], all, t)
+        }
+    }
+    let place = match r.desc {
+        EMut(p) => p,
+        _ => r,
+    }
+    let rt = self.plain(self.ty(place))
+    if self.w.defaults.contains(e.id) {
+        return self.unknown_call(s, all, t)
+    }
+    if let TNamed(n, _) = rt {
+        if let Some(d) = self.w.fns.get(n + "::" + m) {
+            return self.known_call(s, e, n + "::" + m, d, self.w.insts.get(e.id) ?? [], all, t)
+        }
+    }
+    self.builtin_method(s, r, m, args, rt, t)
+}
+
+fn builtin_method(mut self: Prover, s: State, r: ast.Expr, m: Str, args: List[ast.Expr], rt: types.Ty, t: types.Ty) -> List[(State, Int)] {
+    let kind = match rt {
+        TStr => "Str",
+        TBytes => "Bytes",
+        TInt => "Int",
+        TFixed(..) => "Fixed",
+        TFloat | TFloat32 => "Float",
+        TBool => "Bool",
+        TList(_) => "List",
+        TMap(..) => "Map",
+        TArray(..) => "Array",
+        TNamed("Option", _) => "Option",
+        TNamed("Result", _) => "Result",
+        _ => "",
+    }
+    if kind == "" {
+        return self.unknown_call(s, [r] + args, t)
+    }
+    let mut out: List[(State, Int)] = []
+    let changing = builtins.mutator(m, rt)
+    if let EMut(_) = r.desc {
+        return self.unknown_call(s, [r] + args, t)
+    }
+    if changing {
+        self.total = false
+        let u = self.unit()
+        for (x, vs) in self.eval_all(s, [r] + args) {
+            let old = vs[0]
+            let mut live = [x]
+            let now = match m {
+                "push" => self.node(App("push", [old, vs[1]])),
+                "push_all" => self.node(App("+", [old, vs[1]])),
+                "reserve" => old,
+                "clear" => {
+                    let none = self.int(0)
+                    self.node(App("cut", [old, none]))
+                },
+                "truncate" => {
+                    let (zero, l) = (self.int(0), self.len(old))
+                    let (p, q) = (self.before(zero, vs[1], false), self.before(vs[1], l, false))
+                    live = self.assume_both(x, p, q)
+                    self.node(App("cut", [old, vs[1]]))
+                },
+                "remove" => {
+                    let now = self.fresh(rt)
+                    live = [self.lengths(x, now, old, -1, 0)]
+                    now
+                },
+                _ => {
+                    let any = self.fresh(TErr)
+                    self.node(App("put", [old, vs[1], any]))
+                },
+            }
+            for y in live {
+                for z in self.store(y, r, now) {
+                    out.push((z, u))
+                }
+            }
+        }
+        return out
+    }
+    let zero = self.int(0)
+    let data = self.handed_data([r] + args)
+    // two types' method of one name may differ, as a number's by its bits
+    let of = if kind == "Fixed" { self.w.subst.show(rt) } else { kind }
+    for (x, vs) in self.eval_all(s, [r] + args) {
+        let v = vs[0]
+        match (kind, m) {
+            (_, "len") => out.push((x, self.len_of(v, rt))),
+            (_, "is_empty") => {
+                let l = self.len_of(v, rt)
+                out.push((x, self.equal(l, zero, TInt)))
+            },
+            ("Option", "is_some") => out.push((x, self.is(v, "Some"))),
+            ("Option", "is_none") => {
+                let some = self.is(v, "Some")
+                out.push((x, self.opposite(some)))
+            },
+            ("Result", "is_ok") => out.push((x, self.is(v, "Ok"))),
+            ("Result", "is_err") => {
+                let ok = self.is(v, "Ok")
+                out.push((x, self.opposite(ok)))
+            },
+            ("Int" | "Fixed", "min" | "max") if self.sum_of(v).is_some() => {
+                let w = vs[1]
+                let first = if m == "min" { self.before(v, w, false) } else { self.before(w, v, false) }
+                if self.sure(x, first, true) {
+                    out.push((x, v))
+                } else if self.sure(x, first, false) {
+                    out.push((x, w))
+                } else {
+                    for y in self.assume(x, first, true) {
+                        out.push((y, v))
+                    }
+                    for y in self.assume(x, first, false) {
+                        out.push((y, w))
+                    }
+                }
+            },
+            ("Int" | "Fixed", "abs") if self.sum_of(v).is_some() => {
+                let up = self.before(zero, v, false)
+                for y in self.assume(x, up, true) {
+                    out.push((y, v))
+                }
+                for y in self.assume(x, up, false) {
+                    let down = self.sum_of(v).flat_map(|a| mix(a, -1, constant(0), 0))
+                    out = out + self.summed(y, down, t)
+                }
+            },
+            ("Int" | "Fixed", _) if self.sum_of(v).is_some() && args.is_empty() && m.starts_with("to_") && self.range_of(t).is_some() => {
+                // the same number, when the type has it
+                let (lo, hi) = self.range_of(t) ?? (0, 0)
+                if self.inside(x, v, lo, hi) {
+                    out.push((x, v))
+                } else {
+                    out.push((x, self.typed(App(self.sized_name("as", t), [v]), t)))
+                }
+            },
+            _ => {
+                let name = kind + "." + m
+                let y = if !data {
+                    self.total = false
+                    self.fresh(t)
+                } else {
+                    self.typed(App(of + "." + m, vs), t)
+                }
+                let z = if never_panics(name) { x } else { self.partial(x, y) }
+                out.push((self.sized(z, name, y, vs), y))
+            },
+        }
+    }
+    out
+}
+
+// The built-in methods that give a value whatever they are given.
+fn never_panics(name: Str) -> Bool {
+    match name {
+        "Str.contains" | "Str.starts_with" | "Str.ends_with" | "Str.trim" | "Str.to_upper" | "Str.to_lower" | "Str.slice" | "Str.index_of" | "Str.last_index_of" | "Str.bytes" | "Str.to_bytes" | "Str.parse_int" | "Str.lines" => true,
+        "List.get" | "List.first" | "List.last" | "List.contains" | "List.reverse" | "List.sort" | "List.take" | "List.skip" => true,
+        "Map.get" | "Map.contains" | "Map.keys" | "Map.values" | "Map.entries" => true,
+        "Bytes.get" | "Bytes.slice" | "Bytes.to_list" | "Array.get" | "Array.contains" | "Array.to_list" => true,
+        "Int.to_str" | "Int.to_float" | "Fixed.to_int" | "Fixed.to_str" | "Float.abs" | "Float.sqrt" | "Float.to_int" | "Bool.to_str" => true,
+        _ => false,
+    }
+}
+
+// ---------- contracts ----------
+
+// `s` where the only names are those of a contract's function.
+fn scoped(mut self: Prover, s: State, binds: List[(Str, Int)]) -> State {
+    let mut x = { s with names: map() }
+    for (n, v) in binds {
+        x = self.bind(x, n, v, TErr)
+    }
+    x
+}
+
+struct Shown {
+    cond: ast.Span,
+    ok: Bool,
+    broken: Bool,
+    known: List[Str],
+}
+
+// Whether each of `conds` is sure to hold in `s`, those before it holding,
+// and sure to give a value. `names` is `s` with the names of the function
+// being read, to say what is known.
+fn shown(mut self: Prover, s: State, conds: List[ast.Expr], names: State) -> List[Shown] {
+    let (goal, total) = (self.goal, self.total)
+    self.quiet = self.quiet + 1
+    let mut live = [s]
+    let mut out: List[Shown] = []
+    for c in conds {
+        let mut ends: List[(State, Int)] = []
+        self.goal = true
+        self.total = true
+        for x in live {
+            ends = ends + self.eval(x, c)
+        }
+        let mut ok = self.total && (!ends.is_empty() || live.is_empty())
+        self.goal = false
+        let mut broken = !ends.is_empty()
+        let mut known: List[Str] = []
+        let mut next: List[State] = []
+        for (x, v) in ends {
+            if !self.sure(x, v, true) || !ok {
+                if !self.never(x) {
+                    if known.is_empty() {
+                        known = self.known_of(x, v, names)
+                    }
+                    ok = false
+                }
+            }
+            broken = broken && !ok && self.sure(x, v, false)
+            next = next + self.assume(x, v, true)
+        }
+        out.push(Shown { cond: c.span, ok, broken, known })
+        live = self.few(next)
+    }
+    self.quiet = self.quiet - 1
+    self.goal = goal
+    self.total = total
+    out
+}
+
+// `s` where `conds` all hold.
+fn assumed(mut self: Prover, s: State, conds: List[ast.Expr]) -> List[State] {
+    let (goal, total) = (self.goal, self.total)
+    self.goal = false
+    self.quiet = self.quiet + 1
+    let mut live = [s]
+    for c in conds {
+        let mut next: List[State] = []
+        for x in live {
+            for (y, v) in self.eval(x, c) {
+                next = next + self.assume(y, v, true)
+            }
+        }
+        // a condition with many ways to hold says too little of each
+        if next.len() > 4 {
+            let u = self.unit()
+            next = self.joined(next.map(|x| (x, u)), TUnit).map(|x| x.0)
+        }
+        live = next
+    }
+    self.quiet = self.quiet - 1
+    self.goal = goal
+    self.total = total
+    live
+}
+
+// Keep what was found of the call `id` of `callee`.
+fn note(mut self: Prover, id: Int, at: ast.Span, callee: Str, found: List[Shown], twice: Bool) {
+    if self.quiet > 0 {
+        return
+    }
+    let mut all = self.done.get(id) ?? true
+    for f in found {
+        let ok = f.ok && !twice
+        all = all && ok
+        self.found(id, Miss { at, callee: Some(callee), cond: f.cond, leaving: None, broken: f.broken && !twice, known: f.known }, ok)
+    }
+    self.done[id] = all
+}
+
+// One condition looked at on one way there: a miss is kept once, and is
+// broken only when every way breaks it.
+fn found(mut self: Prover, id: Int, m: Miss, ok: Bool) {
+    let key = (id, m.cond.lo, m.cond.hi)
+    let before = self.asked.get(key)
+    self.asked[key] = ok && (before ?? true)
+    let broken = m.broken && !ok && (before.is_none() || self.misses.any(|x| x.at == m.at && x.cond == m.cond && x.broken))
+    let mut had = false
+    for k in 0..<self.misses.len() {
+        if self.misses[k].at == m.at && self.misses[k].cond == m.cond {
+            had = true
+            self.misses[k].broken = broken
+        }
+    }
+    if !ok && !had {
+        self.misses.push({ m with broken })
+    }
+}
+
+// The function returns `v`: its `ensures` must hold.
+fn returned(mut self: Prover, s: State, v: Int, at: Option[ast.Span]) {
+    if self.quiet > 0 || self.ensures.is_empty() {
+        return
+    }
+    let mut binds: List[(Str, Int)] = [("result", v)]
+    for (n, slot, first) in self.params {
+        binds.push((n, s.vals.get(slot) ?? first))
+        binds.push(("old$" + n, first))
+    }
+    let inside = self.scoped(s, binds)
+    let params = self.params
+    let mut names: Map[Str, Int] = map()
+    for (n, slot, _) in params {
+        names[n] = slot
+    }
+    let mut outside = { s with names }
+    outside = self.bind(outside, "result", v, TErr)
+    for f in self.shown(inside, self.ensures, outside) {
+        self.ensured = self.ensured && f.ok
+        self.found(0, Miss { at: f.cond, callee: None, cond: f.cond, leaving: at, broken: f.broken, known: f.known }, f.ok)
+    }
+}
+
+// ---------- saying what is known ----------
+
+// `v` as the program would write it, by the names of `s`.
+fn written(self: Prover, s: State, v: Int) -> Option[Str] {
+    for (n, slot) in s.names.entries() {
+        if !n.contains("$") && s.vals.get(slot) == Some(v) {
+            return Some(n)
+        }
+    }
+    match self.nodes[v] {
+        Num(a) => {
+            let mut text = ""
+            for (x, k) in a.ts {
+                let t = self.written(s, x)?
+                let size = if k.abs() == 1 { t } else { "{k.abs()} * {t}" }
+                text = if text == "" {
+                    if k < 0 { "-" + size } else { size }
+                } else {
+                    text + (if k < 0 { " - " } else { " + " }) + size
+                }
+            }
+            if text == "" {
+                Some("{a.c}")
+            } else if a.c > 0 {
+                Some("{text} + {a.c}")
+            } else if a.c < 0 && a.c != min_int() {
+                Some("{text} - {-a.c}")
+            } else {
+                Some(text)
+            }
+        },
+        App("len", [x]) => self.written(s, x).map(|t| t + ".len()"),
+        App("item", [x, i]) => {
+            let (a, b) = (self.written(s, x)?, self.written(s, i)?)
+            Some("{a}[{b}]")
+        },
+        App(f, [x]) if f.starts_with(".") => self.written(s, x).map(|t| t + f),
+        _ => None,
+    }
+}
+
+// What is known of the values that Bool `v` compares, as comparisons.
+fn known_of(self: Prover, s: State, v: Int, names: State) -> List[Str] {
+    let goal = match self.nodes[v] {
+        AtMost(a) | Zero(a) => a,
+        Opposite(x) => match self.nodes[x] {
+            AtMost(a) | Zero(a) => a,
+            _ => {
+                return []
+            },
+        },
+        _ => {
+            return []
+        },
+    }
+    let mut out: List[Str] = []
+    let near = s.facts.filter(|a| a.ts.any(|t| goal.ts.any(|g| g.0 == t.0)))
+    for a in near {
+        let back = mix(a, -1, constant(0), 0)
+        let same = match back {
+            Some(b) => near.contains(b),
+            None => false,
+        }
+        let left = Sum { c: 0, ts: a.ts.filter(|t| t.1 > 0) }
+        let right = Sum { c: 0, ts: a.ts.filter(|t| t.1 < 0).map(|t| (t.0, -t.1)) }
+        let text = self.compared(names, left, right, a.c, same)
+        // (every length is that)
+        let plain = a.c == 0 && left.ts.is_empty()
+        if let Some(t) = text && !plain {
+            if !out.contains(t) {
+                out.push(t)
+            }
+        }
+        if out.len() == 5 {
+            break
+        }
+    }
+    out
+}
+
+// left + c <= right, or == when `same`
+fn compared(self: Prover, s: State, left: Sum, right: Sum, c: Int, same: Bool) -> Option[Str] {
+    if c == min_int() {
+        return None
+    }
+    let side = |a: Sum| if a.ts.is_empty() && a.c == 0 { Some("0") } else { self.sum_text(s, a) }
+    if same {
+        // written once, with the unknowns it adds first
+        if left.ts.is_empty() {
+            return None
+        }
+        let (a, b) = (side({ left with c: c.max(0) })?, side({ right with c: (-c).max(0) })?)
+        let (x, y) = if a < b { (a, b) } else { (b, a) }
+        return Some("{x} == {y}")
+    }
+    if left.ts.is_empty() {
+        let b = side(right)?
+        return Some("{b} >= {c}")
+    }
+    if right.ts.is_empty() {
+        let a = side(left)?
+        return Some("{a} <= {-c}")
+    }
+    if c == 1 {
+        let (a, b) = (side(left)?, side(right)?)
+        return Some("{a} < {b}")
+    }
+    let (a, b) = (side({ left with c: c.max(0) })?, side({ right with c: (-c).max(0) })?)
+    Some("{a} <= {b}")
+}
+
+fn sum_text(self: Prover, s: State, a: Sum) -> Option[Str] {
+    let mut text = ""
+    for (x, k) in a.ts {
+        let t = self.written(s, x)?
+        let size = if k == 1 { t } else { "{k} * {t}" }
+        text = if text == "" { size } else { text + " + " + size }
+    }
+    if text == "" {
+        Some("{a.c}")
+    } else if a.c > 0 {
+        Some("{text} + {a.c}")
+    } else {
+        Some(text)
+    }
+}
+
+// ---------- loops ----------
+
+enum Loop {
+    While(ast.Expr),
+    // `for n in lo..<hi`: the name, lo and hi
+    Count(Str, Int, Int),
+    // `for x in xs`: the name, the list, its length, its items' type
+    Each(Str, Int, Int, types.Ty),
+    // from an `Iter`, which ends when it ends
+    Pulled(Str, types.Ty),
+}
+
+// A number a loop changes: a variable, or a field of it, or its length.
+struct Part {
+    slot: Int,
+    path: List[(Str, types.Ty)],
+    len: Bool,
+}
+
+// Something that may hold each time round.
+enum Guess {
+    // the parts by their factors, the rounds done by theirs, and the rest:
+    // at most 0
+    Tied(List[(Part, Int)], Int, Sum),
+    Holds(ast.Expr),
+    // a <= b + n
+    Slack(ast.Expr, ast.Expr, Int),
+}
+
+// One time round, from any: the rounds done before it, the states it starts
+// in, those it ends in, those a `while` stops in, and those it breaks in.
+struct Round {
+    k: Int,
+    heads: List[State],
+    ends: List[State],
+    stops: List[State],
+    breaks: List[State],
+}
+
+fn part(mut self: Prover, s: State, p: Part) -> Int {
+    let mut v = s.vals.get(p.slot) ?? 0
+    for (f, t) in p.path {
+        v = self.field(v, f, t)
+    }
+    if p.len { self.len(v) } else { v }
+}
+
+fn parts_of(self: Prover, slot: Int, t: types.Ty, path: List[(Str, types.Ty)]) -> List[Part] {
+    match self.plain(t) {
+        TList(_) | TStr | TBytes | TMap(..) => [Part { slot, path, len: true }],
+        TInt | TFixed(..) if self.range_of(t).is_some() => [Part { slot, path, len: false }],
+        TNamed(n, args) if path.len() < 2 && self.is_plain_struct(t) => {
+            let names = if ast.is_tuple_name(n) { (0..<args.len()).map(|i| "{i}") } else { (self.w.cx.sfields.get(n) ?? []).map(|f| f.0) }
+            let mut out: List[Part] = []
+            for f in names {
+                let ft = self.field_ty(t, f)
+                out = out + self.parts_of(slot, ft, path + [(f, ft)])
+            }
+            out
+        },
+        _ => [],
+    }
+}
+
+// What may hold each time round the loop, of the names `ns` it changes.
+fn guesses(mut self: Prover, s: State, how: Loop, ns: List[Str], b: ast.Block) -> List[Guess] {
+    let mut parts: List[(Part, Sum)] = []
+    for n in ns {
+        if let Some(slot) = s.names.get(n) {
+            for p in self.parts_of(slot, self.slot_ty.get(slot) ?? TErr, []) {
+                let v = self.part(s, p)
+                if let Some(a) = self.sum_of(v) && parts.len() < 8 {
+                    parts.push((p, a))
+                }
+            }
+        }
+    }
+    let mut out: List[Guess] = []
+    let zero = constant(0)
+    for (p, a) in parts {
+        let minus = match mix(a, -1, zero, 0) {
+            Some(m) => m,
+            None => {
+                continue
+            },
+        }
+        // as it was at the start, or above, or below; one more each round,
+        // or one less, at most or at least
+        for k in [0, -1, 1] {
+            out.push(Tied([(p, 1)], k, minus))
+            out.push(Tied([(p, -1)], -k, a))
+        }
+        out.push(Tied([(p, -1)], 0, zero))
+        // what is known of it at the start
+        if let [(x, 1)] = a.ts {
+            for f in s.facts.filter(|f| f.ts.any(|t| t.0 == x)).take(8) {
+                let m = f.ts.find(|t| t.0 == x).map(|t| t.1) ?? 0
+                if let Some(rest) = mix(f, 1, a, -m) {
+                    out.push(Tied([(p, m)], 0, rest))
+                }
+            }
+        }
+    }
+    // two that change by as much
+    for i in 0..<parts.len().min(5) {
+        for j in i + 1..<parts.len().min(5) {
+            let (p, a) = parts[i]
+            let (q, c) = parts[j]
+            if let (Some(up), Some(down)) = (mix(a, -1, c, 1), mix(a, 1, c, -1)) {
+                out.push(Tied([(p, 1), (q, -1)], 0, up))
+                out.push(Tied([(p, -1), (q, 1)], 0, down))
+            }
+            if let (Some(up), Some(down)) = (mix(a, -1, c, -1), mix(a, 1, c, 1)) {
+                out.push(Tied([(p, 1), (q, 1)], 0, up))
+                out.push(Tied([(p, -1), (q, -1)], 0, down))
+            }
+        }
+    }
+    // what a `while` tests, as it is once more when it stops
+    if let While(c) = how {
+        for x in conjuncts(c) {
+            match x.desc {
+                EBin(Lt, a, d) => out.push(Slack(a, d, 0)),
+                EBin(Gt, a, d) => out.push(Slack(d, a, 0)),
+                EBin(Le, a, d) => out.push(Slack(a, d, 1)),
+                EBin(Ge, a, d) => out.push(Slack(d, a, 1)),
+                EBin(Ne, a, d) => {
+                    out.push(Slack(a, d, 0))
+                    out.push(Slack(d, a, 0))
+                },
+                _ => {},
+            }
+        }
+    }
+    // the asserts the body starts with
+    let own = match how {
+        Count(n, _, _) | Each(n, _, _, _) | Pulled(n, _) => n,
+        While(_) => "",
+    }
+    for st in b.stmts {
+        match asserted(st) {
+            Some(c) => if !walk.expr(c).any(|e| match e.desc {
+                EVar(n) => n == own,
+                _ => false,
+            }) {
+                out.push(Holds(c))
+            },
+            None => {
+                break
+            },
+        }
+    }
+    out
+}
+
+fn asserted(s: ast.Stmt) -> Option[ast.Expr] {
+    match s.desc {
+        SExpr(e) => match e.desc {
+            ECall(f, [c]) => match f.desc {
+                EVar("assert") | EVar("#assert") => Some(c),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn conjuncts(c: ast.Expr) -> List[ast.Expr] {
+    match c.desc {
+        EBin(And, a, b) => conjuncts(a) + conjuncts(b),
+        _ => [c],
+    }
+}
+
+// The sum of a Tied in `s`, `k` rounds done.
+fn line(mut self: Prover, s: State, ps: List[(Part, Int)], rounds: Int, rest: Sum, k: Int) -> Option[Sum] {
+    let mut a = rest
+    for (p, m) in ps {
+        let v = self.part(s, p)
+        a = mix(a, 1, self.sum_of(v)?, m)?
+    }
+    mix(a, 1, self.sum_of(k)?, rounds)
+}
+
+fn guess_holds(mut self: Prover, s: State, g: Guess, k: Int) -> Bool {
+    match g {
+        Tied(ps, rounds, rest) => match self.line(s, ps, rounds, rest, k) {
+            Some(a) => self.holds_sum(s, a),
+            None => false,
+        },
+        Holds(c) => self.shown(s, [c], s).all(|x| x.ok),
+        Slack(a, b, n) => {
+            let (goal, total) = (self.goal, self.total)
+            self.goal = true
+            self.total = true
+            let mut ok = true
+            let mut any = false
+            for (x, vs) in self.eval_all(s, [a, b]) {
+                any = true
+                ok = ok && match (self.sum_of(vs[0]), self.sum_of(vs[1])) {
+                    (Some(p), Some(q)) => match less(p, q).flat_map(|d| mix(d, 1, constant(n), -1)) {
+                        Some(d) => self.holds_sum(x, d),
+                        None => false,
+                    },
+                    _ => false,
+                }
+            }
+            ok = ok && any && self.total
+            self.goal = goal
+            self.total = total
+            ok
+        },
+    }
+}
+
+fn guess_kept(mut self: Prover, s: State, g: Guess, k: Int) -> List[State] {
+    match g {
+        Tied(ps, rounds, rest) => {
+            let mut s = s
+            if let Some(a) = self.line(s, ps, rounds, rest, k) {
+                add_fact(mut s, a)
+            }
+            [s]
+        },
+        Holds(c) => self.assumed(s, [c]),
+        Slack(a, b, n) => {
+            let mut out: List[State] = []
+            for (x, vs) in self.eval_all(s, [a, b]) {
+                let mut y = x
+                if let (Some(p), Some(q)) = (self.sum_of(vs[0]), self.sum_of(vs[1])) {
+                    if let Some(d) = less(p, q).flat_map(|d| mix(d, 1, constant(n), -1)) {
+                        add_fact(mut y, d)
+                    }
+                }
+                out.push(y)
+            }
+            out
+        },
+    }
+}
+
+fn round(mut self: Prover, s: State, how: Loop, ns: List[Str], gs: List[Guess], b: ast.Block) -> Round {
+    let k = self.fresh(TInt)
+    let zero = self.int(0)
+    let start = self.changed(s, ns)
+    let mut heads = [self.know(start, zero, k)]
+    for g in gs {
+        let mut next: List[State] = []
+        for h in heads {
+            next = next + self.guess_kept(h, g, k)
+        }
+        heads = self.few(next)
+    }
+    let mut inside: List[State] = []
+    let mut stops: List[State] = []
+    for h in heads {
+        match how {
+            While(c) => {
+                for (x, v) in self.eval(h, c) {
+                    inside = inside + self.assume(x, v, true)
+                    stops = stops + self.assume(x, v, false)
+                }
+            },
+            Count(n, lo, hi) => {
+                let i = self.added(lo, k, 1)
+                let more = self.before(i, hi, true)
+                for x in self.assume(h, more, true) {
+                    inside.push(self.bind(x, n, i, TInt))
+                }
+            },
+            Each(n, xs, l, t) => {
+                let more = self.before(k, l, true)
+                let v = self.item(xs, k, t)
+                for x in self.assume(h, more, true) {
+                    inside.push(self.bind(x, n, v, t))
+                }
+            },
+            Pulled(n, t) => {
+                let any = self.fresh(t)
+                inside.push(self.bind(h, n, any, t))
+            },
+        }
+    }
+    self.jumps.push(Jumps { breaks: [], continues: [] })
+    let mut ends: List[State] = []
+    for x in self.few(inside) {
+        ends = ends + self.block(x, b).map(|o| o.0)
+    }
+    let last = self.jumps.len() - 1
+    let j = self.jumps[last]
+    self.jumps.truncate(last)
+    let back = |x: State| { x with names: s.names }
+    Round { k, heads, ends: self.few((ends + j.continues).map(back)), stops, breaks: self.few(j.breaks.map(back)) }
+}
+
+// The states after the loop.
+fn looped(mut self: Prover, s: State, how: Loop, b: ast.Block) -> List[State] {
+    let tested = match how {
+        While(c) => assigned_in_expr(c),
+        _ => [],
+    }
+    let ns = (assigned_in(b) + tested).distinct()
+    let zero = self.int(0)
+    let one_ = self.int(1)
+    let mut gs: List[Guess] = []
+    self.quiet = self.quiet + 1
+    for g in self.guesses(s, how, ns, b) {
+        if self.guess_holds(s, g, zero) {
+            gs.push(g)
+        }
+    }
+    let mut tries = 0
+    while !gs.is_empty() && self.steps <= most_steps() {
+        let r = self.round(s, how, ns, gs, b)
+        let next = self.added(r.k, one_, 1)
+        let mut kept: List[Guess] = []
+        for g in gs {
+            let mut all = true
+            for x in r.ends {
+                all = all && self.guess_holds(x, g, next)
+            }
+            if all {
+                kept.push(g)
+            }
+        }
+        if kept.len() == gs.len() {
+            break
+        }
+        tries = tries + 1
+        gs = if tries > 10 { [] } else { kept }
+    }
+    self.quiet = self.quiet - 1
+    let r = self.round(s, how, ns, gs, b)
+    let mut out = r.breaks
+    match how {
+        While(_) => {
+            out = out + r.stops
+        },
+        Pulled(..) => {
+            out = out + r.heads
+        },
+        Each(_, _, l, _) => {
+            for h in r.heads {
+                out.push(self.within(h, r.k, l, 0, 0))
+            }
+        },
+        Count(_, lo, hi) => {
+            let some = self.before(lo, hi, false)
+            let rounds = self.added(hi, lo, -1)
+            for h in r.heads {
+                for x in self.assume(h, some, true) {
+                    out.push(self.within(x, r.k, rounds, 0, 0))
+                }
+            }
+            if !self.sure(s, some, true) {
+                out = out + self.assume(s, some, false)
+            }
+        },
+    }
+    self.few(out.map(|x| { x with names: s.names }))
+}
+
+// ---------- a function ----------
+
+// The function `d`'s contracts are written on, when `d` holds its body.
+pub fn owner(fns: Map[Str, ast.FnDecl], name: Str) -> Str {
+    let cut = name.len() - 5
+    if name.ends_with("$body") || name.ends_with("$post") && !fns.contains(name.slice(0, cut) + "$body") { name.slice(0, cut) } else { name }
+}
+
+// Whether `name` is a function the loader wrote around another's body.
+pub fn wraps(fns: Map[Str, ast.FnDecl], name: Str) -> Bool {
+    if name.ends_with("$requires") || name.ends_with("$ensures") || name.ends_with("$via") {
+        return true
+    }
+    if name.ends_with("$post") {
+        return fns.contains(name.slice(0, name.len() - 5) + "$body")
+    }
+    fns.contains(name + "$post") || fns.contains(name + "$body")
+}
+
+// What is shown of `d`, a function that holds its own body.
+pub fn function(w: World, d: ast.FnDecl) -> Proof {
+    let on = owner(w.fns, d.name)
+    let written = on != d.name
+    let ensures = if d.name.ends_with("$body") { conditions(w.fns, on + "$ensures") } else { [] }
+    let mut p = Prover {
+        w,
+        nodes: [],
+        index: map(),
+        range: map(),
+        unknowns: 0,
+        slots: 0,
+        slot_ty: map(),
+        steps: 0,
+        work: 0,
+        quiet: 0,
+        depth: 0,
+        goal: false,
+        total: true,
+        jumps: [],
+        rets: [],
+        deferred: [],
+        assigned: assigned_in(d.body),
+        module: naming.module_of(d.name),
+        ensures,
+        params: [],
+        done: map(),
+        misses: [],
+        asked: map(),
+        ensured: true,
+    }
+    let sig = w.cx.fns.get(d.name).map(|s| s.params) ?? []
+    let mut s = State { names: map(), vals: map(), facts: [], apart: [], truth: map(), variant: map(), seen: map() }
+    for (k, q) in d.params.with_index() {
+        let t = sig.get(k) ?? TErr
+        let v = p.fresh(t)
+        s = p.bind(s, q.name, v, t)
+        p.params.push((q.name, p.slots, v))
+    }
+    let mut live = [s]
+    if written {
+        let names = s.names
+        live = p.assumed(s, conditions(w.fns, on + "$requires")).map(|x| { x with names })
+    }
+    for x in live {
+        for (y, v) in p.block(x, d.body) {
+            p.returned(y, v, None)
+        }
+    }
+    if p.steps > most_steps() || p.work > most_work() {
+        return { nothing() with gave_up: true, asked: p.asked.len() }
+    }
+    let calls = p.done
+    Proof { calls: calls.filter(|_, ok| ok), ensures: p.ensured && !ensures.is_empty(), misses: p.misses, asked: p.asked.len(), gave_up: false }
+}
+
+// Whether `name` is one of the functions that hold a contract's conditions.
+pub fn helper(name: Str) -> Bool {
+    name.ends_with("$requires") || name.ends_with("$ensures")
+}
+
+// What proofs read of the checked program.
+pub fn world(items: List[ast.Item], cx: env.Cx, st: env.State) -> World {
+    let mut fns: Map[Str, ast.FnDecl] = map()
+    let mut twice: Map[Str, Bool] = map()
+    for i in items {
+        if let IFn(d) = i {
+            if fns.contains(d.name) {
+                twice[d.name] = true
+            }
+            fns[d.name] = d
+        }
+    }
+    World { cx, fns, twice, types: st.types, insts: st.insts, vias: st.vias, defaults: st.defaults, nested: st.nested, subst: st.subst }
+}

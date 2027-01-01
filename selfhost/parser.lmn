@@ -1919,7 +1919,7 @@ fn attr_usage(name: Str) -> Str {
         "`@field` takes an integer, and may say how protobuf writes a number: `@field(1)`, `@field(1, sint)`"
     } else if name == "value" {
         "`@value` takes the number a `bits` type writes the variant as: `@value(3)`"
-    } else if is_convert(name) || name == "export" || name == "const" {
+    } else if is_convert(name) || name == "export" || name == "const" || name == "proven" {
         "`@{name}` takes no arguments"
     } else if name == "derive" {
         "`@derive` takes the names of what the compiler writes for the type: `@derive(eq, show)`"
@@ -2190,12 +2190,12 @@ fn parse_attrs(p: Parser, given: Option[List[Attr]] = None) -> Parsed[List[Attr]
                 return Err(error("E0003", p.span_of(at), "an attribute is `@` and its name, as in `@deprecated(\"message\")`"))
             },
         }
-        let known = ["deprecated", "key", "field", "tag", "encode", "decode", "derive", "os", "arch", "export", "const", "value"]
+        let known = ["deprecated", "key", "field", "tag", "encode", "decode", "derive", "os", "arch", "export", "const", "proven", "value"]
         if !known.contains(name) {
             let near = known.filter(|k| edit_distance(name, k) <= 2)
             let e = error("E0125", both, "unknown attribute `@{name}`")
             let e = if near.is_empty() { e } else { e.note("did you mean `{near[0]}`?") }
-            return Err(e.note("the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@value(n)`, `@tag(\"word\")`, `@encode`, `@decode`, `@derive(...)`, `@const`, `@os(\"linux\")`, `@arch(\"arm64\")` and `@export`"))
+            return Err(e.note("the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@value(n)`, `@tag(\"word\")`, `@encode`, `@decode`, `@derive(...)`, `@const`, `@proven`, `@os(\"linux\")`, `@arch(\"arm64\")` and `@export`"))
         }
         let q = q.skip()
         let (args, hi, q) = if q.is_sym("(") && !q.nl() {
@@ -2205,7 +2205,7 @@ fn parse_attrs(p: Parser, given: Option[List[Attr]] = None) -> Parsed[List[Attr]
             ([], nt.hi, q)
         }
         let a = Attr { name, span: { p.span_of(at) with hi }, args }
-        if is_convert(name) || name == "export" || name == "const" {
+        if is_convert(name) || name == "export" || name == "const" || name == "proven" {
             if !args.is_empty() {
                 return Err(error("E0128", a.span, attr_usage(name)))
             }
@@ -2337,6 +2337,23 @@ fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, Pa
             }
             continue
         }
+        if a.name == "proven" {
+            // it is read by `attach`
+            let here = "`@proven` goes on a function or a method with a body"
+            match place {
+                AtFn | AtFnMethod => {},
+                AtForeignFn => {
+                    return Err(error("E0126", a.span, here).note("C is not read, so a foreign function's `ensures` is checked each time it returns; put `@proven` on the functions that call it"))
+                },
+                AtMethod => {
+                    return Err(error("E0126", a.span, here).note("put it on the methods of the types that have the interface"))
+                },
+                _ => {
+                    return Err(error("E0126", a.span, here))
+                },
+            }
+            continue
+        }
         if a.name == "derive" {
             // its names are `derive_of`'s
             match place {
@@ -2451,7 +2468,7 @@ fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, Pars
                 AtFn
             }
             let a = apply_attrs(p, place, attrs)?
-            Ok(IFn({ d with deprecated: a.deprecated, convert: a.convert, export: a.export, konst: attrs.find(|x| x.name == "const").map(|x| x.span), plat: plat_of(p, attrs)? }))
+            Ok(IFn({ d with deprecated: a.deprecated, convert: a.convert, export: a.export, konst: attrs.find(|x| x.name == "const").map(|x| x.span), proven: attrs.find(|x| x.name == "proven").map(|x| x.span), plat: plat_of(p, attrs)? }))
         },
         IStruct(s) => {
             match attrs.find(|a| a.name == "derive") {
@@ -2656,6 +2673,7 @@ fn parse_test(p: Parser, kind: Str, number: Int) -> Parsed[ast.FnDecl] {
         convert: None,
         export: None,
         konst: None,
+        proven: None,
     }
     Ok((d, p))
 }
@@ -2824,6 +2842,7 @@ fn parse_fn(p: Parser) -> Parsed[ast.Item] {
         convert: None,
         export: None,
         konst: None,
+        proven: None,
     }
     Ok((IFn(d), p))
 }
@@ -3361,6 +3380,7 @@ fn foreign_fn(p: Parser, lib: Str, public: Bool, blocking: Bool) -> Parsed[ast.I
         convert: None,
         export: None,
         konst: None,
+        proven: None,
     }
     Ok((IFn(d), p))
 }

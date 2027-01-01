@@ -231,7 +231,33 @@ foreign "c" {
 }
 ```
 
-- The checks are always made, in every build. There is no proof assistant: where the compiler can show a `requires` holds from simple facts it drops its check, and otherwise the check stays. The facts are comparisons, between variables, their fields, the lengths of lists, strings, maps and arrays, and integer literals: the `requires` of the function being compiled, the range of each parameter whose type is refined (`i: Small`, with `type Small = Int where 0..<3`, gives `0 <= i` and `i <= 2`; a `len` refinement says it of `s.len()`), the condition of an `if` in its `then` branch, and `lo <= i` and `i < hi` in the body of `for i in lo..<hi`, each until something changes a variable it reads. A condition is shown when each of its `&&` parts is such a comparison and a fact states it, as strongly or more (`i < n` shows `i <= n`), or it compares literals, or says a length is at least 0. So `get(xs, i)` checks nothing inside `for i in 0..<xs.len()` or `if i < xs.len()`, nor when it is `get(xs, 2)` and the `requires` is `i >= 0`. Inside the body, the same facts drop the bounds check of `xs[i]`: `requires 0 <= i && i < xs.len()` makes `xs[i]` read without one.
+- **A contract is proven or checked.** A development build (`limen run`, `limen test`, `limen build --dev`) makes every check. A release build leaves out those the compiler has proven: every `requires` of a call, where they hold however the program gets there, and a function's `ensures`, where they hold wherever it returns. What it could not prove is checked as the program runs, so an unproven contract never stops a build, and a build never depends on how much was proven.
+
+- `@proven` on a function or a method makes the proof a rule. Each call in it has to be shown to keep the `requires` of what it calls (E0175), and it has to be shown to keep its own `ensures` (E0176), in `limen check` and in every build. `limen check --prove` asks the same of all of a program's own functions, and changes no build; it says how many contracts it proved.
+
+```
+fn at(xs: List[Int], i: Int) -> Int
+    requires 0 <= i && i < xs.len()
+{
+    xs[i]
+}
+
+@proven
+fn total(xs: List[Int]) -> Int {
+    let mut sum = 0
+    for i in 0..<xs.len() { sum = sum + at(xs, i) }
+    sum
+}
+
+@proven
+fn last(xs: List[Int]) -> Int {
+    at(xs, xs.len() - 1)   // E0175: `0 <= i` is not shown, xs may be empty
+}
+```
+
+- A proof takes one function at a time. It knows the function's own `requires`, the `ensures` of what it calls (never their bodies), refined types' ranges, and what the way there tested: `if`, `while`, `match`, `assert`, an `&&` or `||` before it, and that an operation which would have panicked did not. On integers it reasons about sums and multiples by a constant, and about `/`, `%`, `min`, `max` and `abs`; on lists, strings and maps about their lengths and the built-in methods that change them. In a loop it keeps what holds at the start and is kept by each round, such as a counter that stays within a length; where it needs more, an `assert` at the top of the body says it. It knows little of a product of two unknowns, and almost nothing of floats. The amount of work is fixed and counted in steps, so the answer is the same on every machine; a function that is too long for it has nothing proven, which is E0175 with `@proven`. An `assert` is always checked as the program runs: it is how to hand the compiler a fact it cannot see.
+
+- Some of this is also used for `xs[i]`, in every release build: a bounds check goes away where simple facts show the index is in range. The facts are comparisons, between variables, their fields, the lengths of lists, strings, maps and arrays, and integer literals: the `requires` of the function being compiled, the range of each parameter whose type is refined (`i: Small`, with `type Small = Int where 0..<3`, gives `0 <= i` and `i <= 2`; a `len` refinement says it of `s.len()`), the condition of an `if` in its `then` branch, and `lo <= i` and `i < hi` in the body of `for i in lo..<hi`, each until something changes a variable it reads. A condition is shown when each of its `&&` parts is such a comparison and a fact states it, as strongly or more (`i < n` shows `i <= n`), or it compares literals, or says a length is at least 0. So `get(xs, i)` checks nothing inside `for i in 0..<xs.len()` or `if i < xs.len()`, nor when it is `get(xs, 2)` and the `requires` is `i >= 0`. Inside the body, the same facts drop the bounds check of `xs[i]`: `requires 0 <= i && i < xs.len()` makes `xs[i]` read without one.
 
 ### Attributes
 
@@ -262,6 +288,7 @@ pub struct ObjectMeta {
 | `@value(n)` | an enum variant without a payload | the number a `bits` type (Bits types, below) writes the variant as, instead of its place in the enum |
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
 | `@const` | a function with a body, no parameters and no type parameters, that is not `main` | the compiler runs it, and a call gives the value it had (section 14); no arguments |
+| `@proven` | a function or method with a body | its contracts, and those of what it calls, have to be proven when the program is checked (Contracts, below); no arguments |
 | `@export` | a function with a body that is not a method | a WebAssembly build makes the function callable from JavaScript (section 17, WebAssembly); no arguments. Elsewhere it changes nothing |
 | `@os("linux", ...)`, `@arch("arm64", ...)` | a function or method, struct, enum, interface, test, bench or fuzz test, or a `foreign` block | the platforms the item is for: systems of `linux`, `macos`, `wasi` and `bare`, processors of `x86_64`, `arm64`, `wasm32`, `arm32` and `riscv32`, each named at most once; another word is E0128 (Platforms, below) |
 | `@derive(name, ...)` | a struct or an enum, not a C struct | what the compiler checks or writes for the type (Derive, below): `eq`, `ord`, `hash`, `show`, `default`, `shape`, at least one, each at most once (E0128); another name is E0131 |
@@ -1695,6 +1722,7 @@ The foreign grant is full trust, and Limen treats it that way:
 - It does not pass along: a dependency's `caps` cannot include `foreign`. A dependency may declare foreign blocks only when the program names it in `[trust]`, and limen.lock records the C libraries each trusted dependency uses (section 18). Its caps can also name the libraries it may reach, `caps = ["foreign=z"]`: then a foreign block of another library, or a function that reaches one through another dependency's function taking a `Foreign`, is E0320, naming the function and the library.
 - `limen check` lists every part of the program that calls C, one line each: the program's own files, trusted dependencies, and trusted standard library modules.
 - `limen check` with no FILE checks every `.lmn` file of the project, found as `limen test` with no FILE finds them (section 12), each as its own program: the diagnostics, each said once even when several files reach the module it is in, then `ok (3 files)` and the parts that call C on stdout, or `2 errors, 1 warning in 1 of 3 files` on stderr and status 1. `--json` gives one `{"diagnostics": [...]}` for the whole project.
+- `limen check --prove [FILE]` makes every contract that is not shown to hold an error (section 4, Contracts), in FILE or in the whole project, also in functions that are not `@proven`; the standard library and dependencies are left out. It ends `ok (3 files, 41 contracts proven)`. It goes with `--strict` and `--json`.
 - `limen check --strict [FILE]`, for CI, runs every check that only finds mistakes and fails on any of them: the checker's warnings and `limen lint`'s rules (L0001 to L0007, for the program's own files) count as errors. It checks FILE, or with none the whole project as `limen check` does, and says the same, with the lints among the warnings: `2 warnings in 1 of 3 files (--strict fails on warnings and lints)`, status 1, or `ok (3 files)`, status 0. `--json` gives the diagnostics, lints included, as `check --json` does. The other half is the quick build: `limen build --dev`, `limen run` and `limen test` print no warnings (they are for `check`, `check --strict`, `lint` and the editor). Types, ownership, capabilities and every error are checked in both: a program with an error is never built. Only the compiler written in Limen has `--strict`, as it has `lint`.
 - The standard library calls C only from modules that its manifest, src/std/limen.toml, trusts in the same way (`sql`, whose caps name its one library, `foreign=sqlite3`). Their foreign functions are private to the module and take no `Foreign`, so a program using `sql` grants only an `Fs`; the module is what keeps SQLite inside that grant.
 
@@ -2945,6 +2973,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0170 | a `device` or `chip` that is not one: a register that overlaps another, is not at a multiple of its size or is of a type a register cannot hold; or a device used as a struct; or an interrupt whose number is taken or that the board has not (section 4, Devices, Interrupts) |
 | E0171 | a function that runs in an interrupt and takes memory, waits, or calls what is not known where it is given (section 4, Interrupts) |
 | E0172 | a query that the database would refuse, or whose rows do not fit what they are read into, by the tables `[sql]` in limen.toml names (section 19, Queries checked against the tables) |
+| E0175 | a call not shown to keep a `requires`, in a function marked `@proven` or with `limen check --prove` (section 4, Contracts) |
+| E0176 | a function not shown to keep its own `ensures`, in the same places |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |

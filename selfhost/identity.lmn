@@ -116,6 +116,7 @@ fn own() -> List[(Str, Bytes)] {
         ("pieces.lmn", embed_bytes("pieces.lmn")),
         ("pkgcmds.lmn", embed_bytes("pkgcmds.lmn")),
         ("platforms.lmn", embed_bytes("platforms.lmn")),
+        ("prove.lmn", embed_bytes("prove.lmn")),
         ("prelude.lmn", embed_bytes("prelude.lmn")),
         ("prune.lmn", embed_bytes("prune.lmn")),
         ("pure.lmn", embed_bytes("pure.lmn")),

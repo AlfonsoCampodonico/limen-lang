@@ -33,6 +33,7 @@ map, in the order a program goes through them.
 | `embeds.lmn`, `deriving.lmn`, `forwarders.lmn` | the files `embed` names, `@derive`, the methods struct embedding promotes |
 | `types.lmn`, `env.lmn` | types and unification; what the checker knows and what it learns |
 | `typecheck.lmn`, `checker.lmn` | declarations, then function bodies |
+| `prove.lmn` | the contracts that hold however the program runs: `@proven`, `limen check --prove`, and the checks a release build leaves out |
 | `exhaust.lmn`, `errsets.lmn`, `units.lmn`, `platforms.lmn`, `exports.lmn`, `ffi.lmn` | the rules of `match`, error sets, units, `@os` and `@arch`, `@export`, and `foreign` |
 | `builtins.lmn`, `prelude.lmn` | the built-in methods and types, and the items every program has |
 | `derive.lmn` | the conversions `json.encode(x)`, `sql.decode(row)` and the like write |

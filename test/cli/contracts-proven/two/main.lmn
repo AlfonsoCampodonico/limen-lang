@@ -1,0 +1,15 @@
+use lib
+
+fn up(n: Int) -> Int
+    requires n >= 0
+{
+    n + lib.one()
+}
+
+fn go() -> Int {
+    up(lib.half(1))
+}
+
+fn main(root: Root) {
+    root.stdout.print("{go()}")
+}

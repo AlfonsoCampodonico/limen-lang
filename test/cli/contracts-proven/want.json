@@ -1,0 +1,295 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "every contract is shown",
+      "run": [
+        "limen",
+        "check",
+        "--prove",
+        "shown.lmn"
+      ],
+      "exit": 0,
+      "stdout": "ok (1 file, 47 contracts proven)\n"
+    },
+    {
+      "name": "and by @proven alone",
+      "run": [
+        "limen",
+        "check",
+        "shown.lmn"
+      ],
+      "exit": 0,
+      "stdout": "ok\n"
+    },
+    {
+      "name": "it runs, checked",
+      "run": [
+        "limen",
+        "run",
+        "shown.lmn"
+      ],
+      "exit": 0,
+      "stdout": "34 9 1 4 4\n[1, 2, 3] 3 2 41 [0, 3, 2, 1] a 6 6 1\n"
+    },
+    {
+      "name": "a release build has no check left",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --emit-c shown.lmn -o shown && grep -c 'requires failed\\|ensures failed' shown.c"
+      ],
+      "exit": 1,
+      "stdout_has": [
+        "0\n"
+      ]
+    },
+    {
+      "name": "and runs the same",
+      "run": [
+        "sh",
+        "-c",
+        "limen build shown.lmn -o shown > /dev/null && ./shown"
+      ],
+      "exit": 0,
+      "stdout": "34 9 1 4 4\n[1, 2, 3] 3 2 41 [0, 3, 2, 1] a 6 6 1\n"
+    },
+    {
+      "name": "what does not follow is never shown",
+      "run": [
+        "sh",
+        "bad.sh"
+      ],
+      "exit": 0,
+      "stdout": "42 claims\n"
+    },
+    {
+      "name": "@proven asks for its function alone",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "asked.lmn"
+      ],
+      "exit": 1,
+      "codes": [
+        "E0176",
+        "E0175"
+      ],
+      "diags_say": [
+        "this call is not shown to keep `at`'s contract: `0 <= i`",
+        "`last` is not shown to keep its contract: `result >= 0`",
+        "`at` requires it at asked.lmn:2:14"
+      ]
+    },
+    {
+      "name": "it does not build either",
+      "run": [
+        "limen",
+        "run",
+        "asked.lmn"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0175"
+      ]
+    },
+    {
+      "name": "--prove asks for all",
+      "run": [
+        "limen",
+        "check",
+        "--prove",
+        "--json",
+        "asked.lmn"
+      ],
+      "exit": 1,
+      "codes": [
+        "E0176",
+        "E0175",
+        "E0175"
+      ]
+    },
+    {
+      "name": "where it cannot go",
+      "run": [
+        "limen",
+        "check",
+        "--json",
+        "misplaced.lmn"
+      ],
+      "exit": 1,
+      "codes": [
+        "E0126"
+      ]
+    },
+    {
+      "write": {
+        "two/lib.lmn": "pub fn half(n: Int) -> Int\n    requires n > 0\n    ensures result >= 0\n{\n    n / 2\n}\n\npub fn one() -> Int {\n    1\n}\n"
+      }
+    },
+    {
+      "name": "release: shown through another module's contract",
+      "run": [
+        "sh",
+        "-c",
+        "limen build main.lmn -o m > build.txt 2>&1 || cat build.txt; ./m 2>&1"
+      ],
+      "cwd": "two",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "1\n"
+    },
+    {
+      "write": {
+        "two/lib.lmn": "pub fn half(n: Int) -> Int\n    requires n > 0\n{\n    n - 9\n}\n\npub fn one() -> Int {\n    1\n}\n"
+      }
+    },
+    {
+      "name": "release: its ensures is gone, so the check is back",
+      "run": [
+        "sh",
+        "-c",
+        "limen build main.lmn -o m > build.txt 2>&1 || cat build.txt; ./m 2>&1"
+      ],
+      "cwd": "two",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 1,
+      "stdout_has": [
+        "requires failed: n >= 0 (n = -8)",
+        "main.lmn:10:5"
+      ]
+    },
+    {
+      "write": {
+        "two/lib.lmn": "pub fn half(n: Int) -> Int\n    requires n > 3\n    ensures result >= 0\n{\n    n / 2\n}\n\npub fn one() -> Int {\n    1\n}\n"
+      }
+    },
+    {
+      "name": "release: its requires is stricter",
+      "run": [
+        "sh",
+        "-c",
+        "limen build main.lmn -o m > build.txt 2>&1 || cat build.txt; ./m 2>&1"
+      ],
+      "cwd": "two",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 1,
+      "stdout_has": [
+        "requires failed: n > 3 (n = 1)",
+        "main.lmn:10:8"
+      ]
+    },
+    {
+      "write": {
+        "two/lib.lmn": "pub fn half(n: Int) -> Int\n    requires n > 0\n    ensures result >= 0\n{\n    n / 2\n}\n\npub fn one() -> Int {\n    1\n}\n"
+      }
+    },
+    {
+      "name": "--dev: shown through another module's contract",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --dev main.lmn -o m > build.txt 2>&1 || cat build.txt; ./m 2>&1"
+      ],
+      "cwd": "two",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "1\n"
+    },
+    {
+      "write": {
+        "two/lib.lmn": "pub fn half(n: Int) -> Int\n    requires n > 0\n{\n    n - 9\n}\n\npub fn one() -> Int {\n    1\n}\n"
+      }
+    },
+    {
+      "name": "--dev: its ensures is gone, so the check is back",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --dev main.lmn -o m > build.txt 2>&1 || cat build.txt; ./m 2>&1"
+      ],
+      "cwd": "two",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 1,
+      "stdout_has": [
+        "requires failed: n >= 0 (n = -8)",
+        "main.lmn:10:5"
+      ]
+    },
+    {
+      "write": {
+        "two/lib.lmn": "pub fn half(n: Int) -> Int\n    requires n > 3\n    ensures result >= 0\n{\n    n / 2\n}\n\npub fn one() -> Int {\n    1\n}\n"
+      }
+    },
+    {
+      "name": "--dev: its requires is stricter",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --dev main.lmn -o m > build.txt 2>&1 || cat build.txt; ./m 2>&1"
+      ],
+      "cwd": "two",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 1,
+      "stdout_has": [
+        "requires failed: n > 3 (n = 1)",
+        "main.lmn:10:8"
+      ]
+    },
+    {
+      "write": {
+        "two/lib.lmn": "pub fn half(n: Int) -> Int\n    requires n > 0\n    ensures result >= 0\n{\n    n / 2\n}\n\npub fn one() -> Int {\n    1\n}\n",
+        "two/main.lmn": "use lib\n\nfn up(n: Int) -> Int\n    requires n >= 0\n{\n    n + lib.one()\n}\n\n@proven\nfn go() -> Int {\n    up(lib.half(1))\n}\n\nfn main(root: Root) {\n    root.stdout.print(\"{go()}\")\n}\n"
+      }
+    },
+    {
+      "name": "@proven through another module",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn"
+      ],
+      "cwd": "two",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 0,
+      "stdout": "1\n"
+    },
+    {
+      "write": {
+        "two/lib.lmn": "pub fn half(n: Int) -> Int\n    requires n > 3\n    ensures result >= 0\n{\n    n / 2\n}\n\npub fn one() -> Int {\n    1\n}\n"
+      }
+    },
+    {
+      "name": "and no longer, when that module alone changed",
+      "run": [
+        "limen",
+        "run",
+        "main.lmn"
+      ],
+      "cwd": "two",
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache"
+      },
+      "exit": 1,
+      "stderr_has": [
+        "E0175",
+        "n > 3"
+      ]
+    }
+  ]
+}

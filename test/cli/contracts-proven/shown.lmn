@@ -1,0 +1,227 @@
+// Everything here is shown to hold, by `@proven` and by `limen check --prove`,
+// and a release build makes none of the checks.
+fn at(xs: List[Int], i: Int) -> Int
+    requires 0 <= i && i < xs.len()
+{
+    xs[i]
+}
+
+fn clamp(x: Int, lo: Int, hi: Int) -> Int
+    requires lo <= hi
+    ensures lo <= result && result <= hi
+{
+    if x < lo { return lo }
+    if x > hi { hi } else { x }
+}
+
+@proven
+fn total(xs: List[Int]) -> Int {
+    let mut s = 0
+    let mut i = 0
+    while i < xs.len() {
+        s = s + at(xs, i)
+        i = i + 1
+    }
+    for j in 0..<xs.len() {
+        s = s + at(xs, j)
+    }
+    for (k, x) in xs.with_index() {
+        s = s + x - at(xs, k)
+    }
+    s
+}
+
+@proven
+fn pick(xs: List[Int], want: Int) -> Int
+    requires !xs.is_empty()
+{
+    let i = clamp(want, 0, xs.len() - 1)
+    at(xs, i)
+}
+
+@proven
+fn search(xs: List[Int], x: Int) -> Int
+    ensures result == -1 || 0 <= result && result < xs.len()
+{
+    let mut lo = 0
+    let mut hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = at(xs, mid)
+        if v == x { return mid }
+        if v < x { lo = mid + 1 } else { hi = mid }
+    }
+    -1
+}
+
+@proven
+fn abs(x: Int) -> Int
+    requires x > -1000
+    ensures result >= 0
+    ensures result == x || result == -x
+{
+    if x < 0 { -x } else { x }
+}
+
+struct Stack {
+    items: List[Int],
+    most: Int,
+}
+
+@proven
+fn push(mut self: Stack, x: Int)
+    requires self.items.len() < self.most
+    ensures self.items.len() == old(self.items.len()) + 1
+    ensures self.most == old(self.most)
+{
+    self.items.push(x)
+}
+
+@proven
+fn fill(n: Int) -> Stack
+    requires n >= 0
+    ensures result.items.len() == n
+{
+    let mut s = Stack { items: [], most: n }
+    for i in 0..<n {
+        s.push(i)
+    }
+    s
+}
+
+type Port = Int where 1..=65535
+
+enum Shape {
+    Dot,
+    Box(Int, Int),
+}
+
+@proven
+fn area(s: Shape) -> Int
+    requires match s {
+        Dot => true,
+        Box(w, h) => w >= 0 && h >= 0 && w < 1000 && h < 1000,
+    }
+    ensures result >= 0
+{
+    match s {
+        Dot => 0,
+        Box(w, h) => w * h,
+    }
+}
+
+@proven
+fn find(xs: List[Int], x: Int) -> Option[Int]
+    ensures match result {
+        Some(i) => 0 <= i && i < xs.len(),
+        None => true,
+    }
+{
+    for (i, y) in xs.with_index() {
+        if x == y { return Some(i) }
+    }
+    None
+}
+
+@proven
+fn use_it(xs: List[Int]) -> Int {
+    match find(xs, 3) {
+        Some(i) => at(xs, i),
+        None => 0,
+    }
+}
+
+@proven
+fn swap(mut xs: List[Int], i: Int, j: Int)
+    requires 0 <= i && i < xs.len() && 0 <= j && j < xs.len()
+    ensures xs.len() == old(xs.len())
+{
+    let t = xs[i]
+    xs[i] = xs[j]
+    xs[j] = t
+}
+
+@proven
+fn sort(mut xs: List[Int])
+    ensures xs.len() == old(xs.len())
+{
+    for i in 1..<xs.len() {
+        let mut j = i
+        while j > 0 && xs[j - 1] > xs[j] {
+            swap(mut xs, j - 1, j)
+            j = j - 1
+        }
+    }
+}
+
+fn div(a: Int, b: Int) -> Int
+    requires b != 0
+{
+    a / b
+}
+
+@proven
+fn avg(xs: List[Int]) -> Int {
+    if xs.is_empty() { return 0 }
+    div(xs.fold(0, |a, b| a + b), xs.len())
+}
+
+@proven
+fn port(p: Port) -> Int
+    ensures result > 0
+{
+    p / 2 + 1
+}
+
+@proven
+fn digits(n: Int) -> List[Int]
+    requires n >= 0
+    ensures !result.is_empty()
+{
+    let mut out: List[Int] = []
+    let mut n = n
+    while true {
+        out.push(n % 10)
+        n = n / 10
+        if n == 0 { break }
+    }
+    out
+}
+
+@proven
+fn early(s: Str) -> Str
+    ensures result.len() <= s.len()
+{
+    match s.index_of(":") {
+        Some(i) => s.slice(0, i),
+        None => s,
+    }
+}
+
+@proven
+fn both(a: Option[Int], b: Option[Int]) -> Int
+    requires a.is_some() || b.is_some()
+{
+    div(1, a.or_one(b))
+}
+
+fn or_one(self: Option[Int], b: Option[Int]) -> Int
+    ensures result == 1
+{ 1 }
+
+@proven
+fn gcd(a: Int, b: Int) -> Int
+    requires a >= 0 && b >= 0
+    ensures result >= 0
+{
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let xs = [3, 5, 9]
+    out.print("{total(xs)} {pick(xs, 7)} {search(xs, 5)} {abs(-4)} {fill(4).items.len()}")
+    let mut ys = [3, 1, 2]
+    sort(mut ys)
+    out.print("{ys} {use_it(ys)} {avg(ys)} {port(80)} {digits(1230)} {early("a:b")} {gcd(12, 18)} {area(Box(2, 3))} {both(None, Some(1))}")
+}

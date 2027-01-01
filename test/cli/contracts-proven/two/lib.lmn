@@ -1,0 +1,10 @@
+pub fn half(n: Int) -> Int
+    requires n > 0
+    ensures result >= 0
+{
+    n / 2
+}
+
+pub fn one() -> Int {
+    1
+}

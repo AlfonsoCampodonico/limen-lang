@@ -455,6 +455,9 @@ pub struct FnDecl {
     // `@const`: the compiler runs it, and calls get the value it worked
     // out (selfhost/consts.lmn); the attribute's span
     pub konst: Option[Span],
+    // `@proven`: its contracts, and those of what it calls, must be shown to
+    // hold when it is built (selfhost/prove.lmn)
+    pub proven: Option[Span],
 }
 
 // Whether a function's body (its span) is short enough that a release build

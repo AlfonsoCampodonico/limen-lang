@@ -24,8 +24,6 @@ keep what was done and why, release by release.
 
 The language, the library and the tools:
 
-- Contracts proven when the program builds, where they are mostly checked
-  when it runs today.
 - Distinct types that need no range (`type UserId = Int` is an alias today).
 
 ### Waiting
@@ -62,7 +60,9 @@ out on iOS.
   `limen audit`, which finds packages with known security problems,
   requests to an API that are carried out once however often they are sent
   (`once` in `api`, and `idempotency`), an `http` client that asks a
-  failing server again and leaves one alone that keeps failing (`http.guard`).
+  failing server again and leaves one alone that keeps failing
+  (`http.guard`), and contracts proven when the program builds (`@proven`,
+  `limen check --prove`), which a release build then does not check.
   A Kubernetes operator builds again in 0.2 to 0.5 s after most edits, where
   it took 1.6 to 3 s. `xs.par_map(f)` is a `map` on every core, and tests can
   try every order of their tasks (`for all orders`).
