@@ -1,0 +1,24 @@
+// What a function asks, who answers, and the words as names.
+pub effect Ask[T: Key] {
+    // one
+    fn ask(self, what: T, n: Int) -> Bool,
+    fn tell(self)   // told
+}
+effect None_ {}
+
+fn f(a: Ask[Int]) -> Int {
+    let handle = 1
+    let stop = handle - 1
+    let effect = stop
+    let n = handle b: Ask[Int] {
+        ask(what, _) => a.ask(what, 1)
+        // none
+        tell() => stop -1,
+    } in {
+        b.tell()
+        effect
+    }
+    n + (handle c: None_ {} in 2) + stop
+}
+
+fn main() {}

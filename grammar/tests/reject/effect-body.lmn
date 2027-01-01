@@ -1,0 +1,2 @@
+effect Ask { fn ask(self) -> Bool { true } }
+fn main() {}

@@ -1,0 +1,32 @@
+// A panic in an arm is the asker's, and what the arm had changed stays.
+effect Ask {
+    fn ask(self, n: Int) -> Int
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut log: List[Int] = []
+    handle a: Ask {
+        ask(n) => {
+            log.push(n)
+            12 / n
+        },
+    } in {
+        for n in [3, 0, 4] {
+            out.print("{catch(|| a.ask(n))}")
+        }
+    }
+    out.print("{log}")
+    out.print("{catch(|| unwound(out))}")
+}
+
+fn unwound(out: Stdout) -> Int {
+    let mut log: List[Int] = []
+    defer out.print("then {log}")
+    handle a: Ask {
+        ask(n) => {
+            log.push(n)
+            12 / n
+        },
+    } in a.ask(1) + a.ask(0)
+}

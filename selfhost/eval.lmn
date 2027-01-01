@@ -39,6 +39,8 @@ enum Flow {
     Cont,
     Ret(eval_value.Value),
     Panicked(Str, Str),
+    // a `stop`, on its way to the `handle` with this cell
+    Stopped(Int),
     Out(Str),
 }
 
@@ -515,7 +517,7 @@ fn body(mut self: Ev, name: Str, args: List[eval_value.Value], caps: List[eval_v
     let r = match flow {
         Ret(v) => Ok(v),
         Next => Ok(VUnit),
-        Panicked(..) | Out(_) => Err(flow),
+        Panicked(..) | Stopped(_) | Out(_) => Err(flow),
         _ => Ok(VUnit),
     }
     (r, outs)
@@ -555,9 +557,12 @@ fn exec(mut self: Ev, mut env: Map[Int, eval_value.Value], ss: List[ir.Stmt]) ->
                         pos[k] = 0
                         continue
                     },
-                    (BGuard(h), Panicked(..)) => match self.exec(mut env, h) {
+                    (BGuard(h), Panicked(..) | Stopped(_)) => match self.exec(mut env, h) {
                         Panicked(m, w) => {
                             flow = Panicked(m, w)
+                        },
+                        Stopped(n) => {
+                            flow = Stopped(n)
                         },
                         Out(m) => {
                             flow = Out(m)
@@ -660,6 +665,8 @@ enum After {
     BackDyn(List[(ir.Var, List[Hop])], types.Ty, List[Str]),
     // `catch`: a panic is a value
     Caught,
+    // a `handle`, with its cell: a `stop` is
+    Handled(Int),
 }
 
 // Whether a right-hand side is a call of the program's own.
@@ -700,8 +707,14 @@ fn enter(self: Ev, env: Map[Int, eval_value.Value], r: ir.Rhs) -> Result[Entry, 
                 _ => panic("eval: a method call on a value that is not dyn"),
             }
         },
-        Catch(clo, _) => match atom(env, clo) {
-            VClo(name, caps) => Ok(Entry { name, args: [], caps, after: Caught }),
+        Catch(clo, _, k) => match atom(env, clo) {
+            VClo(name, caps) => {
+                let after = match k {
+                    Some(k) => Handled(self.cell(atom(env, k)).0),
+                    None => Caught,
+                }
+                Ok(Entry { name, args: [], caps, after })
+            },
             _ => panic("eval: catch of a value that is not a closure"),
         },
         _ => panic("eval: not a call"),
@@ -724,6 +737,11 @@ fn leave(mut env: Map[Int, eval_value.Value], v: ir.Var, after: After, got: (Res
         Caught => match res {
             Ok(x) => Ok(VTag(0, [x])),
             Err(Panicked(m, _)) => Ok(VTag(1, [VText(m)])),
+            Err(f) => Err(f),
+        },
+        Handled(k) => match res {
+            Ok(x) => Ok(VTag(0, [x])),
+            Err(Stopped(n)) if n == k => Ok(VTag(1, [VText("")])),
             Err(f) => Err(f),
         },
     }
@@ -1676,6 +1694,7 @@ fn prim(mut self: Ev, name: Str, rt: types.Ty, t: types.Ty, args: List[eval_valu
         },
         // one task: no other can go first
         "atomic_point" => Ok(VUnit),
+        "shared_stop" => Err(Stopped(self.cell(args[0]).0)),
         "atomic_add" => {
             let (n, v) = self.cell(args[0])
             let x = VInt(wrapping.add(eval_value.int_of(v), eval_value.int_of(args[1])))

@@ -1,0 +1,70 @@
+// An effect asks the caller something; a `handle` answers it.
+effect Ask {
+    fn ask(self, what: Str) -> Int
+}
+
+effect State[T] {
+    fn get(self) -> T
+    fn set(self, v: T)
+}
+
+fn twice(f: fn(Int) -> Int) -> Int {
+    f(1) + f(2)
+}
+
+fn bump(s: State[Int]) {
+    s.set(s.get() + 1)
+}
+
+// an arm asks the handler around it
+fn forward(outer: Ask) -> Int {
+    handle inner: Ask { ask(what) => outer.ask("fwd {what}") + 1 } in inner.ask("q")
+}
+
+fn both(a: Ask, s: State[List[Str]]) -> Int {
+    for i in 0..<3 {
+        s.set(s.get() + ["{i}"])
+    }
+    a.ask(what: s.get().join("-"))
+}
+
+// what runs after `in` changes the function's variables, as any block does
+fn total() -> (Int, Int) {
+    let mut sum = 0
+    let r = handle a: Ask { ask(what) => what.len() } in {
+        for i in 8..<12 {
+            sum = sum + a.ask("{i}")
+        }
+        sum * 2
+    }
+    (r, sum)
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let mut cur = 5
+    handle s: State[Int] {
+        get() => cur,
+        set(v) => { cur = v },
+    } in {
+        bump(s)
+        bump(s)
+    }
+    out.print("{cur}")
+    let mut seen: List[Str] = []
+    let n = handle a: Ask {
+        ask(what) => {
+            seen.push(what)
+            seen.len()
+        },
+    } in forward(a) * 10 + [1, 2].map(|k| k * a.ask("m{k}")).sum() + twice(|k| k * a.ask("t{k}"))
+    out.print("{n} {seen}")
+    let mut items: List[Str] = []
+    let k = handle s: State[List[Str]] { get() => items, set(v) => { items = v } } in handle a: Ask { ask(w) => w.len() } in both(a, s)
+    out.print("{k} {items} {total()}")
+    // the words are names elsewhere
+    let stop = 3
+    let handle = stop - 1
+    let effect = [handle, stop]
+    out.print("{effect} {stop}")
+}

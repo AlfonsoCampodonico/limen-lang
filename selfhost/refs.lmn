@@ -490,6 +490,15 @@ fn expr(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], e: ast.Expr) {
             }
         },
         EBlock(b) => block(ix, mut acc, env, b),
+        EStop(x) => expr(ix, mut acc, env, x),
+        EHandle(h) => {
+            opt_ty(ix, mut acc, Some(h.effect))
+            for a in h.arms {
+                expr(ix, mut acc, env, a.answer)
+            }
+            def_of(ix, mut acc, local(h.name.span), h.name.text, h.name.span)
+            expr(ix, mut acc, [(h.name.text, local(h.name.span))] + env, h.body)
+        },
         EGroup(n, _, until, b) => {
             for x in ast.until_exprs(until) {
                 expr(ix, mut acc, env, x)

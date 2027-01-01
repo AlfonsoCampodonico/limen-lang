@@ -249,7 +249,7 @@ fn begins(toks: List[lexer.Token], j: Int) -> Bool {
     match toks[j].kind {
         Keyword(w) => ["fn", "struct", "enum", "interface", "pub", "use"].contains(w),
         Symbol(s) => s == "@",
-        Ident(w) => ["type", "bits", "device", "chip", "unit", "foreign", "test", "bench", "fuzz"].contains(w) && j + 1 < toks.len() && match toks[j + 1].kind {
+        Ident(w) => ["type", "bits", "device", "chip", "effect", "unit", "foreign", "test", "bench", "fuzz"].contains(w) && j + 1 < toks.len() && match toks[j + 1].kind {
             Ident(_) | StrLit(_) => true,
             _ => false,
         },

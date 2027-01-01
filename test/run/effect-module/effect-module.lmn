@@ -1,0 +1,10 @@
+use ui
+
+fn delete(ok: ui.Confirm, names: List[Str]) -> Int {
+    names.filter(|n| ok.ask(n)).len()
+}
+
+fn main(root: Root) {
+    let n = handle ok: ui.Confirm { ask(w) => w != "b" && ui.short(w) } in delete(ok, ["a", "b", "c", "dddd"])
+    root.stdout.print("{n}")
+}

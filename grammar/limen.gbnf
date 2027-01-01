@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat stag ("pub" sp1)? struct | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | effect | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat stag ("pub" sp1)? struct | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`, or a new one:
 # `type Port = Int where 1..=65535`, `type UserId = distinct Int`
@@ -46,6 +46,9 @@ dnamed   ::= ident sp ":" sp (("read" | "write") sp1)? type sp1 "at" sp1 int (sp
 interface ::= "interface" sp1 ident sp generics? sp "{" ws (imethod (isep imethod)* (ws ",")?)? ws "}"
 # a method with a body is a default: an implementation without the method gets it
 imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ",")? ws ")" (sp "->" sp type)? contract* (sp block | sp "\n" ws block)?
+# what a function asks of its caller: `effect Confirm { fn ask(self, what: Str) -> Bool }`
+effect   ::= "effect" sp1 ident sp bgenerics? sp "{" ws (emethod (isep emethod)* (ws ",")?)? ws "}"
+emethod  ::= "fn" sp1 ident sp "(" ws "self" (isep param)* (ws ",")? ws ")" (sp "->" sp type)?
 # a parameter that may be `mut`, in an interface method or a foreign function
 # (after `...` too, which the checker refuses, E0330)
 mparam   ::= ("mut" sp1)? param
@@ -236,7 +239,7 @@ exprs   ::= expr (isep expr)* (ws ",")?
 # a named argument: `retries: 3`
 arg     ::= (ident sp ":" ws)? ("mut" sp1)? expr
 
-primary ::= float | int | measure | string | tagged | ident | structlit | withlit | "(" ws ")" | "(" ws expr ws ")" | "(" ws expr (isep expr)+ (ws ",")? ws ")" | "[" ws exprs? ws "]" | block | if | match | select | closure | group
+primary ::= float | int | measure | string | tagged | ident | structlit | withlit | "(" ws ")" | "(" ws expr ws ")" | "(" ws expr (isep expr)+ (ws ",")? ws ")" | "[" ws exprs? ws "]" | block | if | match | select | closure | group | handle | stop
 structlit ::= (ident ".")? upper sp "{" ws (init (isep init)* (ws ",")?)? ws "}"
 init      ::= ident (sp ":" ws expr)?
 # a copy of a struct with fields replaced: `{ p with x: 1 }`; `with` is on the base's line
@@ -253,6 +256,10 @@ cparam    ::= "mut" sp1 ident sp ":" sp ctype | ident (sp ":" sp ctype)?
 # of `if`/`while`/`for`/`match` heads as the parser does
 tclosure  ::= "{" ws ("|" ws (cparam (isep cparam)* ws)? "|" ws | "||" ws)? (stmt (stsep stmt)* (sp ";")?)? ws "}"
 group     ::= "group" sp1 ident (sp1 "interleaved")? (sp1 "until" sp1 expr)? sp block
+# `handle ok: Confirm { ask(what) => true } in clean(ok)`, and `stop v` in an arm
+handle    ::= "handle" sp1 ident sp ":" sp type sp "{" ws (harm (isep harm)* (ws ",")?)? ws "}" ws "in" sp1 expr
+harm      ::= ident sp "(" ws (ident (isep ident)* (ws ",")?)? ws ")" sp "=>" ws expr
+stop      ::= "stop" sp1 expr
 
 # `A | B`: an or-pattern; `..` (once per bracket, `..name` in a list) is the rest;
 # `p as name` names the whole value; `()` is the unit value

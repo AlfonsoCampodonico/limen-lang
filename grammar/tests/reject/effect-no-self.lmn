@@ -1,0 +1,2 @@
+effect Ask { fn ask(what: Str) -> Bool }
+fn main() {}

@@ -1,0 +1,20 @@
+// Ask first.
+pub effect Approve[T] {
+    // may `what` go?
+    fn ask(self,what:Str)->Bool,
+    fn tell(self, x: T)   // told
+    fn done(self)
+}
+effect None1 {}
+
+fn f(out: Stdout) -> Int {
+    let n = handle ok: Approve[Int] { ask(w)=>w=="a", tell(x) => { out.print("{x}") }
+      // all done
+      done() => stop   3, // now
+      // end
+    } in { ok.tell(3)
+      ok.done()
+      4 }
+    let stop = 4
+    n + stop - 1 + (handle a: None1 {} in 2)
+}

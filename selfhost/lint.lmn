@@ -289,6 +289,12 @@ fn expr(mut lt: Lint, scope: Scope, e: ast.Expr) {
             }
         },
         EBlock(b) => block(mut lt, scope, b),
+        EStop(x) => expr(mut lt, scope, x),
+        EHandle(h) => {
+            exprs(mut lt, scope, h.arms.map(|a| a.answer))
+            let inner = bind(mut lt, scope, h.name.text, h.name.span, Other, [], false)
+            expr(mut lt, inner, h.body)
+        },
         EClosure(ps, body) => {
             let mut scope = scope
             for p in ps {

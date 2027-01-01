@@ -1,0 +1,10 @@
+use lib
+
+effect Ask {
+    fn ask(self, n: Int) -> Int
+}
+
+fn main(root: Root) {
+    let n = handle a: Ask { ask(n) => n * 2 } in lib.twice(|| a.ask(4))
+    root.stdout.print("{n}")
+}

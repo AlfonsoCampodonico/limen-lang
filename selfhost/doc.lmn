@@ -279,6 +279,9 @@ fn attr_after(text: Str, sp: Option[ast.Span]) -> Str {
 // A field as `limen fmt` writes it: `pub name: Type`, then its attributes,
 // `@key` first; an embedded struct as its type alone.
 pub fn field_sig(text: Str, s: ast.StructDecl, f: ast.Field) -> Str {
+    if let Some(m) = (s.effect ?? []).find(|m| m.span == f.span) {
+        return iface_method_sig(text, [], m, [])
+    }
     if s.embeds.contains(f.name) {
         return pub_kw(f.public) + slice(text, f.ty.span)
     }

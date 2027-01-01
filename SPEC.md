@@ -806,6 +806,56 @@ for s in shapes {
 - A `mut self` method of the interface changes the `dyn` value it is called on, which must be a `mut` place: `let mut d: dyn Sink = Buf { items: [] }` and then `d.write("x")`, or a parameter `mut d: dyn Sink`. A `dyn` value is copied on write, like a list: one that shares its box with another value is copied before the call, so the other keeps what it held, and one held once is changed in place.
 - A generic interface is `dyn` with its arguments: `let bags: List[dyn Container[Str]] = [a, b]`. `dyn Container[Int]` and `dyn Container[Str]` are different types.
 
+### Effects
+
+An effect is something a function asks of whoever called it, however far up, and a `handle` answers it. A tool that deletes files asks before each one, without knowing whether a person, a test or a rule answers:
+
+```
+effect Confirm {
+    fn ask(self, what: Str) -> Bool
+}
+
+fn clean(ok: Confirm, dir: Fs, names: List[Str]) -> Result[Int, IoError] {
+    let mut gone = 0
+    for n in names {
+        if ok.ask(n) {
+            dir.remove(n)?
+            gone = gone + 1
+        }
+    }
+    Ok(gone)
+}
+
+let gone = handle ok: Confirm {
+    ask(what) => what.ends_with(".tmp"),
+} in clean(ok, dir, names)
+```
+
+- **`effect`** declares operations, written as an interface's methods with `self`, no `mut` and no body. It can be generic (`effect State[T]`) and `pub`. A function that asks takes the effect as a parameter, so its signature says so, as it says which capabilities it uses, and `limen caps` lists it: `clean  Fs + asks Confirm`. An operation that returns a capability is listed as the way to it, `Fs (via Approve.disk)`.
+- **`handle name: E { ... } in e`** gives its value to `e` under `name`. Each operation has one arm (E0178), `op(a, b) => answer`, whose value is what the asker gets. Asking is a call: the arm runs, and the function goes on with the answer. The arms see the variables around the `handle` and can change them, so a log, a counter or a state is a `let mut` outside:
+
+```
+let mut n = 0
+handle s: State[Int] {
+    get() => n,
+    set(v) => { n = v },
+} in count_words(s, text)
+out.print("{n}")
+```
+
+- **`stop v`**, in an arm, ends the whole `handle`, whose value is `v`. Everything between it and the asker is left as in a cancellation: each `defer` and `errdefer` runs, the tasks of a `group` are cancelled and waited for, and `catch` does not see it. So `v` has the type of `e`:
+
+```
+let r = handle ok: Confirm { ask(what) => stop Err("asked about {what}") } in find(ok, names)
+```
+
+- An operation asked of an outer effect from an inner arm goes to the outer `handle`, and its `stop` ends both. A panic in an arm is a panic where it was asked. Under deferred code that a `stop` is running, a `handle` of its own works as anywhere; a `stop` of the same or an outer `handle` there takes the first one's place, and so does a panic.
+- **An effect never outlives its `handle`** (E0177). It is asked, or passed to a function with a parameter of its type; it is not stored, returned, sent, given to a task, or taken by a generator. A closure may use it where the closure is only called: as the argument of a list, map or option method, of `catch`, or of a function that does nothing with that parameter but call it or pass it on to another such.
+- **Both sides are left by their values** (E0179): no `return`, `?`, `break` or `continue` crosses a `handle`, and a variable that an arm changes is not used after `in`, nor the other way round. For `?`, make the `handle`'s value a Result: `(handle ... in e)?`.
+- There is no way to keep what was running and go on with it later, or twice. An arm that has to wait, for a person or a channel, waits, and its task with it.
+- `effect`, `handle` and `stop` are words only where these forms are, so a variable can have those names. Inside a string's braces a `handle` needs parentheses, since a `:` there starts a format.
+- Asking costs about what calling a closure does. A `handle` with no `stop` in it adds nothing to that, and one with a `stop` what a `catch` does.
+
 ### Embedding
 
 A struct can embed another struct by writing its type without a field name. The embedded struct's fields and methods can then be used on the outer struct directly:
@@ -3015,6 +3065,9 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0172 | a query that the database would refuse, or whose rows do not fit what they are read into, by the tables `[sql]` in limen.toml names (section 19, Queries checked against the tables) |
 | E0173 | the type after a variant's `->` is not the enum itself, or has a type parameter inside another type (section 4, Variants that fix a type) |
 | E0174 | a pattern for a variant that the value's type cannot have, or whose type is not known where the variant says something of it (section 4) |
+| E0177 | an effect that could outlive its `handle`: stored, returned, sent, given to a task, or used in a closure that may be kept (section 4, Effects) |
+| E0178 | a `handle` that does not answer each operation of an effect once, or answers something that is not an effect (section 4, Effects) |
+| E0179 | `return` or `?` leaving a `handle`, a `stop` outside an arm, or a variable changed on one side of a `handle` and used on the other (section 4, Effects) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -3082,7 +3135,7 @@ A panic unwinds the stack up to the boundary: everything the abandoned code owne
 EBNF. `NL` is a newline, as described in section 2. `UPPER` is an `IDENT` that starts with a capital letter. A character-level version for constrained decoding, with the newline rules spelled out, is in [grammar/limen.gbnf](grammar/limen.gbnf). `{ x }` means zero or more, and `[ x ]` means optional.
 
 ```
-program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | alias | unit ) | test | bench | fuzz | foreign } ;
+program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface | effect | alias | unit ) | test | bench | fuzz | foreign } ;
 attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"; section 4 lists the set *)
            | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
@@ -3096,6 +3149,7 @@ range      = bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) boun
 bound      = [ "-" ] INT ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
+effect     = "effect" IDENT [ bgenerics ] "{" { "fn" IDENT "(" "self" { "," param } ")" [ "->" type ] ( "," | NL ) } "}" ;
 test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" | forall | "for" "all" "orders" ] block ;
 forall     = "for" "all" "(" param { "," param } [ "," ] ")" ;
 fuzz       = "fuzz" STRING [ "(" [ tparams ] ")" ] forall [ "from" "[" expr { "," expr } [ "," ] "]" ] block ;
@@ -3159,7 +3213,10 @@ primary    = ( INT | FLOAT ) [ IDENT ]             (* a unit right after a numbe
            | "match" expr_ns "{" { pattern [ "if" expr ] "=>" expr ( "," | NL ) } "}"
            | "select" "{" { selarm ( "," | NL ) } "}"
            | "|" [ cparam { "," cparam } ] "|" expr | "||" expr
-           | "group" IDENT [ "interleaved" ] [ "until" expr ] block ;   (* until clock.after(ms) or ch.recv() *)
+           | "group" IDENT [ "interleaved" ] [ "until" expr ] block   (* until clock.after(ms) or ch.recv() *)
+           | "handle" IDENT ":" type "{" { IDENT "(" [ hname { "," hname } [ "," ] ] ")" "=>" expr ( "," | NL ) } "}" "in" expr
+           | "stop" expr ;                      (* in an arm of a `handle`; the expression starts on its line *)
+hname      = IDENT ;                            (* an operation's parameter, or `_` *)
 selarm     = ( IDENT "=" expr | expr | "_" ) [ "if" expr ] "=>" expr ;
                                                 (* ch.recv(), ch.send(v) or clock.after(ms) *)
 init       = IDENT [ ":" expr ] ;

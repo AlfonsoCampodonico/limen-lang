@@ -279,7 +279,12 @@ fn expr_exprs(e: ast.Expr, mut acc: List[ast.Expr]) {
             }
             block_exprs(b, mut acc)
         },
-        EClosure(_, body) => expr_exprs(body, mut acc),
+        EClosure(_, body) | EStop(body) => expr_exprs(body, mut acc),
+        EHandle(h) => {
+            for x in ast.handle_exprs(h) {
+                expr_exprs(x, mut acc)
+            }
+        },
         EStruct(_, _, fs) => {
             for fi in fs {
                 expr_exprs(fi.value, mut acc)

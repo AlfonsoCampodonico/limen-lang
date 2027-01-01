@@ -98,7 +98,7 @@ fn expr(mut out: List[(Int, Int)], e: ast.Expr) {
             expr(mut out, a)
             expr(mut out, b)
         },
-        EUn(_, a) | EField(a, _, _) | EClosure(_, a) | EDyn(a, _) | ENamed(_, _, a) | EMut(a) => expr(mut out, a),
+        EUn(_, a) | EField(a, _, _) | EClosure(_, a) | EStop(a) | EDyn(a, _) | ENamed(_, _, a) | EMut(a) => expr(mut out, a),
         ECall(c, args) => {
             expr(mut out, c)
             for x in args {
@@ -133,6 +133,11 @@ fn expr(mut out: List[(Int, Int)], e: ast.Expr) {
             }
         },
         EBlock(b) => block(mut out, b),
+        EHandle(h) => {
+            for x in ast.handle_exprs(h) {
+                expr(mut out, x)
+            }
+        },
         EStruct(_, _, fs) => {
             for f in fs {
                 expr(mut out, f.value)

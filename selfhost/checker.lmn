@@ -26,6 +26,9 @@ use walk
 // ---------- expressions ----------
 
 pub fn check_expr(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
+    if st.handled.contains(e.id) {
+        return st.type_of(e)
+    }
     let t = inner(mut st, cx, fx, e)
     // a call can make the type of a generic interface bound known
     if let ECall(..) | EMethod(..) = env.form(st.rewrites, e) {
@@ -436,6 +439,8 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         EStruct(name, nsp, fields) => check_struct_lit(mut st, cx, fx, name, nsp, fields, e.span),
         EPipe(..) => panic("pipes are expanded when modules load"),
         EIfLet(..) => panic("conditions with a `let` are expanded when modules load"),
+        EHandle(h) => check_handle(mut st, cx, fx, e, h, None),
+        EStop(x) => check_stop(mut st, cx, fx, e, x),
         EWith(base, fields) => check_with(mut st, cx, fx, base, fields, e.span, None),
         ESafe(base, x, rest) => check_safe(mut st, cx, fx, e, base, x, rest),
         EDyn(x, i) => {
@@ -511,6 +516,10 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
 // from it.
 pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: types.Ty) {
     match (env.form(st.rewrites, e), st.subst.repr(want)) {
+        (EHandle(h), _) if !st.handled.contains(e.id) => {
+            let t = check_handle(mut st, cx, fx, e, h, Some(want))
+            st.set_type(e, t)
+        },
         // `5s` where an `Int[ms]` is expected is 5000 of them
         (EMeasure(..), TUnits(b, ws)) | (EUn(Neg, _), TUnits(b, ws)) if measure_literal(st, e).is_some() => measured_literal(mut st, cx, e, want, b, ws),
         // a literal where a refined type is expected is one, if it is in range
@@ -1222,6 +1231,7 @@ fn is_simd_maker(st: env.State, e: ast.Expr) -> Bool {
 fn is_simd_call(st: env.State, e: ast.Expr) -> Bool {
     match env.form(st.rewrites, e) {
         ECall(callee, _) => is_simd_maker(st, callee),
+        EHandle(h) => needs_type(st, h.body),
         _ => false,
     }
 }
@@ -1761,6 +1771,9 @@ fn ordinal_param(k: Int) -> Str {
 
 fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp: ast.Span) -> types.Ty {
     match fx.find_var(n) {
+        Some(v) if !st.subst.loose && st.effect_of(cx, v.ty).is_some() => {
+            return use_effect(mut st, cx, fx, n, v, sp)
+        },
         Some(v) if v.kind == KGroup => {
             st.report(diag.error("E0310", sp, "`{n}` is a group handle; the only thing you can do with it is `{n}.go(...)`"))
             return TErr
@@ -1768,6 +1781,7 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
         Some(v) => {
             let pass = st.arg_of
             st.arg_of = None
+            st.soft_use(fx, n, false, sp)
             if v.kind == KParam && st.cb_params.contains((n, v.span)) {
                 match fx.lookup(n) {
                     Some((_, false)) if st.calling => {},
@@ -1786,6 +1800,10 @@ fn check_var(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, n: Str, sp:
     let direct = st.calling
     st.calling = false
     match cx.fns.get(n) {
+        Some(s) if !direct && !st.subst.loose && s.params.any(|p| st.effect_of(cx, p).is_some()) => {
+            st.report(diag.error("E0177", sp, "`{env.short(n)}` takes an effect, so it can only be called, not used as a value").note("wrap it in a closure that is called where the effect is"))
+            return TErr
+        },
         Some(_) if cx.foreign_fns.contains(n) && !direct => {
             let d = diag.error("E0331", sp, "foreign function `{n}` can only be called, not used as a value").note("wrap it in a closure, as in `|x| {n}(foreign, x)`")
             st.report(d)
@@ -2290,7 +2308,9 @@ fn builtin_call(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, args: List[as
             let t = st.fresh()
             match args {
                 [a] => {
+                    if let EClosure(..) = env.form(st.rewrites, a) { st.lend_to = Some("") }
                     expect(mut st, cx, fx, a, TFn([], t))
+                    st.lend_to = None
                     Some(types.res(t, TStr))
                 },
                 _ => {
@@ -2463,6 +2483,9 @@ fn check_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, callee: as
             let t = st.fresh()
             st.set_inst(callee, [("$default", t)])
             return t
+        },
+        EVar("#cell" | "#none" | "#get" | "#clear" | "#put" | "#stop" | "#try" | "#never") => {
+            return cell_call(mut st, cx, fx, callee, args)
         },
         EVar(n) => if let Some(done) = builtin_call(mut st, cx, fx, n, args, sp, want) {
             return done
@@ -3107,6 +3130,11 @@ fn ambiguous(mut st: env.State, sp: ast.Span, n: Str, name: Str, paths: List[Lis
 // ---------- method calls ----------
 
 fn check_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Expr, name: Str, nsp: ast.Span, args: List[ast.Expr]) -> types.Ty {
+    if let EVar(n) = env.form(st.rewrites, recv) && let Some(v) = fx.find_var(n) && !st.subst.loose {
+        if let Some(eff) = st.effect_of(cx, v.ty) {
+            return check_op(mut st, cx, fx, e, recv, n, v, eff, name, nsp, args)
+        }
+    }
     let handle = match env.form(st.rewrites, recv) {
         EVar(g) => match fx.lookup(g) {
             Some((v, crossed)) if v.kind == KGroup => Some((g, v, crossed)),
@@ -3119,6 +3147,9 @@ fn check_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
         None => {
             return check_method_value(mut st, cx, fx, e, recv, name, nsp, args, None)
         },
+    }
+    if !fx.soft_crossed(g).is_empty() {
+        st.report(diag.error("E0310", recv.span, "cannot spawn into `{g}` from inside a `handle`").note("call `go` directly in the group's body, or make the group inside the `handle`"))
     }
     st.set_type(recv, v.ty)
     let t = match st.subst.repr(v.ty) {
@@ -3771,6 +3802,11 @@ fn builtin_method_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, r
                     expect(mut st, cx, fx, a, p)
                     st.no_wait = st.no_wait - 1
                 },
+                (_, TList(_) | TMap(..) | TArray(..) | TStr | TBytes | TNamed("Option" | "Result", _), EClosure(..)) => {
+                    st.lend_to = Some("")
+                    expect(mut st, cx, fx, a, p)
+                    st.lend_to = None
+                },
                 _ => expect(mut st, cx, fx, a, p),
             }
         }
@@ -4005,6 +4041,7 @@ fn check_place(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) {
             Some((_, true)) => {
                 st.report(diag.error("E0205", e.span, "cannot modify `{n}` inside a closure").note("closures capture variables by value; return the new value from the closure instead"))
             },
+            Some((v, false)) if v.mutable => st.soft_use(fx, n, true, e.span),
             Some((v, false)) if !v.mutable => match v.kind {
                 KLet => {
                     st.report(diag.error("E0205", e.span, "cannot modify `{n}`, it is not declared `mut`").fix("declare it as `let mut {n}`", { v.span with hi: v.span.lo }, "mut "))
@@ -4103,7 +4140,7 @@ fn check_target(mut st: env.State, cx: env.Cx, lhs: ast.Expr, assign: Bool) {
 // written at `csp`; `names` and `muts` are its parameters' names and which
 // of them are `mut`; `passed_to` the function a function parameter passed
 // on goes to.
-fn check_fn_args(mut st: env.State, cx: env.Cx, fx: env.Fx, passed_to: Option[Str], who: Str, csp: ast.Span, names: List[Str], muts: List[Bool], args: List[ast.Expr], ps: List[types.Ty]) {
+fn check_fn_args(mut st: env.State, cx: env.Cx, fx: env.Fx, passed_to: Option[Str], who: Str, csp: ast.Span, names: List[Str], muts: List[Bool], args: List[ast.Expr], ps: List[types.Ty], key: Option[Str] = None) {
     // the callee as the messages name it: a function value written as
     // anything but a name is "this function"
     let callee = if who == "" { "this function" } else { "`{who}`" }
@@ -4145,8 +4182,15 @@ fn check_fn_args(mut st: env.State, cx: env.Cx, fx: env.Fx, passed_to: Option[St
                 if let (Some(g), EVar(_)) = (passed_to, desc) {
                     st.arg_of = Some((g, k))
                 }
+                match desc {
+                    EVar(_) => { st.lending = st.effect_of(cx, p).is_some() },
+                    EClosure(..) => { st.lend_to = if passed_to.is_some() { passed_to } else { key } },
+                    _ => {},
+                }
                 expect(mut st, cx, fx, a, p)
                 st.arg_of = None
+                st.lending = false
+                st.lend_to = None
             },
         }
     }
@@ -4175,7 +4219,7 @@ fn check_method_args(mut st: env.State, cx: env.Cx, fx: env.Fx, key: Str, name: 
         Some([_, ..ms]) => ms,
         _ => [],
     }
-    check_fn_args(mut st, cx, fx, None, name, nsp, names, muts, args, ps)
+    check_fn_args(mut st, cx, fx, None, name, nsp, names, muts, args, ps, Some(key))
 }
 
 // `mut x` for a `mut` parameter: `x` is a place the caller may change, of
@@ -4270,13 +4314,14 @@ fn expr_kids(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> List[ast.Expr] {
         }),
         EList(items) => items,
         EBin(_, a, b) | EPipe(a, b) | EIndex(a, b) | ESafe(a, _, b) => [a, b],
-        EUn(_, a) | EField(a, _, _) | ENamed(_, _, a) | EMut(a) | EDyn(a, _) | EMeasure(a, _) => [a],
+        EUn(_, a) | EField(a, _, _) | ENamed(_, _, a) | EMut(a) | EStop(a) | EDyn(a, _) | EMeasure(a, _) => [a],
         ECall(f, args) | EMethod(f, _, _, args) => [f] + args,
         ETry(a, context) => [a] + (context.map(|c| [c]) ?? []),
         EIf(c, then, other) => [c] + walk.block_kids(then) + (other.map(|o| [o]) ?? []),
         EIfLet(..) => [],
         EMatch(x, arms) => [x] + arms.flat_map(|a| (a.guard.map(|g| [g]) ?? []) + [a.body]),
         EBlock(b) => walk.block_kids(b),
+        EHandle(h) => ast.handle_exprs(h),
         EStruct(_, _, fields) => fields.map(|f| f.value),
         EWith(base, fields) => [base] + fields.map(|f| f.value),
         EGroup(_, _, until, b) => ast.until_exprs(until) + walk.block_kids(b),
@@ -4580,7 +4625,9 @@ fn with_context(mut st: env.State, cx: env.Cx, fx: env.Fx, context: Option[ast.E
 }
 
 fn check_try_ok(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, context: Option[ast.Expr], sp: ast.Span) -> types.Ty {
-    if fx.in_group > 0 {
+    if let Some(w) = fx.within {
+        st.report(diag.error("E0179", sp, "`?` cannot leave {w}").note("make the value of the `handle` a Result, and use `?` on that: `(handle ... in e)?`"))
+    } else if fx.in_group > 0 {
         st.report(diag.error("E0311", sp, "`?` cannot leave a `group` block early; every task must finish first").note("handle the error inside the task, or after the group returns its results"))
     }
     let t = check_expr(mut st, cx, fx, x)
@@ -5207,11 +5254,13 @@ fn op_call(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, sym: Str, m: 
 }
 
 fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.ClosureParam], body: ast.Expr, want: Option[types.Ty]) -> types.Ty {
+    let lent = st.lend_to
+    st.lend_to = None
     let (want_ps, want_ret) = match want.map(|w| st.subst.repr(w)) {
         Some(TFn(wp, wr)) if wp.len() == ps.len() => (Some(wp), Some(wr)),
         _ => (None, None),
     }
-    let mut scope = env.Scope { vars: map(), barrier: true }
+    let mut scope = env.Scope { vars: map(), barrier: true, soft: None, lent }
     let mut pts: List[types.Ty] = []
     for (i, p) in ps.with_index() {
         let hole = match p.ty {
@@ -5264,7 +5313,7 @@ fn check_closure(mut st: env.State, cx: env.Cx, fx: env.Fx, ps: List[ast.Closure
             r
         },
     }
-    let inside = env.Fx { ret, scopes: [scope] + fx.scopes, loops: 0, genv: fx.genv, in_group: 0, in_defer: None, ret_te: None, yield_ty: None }
+    let inside = env.Fx { ret, scopes: [scope] + fx.scopes, loops: 0, genv: fx.genv, in_group: 0, in_defer: None, ret_te: None, within: None, stop: None, yield_ty: None }
     if st.subst.has_error_set(ret) {
         expect(mut st, cx, inside, body, ret)
         return TFn(pts, ret)
@@ -5325,6 +5374,11 @@ fn check_struct_lit(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, nsp: a
             }
             return TErr
         },
+    }
+    if !st.subst.loose && cx.structs.get(name).map(|s| s.effect.is_some()) ?? false {
+        st.report(diag.error("E0177", nsp, "`{env.short(name)}` is an effect: only a `handle` makes one").note("write `handle name: {env.short(name)} \{ ... } in ...`"))
+        check_values(mut st, cx, fx, fields)
+        return TErr
     }
     if no_device(mut st, cx, name, nsp, ", so it cannot be made") {
         check_values(mut st, cx, fx, fields)
@@ -5488,6 +5542,7 @@ pub fn leaves(e: ast.Expr, own: List[Str]) -> Bool {
             EVar(n) => ["panic", "todo"].contains(n) && !own.contains(n),
             _ => false,
         },
+        EStop(_) => true,
         _ => false,
     }
 }
@@ -6391,6 +6446,8 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
         SReturn(value) => {
             if let Some(word) = fx.in_defer {
                 st.report(diag.error("E0115", s.span, "`return` cannot leave {a_body(word)}"))
+            } else if let Some(w) = fx.within {
+                st.report(diag.error("E0179", s.span, "`return` cannot leave {w}").note("its last expression is its value"))
             } else if fx.in_group > 0 {
                 st.report(diag.error("E0311", s.span, "`return` cannot leave a `group` block early; every task must finish first"))
             }
@@ -6442,6 +6499,8 @@ fn check_stmt(mut st: env.State, cx: env.Cx, fx: env.Fx, s: ast.Stmt) -> (Bool, 
                 Some(t) => {
                     if let Some(word) = fx.in_defer {
                         st.report(diag.error("E0134", s.span, "`yield` cannot hand out a value from {a_body(word)}"))
+                    } else if let Some(w) = fx.within {
+                        st.report(diag.error("E0134", s.span, "`yield` cannot hand out a value from {w}").note("collect what it makes, and yield it after the `handle`"))
                     } else if fx.in_group > 0 {
                         st.report(diag.error("E0134", s.span, "`yield` cannot hand out a value from inside a `group` block; every task must finish first").note("collect what the tasks make, and yield it after the group"))
                     }
@@ -6480,5 +6539,380 @@ fn is_tuple_annotation(te: ast.TyExpr) -> Bool {
     match te.desc {
         TyName(tn, []) => ast.is_tuple_name(tn),
         _ => false,
+    }
+}
+
+// ---------- effects: `handle` and `stop` ----------
+//
+// An effect is a struct with a function for each operation, which only a
+// `handle` makes. It is rewritten here into what it stands for:
+//
+//     {
+//         let n$7 = #cell(n)          // each variable an arm changes
+//         defer { n = taken(n$7) }
+//         let stop$7 = #none()        // when an arm has a `stop`
+//         let ok = Approve { ask: |what| { let mut n = taken(n$7); defer { #put(n$7, n) }; answer } }
+//         match #try(|| body, stop$7) { Ok(v) => v, Err(_) => taken(stop$7) }
+//     }
+//
+// A cell is a `Shared` of an Option, which is None while its value is out.
+// `stop e` is `{ #put(stop$7, e); #stop(stop$7) }`, and `#stop` unwinds to
+// the `#try` with that cell. No value of an effect leaves the `handle`: it
+// is only asked, given to a parameter of its type, or used by a closure
+// that what it is given to only calls.
+
+// The effect `v`, named `n`, used other than by asking it.
+fn use_effect(mut st: env.State, cx: env.Cx, fx: env.Fx, n: Str, v: env.Var, sp: ast.Span) -> types.Ty {
+    let lending = st.lending
+    st.lending = false
+    st.arg_of = None
+    if !lending {
+        st.report(diag.error("E0177", sp, "effect `{n}` cannot leave its `handle`").note("ask it, as in `{n}.{op_names(cx, st.effect_of(cx, v.ty) ?? "").first() ?? "ask"}(...)`, or pass it to a function with a parameter of type `{st.show(v.ty)}`; it is never stored, returned or sent"))
+        return v.ty
+    }
+    crosses(mut st, fx, n, sp)
+    v.ty
+}
+
+// Every closure between here and effect `n` must be one that is only called.
+fn crosses(mut st: env.State, fx: env.Fx, n: Str, sp: ast.Span) {
+    for s in fx.scopes {
+        if s.vars.contains(n) {
+            return
+        }
+        if s.barrier {
+            match s.lent {
+                None => {
+                    st.report(diag.error("E0177", sp, "effect `{n}` is used in a closure that may outlive its `handle`").note("a closure written as the argument of a function that only calls it, such as `xs.map(|x| ...)`, may use an effect; one that is stored, returned or run by a task may not"))
+                    return
+                },
+                Some("") => {},
+                Some(g) => st.lends.push((n, sp, g)),
+            }
+        }
+    }
+}
+
+fn op_names(cx: env.Cx, eff: Str) -> List[Str] {
+    (cx.sfields.get(eff) ?? []).map(|f| f.0)
+}
+
+// The operations of effect type `t`: their names and types.
+fn ops_of(st: env.State, cx: env.Cx, t: types.Ty) -> List[(Str, List[types.Ty], types.Ty)] {
+    match st.subst.repr(t) {
+        TNamed(n, args) => {
+            let inst = (cx.structs.get(n).map(|s| s.generics) ?? []).zip(args)
+            (cx.sfields.get(n) ?? []).flat_map(|f| match st.subst.repr(st.subst.subst(inst, f.1)) {
+                TFn(ps, r) => [(f.0, ps, r)],
+                _ => [],
+            })
+        },
+        _ => [],
+    }
+}
+
+// `ok.ask(what)`: a call of the function the effect has for it.
+fn check_op(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: ast.Expr, n: Str, v: env.Var, eff: Str, name: Str, nsp: ast.Span, args: List[ast.Expr]) -> types.Ty {
+    st.set_type(recv, v.ty)
+    crosses(mut st, fx, n, recv.span)
+    if st.no_wait > 0 {
+        update_waits(mut st, nsp, "asking an effect can wait")
+    }
+    let (_, ps, ret) = match ops_of(st, cx, v.ty).find(|o| o.0 == name) {
+        Some(o) => o,
+        None => {
+            st.did_you_mean(diag.error("E0105", nsp, "effect `{env.short(eff)}` has no operation `{name}`"), name, op_names(cx, eff))
+            check_args(mut st, cx, fx, args)
+            return TErr
+        },
+    }
+    let names = (cx.structs.get(eff).flat_map(|s| s.effect) ?? []).find(|m| m.name == name).map(|m| m.params.map(|p| p.name)) ?? []
+    let rw = st.rewrites
+    let written = args.map(|a| unlabel(rw, a))
+    let labelled = args.any(|a| is_named(rw, a))
+    let ordered = method_args(mut st, cx, fx, "", name, nsp, Ok(names), [], args, ps)
+    if let Some(args2) = ordered {
+        mut_overlap(mut st, None, written)
+        let f = st.node(EField(recv, name, nsp), ast.merge(recv.span, nsp))
+        st.set_type(f, TFn(ps, ret))
+        st.rewrite(e, ECall(f, args2))
+        if labelled { keep_order(mut st, e, written, ret) }
+        st.handled[e.id] = true
+    }
+    st.set_type(e, ret)
+    ret
+}
+
+fn check_handle(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, h: ast.Handling, want: Option[types.Ty]) -> types.Ty {
+    let et = st.resolve(cx, fx.genv, h.effect)
+    let k = st.next_id
+    st.next_id = st.next_id + 1
+    let bodys = st.next_id
+    st.next_id = st.next_id + 1
+    let stop_cell = "stop${k}"
+    let soft = |id: Int, vars: Map[Str, env.Var]| env.Scope { vars, barrier: false, soft: Some(id), lent: None }
+    // what runs after `in`
+    let result = match want {
+        Some(w) => w,
+        None => {
+            let t = st.fresh()
+            t
+        },
+    }
+    let name = env.Var { ty: et, mutable: false, span: h.name.span, kind: KLet }
+    let whole = "the expression after the `in` of a `handle`"
+    let inside = { fx with scopes: [soft(bodys, map([(h.name.text, name)]))] + fx.scopes, loops: 0, in_group: 0, within: Some(whole), stop: None }
+    expect(mut st, cx, inside, h.body, result)
+    let body_uses = st.soft_uses.get(bodys) ?? []
+    let eff = match st.effect_of(cx, et) {
+        Some(n) => n,
+        None => {
+            if st.subst.repr(et) != TErr {
+                st.report(diag.error("E0178", h.effect.span, "`handle` answers an effect, but `{st.show(et)}` is not one").note("an effect is declared `effect Name \{ fn ask(self, what: Str) -> Bool }`"))
+            }
+            return result
+        },
+    }
+    // the arms
+    let ops = ops_of(st, cx, et)
+    let inner = { fx with loops: 0, in_group: 0, in_defer: None, within: Some("an arm of a `handle`"), stop: Some((result, stop_cell)) }
+    let mut done: List[(ast.HandleArm, List[env.SoftUse], types.Ty, types.Ty)] = []
+    for a in h.arms {
+        let EClosure(ps, body) = a.answer.desc else { continue }
+        let armk = st.next_id
+        st.next_id = st.next_id + 1
+        let op = ops.find(|o| o.0 == a.op.text)
+        if op.is_none() {
+            st.did_you_mean(diag.error("E0178", a.op.span, "effect `{env.short(eff)}` has no operation `{a.op.text}`"), a.op.text, op_names(cx, eff))
+        } else if done.any(|d| d.0.op.text == a.op.text) {
+            st.report(diag.error("E0178", a.op.span, "`{a.op.text}` is answered twice"))
+        }
+        let mut pts: List[types.Ty] = match op {
+            Some(o) => o.1,
+            None => st.fresh_list(ps.len()),
+        }
+        if pts.len() != ps.len() {
+            st.report(diag.error("E0178", a.op.span, "`{a.op.text}` has {pts.len()} parameter{env.plural(pts.len())} besides `self`, but its arm names {ps.len()}"))
+            pts = st.fresh_list(ps.len())
+        }
+        let mut vars: Map[Str, env.Var] = map()
+        for (p, t) in ps.zip(pts) {
+            if let Some(te) = p.ty {
+                let w = st.resolve(cx, fx.genv, te)
+                st.unify_at(te.span, t, w)
+            }
+            vars[p.name] = env.Var { ty: t, mutable: false, span: p.span, kind: KParam }
+        }
+        let ret = match op {
+            Some(o) => o.2,
+            None => {
+                let t = st.fresh()
+                t
+            },
+        }
+        expect(mut st, cx, { inner with scopes: [soft(armk, vars)] + fx.scopes }, body, ret)
+        done.push((a, st.soft_uses.get(armk) ?? [], TFn(pts, ret), ret))
+    }
+    let missing = ops.filter(|o| !h.arms.any(|a| a.op.text == o.0))
+    if !missing.is_empty() {
+        st.report(diag.error("E0178", h.effect.span, "this `handle` does not answer {missing.map(|o| "`" + o.0 + "`").join(", ")}").note("every operation of `{env.short(eff)}` needs an arm, `{missing[0].0}({op_params(cx, eff, missing[0].0)}) => ...`"))
+        return result
+    }
+    // a variable one side changes is not for the other to use: each has its
+    // own while the `handle` runs
+    let arm_uses = done.flat_map(|d| d.1)
+    let same = |a: env.SoftUse, b: env.SoftUse| a.name == b.name && a.var.span == b.var.span
+    let mut clashed = false
+    if let Some(u) = body_uses.find(|u| arm_uses.any(|a| a.changed && same(a, u))) {
+        clashed = true
+        st.report(diag.error("E0179", u.span, "an arm of this `handle` changes `{u.name}`, so what runs after `in` cannot use it").note("read it after the `handle`, where it has what the arms made of it"))
+    } else if let Some(u) = arm_uses.find(|u| body_uses.any(|b| b.changed && same(b, u))) {
+        clashed = true
+        st.report(diag.error("E0179", u.span, "what runs after `in` changes `{u.name}`, so an arm of this `handle` cannot use it").note("give the arm what it needs as an argument of the operation"))
+    }
+    if clashed {
+        return result
+    }
+    write_handle(mut st, e, h, et, eff, result, done, body_uses, k)
+    st.handled[e.id] = true
+    result
+}
+
+fn op_params(cx: env.Cx, eff: Str, op: Str) -> Str {
+    let m = (cx.structs.get(eff).flat_map(|s| s.effect) ?? []).find(|m| m.name == op)
+    (m.map(|m| m.params.map(|p| p.name)) ?? []).join(", ")
+}
+
+fn check_stop(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, x: ast.Expr) -> types.Ty {
+    let t = st.fresh()
+    let (want, cell) = match fx.stop {
+        Some(s) => s,
+        None => {
+            st.report(diag.error("E0179", e.span, "`stop` ends a `handle`, so it is written in one of its arms").note("not in a closure inside the arm, which may run after it"))
+            let _ = check_expr(mut st, cx, fx, x)
+            return t
+        },
+    }
+    if let Some(word) = fx.in_defer {
+        st.report(diag.error("E0179", e.span, "`stop` cannot leave {a_body(word)}"))
+    } else if fx.in_group > 0 {
+        st.report(diag.error("E0179", e.span, "`stop` cannot leave a `group` block early; every task must finish first"))
+    }
+    expect(mut st, cx, fx, x, want)
+    let sp = e.span
+    let put = cell_node(mut st, "#put", cell, want, [x], TUnit, sp)
+    let go = cell_node(mut st, "#stop", cell, want, [], t, sp)
+    st.rewrite(e, EBlock(ast.Block { stmts: [ast.Stmt { desc: SExpr(put), span: sp }], tail: Some(go), span: sp }))
+    st.stopped.push(cell)
+    st.set_type(e, t)
+    st.handled[e.id] = true
+    t
+}
+
+// ---------- what a `handle` is rewritten into ----------
+
+fn typed(mut st: env.State, desc: ast.ExprDesc, t: types.Ty, sp: ast.Span) -> ast.Expr {
+    let e = st.node(desc, sp)
+    st.set_type(e, t)
+    e
+}
+
+// `name(cell, args...)`, one of cell_call's, of a cell that holds a `t`.
+fn cell_node(mut st: env.State, name: Str, cell: Str, t: types.Ty, args: List[ast.Expr], ret: types.Ty, sp: ast.Span) -> ast.Expr {
+    let c = typed(mut st, EVar(cell), TShared(types.opt(t)), sp)
+    let f = typed(mut st, EVar(name), TUnit, sp)
+    typed(mut st, ECall(f, [c] + args), ret, sp)
+}
+
+// The value in `cell`; with `out`, which is then empty.
+fn taken(mut st: env.State, cell: Str, t: types.Ty, out: Bool, sp: ast.Span) -> ast.Expr {
+    let got = cell_node(mut st, "#get", cell, t, [], types.opt(t), sp)
+    let v = typed(mut st, EVar("v$"), t, sp)
+    let found = if out {
+        let clear = cell_node(mut st, "#clear", cell, t, [], TUnit, sp)
+        typed(mut st, EBlock(ast.Block { stmts: [ast.Stmt { desc: SExpr(clear), span: sp }], tail: Some(v), span: sp }), t, sp)
+    } else {
+        v
+    }
+    let f = typed(mut st, EVar("#never"), TUnit, sp)
+    let never = typed(mut st, ECall(f, []), t, sp)
+    let pat = |desc: ast.PatDesc| ast.Pat { desc, span: sp }
+    let arms = [
+        ast.Arm { pat: pat(PVariant(None, "Some", [pat(PBind("v$"))])), guard: None, body: found },
+        ast.Arm { pat: pat(PVariant(None, "None", [])), guard: None, body: never },
+    ]
+    typed(mut st, EMatch(got, arms), t, sp)
+}
+
+// `body`, of type `t`, with the variables of `uses` that are in cells (`k`'s)
+// taken from them, and those it changes put back however it is left.
+fn with_cells(mut st: env.State, uses: List[env.SoftUse], cells: List[env.SoftUse], k: Int, body: ast.Expr, t: types.Ty) -> ast.Expr {
+    let sp = body.span
+    let mut stmts: List[ast.Stmt] = []
+    for c in cells.filter(|c| uses.any(|u| u.name == c.name && u.var.span == c.var.span)) {
+        let changed = uses.any(|u| u.changed && u.name == c.name)
+        let cell = "{c.name}${k}"
+        let got = taken(mut st, cell, c.var.ty, changed, sp)
+        stmts.push(ast.Stmt { desc: SLet(changed, c.name, sp, None, got), span: sp })
+        if changed {
+            let v = typed(mut st, EVar(c.name), c.var.ty, sp)
+            let put = cell_node(mut st, "#put", cell, c.var.ty, [v], TUnit, sp)
+            stmts.push(ast.Stmt { desc: SDefer(Always, ast.Block { stmts: [ast.Stmt { desc: SExpr(put), span: sp }], tail: None, span: sp }), span: sp })
+        }
+    }
+    if stmts.is_empty() { body } else { typed(mut st, EBlock(ast.Block { stmts, tail: Some(body), span: sp }), t, sp) }
+}
+
+fn write_handle(mut st: env.State, e: ast.Expr, h: ast.Handling, et: types.Ty, eff: Str, result: types.Ty, arms: List[(ast.HandleArm, List[env.SoftUse], types.Ty, types.Ty)], body_uses: List[env.SoftUse], k: Int) {
+    let sp = e.span
+    let stop_cell = "stop${k}"
+    let stops = st.stopped.contains(stop_cell)
+    // (without a `stop`, what runs after `in` is no closure, and changes the
+    // function's variables itself)
+    let changed = (arms.flat_map(|a| a.1) + if stops { body_uses } else { [] }).filter(|u| u.changed)
+    let cells = changed.distinct_by(|u| (u.name, u.var.span.lo))
+    let mut stmts: List[ast.Stmt] = []
+    for c in cells {
+        let cell = "{c.name}${k}"
+        let t = c.var.ty
+        let v = typed(mut st, EVar(c.name), t, sp)
+        let f = typed(mut st, EVar("#cell"), TUnit, sp)
+        let made = typed(mut st, ECall(f, [v]), TShared(types.opt(t)), sp)
+        stmts.push(ast.Stmt { desc: SLet(false, cell, sp, None, made), span: sp })
+        let back = taken(mut st, cell, t, true, sp)
+        let place = typed(mut st, EVar(c.name), t, sp)
+        stmts.push(ast.Stmt { desc: SDefer(Always, ast.Block { stmts: [ast.Stmt { desc: SAssign(place, back), span: sp }], tail: None, span: sp }), span: sp })
+    }
+    if stops {
+        let f = typed(mut st, EVar("#none"), TUnit, sp)
+        let made = typed(mut st, ECall(f, []), TShared(types.opt(result)), sp)
+        stmts.push(ast.Stmt { desc: SLet(false, stop_cell, sp, None, made), span: sp })
+    }
+    let mut fields: List[ast.FieldInit] = []
+    for (a, uses, ft, ret) in arms {
+        if let EClosure(ps, body) = a.answer.desc {
+            let body = with_cells(mut st, uses, cells, k, body, ret)
+            let value = typed(mut st, EClosure(ps, body), ft, a.answer.span)
+            fields.push(ast.FieldInit { name: a.op.text, span: a.op.span, value })
+        }
+    }
+    let made = typed(mut st, EStruct(eff, h.effect.span, fields), et, sp)
+    stmts.push(ast.Stmt { desc: SLet(false, h.name.text, h.name.span, None, made), span: sp })
+    let tail = if stops {
+        let body = with_cells(mut st, body_uses, cells, k, h.body, result)
+        let run = typed(mut st, EClosure([], body), TFn([], result), h.body.span)
+        let f = typed(mut st, EVar("#try"), TUnit, sp)
+        let c = typed(mut st, EVar(stop_cell), TShared(types.opt(result)), sp)
+        let tried = typed(mut st, ECall(f, [run, c]), types.res(result, TStr), sp)
+        let v = typed(mut st, EVar("v$"), result, sp)
+        let stopped = taken(mut st, stop_cell, result, true, sp)
+        let pat = |desc: ast.PatDesc| ast.Pat { desc, span: sp }
+        let arms = [
+            ast.Arm { pat: pat(PVariant(None, "Ok", [pat(PBind("v$"))])), guard: None, body: v },
+            ast.Arm { pat: pat(PVariant(None, "Err", [pat(PWild)])), guard: None, body: stopped },
+        ]
+        typed(mut st, EMatch(tried, arms), result, sp)
+    } else {
+        h.body
+    }
+    st.rewrite(e, EBlock(ast.Block { stmts, tail: Some(tail), span: sp }))
+}
+
+// The calls `write_handle` writes, when a rewritten program is checked again.
+fn cell_call(mut st: env.State, cx: env.Cx, fx: env.Fx, callee: ast.Expr, args: List[ast.Expr]) -> types.Ty {
+    let v = st.fresh()
+    st.set_type(callee, TUnit)
+    let name = match callee.desc {
+        EVar(n) => n,
+        _ => "",
+    }
+    match (name, args) {
+        ("#cell", [x]) => {
+            let t = check_expr(mut st, cx, fx, x)
+            TShared(types.opt(t))
+        },
+        ("#none", _) => TShared(types.opt(v)),
+        ("#get" | "#clear" | "#stop", [c]) => {
+            expect(mut st, cx, fx, c, TShared(types.opt(v)))
+            match name {
+                "#get" => types.opt(v),
+                "#clear" => TUnit,
+                _ => {
+                    let t = st.fresh()
+                    t
+                },
+            }
+        },
+        ("#put", [c, x]) => {
+            expect(mut st, cx, fx, c, TShared(types.opt(v)))
+            expect(mut st, cx, fx, x, v)
+            TUnit
+        },
+        ("#try", [run, c]) => {
+            expect(mut st, cx, fx, c, TShared(types.opt(v)))
+            expect(mut st, cx, fx, run, TFn([], v))
+            types.res(v, TStr)
+        },
+        _ => v,
     }
 }

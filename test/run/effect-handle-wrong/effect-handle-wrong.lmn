@@ -1,0 +1,13 @@
+effect Two {
+    fn a(self) -> Int
+    fn b(self, x: Int)
+}
+
+fn main() {
+    let _ = handle v: Two { a() => 1, c() => 2 } in 1
+    let _ = handle v: Two { a(x) => 1, b(x) => {}, b(x) => {} } in 1
+    let _ = handle v: Int { a(x) => 1 } in 1
+    let _ = handle v: Two { a() => 1, b(x) => {} } in v.b("s")
+    let _ = handle v: Two { a() => "s", b(x) => {} } in v.a()
+    let _ = handle v: Two { a() => 1, b(x) => {} } in v.c()
+}

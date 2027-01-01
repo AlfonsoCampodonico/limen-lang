@@ -161,6 +161,15 @@ pub fn expr(e: ast.Expr, mut next: Int) -> ast.Expr {
             let body = expr(body, mut next)
             EClosure(params, body)
         },
+        EStop(x) => EStop(expr(x, mut next)),
+        EHandle(h) => {
+            let mut arms: List[ast.HandleArm] = []
+            for a in h.arms {
+                arms.push({ a with answer: expr(a.answer, mut next) })
+            }
+            let body = expr(h.body, mut next)
+            EHandle({ h with arms, body })
+        },
         EStruct(name, span, fields) => {
             let fields = field_inits(fields, mut next)
             EStruct(name, span, fields)

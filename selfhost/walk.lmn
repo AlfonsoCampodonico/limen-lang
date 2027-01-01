@@ -58,7 +58,7 @@ fn push_below(mut stack: List[ast.Expr], e: ast.Expr) {
             stack.push(b)
             stack.push(a)
         },
-        EUn(_, a) | EField(a, _, _) | ENamed(_, _, a) | EMut(a) | EClosure(_, a) | EDyn(a, _) => stack.push(a),
+        EUn(_, a) | EField(a, _, _) | ENamed(_, _, a) | EMut(a) | EClosure(_, a) | EStop(a) | EDyn(a, _) => stack.push(a),
         ECall(f, args) | EMethod(f, _, _, args) => {
             push_all(mut stack, args)
             stack.push(f)
@@ -119,13 +119,14 @@ pub fn below(e: ast.Expr) -> List[ast.Expr] {
         EList(items) => items,
         EMeasure(a, _) => [a],
         EBin(_, a, b) | EPipe(a, b) | EIndex(a, b) | ESafe(a, _, b) => [a, b],
-        EUn(_, a) | EField(a, _, _) | ENamed(_, _, a) | EMut(a) | EClosure(_, a) | EDyn(a, _) => [a],
+        EUn(_, a) | EField(a, _, _) | ENamed(_, _, a) | EMut(a) | EClosure(_, a) | EStop(a) | EDyn(a, _) => [a],
         ECall(f, args) | EMethod(f, _, _, args) => [f] + args,
         ETry(a, context) => [a] + maybe(context),
         EIf(c, then, other) => [c] + block_kids(then) + maybe(other),
         EIfLet(cs, then, other) => conds(cs) + block_kids(then) + maybe(other),
         EMatch(s, arms) => [s] + arms.flat_map(|a| maybe(a.guard) + [a.body]),
         EBlock(b) => block_kids(b),
+        EHandle(h) => ast.handle_exprs(h),
         EStruct(_, _, fields) => fields.map(|f| f.value),
         EWith(base, fields) => [base] + fields.map(|f| f.value),
         EGroup(_, _, until, b) => ast.until_exprs(until) + block_kids(b),

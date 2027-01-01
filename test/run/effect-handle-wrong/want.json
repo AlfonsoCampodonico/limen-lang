@@ -1,0 +1,16 @@
+{
+  "kind": "errs",
+  "file": "effect-handle-wrong.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0178",
+    "E0178",
+    "E0178",
+    "E0178",
+    "E0178",
+    "E0201",
+    "E0201",
+    "E0105"
+  ]
+}

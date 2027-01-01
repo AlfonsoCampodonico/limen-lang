@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "effect-group.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "task left\nlate left\ncancelled\n10 15 5 1\ntrue\n",
+  "stderr": ""
+}

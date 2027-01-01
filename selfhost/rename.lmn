@@ -1009,6 +1009,22 @@ pub fn expr(mut st: State, cx: Context, locals: List[Str], e: ast.Expr) -> ast.E
             }
             set(e, EClosure(out, body))
         },
+        EStop(x) => {
+            let x = expr(mut st, cx, locals, x)
+            set(e, EStop(x))
+        },
+        EHandle(h) => {
+            let saved = st.no_loops()
+            let body = expr(mut st, cx, [h.name.text] + locals, h.body)
+            st.loops = saved
+            let mut arms: List[ast.HandleArm] = []
+            for a in h.arms {
+                let answer = expr(mut st, cx, locals, a.answer)
+                arms.push({ a with answer })
+            }
+            let effect = opt_ty(mut st, cx, Some(h.effect)) ?? h.effect
+            set(e, EHandle({ h with effect, arms, body }))
+        },
         EStruct(n, span, fields) => {
             let n = struct_name(mut st, cx, locals, n, span)
             let fields = inits(mut st, cx, locals, fields)

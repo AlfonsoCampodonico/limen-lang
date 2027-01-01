@@ -453,7 +453,10 @@ pub fn describe(i: typecheck.FnInfo) -> Str {
             None => name,
         }
     })
+    let asks = "asks " + i.asks.join(", ") + if i.calls { ", runs callbacks" } else { "" }
     let what = match (caps, i.callbacks, i.pure_if) {
+        ([], _, _) if !i.asks.is_empty() => if i.shares { "shares state, {asks}" } else { "pure itself, {asks}" },
+        (cs, _, _) if !i.asks.is_empty() => cs.join(", ") + " + " + asks,
         ([], cb, _) if i.shares => if cb { "shares state, runs callbacks" } else { "shares state" },
         ([], false, _) => "pure",
         ([], true, []) => match i.callbacks_via {

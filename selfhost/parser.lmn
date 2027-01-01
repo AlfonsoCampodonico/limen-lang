@@ -145,6 +145,13 @@ fn is_word(self: Parser, s: Str) -> Bool {
     }
 }
 
+fn is_ident_kind(k: lexer.Kind) -> Bool {
+    match k {
+        Ident(_) => true,
+        _ => false,
+    }
+}
+
 fn is_symbol(k: lexer.Kind, s: Str) -> Bool {
     match k {
         Symbol(t) => t == s,
@@ -760,6 +767,11 @@ fn parse_primary(p: Parser, ns: Bool) -> Parsed[ast.Expr] {
         StrLit(parts) => {
             let (parts, p) = string_parts(p.skip(), parts)?
             Ok((mk(EStr(parts), start), p))
+        },
+        Ident("handle") if is_ident_kind(p.next_kind()) && !p.skip().nl() && is_symbol(p.kind_at(p.pos + 2), ":") => parse_handle(p),
+        Ident("stop") if starts_stop(p) => {
+            let (e, p) = parse_expr(p.skip())?
+            Ok((mk(EStop(e), merge(start, e.span)), p))
         },
         Ident(name) => {
             let p = p.skip()
@@ -2574,6 +2586,7 @@ fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
         (Keyword("enum"), _) => parse_enum(p),
         (Keyword("interface"), _) => parse_interface(p),
         (Ident("bits"), Ident(_)) => parse_bits(p),
+        (Ident("effect"), Ident(_)) => parse_effect(p),
         (Ident("device" | "chip"), Ident(_)) => parse_device(p),
         // `type` is a word only here, so it stays usable as a name elsewhere
         (Ident("type"), Ident(_)) => {
@@ -2605,7 +2618,7 @@ fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
             let (u, p) = unit_name(p)?
             Ok((IUnit(ast.UnitDecl { name: name.text, span: name.span, of: Some(ast.UnitOf { count, name: u.text, span: u.span }), public: false }), p))
         },
-        _ => Err(p.unexpected(t, "an item (`fn`, `struct`, `enum`, `interface`, `type`, `bits`, `device`, `chip` or `unit`)")),
+        _ => Err(p.unexpected(t, "an item (`fn`, `struct`, `enum`, `interface`, `type`, `bits`, `device`, `chip`, `effect` or `unit`)")),
     }
 }
 
@@ -2875,9 +2888,97 @@ fn parse_struct(p: Parser) -> Parsed[ast.Item] {
         tags: None,
         bits: None,
         device: None,
+        effect: None,
         hides: false,
     }
     Ok((IStruct(d), p))
+}
+
+// `effect Approve { fn ask(self, what: Str) -> Bool }`: a struct with a
+// function for each operation, whose values only `handle` makes. `effect`
+// is a word only here.
+fn parse_effect(p: Parser) -> Parsed[ast.Item] {
+    let (name, p) = p.skip().expect_ident()?
+    let (gs, p) = bounded_generics(p)?
+    let (ops, p) = comma_list(p.need("\{")?, "\}", effect_op)?
+    let mut fields: List[ast.Field] = []
+    for m in ops {
+        let ret = m.ret ?? ast.TyExpr { desc: TyUnit, span: m.span }
+        let ty = ast.TyExpr { desc: TyFn(m.params.map(|x| x.ty), ret), span: m.span }
+        fields.push(ast.Field { name: m.name, span: m.span, ty, key: None, num: None, kind: None, tags: None, deprecated: None, public: true })
+    }
+    let d = ast.StructDecl {
+        name: name.text,
+        span: name.span,
+        generics: names(gs),
+        fields,
+        bounds: bounds(gs),
+        embeds: [],
+        public: false,
+        grows: None,
+        foreign: None,
+        deprecated: None,
+        plat: None,
+        derive: None,
+        tags: None,
+        bits: None,
+        device: None,
+        effect: Some(ops),
+        hides: false,
+    }
+    Ok((IStruct(d), p))
+}
+
+// `fn ask(self, what: Str) -> Bool`: an operation, which a `handle` answers.
+fn effect_op(p: Parser) -> Parsed[ast.Method] {
+    let ((m, mut_self, body, contracts), next) = parse_method(p, "an effect", "an operation")?
+    if mut_self {
+        return Err(error("E0003", m.span, "an operation takes `self`, not `mut self`: what it changes is up to the `handle` that answers it"))
+    }
+    if body.is_some() || !contracts.is_empty() {
+        return Err(error("E0003", m.span, "an operation is only a signature: the arm of a `handle` answers it"))
+    }
+    if let Some(q) = m.params.find(|x| x.mutable) {
+        return Err(error("E0003", q.span, "an operation cannot take `mut {q.name}`").note("take the value, and give back what it becomes"))
+    }
+    Ok((m, next))
+}
+
+// `handle ok: Approve { ask(what) => answer } in e`. `handle` and `stop`
+// are words only where these start.
+fn parse_handle(p: Parser) -> Parsed[ast.Expr] {
+    let start = p.span()
+    let (name, p) = p.skip().expect_ident()?
+    let (effect, p) = parse_type(p.need(":")?)?
+    let mut p = p.need("\{")?
+    let mut arms: List[ast.HandleArm] = []
+    while !p.is_sym("\}") {
+        let (op, next) = p.expect_ident()?
+        let (params, next) = comma_list(next.need("(")?, ")", closure_param1)?
+        let (body, next) = parse_expr(next.need("=>")?)?
+        arms.push(ast.HandleArm { op, answer: mk(EClosure(params, body), merge(op.span, body.span)) })
+        p = arm_end(next, "the arms of a `handle`")?
+    }
+    let close = p.span()
+    let (body, p) = parse_expr(p.skip().need_kw("in")?)?
+    Ok((mk(EHandle(ast.Handling { name, effect, arms, close, body }), merge(start, body.span)), p))
+}
+
+// Whether `stop` here starts `stop e`: what follows is on its line, after a
+// space, and could not follow a name.
+fn starts_stop(p: Parser) -> Bool {
+    let q = p.skip()
+    if q.nl() || q.span().lo == p.span().hi {
+        return false
+    }
+    match q.kind() {
+        Ident(w) => w != "interleaved" && w != "until" && w != "with" && w != "as",
+        IntLit(_) | FloatLit(_) | StrLit(_) => true,
+        Keyword(w) => ["true", "false", "match", "group"].contains(w),
+        Symbol("(" | "[") => true,
+        Symbol("-" | "!") => q.skip().span().lo == q.span().hi,
+        _ => false,
+    }
 }
 
 // `bits LineControl: UInt32 { fifo: Bool at 4, word: WordLength at 5..=6 }`:
@@ -2917,6 +3018,7 @@ fn parse_bits(p: Parser) -> Parsed[ast.Item] {
         tags: None,
         bits: Some(ast.Bits { base, width, at: fields.map(|f| f.1) }),
         device: None,
+        effect: None,
         hides: false,
     }
     Ok((IStruct(d), p))
@@ -3001,6 +3103,7 @@ fn parse_device(p: Parser) -> Parsed[ast.Item] {
         tags: None,
         bits: None,
         device: Some(ast.Device { chip, regs: fields.map(|f| f.1) }),
+        effect: None,
         hides: false,
     }
     Ok((IStruct(d), p))
@@ -3171,7 +3274,7 @@ fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
 fn parse_interface(p: Parser) -> Parsed[ast.Item] {
     let (name, p) = p.skip().expect_ident()?
     let (generics, p) = plain_generics(p)?
-    let (methods, p) = comma_list(p.need("\{")?, "\}", parse_method)?
+    let (methods, p) = comma_list(p.need("\{")?, "\}", |q| parse_method(q))?
     let mut_self = methods.filter(|m| m.1).map(|m| m.0.name)
     let mut bodies: List[(Str, ast.Block)] = []
     let mut contracts: List[(Str, List[(Bool, ast.Expr)])] = []
@@ -3188,18 +3291,18 @@ fn parse_interface(p: Parser) -> Parsed[ast.Item] {
 // `fn name(self, x: T) -> R` in an interface, whether it is written
 // `mut self`, its contracts, and its default body, `{ ... }` after the
 // signature.
-fn parse_method(p: Parser) -> Parsed[(ast.Method, Bool, Option[ast.Block], List[(Bool, ast.Expr)])] {
+fn parse_method(p: Parser, what: Str = "an interface", one: Str = "an interface method") -> Parsed[(ast.Method, Bool, Option[ast.Block], List[(Bool, ast.Expr)])] {
     let (attrs, p) = parse_attrs(p)?
     let _ = apply_attrs(p, AtMethod, attrs)?
     if !p.is_kw("fn") {
-        return Err(p.expected("`fn name(self, ...)` in an interface"))
+        return Err(p.expected("`fn name(self, ...)` in {what}"))
     }
     let (name, p) = p.skip().expect_ident()?
     let p = p.need("(")?
     let mut_self = p.is_kw("mut")
     let p = if mut_self { p.skip() } else { p }
     if !p.is_word("self") {
-        return Err(error("E0003", p.span(), "an interface method's first parameter is `self`, without a type"))
+        return Err(error("E0003", p.span(), "{one}'s first parameter is `self`, without a type"))
     }
     let p = p.skip()
     let (params, p) = if p.is_sym(",") { comma_list(p.skip(), ")", method_param)? } else { ([], p.need(")")?) }
@@ -3304,7 +3407,7 @@ fn foreign_struct(p: Parser, lib: Str, public: Bool) -> Parsed[ast.Item] {
         return Err(error("E0003", p.span(), "a foreign struct cannot have type parameters"))
     }
     let (fields, p) = comma_list(p.need("\{")?, "\}", foreign_field)?
-    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, grows: None, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty), block: [] }), deprecated: None, plat: None, derive: None, tags: None, bits: None, device: None, hides: false }
+    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, grows: None, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty), block: [] }), deprecated: None, plat: None, derive: None, tags: None, bits: None, device: None, effect: None, hides: false }
     Ok((IStruct(d), p))
 }
 
@@ -3429,7 +3532,7 @@ fn is_test(item: ast.Item) -> Bool {
 // What can follow `pub`.
 fn starts_public_item(p: Parser) -> Bool {
     match p.kind() {
-        Keyword("fn" | "struct" | "enum" | "interface") | Ident("type" | "bits" | "device" | "chip" | "unit") => true,
+        Keyword("fn" | "struct" | "enum" | "interface") | Ident("type" | "bits" | "device" | "chip" | "effect" | "unit") => true,
         _ => false,
     }
 }

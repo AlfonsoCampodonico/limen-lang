@@ -64,6 +64,9 @@ pub struct FnInfo {
     // the path to the function a parameter holds through a field,
     // `Handlers.on_get`
     pub callbacks_via: Option[Str],
+    // the effects it takes, and whether it runs functions besides theirs
+    pub asks: List[Str],
+    pub calls: Bool,
     // it takes a channel, Atomic or Shared: state tasks share, so it is not
     // pure
     pub shares: Bool,
@@ -255,6 +258,45 @@ fn for_refined(i: ast.Item) -> Bool {
     }
 }
 
+// E0177 for a closure that uses an effect, given to a function that does
+// more with it than call it, or pass it to one that only does.
+fn check_lends(mut st: env.State, sigs: List[Fn]) {
+    if st.lends.is_empty() {
+        return
+    }
+    let mut kept: Map[Str, Bool] = map()
+    // what an `Iter` calls, it calls when its values are asked for
+    for f in sigs {
+        if let TDyn("Iter", _) = st.subst.repr(f.sig.ret) { kept[f.decl.name] = true }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for (g, (escaped, passes)) in st.cb_uses.entries() {
+            if !kept.contains(g) && (escaped || passes.any(|p| kept.contains(p.0) || !st.cb_uses.contains(p.0))) {
+                kept[g] = true
+                changed = true
+            }
+        }
+    }
+    for (n, sp, g) in st.lends {
+        if kept.contains(g) || !st.cb_uses.contains(g) {
+            let shown = env.short(g).replace("::", ".")
+            st.report(diag.error("E0177", sp, "effect `{n}` is used in a closure that `{shown}` may keep").note("an effect ends with its `handle`, so the closure may only go to a function that calls it and does nothing else with it"))
+        }
+    }
+}
+
+// Whether the program declares an effect: whether a closure may use one
+// depends on the body of the function it is given to, so bodies an earlier
+// build checked are checked again.
+pub fn has_effects(items: List[ast.Item]) -> Bool {
+    items.any(|i| match i {
+        IStruct(s) => s.effect.is_some(),
+        _ => false,
+    })
+}
+
 // Whether to check item `i`: not when it is a function written for a
 // refined type that is not one.
 fn keeps_refined_fn(cx: env.Cx, items: List[ast.Item], i: ast.Item) -> Bool {
@@ -392,6 +434,7 @@ pub fn check(p: loader.Program, methods: Str, how: How) -> Checked {
     // (a body left unchecked says nothing: its unit is the program's own,
     // whose functions the package checks never look at)
     let reported = sigs.filter(|f| f.decl.test.is_none() && f.decl.span.file != methods_file && f.decl.span.file != prelude_file && !cx.forwarders.contains(f.decl.name) && !skip.contains(f.decl.span.file))
+    if !brief && skip.is_empty() { check_lends(mut st, sigs) }
     // pure if its function parameters are: it holds no capability and no
     // bound, its parameters holding a function are functions, it only calls
     // them or passes them on to such a function, until nothing changes
@@ -1009,12 +1052,15 @@ fn fn_info(cx: env.Cx, st: env.State, f: Fn, pure_if: List[Str], libs: List[Str]
         Some(p) => [p],
         None => [],
     }).first()
+    let (effs, others) = f.sig.params.partition(|t| st.effect_of(cx, t).is_some())
+    let asks = effs.map(|t| st.show(t)).distinct()
+    let calls = others.any(|t| st.subst.has_fn(t)) || !f.decl.bounds.is_empty()
     let shares = (f.sig.params + through.flat_map(|x| x.1)).any(|t| st.subst.has_chan(t))
     let via = held.flat_map(|h| match h.1 {
         Some(p) => [(h.0, p)],
         None => [],
     })
-    FnInfo { name: f.decl.name, span: f.decl.span, caps: held.map(|h| h.0), via, callbacks, callbacks_via, shares, libs, pure_if, later: later(st, f, held.map(|h| h.0), closures), platforms: match f.decl.plat {
+    FnInfo { name: f.decl.name, span: f.decl.span, caps: held.map(|h| h.0), via, callbacks, callbacks_via, asks, calls, shares, libs, pure_if, later: later(st, f, held.map(|h| h.0), closures), platforms: match f.decl.plat {
         Some((p, _)) if !ast.plat_is_any(p) => ast.plat_text(p),
         _ => "",
     }, made: f.decl.name.contains("$") || ast.is_beside(f.decl) && !f.decl.name.ends_with("::to_str") && bits_method(cx, f.decl.name).is_some() }
@@ -1884,6 +1930,7 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                     }
                     seen.push(f.name)
                     let t = st.resolve(cx, genv, f.ty)
+                    st.no_effect(cx, f.ty)
                     st.check_storable(f.ty.span, t)
                     if s.embeds.contains(f.name) {
                         match st.subst.repr(t) {
@@ -1941,6 +1988,7 @@ fn fields_and_variants(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: 
                     let mut ts: List[types.Ty] = []
                     for te in v.payload {
                         let t = st.resolve(cx, genv, te)
+                        st.no_effect(cx, te)
                         st.check_storable(te.span, t)
                         ts.push(t)
                     }
@@ -2916,7 +2964,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     st.refs_here = []
     st.foreign_known = []
     let genv = generic_env(d.generics)
-    let mut scope = env.Scope { vars: map(), barrier: false }
+    let mut scope = env.Scope { vars: map(), barrier: false, soft: None, lent: None }
     for (p, t) in d.params.zip(s.params) {
         scope.vars[p.name] = env.Var { ty: t, mutable: p.mutable, span: p.span, kind: KParam }
     }
@@ -2940,7 +2988,10 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
                 st.report(diag.error("E0134", sp, "`yield` cannot hand out a value while a `defer` or `errdefer` waits to run").note("a generator may be dropped before it ends, and that cleanup would never run; run the cleanup before `yield`, or in the code that reads the values"))
             }
         }
-        for p in d.params {
+        for (p, t) in d.params.zip(s.params) {
+            if st.effect_of(cx, t).is_some() {
+                st.report(diag.error("E0177", p.span, "a generator cannot take effect `{p.name}`: it runs after the call returns, when the `handle` may have ended").note("make the list of what it hands out, and return that"))
+            }
             if p.mutable {
                 st.report(diag.error("E0134", p.span, "a generator cannot take `mut {p.name}`: it runs after the call returns, when the caller's place is gone").note("take the value, and hand out what changes"))
             }
@@ -2951,7 +3002,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     } else {
         Some(gen ?? TErr)
     }
-    let fx = env.Fx { ret: if gen.is_some() { TUnit } else { s.ret }, scopes: [scope], loops: 0, genv, in_group: 0, in_defer: None, ret_te: d.ret, yield_ty }
+    let fx = env.Fx { ret: if gen.is_some() { TUnit } else { s.ret }, scopes: [scope], loops: 0, genv, in_group: 0, in_defer: None, ret_te: d.ret, within: None, stop: None, yield_ty }
     // a default is checked here, once, against a type that is the same at
     // every call: one without the function's type parameters
     for (p, t) in d.params.zip(s.params) {
@@ -3354,6 +3405,8 @@ fn expr(rw: Map[Int, ast.ExprDesc], e: ast.Expr) -> ast.Expr {
         EMatch(s, arms) => EMatch(x(s), arms.map(|a| { a with guard: a.guard.map(x), body: x(a.body) })),
         EBlock(b) => EBlock(block(rw, b)),
         EClosure(ps, body) => EClosure(ps, x(body)),
+        EStop(v) => EStop(x(v)),
+        EHandle(h) => EHandle({ h with arms: h.arms.map(|a| { a with answer: x(a.answer) }), body: x(h.body) }),
         EStruct(n, nsp, fs) => EStruct(n, nsp, inits(fs)),
         EGroup(n, il, until, b) => EGroup(n, il, until.map(|u| match u {
             UAfter(clock, ms) => UAfter(x(clock), x(ms)),

@@ -121,7 +121,8 @@ enum { WK_BUF, WK_PLAIN, WK_LIST, WK_MAP, WK_CAP, WK_CHAN, WK_GROUP };
 typedef struct WCatch {
   jmp_buf jb; struct WCatch *prev; char *msg; char *where; WHdr objs;
   int unwinding;                   /* a panic is unwinding to this boundary */
-  int cancel;                      /* it is the task's cancellation, not a panic (msg is NULL) */
+  int cancel;                      /* it is the task's cancellation (1) or a `stop` (2), not a panic (msg is NULL) */
+  void *to;                        /* a `stop`: the cell of the `handle` it ends */
   struct _Unwind_Exception uexc;   /* in the boundary's frame, which unwinding does not touch */
   void *cl;                        /* WebAssembly: the innermost WCl when the boundary was set up */
 } WCatch;
@@ -184,6 +185,7 @@ W_RT void w_bound_scope_end(WBound *b);
 #endif
 W_RT WCatch **w_catch_slot(void);  /* the current fiber's innermost boundary, or NULL outside fibers */
 W_RT void w_mark_unwinding(void);  /* the current fiber's cancellation is unwinding it */
+W_RT void w_mark_stops(int on);  /* a `stop` is, or no longer */
 W_RT void w_update_waits(void);  /* a wait refused in update's function: panic */
 
 static inline void w_hdr_unlink(WHdr *h) {
@@ -297,6 +299,9 @@ W_RT void w_catch_land(WCatch **g);
 __attribute__((noreturn)) W_RT void w_unwind_to(WCatch **slot, WCatch *c);
 __attribute__((noreturn)) W_RT void w_panic_c(const char *msg, const char *where);
 __attribute__((noreturn)) W_RT void w_cancel_unwind(void);
+__attribute__((noreturn)) W_RT void w_stop_unwind(void *cell);
+__attribute__((noreturn)) W_RT void w_pass_on(int cancel, void *to);
+W_RT bool w_stopped(WCatch *c, void *cell);
 __attribute__((noreturn)) W_RT void w_unreachable(void);
 
 /* ---------- strings ---------- */
@@ -1668,6 +1673,7 @@ struct WFiber {
   struct WSel *wait;                    /* the token of the wait it is parked in, if cancellable */
   WScope *scopes;                       /* deadline scopes it is in, innermost first (under wlock) */
   const char *in_cb;                    /* in a callback from C: where the callback is declared */
+  int stops;                            /* a `stop` is unwinding it: groups it leaves are cancelled */
   int unwinding;                        /* its cancellation is unwinding it: checkpoints let defers finish */
   int hold;                             /* so are they while this is over 0 (limen_hold): what must not stop halfway */
   int32_t prof;                         /* `--profile`: the function it was in when it switched out */
@@ -2734,6 +2740,8 @@ W_RT WChan *w_chan_make(int64_t cap, const WElem *e, const char *where);
 W_RT void w_chan_next(void *out, WChan *c, int64_t at, int64_t tag);
 W_RT void w_chan_next_box(void *out, WChan *c, int64_t at, int64_t box, void (*kids)(void *));
 W_RT void w_catch_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t at, int64_t err, int64_t tag);
+__attribute__((noreturn)) W_RT void w_stop_call(void *out, void *cell);
+W_RT void w_handle_call(void *out, WClo *fn, void (*call)(WClo *, void *), int64_t places, void *cell);
 typedef struct {
   int held;                             /* 1 while a task holds it */
   int nwait;                            /* tasks parked or about to park (under mu) */

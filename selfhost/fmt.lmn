@@ -555,7 +555,7 @@ fn bare_trailing(bs: List[Int], e: ast.Expr) -> Bool {
 
 fn simple_expr(e: ast.Expr) -> Bool {
     match e.desc {
-        EBlock(_) | EIf(..) | EIfLet(..) | EMatch(..) | EGroup(..) => false,
+        EBlock(_) | EIf(..) | EIfLet(..) | EMatch(..) | EGroup(..) | EHandle(..) => false,
         EClosure(_, b) => simple_expr(b),
         EBin(_, a, b) | EIndex(a, b) | EPipe(a, b) => simple_expr(a) && simple_expr(b),
         EUn(_, a) | ETry(a, None) | EField(a, _, _) => simple_expr(a),
@@ -588,7 +588,7 @@ fn expr(mut self: F, ind: Int, e: ast.Expr, min: Int = 0, keep: Bool = false) {
         EUn(..) => 15,
         // what follows `a?.b` is part of its chain, unless `(a?.b)` ends it
         ESafe(..) => 16,
-        EClosure(..) => 0,
+        EClosure(..) | EHandle(..) | EStop(_) => 0,
         _ => 18,
     }
     let kept = keep && is_compound(e) && self.wrapped_span(e.span.lo, e.span.hi)
@@ -815,6 +815,43 @@ fn expr_inner(mut self: F, ind: Int, e: ast.Expr) {
             self.leading(ind + 4, prev, e.span.hi - 1)
             self.new_line(ind)
             self.add("\}")
+        },
+        EStop(x) => {
+            self.add("stop ")
+            self.expr(ind, x)
+        },
+        EHandle(h) => {
+            self.add("handle " + h.name.text + ": " + ty(h.effect) + " \{")
+            // arms written on one line stay there
+            if !self.has_newline(h.effect.span.hi, h.close.lo) && !self.comment_in(h.effect.span.hi, h.close.lo) {
+                for (i, a) in h.arms.with_index() {
+                    if let EClosure(ps, body) = a.answer.desc {
+                        let shown = closure_params(ps)
+                        self.add((if i == 0 { " " } else { ", " }) + a.op.text + "(" + shown.slice(1, shown.len() - 1) + ") => ")
+                        self.expr(ind, body)
+                    }
+                }
+                self.add(if h.arms.is_empty() { "\} in " } else { " \} in " })
+                self.expr(ind, h.body)
+                return
+            }
+            let mut prev = -1
+            for a in h.arms {
+                if let EClosure(ps, body) = a.answer.desc {
+                    self.leading(ind + 4, prev, a.op.span.lo)
+                    self.new_line(ind + 4)
+                    let shown = closure_params(ps)
+                    self.add(a.op.text + "(" + shown.slice(1, shown.len() - 1) + ") => ")
+                    self.expr(ind + 4, body)
+                    self.add(",")
+                    self.trailing(body.span.hi)
+                    prev = body.span.hi
+                }
+            }
+            self.leading(ind + 4, prev, h.close.lo)
+            self.new_line(ind)
+            self.add("\} in ")
+            self.expr(ind, h.body)
         },
         ESelect(arms) => {
             self.add("select \{")
@@ -1307,11 +1344,31 @@ pub fn register_place(text: Str, r: ast.Register) -> Str {
     " at " + text.slice(r.at_span.lo, r.at_span.hi) + (r.step.map(|s| " step " + text.slice(s.1.lo, s.1.hi)) ?? "")
 }
 
+// The operation of effect `s` that field `f` holds, as it is written.
+fn op_of(s: ast.StructDecl, f: ast.Field) -> Option[ast.Method] {
+    (s.effect ?? []).find(|m| m.span == f.span)
+}
+
+fn op_sig(s: ast.StructDecl, f: ast.Field) -> Str {
+    match op_of(s, f) {
+        Some(m) => "fn {m.name}({(["self"] + m.params.map(param_sig)).join(", ")}){m.ret.map(|t| " -> " + ty(t)) ?? ""}",
+        None => f.name,
+    }
+}
+
+// Where operation `f` of an effect ends, or a place before its `)`.
+fn op_end(s: ast.StructDecl, f: ast.Field) -> Int {
+    match op_of(s, f) {
+        Some(m) => (m.ret.map(|t| t.span.hi) ?? 0).max(m.params.fold(m.span.hi, |h, p| h.max(p.ty.span.hi)))
+        None => 0,
+    }
+}
+
 // The word a struct is declared with.
 pub fn struct_word(s: ast.StructDecl) -> Str {
     match s.device {
         Some(d) => if d.chip { "chip" } else { "device" },
-        None => if s.bits.is_some() { "bits" } else { "struct" },
+        None => if s.bits.is_some() { "bits" } else if s.effect.is_some() { "effect" } else { "struct" },
     }
 }
 
@@ -1327,7 +1384,7 @@ fn place_end(s: ast.StructDecl, f: ast.Field) -> Int {
 fn struct_close(self: F, s: ast.StructDecl) -> Int {
     self.closing_brace(match (s.grows, s.fields.last()) {
         (Some(g), _) => g.hi,
-        (None, Some(f)) => field_end(f).max(place_end(s, f)),
+        (None, Some(f)) => field_end(f).max(place_end(s, f)).max(op_end(s, f)),
         (None, None) => match s.bits {
             Some(b) => b.base.span.hi,
             None => s.span.hi,
@@ -1477,6 +1534,7 @@ fn item(mut self: F, it: ast.Item) {
             self.new_line(0)
             let head = match s.bits {
                 _ if s.device.is_some() => struct_word(s) + " " + s.name,
+                None if s.effect.is_some() => "effect " + s.name + bgens(s.generics, s.bounds),
                 Some(b) => "bits " + s.name + ": " + ty(b.base),
                 None => "struct " + s.name + bgens(s.generics, s.bounds),
             }
@@ -1495,10 +1553,11 @@ fn item(mut self: F, it: ast.Item) {
                 let field = match (at, ast.register_of(s, f)) {
                     (Some(r), _) => f.name + ": " + ty(f.ty) + " " + ast.at_text(r),
                     (_, Some(r)) => f.name + ": " + ast.access_text(r.access) + ty(f.ty) + register_place(self.src, r),
+                    _ if s.effect.is_some() => op_sig(s, f),
                     _ => pub_kw(f.public) + (if s.embeds.contains(f.name) { ty(f.ty) } else { f.name + ": " + ty(f.ty) }),
                 }
-                self.add(field + attrs + ",")
-                let hi = field_end(f).max(place_end(s, f))
+                self.add(field + attrs + (if s.effect.is_some() { "" } else { "," }))
+                let hi = field_end(f).max(op_end(s, f)).max(place_end(s, f))
                 if !single {
                     self.trailing(hi)
                 }
