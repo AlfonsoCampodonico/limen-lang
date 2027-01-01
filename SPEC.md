@@ -1306,7 +1306,7 @@ for x in walk(tree) { ... }
 ```
 
 - `Iter[T]` is the prelude's interface `interface Iter[T] { fn next(mut self) -> Option[T] }`, used as a `dyn` value: `next()` runs the generator to its next `yield` and returns `Some` of the value, or `None` once the body has ended (and on every call after). Any `dyn Iter[T]`-shaped value of your own (a struct with `fn next(mut self: S) -> Option[T]`) is an `Iter[T]` as well.
-- `for x in it` reads an `Iter` until `None`; `break` stops reading, and what was not read never runs. `map`, `filter`, `take`, `zip` and `to_list` on an `Iter` (section 11) are lazy except `to_list`: nothing runs until a value is pulled. `take(n)` never pulls more than `n`.
+- `for x in it` reads an `Iter` until `None`; `break` stops reading, and what was not read never runs. The steps over an `Iter` (`map`, `filter`, `take`, `skip`, `flat_map`, `chunks` and the others in section 11) are lazy: nothing runs until a value is pulled, and `take(n)` never pulls more than `n`. `to_list`, `fold`, `find` and the others that give an answer read the values there and then.
 - `.iter()` reads a `List`, a `Map` (its entries, `(K, V)`, in insertion order) and a `Set` (`collections`) the same way, and `stream.lines` and `stream.chunks` read a file. `List.map` and the other list methods stay eager and return lists.
 - An `Iter` is a value, as everything is: `let b = a` copies where `a` had got to, and each reads on separately. Like a closure, it can hold a capability, so it has none of `==`, an order or a printed form beyond its type, and it is not sendable.
 - `yield e` is a statement; `e` has type `T`. The body has no value of its own: it ends at its last statement, or at `return` with no value, and then the `Iter` gives `None`. `return value` in a generator is E0134, as is a `yield` in a function that does not return `Iter[T]`, in a closure, in a `defer` or `errdefer` body, inside a `group`, or after one of those two in a block around it (a generator can be dropped before it ends, and that deferred code would never run), and a `mut` parameter (the caller's place is gone by the time the body runs).
@@ -2241,7 +2241,9 @@ For a missing key with a default, write `m.get(k) ?? default`.
 
 ### Iter[T]
 
-What a generator returns (section 6), and `.iter()` of a `List`, `Map` or `Set`. Every method but `next` and `to_list` is lazy: it returns a new `Iter` and runs nothing until a value is pulled.
+What a generator returns (section 6), and `.iter()` of a `List`, `Map` or `Set`. A method that has the name of a `List` method gives what that one gives, without a list of all the values in between.
+
+All of these but `next` are lazy: each returns a new `Iter` and runs nothing until a value is pulled.
 
 | Method | Result |
 | --- | --- |
@@ -2249,8 +2251,31 @@ What a generator returns (section 6), and `.iter()` of a `List`, `Map` or `Set`.
 | `map(f)` | `Iter[U]`, `f(x)` for each value, with `f: fn(T) -> U` |
 | `filter(p)` | `Iter[T]`, the values for which `p(x)` holds |
 | `take(n)` | `Iter[T]`, the first `n` values; never pulls the `n + 1`th |
+| `skip(n)` | `Iter[T]`, the values after the first `n`, which are read when the first value is pulled |
+| `take_while(p)`, `skip_while(p)` | `Iter[T]`, the values before the first one for which `p` fails (that one is read, and nothing after it), and the rest |
+| `flat_map(f)` | `Iter[U]`, the values of each `f(x)` one after the other, with `f: fn(T) -> Iter[U]`; for a list, return its `iter()`: `pages.flat_map(\|p\| p.items.iter())`. `f` runs on a value once those of the one before have been read |
 | `zip(other)` | `Iter[(T, U)]`, pairs, until either ends |
+| `with_index()` | `Iter[(Int, T)]`, each value with its position, from 0 |
+| `chunks(n)` | `Iter[List[T]]`, lists of `n` values, the last one shorter, holding one at a time; nothing when `n` is below 1 |
+| `windows(n)` | `Iter[List[T]]`, every run of `n` neighbors; nothing when `n` is below 1 or there are fewer values |
+| `chunk_by(key)` | `Iter[List[T]]`, runs of neighbors with equal `key(x)`; a run is handed out once the value after it has been read |
+| `distinct()`, `distinct_by(key)` | `Iter[T]`, the first value of each (or of each key), which must be a map key type; it keeps the ones it has seen |
+
+These read the values there and then. All but `first`, `find`, `any` and `all`, which stop at the value that decides, read to the end, so on an `Iter` without one they never return: `take` first.
+
+| Method | Result |
+| --- | --- |
 | `to_list()` | `List[T]`, every value, in order |
+| `first()` | `Option[T]` |
+| `find(p)` | `Option[T]`, the first value for which `p` holds |
+| `any(p)`, `all(p)` | `Bool` |
+| `fold(init, f)` | `U`, with `f: fn(U, T) -> U` |
+| `count(p)`, `sum_by(f)` | `Int`, with `f: fn(T) -> Int` |
+| `sum()` | `Int`; `Iter[Int]` only |
+| `min()`, `max()`, `min_by(key)`, `max_by(key)` | `Option[T]`, `None` when there are no values; the value or key must be ordered |
+| `group_by(key)`, `count_by(key)`, `tally()` | `Map[K, List[T]]`, `Map[K, Int]`, `Map[T, Int]`; the key must be a map key type |
+
+Like every method but `next`, they take the `Iter` by value: `it.first()` leaves `it` where it was, so calling it again gives the same value, and `it.next()` is what moves on.
 
 `xs.iter()` reads a `List[T]`, `m.iter()` a `Map[K, V]` as `(K, V)` entries in insertion order, and `s.iter()` a `collections.Set[T]` in the order values were first added.
 

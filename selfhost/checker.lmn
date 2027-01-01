@@ -3583,6 +3583,17 @@ fn bound_method(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, recv: as
         },
         None => {
             let declared = bs.flat_map(|b| iface_methods(st, cx, b).map(|m| m.name))
+            if let TDyn("Iter", _) = rt {
+                // an `Iter` has the methods written in Limen for it too
+                let has = sort_uniq(declared + cx.builtin_methods("Iter"))
+                let mut d = diag.error("E0105", nsp, "no method `{name}` on type `{st.show(rt)}`")
+                if env.suggest(name, has).is_none() {
+                    d = d.note("`{st.show(rt)}` has: {has.join(", ")}")
+                }
+                st.did_you_mean(d, name, has)
+                check_args(mut st, cx, fx, args)
+                return TErr
+            }
             let note = if bs.is_empty() {
                 "`{g}` is a type parameter with no bounds; add one, as in `[{g}: Interface]`, whose interface declares `fn {name}(self, ...)`"
             } else {

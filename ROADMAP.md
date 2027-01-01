@@ -35,7 +35,6 @@ The language, the library and the tools:
 - Contracts proven when the program builds, where they are mostly checked
   when it runs today.
 - Distinct types that need no range (`type UserId = Int` is an alias today).
-- More lazy methods on `Iter`.
 - Tests that try every order of a program's tasks.
 - `limen test` skips what can't have changed since it last passed.
 
@@ -80,6 +79,9 @@ out on iOS.
   Helm charts from `limen deploy`, `[modules]` limits for a program's own
   modules, proxies, programs that are a virtual machine's kernel, and faster
   builds after an edit to a type.
+- On main, for the next release: more lazy methods on `Iter` (`skip`,
+  `flat_map`, `chunks`, ...), and the ones that read it to an answer (`fold`,
+  `find`, `group_by`, ...).
 - `edit`, `image`, `mcp`, `pdf`, `solid` and `workflow` through `limen add`.
 - A GitHub action that installs Limen (`actions/setup`).
 
@@ -664,8 +666,10 @@ of it breaks code, so it can land in a 1.x.
   Done: compiled to a state machine, so it needs no fiber and runs in
   `limen eval` as natively. A function whose body has a
   `yield` returns an `Iter[T]` (the prelude's `interface Iter[T]`, a
-  `dyn` value), and `for` reads it; `map`, `filter`, `take` and `zip` on
-  an `Iter` are lazy, `.iter()` reads a `List`, `Map` or `Set`, and
+  `dyn` value), and `for` reads it; `map`, `filter`, `take`, `zip`,
+  `skip`, `flat_map`, `chunks` and the other steps over an `Iter` are
+  lazy, `fold`, `find`, `group_by` and others read one to an answer
+  without a list, `.iter()` reads a `List`, `Map` or `Set`, and
   `stream.lines` and `stream.chunks` read a file. E0134 for a `yield`
   where no generator can take it.
 - Derive, and macros only if derive is not enough. The compiler writes

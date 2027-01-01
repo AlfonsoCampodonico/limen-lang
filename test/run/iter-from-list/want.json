@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "iter-from-list.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0201",
+  "says": "`.iter()`"
+}

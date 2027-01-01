@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "iter-steps.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "[3, 4, 5] [0, 1]\n[0, 1, 2, 3] [4, 5, 6]\n[0, 0, 1, 0, 1, 2, 0]\n[(0, \"a\"), (1, \"b\")]\n[0, 1, 2] [0, 4, 8]\n[[0, 1], [2, 3]] [[0, 1, 2], [1, 2, 3]]\n[[3, 4, 5], [6, 7, 8]]\n[] [[0, 1], [2, 3], [4]] []\n[[0, 1, 2, 3]] [] [] [[0], [1]]\n[[1, 1], [2], [1]] [] []\n[] [] None None None\nSome(4) true false Some(8)\npfakf 2 19 10\nSome(\"apple\") Some(\"pear\") Some(\"fig\") Some(\"apple\")\n{4: [\"pear\", \"kiwi\"], 3: [\"fig\", \"fig\"], 5: [\"apple\"]}\n{4: 2, 3: 2, 5: 1} {\"pear\": 1, \"fig\": 2, \"apple\": 1, \"kiwi\": 1}\n  read 1\n  read 2\nskip, first: Some(2)\n  read 1\n  read 2\ntake_while: [1]\n  read 1\n  read 2\nchunks: Some([1, 2])\n  read 1\n  read 2\n  read 3\nwindows: [[1, 2], [2, 3]]\n  read 1\n  read 2\nchunk_by: Some([1])\n  read 1\n  read 2\nfind: Some(2)\nnothing read yet\n  read 1\n  read 2\n  read 3\ngot 3\ngot 0\nSome(0) Some(1) Some(1) Some(2)\n",
+  "stderr": "",
+  "exit": 0
+}
