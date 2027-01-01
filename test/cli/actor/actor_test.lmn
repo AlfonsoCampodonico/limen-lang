@@ -1,0 +1,397 @@
+use actor
+use supervisor
+
+enum Msg {
+    Add(Int),
+    Get(fn(Int)),
+    // answers with the next `Add`
+    Next(fn(Int)),
+    Boom,
+    Nap(Int[ms]),
+    Later(Int[ms], Int),
+    Stop,
+    Save,
+}
+
+struct S {
+    n: Int,
+    asked: List[fn(Int)],
+}
+
+fn zero(_: actor.Me[Msg]) -> Result[S, dyn Error] { Ok(S { n: 0, asked: [] }) }
+
+fn step(clock: Clock, mut s: S, m: Msg, me: actor.Me[Msg]) {
+    match m {
+        Add(k) => {
+            s.n = s.n + k
+            for r in s.asked { r(s.n) }
+            s.asked = []
+        },
+        Get(reply) => reply(s.n),
+        Next(reply) => s.asked.push(reply),
+        Boom => panic("boom"),
+        Nap(t) => clock.sleep(t),
+        Later(t, k) => me.after(t, Add(k)),
+        Stop => me.stop(),
+        Save => (),
+    }
+}
+
+// Runs `f` beside the actor, and what it reported.
+fn beside(clock: Clock, a: actor.One[Msg], f: fn()) -> (List[Str], Result[(), supervisor.GaveUp]) {
+    let said: Shared[List[Str]] = shared([])
+    let stop: Chan[()] = channel(0)
+    let got: Shared[Option[Result[(), supervisor.GaveUp]]] = shared(None)
+    let _ = group g interleaved {
+        g.go(|| got.set(Some(a.run(stop, |e| {
+            let t = clock.now_ms()
+            said.update(|xs| xs + ["{t.value()} {e.line().split(" (")[0]}"])
+            ()
+        }))))
+        f()
+        stop.close()
+    }
+    (said.get(), got.get() ?? Ok(()))
+}
+
+fn counter(clock: Clock) -> actor.One[Msg] {
+    actor.one(clock, "counter", zero, |mut s: S, m: Msg, me| step(clock, mut s, m, me))
+}
+
+test "it answers, in the order of the messages" (clock: virtual Clock) {
+    let c = counter(clock)
+    let (said, end) = beside(clock, c, || {
+        for i in 1..<101 { c.tell(Add(i)) }
+        assert_eq(c.ask(Get), Ok(5050))
+        assert(c.try_tell(Add(1)))
+        assert_eq(c.ask(Get), Ok(5051))
+    })
+    assert(end.is_ok())
+    assert_eq(said.len(), 2)
+}
+
+test "a question times out, also when the mailbox is full" (clock: virtual Clock) {
+    let c = actor.one(clock, "counter", zero, |mut s: S, m: Msg, me| step(clock, mut s, m, me), mailbox: 1)
+    let _ = beside(clock, c, || {
+        let t = clock.now_ms()
+        c.tell(Nap(10s))
+        assert_eq(c.ask(Get, 300ms), Err(actor.TimedOut))
+        assert_eq(clock.now_ms() - t, 300ms)
+        // the mailbox holds the question nobody waits for
+        assert(!c.try_tell(Add(1)))
+        assert_eq(c.ask(Get, 200ms), Err(actor.TimedOut))
+        assert_eq(clock.now_ms() - t, 500ms)
+        // this waits for room
+        c.tell(Add(7))
+        assert_eq(c.ask(Get), Ok(7))
+        assert_eq(clock.now_ms() - t, 10s)
+    })
+}
+
+test "a panic answers who asked, and keeps the other messages" (clock: virtual Clock) {
+    let c = counter(clock)
+    let (said, end) = beside(clock, c, || {
+        c.tell(Add(5))
+        c.tell(Nap(1s))
+        c.tell(Boom)
+        c.tell(Add(2))
+        assert_eq(c.ask(Get), Ok(2))
+        assert_eq(c.ask(|_: fn(Int)| Boom), Err(actor.Crashed("boom")))
+        assert_eq(c.ask(Get), Ok(0))
+    })
+    assert(end.is_ok())
+    assert_eq(said.len(), 6)
+}
+
+test "an answer can come later, and a panic in between is told" (clock: virtual Clock) {
+    let c = counter(clock)
+    let _ = beside(clock, c, || {
+        let got = group g {
+            g.go(|| c.ask(Next))
+            g.go(|| c.ask(Next))
+            clock.sleep(1s)
+            c.tell(Add(3))
+        }
+        assert_eq(got, [Ok(3), Ok(3)])
+        let lost = group g {
+            g.go(|| c.ask(Next))
+            clock.sleep(1s)
+            c.tell(Boom)
+        }
+        assert_eq(lost, [Err(actor.Crashed("boom"))])
+        // nobody ever answers
+        assert_eq(c.ask(Next, 2s), Err(actor.TimedOut))
+    })
+}
+
+test "only the first answer counts" (clock: virtual Clock) {
+    let c = actor.one(clock, "twice", |_| Ok(()), |mut _s: (), m: Msg, _| match m {
+        Get(r) => {
+            r(1)
+            r(2)
+        },
+        _ => (),
+    })
+    let _ = beside(clock, c, || {
+        assert_eq(c.ask(Get), Ok(1))
+        assert_eq(c.ask(Get), Ok(1))
+    })
+}
+
+test "timers, in their order, and a restart forgets them" (clock: virtual Clock) {
+    let c = counter(clock)
+    let _ = beside(clock, c, || {
+        c.tell(Later(3s, 100))
+        c.tell(Later(1s, 1))
+        c.tell(Later(2s, 10))
+        for (at, want) in [(1500ms, 1), (1s, 11), (1s, 111)] {
+            clock.sleep(at)
+            assert_eq(c.ask(Get), Ok(want))
+        }
+        c.tell(Later(1s, 5))
+        c.tell(Boom)
+        clock.sleep(2s)
+        assert_eq(c.ask(Get), Ok(0))
+    })
+}
+
+test "a timer of 0 ms that asks for the next one leaves room for messages" (clock: virtual Clock) {
+    let c = actor.one(clock, "busy", |me| {
+        me.after(0ms, Save)
+        Ok(0)
+    }, |mut n: Int, m: Msg, me| match m {
+        Save => {
+            n = n + 1
+            me.after(0ms, Save)
+        },
+        Get(r) => r(n),
+        _ => (),
+    })
+    let _ = beside(clock, c, || assert(c.ask(Get).is_ok()))
+}
+
+test "one that fails too often ends run" (clock: virtual Clock) {
+    let c = counter(clock)
+    let (said, end) = beside(clock, c, || {
+        for _ in 0..<4 { c.tell(Boom) }
+        assert(c.ask(Get).is_err())
+        assert_eq(c.ask(Get), Err(actor.Stopped))
+        c.tell(Add(1))
+        assert(!c.try_tell(Add(1)))
+    })
+    match end {
+        Err(e) => assert_eq(e.restarts, 3),
+        Ok(_) => assert(false),
+    }
+    assert_eq(said.len(), 8)
+}
+
+test "start that fails" (clock: virtual Clock) {
+    let tries = atomic(0)
+    let c = actor.one(clock, "db", |_| {
+        if tries.add(1) < 3 { return Err("down") }
+        Ok(tries.get())
+    }, |mut n: Int, m: Msg, _| match m {
+        Get(r) => r(n),
+        _ => (),
+    })
+    let (_, end) = beside(clock, c, || assert_eq(c.ask(Get), Ok(3)))
+    assert(end.is_ok())
+}
+
+// ---------- by key ----------
+
+fn rooms(clock: Clock, idle: Option[Int[ms]], saved: Shared[Map[Int, Int]]) -> actor.Many[Int, Msg] {
+    actor.many(clock, "room", |k: Int, me| {
+        me.at_end(Save)
+        if k < 0 { return Err("no room {k}") }
+        Ok((k, saved.get().get(k) ?? 0))
+    }, |mut s: (Int, Int), m: Msg, me| match m {
+        Add(n) => { s.1 = s.1 + n },
+        Get(r) => r(s.1),
+        Save => {
+            saved.update(|t| {
+                let mut t = t
+                t[s.0] = s.1
+                t
+            })
+            ()
+        },
+        Stop => me.stop(),
+        Nap(t) => clock.sleep(t),
+        Boom => panic("boom"),
+        _ => (),
+    }, idle: idle)
+}
+
+fn among(rs: actor.Many[Int, Msg], f: fn(), grace_ms: Int[ms] = 5s) -> List[Str] {
+    let said: Shared[List[Str]] = shared([])
+    let stop: Chan[()] = channel(0)
+    let _ = group g interleaved {
+        g.go(|| rs.run(stop, |e| {
+            said.update(|xs| xs + [e.line().split(" (")[0]])
+            ()
+        }, grace_ms: grace_ms))
+        f()
+        stop.close()
+    }
+    said.get()
+}
+
+test "an actor for each key, that ends when idle with its state saved" (clock: virtual Clock) {
+    let saved: Shared[Map[Int, Int]] = shared(map())
+    let rs = rooms(clock, Some(1min), saved)
+    let said = among(rs, || {
+        rs.tell(1, Add(10))
+        rs.tell(2, Add(20))
+        assert_eq(rs.ask(1, Get), Ok(10))
+        assert_eq(rs.keys(), [1, 2])
+        clock.sleep(50s)
+        let two = rs.at(2)
+        assert_eq(two.ask(Get), Ok(20))
+        clock.sleep(50s)
+        assert_eq(rs.keys(), [2])
+        assert_eq(saved.get().get(1), Some(10))
+        clock.sleep(50s)
+        assert_eq(rs.keys(), [])
+        // it starts again with what it saved, also through a Ref from before
+        assert_eq(two.ask(Get), Ok(20))
+        two.tell(Add(1))
+        two.tell(Stop)
+        two.tell(Add(1))
+        assert_eq(two.ask(Get), Ok(22))
+    })
+    assert_eq(said.count(|l| l == "room/2 finished"), 3)
+    assert_eq(saved.get().get(2), Some(22))
+}
+
+test "a start that fails is told to who asks, and the others go on" (clock: virtual Clock) {
+    let rs = rooms(clock, None, shared(map()))
+    let said = among(rs, || {
+        rs.tell(1, Add(1))
+        assert_eq(rs.ask(-1, Get), Err(actor.NotStarted("no room -1")))
+        assert_eq(rs.ask(-1, Get), Err(actor.NotStarted("no room -1")))
+        for _ in 0..<5 { rs.tell(3, Boom) }
+        clock.sleep(1s)
+        assert_eq(rs.keys(), [1])
+        assert_eq(rs.ask(3, Get), Ok(0))
+        assert_eq(rs.ask(1, Get), Ok(1))
+    })
+    assert(said.contains("room/3 failed: gave up after 3 restarts in 5000 ms"))
+}
+
+test "a stop waits for the messages, and only so long" (clock: virtual Clock) {
+    let saved: Shared[Map[Int, Int]] = shared(map())
+    let rs = rooms(clock, None, saved)
+    let t = clock.now_ms()
+    let _ = among(rs, || {
+        for k in 0..<50 {
+            rs.tell(k, Nap(100ms))
+            for _ in 0..<10 { rs.tell(k, Add(1)) }
+        }
+    })
+    assert_eq(clock.now_ms() - t, 100ms)
+    assert_eq(saved.get().values(), (0..<50).map(|_| 10))
+    // after a stop nothing takes messages, and a new run does
+    assert_eq(rs.ask(1, Get), Err(actor.Stopped))
+    rs.tell(1, Add(1))
+    let _ = among(rs, || {
+        clock.sleep(1ms)
+        assert_eq(rs.ask(1, Get), Ok(10))
+    })
+    // one that does not end is cancelled
+    let t2 = clock.now_ms()
+    let _ = among(rs, || {
+        clock.sleep(1s)
+        rs.tell(1, Nap(1h))
+        rs.tell(2, Add(1))
+        clock.sleep(1s)
+    }, grace_ms: 2s)
+    assert_eq(clock.now_ms() - t2, 4s)
+    assert_eq(saved.get().get(2), Some(11))
+    let _ = among(rs, || {
+        clock.sleep(1ms)
+        assert_eq(rs.ask(1, Get), Ok(10))
+    })
+}
+
+test "who asks when the actors are cancelled hears of it" (clock: virtual Clock) {
+    let rs = rooms(clock, None, shared(map()))
+    let stop: Chan[()] = channel(0)
+    let got = group g {
+        g.go(|| {
+            rs.tell(1, Nap(1h))
+            rs.ask(1, Get, 1h)
+        })
+        g.go(|| {
+            clock.sleep(1s)
+            stop.close()
+        })
+        g.go(|| rs.run(stop, |_| (), grace_ms: 2s))
+    }
+    assert_eq(got, [Err(actor.Stopped)])
+}
+
+test "what was sent before run waits for it" (clock: virtual Clock) {
+    let rs = rooms(clock, None, shared(map()))
+    for k in 0..<200 { rs.tell(k, Add(k)) }
+    let _ = among(rs, || assert_eq(rs.ask(199, Get), Ok(199)))
+}
+
+test "tasks cancelled while they send leave nothing behind" (clock: virtual Clock) {
+    let rs = rooms(clock, None, shared(map()))
+    // more keys than tasks that can wait to start
+    let _ = group g until clock.after(1s) {
+        for k in 0..<400 { g.go(|| rs.tell(k, Add(1))) }
+    }
+    let t = clock.now_ms()
+    let _ = among(rs, || {
+        for k in 0..<400 {
+            rs.tell(k, Add(1))
+            let n = rs.ask(k, Get) ?? 0
+            assert(n == 1 || n == 2)
+        }
+        rs.tell(1, Nap(10s))
+        // these fill the mailbox, and the rest are cancelled
+        let _ = group g until clock.after(1s) {
+            for _ in 0..<100 { g.go(|| rs.tell(1, Add(1))) }
+        }
+        assert_eq((rs.ask(1, Get, 1min) ?? 0) >= 65, true)
+    })
+    assert_eq(clock.now_ms() - t, 10s)
+}
+
+test "a report that panics stops the actors" (clock: virtual Clock) {
+    let c = counter(clock)
+    let stop: Chan[()] = channel(0)
+    let got = catch(|| c.run(stop, |_| panic("no log")))
+    match got {
+        Err(why) => assert(why.contains("reporting on counter: no log")),
+        Ok(_) => assert(false),
+    }
+    assert_eq(c.ask(Get), Err(actor.Stopped))
+}
+
+test "under a supervisor" (clock: virtual Clock) {
+    let c = counter(clock)
+    let stop: Chan[()] = channel(0)
+    let said: Shared[List[Str]] = shared([])
+    let _ = group g interleaved {
+        g.go(|| {
+            let _ = supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [
+                supervisor.child("counter", supervisor.Always, |stop| {
+                    c.run(stop, |e| {
+                        said.update(|xs| xs + [e.line()])
+                        ()
+                    })?
+                    Ok(())
+                }),
+            ])
+        })
+        for _ in 0..<4 { c.tell(Boom) }
+        clock.sleep(1s)
+        assert_eq(c.ask(Get), Ok(0))
+        stop.close()
+    }
+    assert(said.get().last() == Some("counter finished"))
+}

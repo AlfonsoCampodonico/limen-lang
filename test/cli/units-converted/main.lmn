@@ -1,0 +1,6 @@
+use names
+use work
+
+fn main(root: Root) {
+    root.stdout.print("{work.go(2)} {work.role()} {names.n()}")
+}

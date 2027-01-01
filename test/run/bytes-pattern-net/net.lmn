@@ -1,0 +1,15 @@
+pub bits Head: UInt32 {
+    len: UInt32 at 0..=23,
+    kind: UInt8 at 24..=31,
+}
+
+bits Hidden: UInt8 {
+    a: Bool at 0,
+}
+
+pub fn hidden(b: Bytes) -> Bool {
+    match b {
+        bytes[Hidden { a, .. }: Hidden, ..] => a,
+        _ => false,
+    }
+}

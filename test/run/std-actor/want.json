@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-actor.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "16000 counted, 1600 answered, 160 failures, 0 twice\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -28,6 +28,11 @@ pub enum Ty {
     // name, with its base (Int, a fixed-size integer or Str). The checker
     // keeps it apart from its base; lowering erases it to the base.
     TRefined(Str, Ty),
+    // `type UserId = distinct Int`: a distinct type, by its qualified name,
+    // with its base (a number type, Str, Bool or Bytes). Unlike a refined
+    // type's, its values are not its base's until `.value()` says so.
+    // Lowering erases it to the base.
+    TDistinct(Str, Ty),
     // `Int[MB/s]`: a number type with a unit, its factors as
     // selfhost/units.lmn keeps them, never none. Lowering erases it to the
     // number type.
@@ -208,7 +213,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
         TBytes => "Bytes",
         TFixed(sg, n) => fixed_name(sg, n),
         TUnit => "()",
-        TRefined(n, _) => n,
+        TRefined(n, _) | TDistinct(n, _) => n,
         TUnits(b, us) => "{self.show(b)}[{ast.unit_text(us)}]",
         TList(a) => "List[{self.show(a)}]",
         TFn(ps, r) => "fn({all(ps)}) -> {self.show(r)}",
@@ -240,7 +245,7 @@ pub fn show(self: Subst, t: Ty) -> Str {
 // it says what it holds, and every analysis below then sees inside it.
 pub fn children(self: Subst, t: Ty) -> List[Ty] {
     match self.repr(t) {
-        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TRefined(_, _) | TUnits(_, _) | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TRefined(_, _) | TDistinct(_, _) | TUnits(_, _) | TCap(_) | TLen(_) | TAtomic | TParam(_) | TVar(_) | TErr => [],
         TList(a) | TGroup(a) | TChan(a) | TShared(a) | TMut(a) => [a],
         TArray(a, n) => [a, n],
         TSimd(a, n) => [a, n],
@@ -291,7 +296,7 @@ pub enum Kind {
 
 pub fn kind(self: Subst, t: Ty) -> Kind {
     match self.repr(t) {
-        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TRefined(_, _) | TUnits(_, _) | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TSimd(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TRefined(_, _) | TDistinct(_, _) | TUnits(_, _) | TLen(_) | TParam(_) | TVar(_) | TErr | TList(_) | TArray(..) | TSimd(..) | TMap(..) | TGroup(_) | TMut(_) => KPlain,
         TCap(c) => KCap(c),
         TChan(_) => KState("channel"),
         TAtomic => KState("Atomic"),
@@ -334,6 +339,7 @@ pub fn unify(self: Subst, a: Ty, b: Ty) -> (Bool, Subst) {
         (TInt, TInt) | (TFloat, TFloat) | (TFloat32, TFloat32) | (TBool, TBool) | (TStr, TStr) | (TBytes, TBytes) | (TUnit, TUnit) => (true, s),
         (TFixed(a, m), TFixed(b, n)) if a == b && m == n => (true, s),
         (TRefined(x, _), TRefined(y, _)) if x == y => (true, s),
+        (TDistinct(x, _), TDistinct(y, _)) if x == y => (true, s),
         (TUnits(x, us), TUnits(y, vs)) if x == y && (us == vs || s.loose) => (true, s),
         (TUnits(x, _), y) if x == y && s.loose => (true, s),
         (x, TUnits(y, _)) if x == y && s.loose => (true, s),
@@ -573,12 +579,12 @@ pub fn chan_kind(self: Subst, t: Ty) -> Option[Str] {
     })
 }
 
-// Does `t` mention a refined type, `Port` in `Option[Port]`, or a number
-// with a unit? A literal
+// Does `t` mention a refined or distinct type, `Port` in `Option[Port]`, or
+// a number with a unit? A literal
 // checked against one needs the expected type to reach it.
 pub fn has_refined(self: Subst, t: Ty) -> Bool {
     self.exists(t, |u| match self.repr(u) {
-        TRefined(_, _) | TUnits(_, _) => true,
+        TRefined(_, _) | TDistinct(_, _) | TUnits(_, _) => true,
         _ => false,
     })
 }
@@ -755,8 +761,8 @@ pub fn zonk(self: Subst, env: List[(Str, Ty)], t: Ty) -> Ty {
             None => TUnit,
         },
         TVar(_) => TUnit,
-        // a refined type is its base from here on
-        TRefined(_, b) => self.zonk(env, b),
+        // a refined or distinct type is its base from here on
+        TRefined(_, b) | TDistinct(_, b) => self.zonk(env, b),
         // and a number with a unit the number
         TUnits(b, _) => b,
         TList(a) => TList(self.zonk(env, a)),

@@ -131,10 +131,11 @@ grammar = {
         },
         # `type Name = ...` at the start of a line only: `type` is a plain name elsewhere
         "alias-decl": {
-            "match": rf"^\s*(?:pub\s+)?(type)\s+({ID})",
+            "match": rf"^\s*(?:pub\s+)?(type)\s+({ID})(?:\s*=\s*(distinct)\b(?!\s*\.))?",
             "captures": {
                 "1": {"name": "storage.type.alias.limen"},
                 "2": {"name": "entity.name.type.limen"},
+                "3": {"name": "storage.modifier.distinct.limen"},
             },
         },
         # `unit cpu = 1000 mcpu`, at the start of a line only

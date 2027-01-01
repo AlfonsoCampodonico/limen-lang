@@ -1,0 +1,3745 @@
+S 0 9 1 2
+x crash a
+x crash c
+x add d always good
+x add a always good
+x add b always good
+S 1 9 2 0
+x crash c
+x crash a
+x add a always sup
+x ok a.1
+x add b always good
+x names
+S 2 9 2 1
+x names
+x crash b
+x del d
+x err a
+x ok c
+x add a never good
+S 3 2 0 1
+x err c
+x err a
+x ok b
+x add c always good
+x add d failure stubborn
+x err d
+x ok d
+x add b always good
+x add c always good
+x err b
+x del a
+x del d
+S 4 9 0 2
+x add b always noinit
+x add b always flaky
+x add b always sup
+x ok b
+x ok b
+x add a failure bad
+x names
+x add a failure flaky
+x err a
+x add b failure flaky
+x crash a
+S 5 3 2 0
+x add a failure good
+x err a
+x err a
+x add b always bad
+x del a
+x crash a
+x del b
+x add d never noinit
+S 6 2 1 0
+x add d never sup
+x add b always good
+x names
+x crash d
+x add b always good
+x add d always good
+x ok c
+S 7 9 1 0
+x crash d
+x add d always sup
+x crash d.1
+x add c always good
+x crash d.1
+S 8 9 1 0
+x names
+x names
+x err b
+x crash b
+x add d always bad
+x add c always good
+x add b always noinit
+x del d
+x crash b
+S 9 9 3 2
+x add c failure good
+x del c
+x names
+x add b always good
+x crash c
+x err c
+x crash b
+x del c
+x err c
+x add a always noinit
+S 10 9 3 2
+x add b always good
+x add c always sup
+x add a always good
+x names
+x add d never good
+x err d
+x add b failure stubborn
+x add c always stubborn
+x err c
+S 11 9 1 1
+x add c always noinit
+x err c
+x add b failure good
+x add b always good
+x add a always stubborn
+S 12 9 1 0
+x ok b
+x ok c
+x add b never good
+x crash b
+x add a failure good
+x crash d
+S 13 2 3 0
+x add a always flaky
+x ok a
+x crash a
+x add d never noinit
+x crash d
+x add c always sup
+x add a never good
+x del c
+x crash a
+x crash a
+x ok a
+x add b always good
+S 14 3 3 1
+x err b
+x crash a
+x ok d
+x add a never noinit
+x del a
+x crash a
+x crash a
+x err b
+x del a
+x add d always good
+S 15 9 0 0
+x add c failure stubborn
+x ok c
+x crash d
+x ok c
+x err c
+x add d failure bad
+x del d
+x ok d
+x add d always flaky
+S 16 9 1 2
+x crash b
+x add a always bad
+x ok a
+x add c never good
+x add b failure good
+x del d
+x crash c
+x ok c
+x add d never flaky
+x crash b
+x ok a
+S 17 2 3 0
+x add a always sup
+x crash a.2
+x names
+x add a failure good
+x crash c
+S 18 9 3 0
+x err a
+x add d always sup
+x crash d.2
+x err d.2
+x add c always flaky
+x add b never good
+x add d always sup
+x crash d.2
+S 19 9 0 0
+x del b
+x add d always bad
+x add b always sup
+x err b.2
+x add c failure good
+S 20 9 0 0
+x err c
+x add d failure good
+x add c always noinit
+x ok d
+x del d
+x add a failure sup
+x add c failure good
+x add b never good
+x ok c
+x crash c
+x add c always good
+S 21 9 1 2
+x names
+x crash d
+x add a failure noinit
+x crash a
+x add d never noinit
+x del a
+x crash a
+x add c failure bad
+x del a
+x add b always bad
+S 22 9 1 0
+x crash a
+x add b failure noinit
+x add a always good
+x names
+x crash a
+x add c always bad
+x add b failure good
+x add c always good
+S 23 2 2 2
+x add d always sup
+x ok d.1
+x del c
+x del d
+x ok d.1
+x ok d.1
+S 24 3 2 0
+x err d
+x crash d
+x add b always sup
+x crash b.2
+x add b always good
+x add a failure noinit
+S 25 2 3 2
+x crash b
+x crash d
+x add b never good
+x del b
+x crash b
+x err b
+S 26 2 2 2
+x add b never stubborn
+x names
+x ok b
+x ok b
+x del d
+x del b
+x names
+x crash b
+x crash c
+S 27 2 3 2
+x crash a
+x add d always good
+x add c always sup
+x ok c.2
+x add c failure sup
+x add b failure sup
+x err b
+S 28 2 3 0
+x crash d
+x ok c
+x add c failure sup
+x del c
+x add c failure good
+x add c never sup
+x add b always sup
+x add c always flaky
+x crash c.2
+x add a always good
+S 29 9 0 0
+x del c
+x crash c
+x ok c
+x add a always good
+x add b always good
+x add b never flaky
+x names
+S 30 2 1 0
+x add d always noinit
+x add a always good
+x add c failure good
+x del c
+x err c
+x add a failure good
+x err b
+x add b never stubborn
+x crash b
+x err a
+x crash a
+x add a always good
+S 31 9 1 1
+x add b always sup
+x err b.1
+x ok b.1
+x add a always good
+x del c
+x add c failure stubborn
+x crash a
+S 32 9 1 2
+x crash a
+x names
+x add a always flaky
+x err a
+x names
+x add d never good
+x err a
+x crash c
+x crash a
+S 33 9 1 0
+x crash d
+x add d always stubborn
+x add c never good
+x add b always noinit
+x crash b
+x names
+S 34 9 3 1
+x del d
+x crash c
+x del c
+x names
+x add b always good
+x add c failure good
+x add a never good
+S 35 3 1 1
+x add a failure sup
+x del a
+x err a.1
+x add d always good
+x ok d
+x crash b
+x add a always stubborn
+x crash a
+x names
+S 36 2 3 2
+x ok c
+x crash d
+x add b always good
+x ok b
+x names
+x names
+x add b always stubborn
+S 37 9 1 0
+x del c
+x add d failure stubborn
+x add d always flaky
+x del d
+x crash d
+x crash d
+x del d
+x ok d
+x add d never sup
+S 38 3 2 0
+x add c never bad
+x err c
+x crash c
+x crash c
+x crash c
+x err c
+x crash c
+x add b never good
+x crash c
+S 39 9 1 0
+x names
+x crash d
+x add b never good
+x names
+x add b always flaky
+x del b
+x err b
+x add c always sup
+x err c.1
+x names
+x add d failure sup
+x add b never good
+S 40 9 2 1
+x add d failure stubborn
+x err d
+x err d
+x add a never good
+x crash a
+S 41 9 1 0
+x add d never sup
+x add d always sup
+x del d
+x add b failure good
+x del b
+S 42 9 0 2
+x crash d
+x ok a
+x del d
+x crash a
+x crash d
+S 43 2 2 0
+x del a
+x crash a
+x add a never good
+x del a
+x add b failure good
+x del b
+x crash c
+S 44 2 0 0
+x del a
+x crash c
+x err d
+x ok c
+x crash d
+S 45 2 1 0
+x del d
+x err d
+x add c always sup
+x crash c.1
+x crash c.1
+x err c
+x add a always good
+x add d always bad
+x crash a
+x crash d
+x ok c.1
+S 46 3 1 0
+x err d
+x add c failure flaky
+x add b always good
+x add c always stubborn
+x add a never bad
+x add a failure bad
+x add b always sup
+x del c
+x add a always bad
+x add a failure good
+x names
+S 47 2 3 2
+x add b never sup
+x add b always good
+x crash b
+x crash a
+x add b always bad
+x ok c
+S 48 2 2 1
+x del c
+x names
+x del b
+x crash b
+x crash d
+x add b failure good
+x crash b
+x crash d
+x add b always noinit
+x add a never good
+S 49 9 1 2
+x del c
+x add c failure sup
+x names
+x add a never sup
+x add b never bad
+x crash b
+x crash a.1
+S 50 9 1 0
+x names
+x add c failure good
+x add b always good
+x crash c
+x ok c
+x add b always sup
+x ok b.2
+x names
+x ok b
+x ok b
+x add b always sup
+x crash b.2
+S 51 9 3 2
+x add b never bad
+x add a never noinit
+x add a always good
+x add a always good
+x add d always flaky
+x add a always good
+S 52 9 0 2
+x add a always stubborn
+x crash a
+x crash a
+x ok a
+x del a
+x add b never bad
+x crash c
+x err a
+x crash b
+x add d always good
+x ok b
+x add c always sup
+S 53 9 0 1
+x del a
+x add c always bad
+x add b always noinit
+x err b
+x err c
+x crash b
+S 54 9 1 2
+x del d
+x add c always good
+x ok c
+x add b failure bad
+x crash b
+x add a never sup
+x del a
+x crash a.2
+x del b
+S 55 9 1 0
+x ok a
+x crash c
+x crash d
+x crash d
+x del d
+x del b
+x crash c
+x ok d
+x err c
+S 56 9 2 2
+x ok a
+x del d
+x names
+x del b
+x crash d
+x add b always bad
+x add c failure sup
+x names
+x del d
+x del c
+S 57 2 0 0
+x add d always sup
+x del d
+x crash d.1
+x add a always good
+x ok a
+x crash a
+S 58 9 1 2
+x crash a
+x crash c
+x add a always good
+x crash d
+x add c always sup
+x add a always good
+x names
+S 59 9 3 2
+x err a
+x err b
+x add c always sup
+x crash c.1
+x crash c.1
+S 60 9 0 0
+x add b always bad
+x add c always noinit
+x crash c
+x ok c
+x add b never bad
+x del c
+x names
+x crash c
+S 61 9 1 0
+x del b
+x add a always good
+x add b always good
+x ok a
+x add c never good
+x add d always flaky
+x err d
+x err d
+x crash d
+x crash a
+x ok c
+S 62 2 3 0
+x del a
+x crash a
+x add a failure good
+x add c always good
+x add d always noinit
+x add c always stubborn
+x add d always bad
+x add b never sup
+x del c
+S 63 9 1 2
+x crash c
+x err b
+x err d
+x add c always good
+x add c failure good
+S 64 2 2 2
+x names
+x ok c
+x ok d
+x crash a
+x crash d
+x crash d
+x add b failure sup
+x add c always stubborn
+S 65 3 1 0
+x crash d
+x add d failure good
+x crash d
+x add a never flaky
+x crash d
+x ok a
+x crash a
+S 66 9 2 0
+x err a
+x add c always noinit
+x del c
+x crash c
+x add c always sup
+S 67 9 2 2
+x add a failure sup
+x add a never good
+x add b failure good
+x add c always bad
+x err b
+x add d always good
+x err c
+x add b always good
+S 68 9 2 0
+x del d
+x crash b
+x ok a
+x add a never flaky
+x del a
+S 69 3 1 2
+x del a
+x ok c
+x ok a
+x crash d
+x crash d
+x err a
+x ok c
+x names
+x add c always flaky
+S 70 3 1 2
+x err b
+x add b never sup
+x add b always flaky
+x crash b
+x crash b
+x crash b.2
+S 71 9 3 0
+x crash a
+x crash a
+x ok d
+x crash b
+x crash d
+x crash c
+x add c always good
+x del c
+x del c
+x err b
+x crash c
+S 72 9 0 0
+x crash c
+x add c always sup
+x add b always noinit
+x add a always noinit
+x add c always sup
+x names
+x crash a
+x names
+x crash c.1
+x crash c.2
+S 73 9 2 0
+x add b always good
+x add c failure noinit
+x err c
+x add a never good
+x crash a
+x add c always bad
+S 74 2 3 0
+x crash d
+x crash c
+x err b
+x crash c
+x ok c
+x add c never sup
+x err c.2
+x add d never stubborn
+S 75 9 3 1
+x add c failure good
+x crash c
+x ok c
+x crash c
+x err c
+x err a
+x add d always noinit
+S 76 9 1 0
+x crash b
+x add c always good
+x crash c
+x crash c
+x err c
+x crash c
+x ok c
+x crash c
+S 77 9 3 1
+x err d
+x add b always good
+x add c failure stubborn
+x err b
+x ok c
+S 78 2 1 2
+x names
+x add a never flaky
+x add b always stubborn
+x add b always flaky
+x add b always good
+x crash b
+x add c never stubborn
+x add a never good
+x add d never stubborn
+S 79 3 0 1
+x crash c
+x add c failure stubborn
+x add b failure noinit
+x err b
+x names
+S 80 3 1 1
+x crash b
+x add d never good
+x crash c
+x add c failure good
+x del d
+x add d always bad
+x crash d
+x ok d
+x add c always good
+x ok c
+x crash c
+x names
+S 81 9 0 1
+x err b
+x add c always good
+x del c
+x add c never good
+x err c
+x names
+x del c
+x crash c
+S 82 3 3 1
+x crash b
+x crash a
+x del a
+x ok c
+x del c
+x del a
+x names
+x add d always bad
+x err d
+x err d
+x err d
+S 83 9 3 2
+x add c always flaky
+x add b never good
+x add c always stubborn
+x add a failure bad
+x del c
+x add d never good
+x crash b
+x add b failure sup
+S 84 9 1 0
+x crash a
+x add c failure bad
+x add d always good
+x err d
+x add a never good
+x err a
+x add b always sup
+x crash a
+S 85 9 2 2
+x crash d
+x ok a
+x ok d
+x crash d
+x del a
+x add a always sup
+x err a.1
+x crash a.1
+x crash a.1
+x crash a.1
+x crash a.1
+S 86 9 2 0
+x crash b
+x add b always flaky
+x names
+x add c never flaky
+x err c
+x err c
+x add c never noinit
+x add c never good
+x crash a
+x err c
+x err c
+S 87 3 1 2
+x add b always good
+x add a always sup
+x names
+x crash a.2
+x names
+x crash b
+x ok a.2
+x crash b
+x add b always sup
+x add b always good
+x add b always sup
+S 88 9 0 0
+x ok b
+x crash c
+x crash a
+x crash b
+x names
+x ok a
+x add c always good
+x add b always sup
+x err c
+x crash c
+x del b
+x add c never good
+S 89 2 3 0
+x del d
+x add a always stubborn
+x add b always bad
+x add d always good
+x crash a
+x names
+x add a failure flaky
+S 90 9 1 1
+x crash b
+x crash b
+x ok a
+x crash b
+x crash a
+x ok c
+x crash d
+x crash c
+x crash a
+x add a always good
+x add b failure good
+S 91 2 2 0
+x ok c
+x add b always good
+x crash b
+x crash b
+x add c always good
+S 92 3 0 1
+x err a
+x ok b
+x add c never good
+x del b
+x crash c
+x crash c
+x ok c
+x del c
+x ok c
+x err b
+x crash c
+S 93 9 2 0
+x del d
+x del c
+x crash c
+x del c
+x err d
+x add c never good
+S 94 9 3 0
+x crash b
+x crash d
+x add b always bad
+x add c always flaky
+x del b
+x add b failure noinit
+S 95 9 0 2
+x crash c
+x del c
+x add d always flaky
+x names
+x add a never flaky
+x ok d
+x names
+S 96 2 1 0
+x crash a
+x crash c
+x crash c
+x ok d
+x ok a
+x err d
+x add d failure good
+x names
+S 97 2 1 1
+x err c
+x err d
+x add d failure good
+x add c never bad
+x add b never sup
+x add c never flaky
+x err c
+S 98 9 1 2
+x add a failure good
+x add b always good
+x crash b
+x crash b
+x err b
+x err b
+x names
+x add c never sup
+x crash a
+S 99 9 2 2
+x crash c
+x add b always flaky
+x ok a
+x ok b
+x err b
+x add c failure sup
+x add c always good
+x del b
+S 100 9 0 2
+x names
+x add b failure good
+x add b always good
+x add c failure stubborn
+x add a never sup
+S 101 9 3 2
+x err a
+x add d never sup
+x add b never good
+x add a always noinit
+x add c failure good
+x crash d.1
+x del b
+x crash c
+S 102 9 1 1
+x add b never bad
+x err d
+x add d always noinit
+x del c
+x err b
+x add a failure good
+x ok d
+x add a always good
+x add a always noinit
+S 103 3 3 0
+x ok c
+x crash d
+x add c always stubborn
+x ok c
+x crash c
+x del b
+x ok c
+x crash c
+x add b always good
+x crash c
+S 104 3 0 0
+x del a
+x add b never sup
+x del b
+x crash b.1
+x err b.1
+S 105 2 3 2
+x crash a
+x err a
+x del d
+x crash a
+x add d always good
+S 106 3 2 0
+x crash c
+x crash b
+x add c failure good
+x crash c
+x add b never flaky
+x crash b
+S 107 2 0 0
+x ok b
+x add c failure noinit
+x err c
+x add d never good
+x add b never good
+S 108 9 0 1
+x err c
+x crash a
+x crash c
+x add c failure stubborn
+x crash c
+x crash c
+x crash d
+x add a never good
+S 109 2 1 2
+x crash c
+x add a always good
+x crash a
+x add a always flaky
+x add a failure noinit
+x add a failure good
+x del a
+S 110 2 2 1
+x add b always good
+x add a always good
+x err b
+x add d always good
+x add b always good
+x crash d
+x add b failure good
+x add b always flaky
+x add d always good
+x err a
+S 111 3 2 1
+x add d always bad
+x del d
+x ok d
+x names
+x del b
+S 112 2 0 0
+x add d failure good
+x names
+x ok d
+x names
+x names
+x add c never noinit
+S 113 3 0 2
+x add c always good
+x names
+x crash c
+x names
+x crash c
+x del c
+x err c
+x crash c
+x del c
+x del c
+S 114 3 1 1
+x ok b
+x crash a
+x crash c
+x del a
+x crash d
+x add d failure good
+x add c never good
+x crash c
+x add a failure good
+x ok c
+S 115 3 1 0
+x crash c
+x crash b
+x crash c
+x add b never good
+x crash b
+x ok c
+S 116 2 0 2
+x crash a
+x crash c
+x del b
+x crash d
+x add c always flaky
+x crash c
+S 117 9 1 2
+x crash c
+x ok a
+x crash b
+x del d
+x del b
+x crash c
+x add b never flaky
+x crash b
+x del b
+x add b failure sup
+S 118 2 0 0
+x ok d
+x err d
+x ok c
+x add d always good
+x err d
+x crash b
+x crash d
+x crash d
+x ok d
+x add a always good
+x add b always good
+S 119 2 0 0
+x crash a
+x add c failure bad
+x err c
+x add c always good
+x add c never bad
+x crash c
+S 120 3 2 2
+x add a always noinit
+x add d always noinit
+x crash d
+x add d failure good
+x names
+x add a failure good
+x crash a
+x err d
+x add c never sup
+S 121 9 3 1
+x add a always bad
+x del a
+x err a
+x names
+x ok a
+S 122 9 2 0
+x del b
+x ok d
+x names
+x crash c
+x add c always good
+x add a always good
+x del c
+x crash a
+x names
+S 123 2 1 0
+x add d failure stubborn
+x del d
+x add d always noinit
+x ok c
+x ok d
+x crash d
+x crash d
+x add c never sup
+x err d
+x crash d
+x add c failure good
+S 124 9 1 1
+x add b never good
+x crash b
+x err b
+x del b
+x add c failure sup
+x crash b
+x ok a
+x crash d
+x add a failure good
+x add a never sup
+x ok c.1
+S 125 9 2 2
+x add c failure good
+x crash c
+x add b always good
+x crash b
+x del c
+x ok c
+x names
+x add a failure good
+x add a always stubborn
+S 126 9 1 1
+x crash d
+x ok b
+x add a always sup
+x names
+x names
+x add d never good
+x crash d
+S 127 9 1 2
+x err a
+x crash b
+x add b always good
+x crash b
+x add d always flaky
+S 128 9 0 2
+x ok a
+x add b failure sup
+x crash b.1
+x add d failure good
+x del b
+x add c never good
+S 129 9 2 2
+x del c
+x del b
+x names
+x add d never good
+x add d never sup
+x add d never bad
+x add a failure sup
+x crash a.1
+x ok d.1
+x add a never sup
+x add a failure bad
+x add c failure stubborn
+S 130 2 1 2
+x crash c
+x err c
+x add d always good
+x crash d
+x add d always good
+x crash d
+S 131 3 2 0
+x ok d
+x add b failure sup
+x add a failure good
+x add b always good
+x crash a
+S 132 9 0 2
+x del d
+x add a always sup
+x crash a.1
+x crash a.1
+x err a.1
+x crash a.1
+x add a always flaky
+x del c
+x ok a
+x crash a
+S 133 9 2 0
+x crash b
+x add c always sup
+x crash c.2
+x add a failure sup
+x crash a.2
+x add c never good
+x crash c
+x add a failure noinit
+x add c never good
+S 134 9 1 2
+x ok d
+x add b always sup
+x add d failure good
+x del a
+x crash b.2
+x crash d
+x crash d
+x err a
+x crash b.2
+x add a always good
+S 135 9 1 0
+x add d failure noinit
+x add d always noinit
+x names
+x del d
+x ok d
+x crash d
+x add a never bad
+x names
+x del d
+x err d
+x ok d
+S 136 9 3 1
+x crash b
+x add b failure good
+x crash b
+x crash b
+x crash b
+x crash b
+x add d failure good
+x names
+x add b always good
+x add c never sup
+x add d failure good
+x add a always good
+S 137 9 3 2
+x crash c
+x err c
+x crash c
+x add a always sup
+x ok a.1
+x crash a.1
+x crash a.1
+S 138 3 1 0
+x ok d
+x del c
+x add a always noinit
+x add c failure good
+x ok c
+x names
+S 139 9 1 0
+x del c
+x ok a
+x ok b
+x crash a
+x add a always bad
+x names
+x del a
+S 140 9 0 0
+x ok a
+x add a failure flaky
+x add c always good
+x add a always good
+x crash c
+x names
+x ok a
+x ok a
+x names
+x add b always sup
+x add b failure sup
+x del a
+S 141 9 1 2
+x add a never flaky
+x err b
+x crash a
+x add c failure good
+x ok c
+x add b failure noinit
+x names
+x crash a
+x del c
+x names
+x err b
+x ok a
+S 142 9 1 1
+x ok a
+x crash c
+x err d
+x add c always sup
+x err d
+x add a failure bad
+x err a
+x add d always good
+x add d always good
+x ok d
+x add b failure good
+S 143 9 0 0
+x crash a
+x del d
+x err b
+x add c never noinit
+x ok c
+x err c
+x add a always sup
+x add b always good
+x crash b
+x names
+S 144 9 0 2
+x add c failure stubborn
+x add d never good
+x add a failure flaky
+x del a
+x ok a
+x add d never flaky
+S 145 3 0 1
+x add b always good
+x add a never stubborn
+x err a
+x add d failure good
+x add d failure bad
+x add a always sup
+x crash a.2
+x add d failure good
+x add b failure sup
+x add d failure good
+x add b never bad
+x crash d
+S 146 9 1 0
+x add b failure sup
+x crash b.1
+x add b always flaky
+x err b
+x crash b.1
+x crash b.1
+x add a always good
+S 147 9 0 2
+x add c always sup
+x crash c.1
+x add c failure sup
+x ok a
+x crash c.2
+x add a always sup
+x del a
+x crash c.2
+S 148 9 1 0
+x del c
+x add d never bad
+x add c always stubborn
+x ok c
+x del d
+x crash d
+x add a failure good
+S 149 9 0 2
+x crash d
+x del c
+x err a
+x crash c
+x crash b
+x crash c
+x ok d
+x add a never good
+x add d failure stubborn
+S 150 3 0 0
+x del b
+x del b
+x crash d
+x del b
+x names
+x err b
+x crash b
+x add d always good
+S 151 9 1 1
+x crash a
+x add a failure good
+x names
+x crash a
+x add b always good
+x del a
+S 152 9 0 0
+x add d never stubborn
+x add d never sup
+x ok d.2
+x ok d
+x crash b
+x ok d.2
+x add d always sup
+x ok d
+S 153 3 1 2
+x add d always bad
+x add a always good
+x crash a
+x err d
+x ok a
+S 154 9 2 0
+x add d always stubborn
+x del d
+x ok d
+x crash d
+x crash d
+x err d
+S 155 9 1 0
+x crash b
+x ok a
+x add d never sup
+x add a failure stubborn
+x err d.2
+x add a always good
+x crash d.2
+x del a
+x crash a
+x ok d.2
+x crash d.2
+S 156 9 0 0
+x add d failure good
+x add c always sup
+x add c failure good
+x add c always bad
+x crash c
+x add b always good
+x add b failure bad
+x del c
+x add a never good
+S 157 9 2 0
+x del d
+x add c never stubborn
+x del c
+x ok c
+x add a always flaky
+x ok c
+x crash a
+x add b never sup
+S 158 9 0 0
+x err b
+x add c never good
+x add d never good
+x crash d
+x del b
+x del c
+x add c always good
+S 159 9 3 0
+x ok a
+x crash b
+x add d always good
+x crash d
+x add c always flaky
+x err c
+S 160 9 2 2
+x del d
+x crash c
+x add b always good
+x add c never noinit
+x crash b
+x add a never good
+x ok a
+x ok b
+x ok c
+x crash a
+x ok a
+x crash c
+S 161 2 0 2
+x crash d
+x crash d
+x ok d
+x names
+x add a always stubborn
+x crash a
+x err a
+x err a
+x crash a
+x add c failure sup
+x ok a
+x del a
+S 162 9 3 0
+x crash c
+x crash c
+x add a always good
+x crash b
+x err a
+x crash a
+x crash a
+x err b
+x names
+x crash a
+x del a
+x add a never good
+S 163 3 1 0
+x names
+x names
+x add b always good
+x err a
+x err b
+x err b
+S 164 9 1 2
+x crash c
+x err b
+x add a always sup
+x add a never good
+x del b
+x crash a
+x add d always good
+x add d always sup
+x add d never bad
+S 165 9 1 0
+x add c always good
+x del c
+x add a never good
+x err a
+x add b never flaky
+x names
+x add a always flaky
+x add b failure good
+x add d always sup
+x del a
+x add d always bad
+S 166 9 0 2
+x crash b
+x crash a
+x add d never bad
+x del d
+x names
+x ok d
+x crash d
+x add d never bad
+x crash d
+x add c always good
+x del d
+S 167 9 2 0
+x add b never good
+x add b failure flaky
+x add a failure noinit
+x del a
+x del b
+S 168 3 1 0
+x add d always bad
+x crash d
+x crash d
+x ok d
+x add d failure stubborn
+x crash d
+x ok d
+x add a never sup
+x add b always stubborn
+x del d
+x del c
+x add b always sup
+S 169 9 3 2
+x ok b
+x add c always bad
+x del c
+x crash c
+x add d never good
+x err c
+x add b always bad
+S 170 9 1 1
+x add c always good
+x add b failure stubborn
+x names
+x add c always flaky
+x crash b
+S 171 9 3 0
+x crash b
+x crash b
+x names
+x add d always bad
+x del d
+x add c always good
+x names
+x crash d
+S 172 9 3 0
+x add c always noinit
+x crash c
+x add d always noinit
+x ok c
+x crash c
+x add c always bad
+x add d never noinit
+x add a never good
+x ok d
+x crash c
+x crash c
+S 173 9 2 2
+x ok c
+x names
+x add b always good
+x add d always bad
+x names
+x crash d
+x names
+x ok b
+x names
+S 174 9 1 1
+x add c always sup
+x add a always bad
+x add b always good
+x crash d
+x crash a
+x ok b
+S 175 3 0 1
+x crash c
+x del b
+x err a
+x crash b
+x ok c
+x crash d
+x del c
+x add b failure flaky
+S 176 9 2 0
+x add a always noinit
+x del a
+x add b always sup
+x err c
+x crash b
+x del b
+x err a
+x crash b.1
+x add d always sup
+x add d always good
+x add c never good
+S 177 9 1 1
+x crash c
+x add b always sup
+x crash b.2
+x err b
+x del b
+x add d always good
+S 178 9 1 2
+x crash b
+x err d
+x ok d
+x crash b
+x err d
+x err b
+x del b
+S 179 9 1 0
+x names
+x add c always sup
+x add c always good
+x err c
+x err c
+x crash c.2
+x add c always flaky
+x add d failure flaky
+x add a failure stubborn
+x add a failure good
+S 180 9 1 1
+x crash b
+x err a
+x err b
+x add b always sup
+x crash b.2
+x add d always sup
+S 181 2 1 0
+x crash c
+x crash a
+x add a always flaky
+x err a
+x del a
+S 182 9 2 0
+x del c
+x ok c
+x crash c
+x ok c
+x crash a
+x crash c
+x add d always good
+S 183 2 1 2
+x add c failure good
+x ok c
+x add c always flaky
+x add d failure sup
+x err c
+x add d always good
+x crash c
+x add b always good
+x crash d
+S 184 3 0 0
+x crash b
+x names
+x add d failure noinit
+x err d
+x crash d
+S 185 9 2 0
+x err b
+x ok a
+x add d failure stubborn
+x crash d
+x add d always bad
+x ok d
+x err d
+x crash d
+x ok d
+x crash b
+x add c always good
+x add d always sup
+S 186 9 2 2
+x add d always sup
+x ok d.2
+x add a always bad
+x del a
+x add c always good
+x crash d.2
+x add b always flaky
+x err a
+x names
+S 187 2 3 1
+x ok a
+x crash c
+x del c
+x add c always good
+x add c failure good
+x ok c
+x err c
+x ok c
+x del c
+x add a always flaky
+S 188 3 2 1
+x del d
+x del c
+x crash a
+x add b always good
+x add a failure stubborn
+x crash b
+x add b never good
+S 189 9 0 1
+x crash c
+x del d
+x add d always good
+x del d
+x add b always sup
+x del b
+x ok d
+x add a failure sup
+x crash a.1
+x ok a.1
+x del b
+S 190 3 1 0
+x add c never good
+x ok c
+x ok c
+x add c failure stubborn
+x crash c
+x add a failure good
+x add c always good
+x ok c
+x crash a
+x add a never good
+S 191 9 3 1
+x add c always good
+x crash c
+x ok c
+x crash a
+x add b always stubborn
+x ok b
+x crash c
+x add c never bad
+x add b never flaky
+x names
+x crash c
+x add c always stubborn
+S 192 9 3 2
+x add c always flaky
+x crash c
+x crash c
+x del c
+x err c
+x del c
+S 193 9 2 0
+x ok b
+x err c
+x crash a
+x add b always sup
+x add c never bad
+x add c failure sup
+x add c always good
+x ok c.1
+x add d always noinit
+S 194 9 1 0
+x add b never sup
+x add c always good
+x add d always good
+x add d failure good
+x del b
+x add c always good
+x names
+x add b always stubborn
+x crash b
+x crash a
+x crash b.1
+x add d failure flaky
+S 195 9 2 2
+x crash a
+x add d always noinit
+x add a never noinit
+x ok a
+x ok a
+x del d
+x crash d
+S 196 9 1 1
+x names
+x ok a
+x ok d
+x names
+x ok d
+x crash a
+S 197 9 1 0
+x add d always noinit
+x crash d
+x add d always sup
+x crash d
+x err d
+x add c failure good
+x add c never good
+x ok d
+x err d
+x crash d
+S 198 9 2 0
+x ok a
+x add b always noinit
+x crash b
+x add c always noinit
+x crash c
+x err c
+x add b always good
+x crash b
+x add c failure good
+x ok a
+x add b always good
+x crash b
+S 199 9 1 0
+x add d always good
+x add d always good
+x crash d
+x add a always bad
+x err d
+x add b always flaky
+x crash b
+x add a always bad
+x crash a
+x add d never good
+S 200 2 1 0
+x crash a
+x add b failure good
+x add c always good
+x crash b
+x add a always good
+x ok a
+x crash b
+S 201 2 3 2
+x ok c
+x ok d
+x add c always sup
+x err c.2
+x ok c.2
+S 202 2 1 0
+x names
+x del b
+x add c always good
+x add a always sup
+x add d failure good
+x add a always sup
+x err d
+x ok a.2
+x add d never good
+S 203 9 0 1
+x add a never flaky
+x crash a
+x crash a
+x add d always flaky
+x add a always flaky
+x crash a
+x add b failure good
+x ok a
+x err a
+x ok a
+S 204 2 1 0
+x ok a
+x names
+x add b always flaky
+x add c never good
+x add b always good
+x crash c
+S 205 9 2 0
+x add a always noinit
+x add d always noinit
+x add d failure good
+x ok a
+x crash d
+x add a always sup
+x add a failure sup
+x crash a.1
+x add a never sup
+S 206 9 3 2
+x add b always flaky
+x crash b
+x add b always good
+x crash b
+x add c always good
+x ok c
+S 207 9 1 1
+x add a always noinit
+x names
+x add b failure good
+x add c failure good
+x del c
+x crash b
+x err c
+x add a failure noinit
+x add d always bad
+x err a
+S 208 9 2 0
+x names
+x ok a
+x add b always good
+x add d never stubborn
+x add b failure good
+x add c failure good
+x add a never good
+x add d never sup
+S 209 9 0 1
+x add b failure sup
+x crash b.1
+x add a never sup
+x err d
+x add a never good
+x add c always good
+S 210 3 0 0
+x ok d
+x crash a
+x err c
+x del c
+x ok d
+x add c failure stubborn
+x add a always good
+x add b always noinit
+x add a always good
+x names
+S 211 9 2 1
+x add d always flaky
+x del d
+x add b always sup
+x crash d
+x crash d
+x add a never flaky
+S 212 9 1 0
+x crash d
+x ok b
+x add d never good
+x add d never sup
+x del c
+x crash d.1
+x crash d
+x ok d
+x crash c
+x add a always flaky
+x add b never bad
+S 213 9 0 1
+x del d
+x add a always noinit
+x add a always flaky
+x ok a
+x add c never sup
+x del a
+S 214 9 2 0
+x err d
+x crash d
+x add c always good
+x add b always good
+x err b
+x add d always flaky
+x add a never sup
+x crash b
+x crash c
+x add d always flaky
+x add d never good
+x crash d
+S 215 9 1 0
+x crash c
+x add a always good
+x add a failure good
+x add d never good
+x crash d
+x crash a
+x add b always bad
+x err d
+x names
+x ok a
+S 216 9 3 1
+x add a failure good
+x add d always flaky
+x add c always noinit
+x err d
+x err a
+x crash a
+x del d
+S 217 9 3 2
+x crash b
+x add a always stubborn
+x add b never noinit
+x ok c
+x ok a
+x crash c
+S 218 9 3 0
+x add d failure good
+x add d always good
+x err d
+x add d always sup
+x ok d
+S 219 2 0 0
+x crash c
+x crash a
+x add c always noinit
+x crash c
+x add b always good
+x crash b
+x names
+x err b
+S 220 9 1 0
+x add c always bad
+x ok c
+x names
+x add c always good
+x crash c
+x err c
+x names
+S 221 3 1 0
+x crash d
+x names
+x add a never sup
+x add d never good
+x add a never sup
+x err a.1
+x del a
+x crash d
+x crash a.1
+S 222 9 3 2
+x add b always noinit
+x add a never noinit
+x ok a
+x del a
+x names
+x err b
+x add c always stubborn
+x ok c
+x del d
+S 223 9 2 2
+x add c always good
+x add b never sup
+x add c failure sup
+x err c
+x crash b
+x add b always good
+x crash b
+x crash c
+x add b always good
+x add b always good
+x add b never good
+S 224 9 1 0
+x err c
+x add b always flaky
+x crash b
+x err b
+x add a failure noinit
+S 225 9 0 0
+x ok b
+x crash d
+x del d
+x crash c
+x crash b
+x add b always good
+x del b
+x err d
+x ok a
+x crash c
+S 226 3 3 0
+x add c failure noinit
+x add a failure good
+x add a always good
+x add b always good
+x add c always flaky
+x crash d
+x add b always good
+x names
+S 227 2 3 0
+x del b
+x err a
+x crash a
+x crash a
+x add c always good
+x err c
+x add d never good
+x del c
+S 228 9 3 1
+x del a
+x add b always good
+x add a always good
+x crash a
+x crash d
+x crash a
+x names
+x add c failure good
+x ok a
+x crash d
+x ok a
+S 229 9 3 2
+x add c always good
+x add b failure flaky
+x names
+x ok c
+x crash b
+x crash c
+x ok b
+x add b failure good
+x crash a
+x add c never stubborn
+x crash b
+x names
+S 230 9 0 2
+x crash a
+x ok d
+x add c always flaky
+x del c
+x crash c
+x add c always good
+x add b never good
+x add b always stubborn
+S 231 2 1 0
+x add b always noinit
+x add d always sup
+x add d always good
+x del b
+x ok c
+x add c always bad
+S 232 9 0 0
+x add a never sup
+x err a.2
+x ok a.2
+x add c never good
+x add b always sup
+S 233 9 2 0
+x names
+x del b
+x crash c
+x add a never stubborn
+x crash a
+x add d never good
+x del a
+x names
+x ok b
+x add d always stubborn
+S 234 9 1 0
+x err a
+x del c
+x add d failure stubborn
+x del d
+x add b always flaky
+x err b
+x add b failure sup
+x crash d
+x add c always bad
+x del d
+S 235 9 3 1
+x crash c
+x names
+x names
+x del b
+x err d
+x add b always sup
+x err b.2
+x err b.2
+x crash b.2
+x add d always good
+x add c always noinit
+S 236 3 2 0
+x crash d
+x crash d
+x crash d
+x add b always good
+x err b
+x err b
+x err b
+x add d always bad
+x ok d
+x ok b
+S 237 3 0 2
+x err d
+x crash c
+x add c failure flaky
+x add a never good
+x crash a
+x names
+x crash a
+x add d failure sup
+x add d always good
+S 238 9 1 2
+x crash c
+x ok b
+x ok a
+x add b never good
+x ok b
+S 239 9 2 0
+x ok b
+x add b never bad
+x add a always good
+x ok b
+x del a
+x add d failure good
+x del b
+S 240 2 1 0
+x ok b
+x err d
+x ok a
+x err b
+x add a failure bad
+x crash a
+x add a never flaky
+x add d failure sup
+x crash d
+S 241 9 1 2
+x err d
+x add a failure good
+x del a
+x err a
+x add d always sup
+x add c failure good
+x add d always good
+S 242 9 0 2
+x err d
+x err d
+x add d always good
+x crash d
+x add d always sup
+x names
+x err d.1
+x ok d.1
+x add d always flaky
+x add d always sup
+S 243 9 2 2
+x add a never good
+x crash a
+x ok a
+x del a
+x add a always noinit
+x del c
+x add b always noinit
+x crash a
+x crash b
+S 244 2 1 0
+x crash b
+x err b
+x add a failure flaky
+x add d never good
+x err a
+x add d always good
+x add d never good
+x add b always flaky
+x add c always sup
+x err a
+x del d
+S 245 9 1 0
+x crash a
+x add d failure good
+x ok d
+x crash d
+x crash d
+x add a never bad
+x add d failure sup
+x add a failure sup
+x add a failure good
+S 246 9 2 2
+x ok c
+x crash c
+x add d always good
+x add a always stubborn
+x crash d
+S 247 9 0 0
+x ok b
+x add c never noinit
+x names
+x add b always sup
+x add a never good
+x add b never good
+x ok b.2
+x ok b
+x ok a
+x ok a
+S 248 9 2 2
+x del a
+x crash d
+x add c failure bad
+x crash c
+x add a failure sup
+x add c failure good
+x crash a.1
+x err a.1
+x crash a.1
+x del c
+x ok c
+x ok c
+S 249 3 3 0
+x crash b
+x err c
+x err a
+x del c
+x ok c
+S 250 3 1 0
+x crash b
+x add d always stubborn
+x err d
+x add d always good
+x err d
+x add a never sup
+x del a
+x add a failure good
+x add a always stubborn
+x add b always sup
+x add c never noinit
+S 251 3 2 0
+x del c
+x err b
+x add c always sup
+x err d
+x add b always good
+x err c.1
+x add c never stubborn
+x crash c
+x del b
+S 252 9 3 2
+x del c
+x add b failure stubborn
+x ok b
+x add b never good
+x crash b
+x del b
+S 253 9 3 0
+x ok d
+x add b always good
+x names
+x del b
+x add d always good
+x add d always bad
+x err b
+x del b
+x del a
+S 254 2 1 1
+x del c
+x crash d
+x crash a
+x add c always good
+x ok c
+x add d always bad
+x names
+x del c
+S 255 9 1 1
+x add a always good
+x add a never good
+x add a never good
+x ok a
+x add b never bad
+x add d never good
+x add d always stubborn
+S 256 2 1 0
+x del d
+x add a never good
+x names
+x crash a
+x ok a
+x ok a
+x err a
+x crash a
+x ok a
+x names
+x crash a
+x crash a
+S 257 2 1 2
+x add d failure sup
+x add a failure flaky
+x names
+x crash a
+x add a never good
+x add a failure good
+x add a always sup
+x add a always good
+x crash a.2
+x del a
+x crash a
+S 258 9 3 0
+x del a
+x add c never flaky
+x add d failure good
+x add d failure sup
+x names
+x add c always good
+x names
+x err b
+x add d failure stubborn
+x ok d
+x err a
+x del d
+S 259 9 1 1
+x add a always sup
+x add d always sup
+x del d
+x ok d.2
+x add b never sup
+x ok d.2
+x del b
+x crash d.2
+x add d never sup
+x crash a.2
+x add c always good
+x names
+S 260 3 1 1
+x del b
+x add c always stubborn
+x crash c
+x crash c
+x add b never flaky
+x ok c
+x err c
+S 261 9 0 0
+x add b never good
+x add a always stubborn
+x add d always noinit
+x err b
+x add b always good
+x crash d
+x add c always good
+x del c
+x add b never flaky
+x add b never bad
+S 262 9 0 0
+x del c
+x ok a
+x add b always bad
+x crash b
+x del b
+x add b failure good
+x crash b
+x add a always flaky
+x err b
+x ok b
+S 263 3 2 1
+x ok a
+x del c
+x err d
+x crash b
+x crash c
+x ok a
+S 264 9 1 2
+x ok c
+x add d failure good
+x crash d
+x err d
+x ok d
+x names
+x crash d
+x add b always stubborn
+x ok d
+S 265 9 1 0
+x names
+x ok c
+x add c never good
+x add d failure good
+x err c
+S 266 9 0 0
+x add c always flaky
+x del c
+x add a never good
+x add a always good
+x ok c
+x add d never bad
+S 267 9 1 1
+x add a failure sup
+x ok a.2
+x add d failure flaky
+x err d
+x add a always good
+x add b always bad
+x add d always good
+x add d never good
+x ok b
+S 268 9 0 0
+x add b never bad
+x err b
+x crash b
+x err b
+x ok b
+x ok b
+x add d failure bad
+x add a failure good
+x add d never noinit
+x err d
+x add a always good
+S 269 2 3 2
+x add d always good
+x crash d
+x add d always bad
+x add c always sup
+x del c
+x err d
+S 270 2 1 0
+x names
+x crash b
+x add d always stubborn
+x crash d
+x add a failure stubborn
+x del a
+x del a
+x err a
+x crash a
+x add b failure flaky
+S 271 9 1 2
+x del b
+x crash c
+x crash a
+x add b always noinit
+x add a always sup
+x ok a.1
+x add d always bad
+x crash b
+x del a
+x del b
+x add c never stubborn
+S 272 9 0 0
+x add a always good
+x ok a
+x add c failure sup
+x add a always good
+x crash d
+x ok c.2
+x names
+S 273 9 2 0
+x names
+x add b always good
+x err b
+x names
+x add c failure good
+x add b always stubborn
+x add a always good
+x names
+x add b failure flaky
+S 274 3 0 0
+x del c
+x err b
+x crash b
+x ok b
+x crash a
+x add d failure stubborn
+x add b always flaky
+x ok b
+x add a never good
+x crash a
+x del c
+S 275 9 0 1
+x del a
+x names
+x add c always sup
+x add a failure sup
+x add b always noinit
+x ok c.2
+x crash a.1
+x err a.1
+x del b
+x del a
+x ok a.1
+S 276 9 1 0
+x del d
+x crash a
+x err b
+x ok c
+x del c
+x del a
+x crash c
+S 277 9 2 2
+x names
+x ok c
+x ok d
+x add d failure stubborn
+x names
+x del d
+x add d never bad
+x add c failure good
+x del d
+x err c
+S 278 9 2 1
+x add a always good
+x add a failure good
+x crash a
+x del a
+x err a
+x err a
+x crash d
+x ok b
+x crash a
+x crash a
+S 279 2 1 1
+x crash a
+x add d never sup
+x add d failure good
+x add c never noinit
+x names
+x ok d
+x names
+x add a always good
+x err c
+x add d always good
+S 280 3 2 1
+x add b always good
+x add c never flaky
+x names
+x err b
+x names
+x crash c
+x add d always sup
+x add d always sup
+S 281 2 3 1
+x del b
+x add a always good
+x crash a
+x crash a
+x add d failure sup
+x crash d.1
+x del a
+S 282 3 1 1
+x add b always bad
+x err b
+x crash b
+x add d always sup
+x add c always flaky
+x add b always good
+x crash d.1
+x err d.1
+x crash b
+x crash d.1
+S 283 9 2 2
+x add d failure sup
+x err d.1
+x names
+x names
+x add b always stubborn
+x crash b
+x add d never good
+x del d
+x crash d.1
+S 284 9 2 1
+x add b always good
+x crash b
+x add b failure good
+x add a always good
+x ok b
+x add c always sup
+S 285 3 2 1
+x names
+x add a failure noinit
+x crash a
+x crash d
+x crash a
+x err a
+x crash a
+S 286 9 0 0
+x crash a
+x crash a
+x add d failure good
+x add b never noinit
+x del d
+x del b
+x crash d
+x err d
+x crash d
+S 287 9 3 0
+x ok b
+x err b
+x del d
+x crash c
+x crash b
+x add c always good
+x err b
+S 288 9 1 0
+x add b never noinit
+x err b
+x add d always good
+x err d
+x add c never sup
+x add a always bad
+x add b always good
+x err b
+x add b failure sup
+x crash b
+S 289 9 0 0
+x add c always flaky
+x add a never stubborn
+x add a always sup
+x add a always good
+x add b always sup
+x ok a
+x crash b.1
+x err d
+x add b always good
+S 290 3 1 2
+x crash b
+x add d failure good
+x err d
+x add a never good
+x add a always good
+x crash a
+S 291 9 1 0
+x ok d
+x add c always good
+x add b never sup
+x crash b.1
+x err c
+x crash c
+S 292 9 0 0
+x crash a
+x add c always good
+x add a always stubborn
+x err b
+x err a
+x names
+x crash a
+x del c
+x ok c
+S 293 9 1 2
+x add a never stubborn
+x names
+x err a
+x crash a
+x add c always good
+x crash b
+x add a always bad
+x crash a
+x del a
+x add b failure good
+x del a
+x crash a
+S 294 9 1 0
+x add b failure good
+x add c never good
+x err c
+x crash a
+x add d failure stubborn
+x del d
+x crash a
+x del b
+x del d
+x add d never flaky
+S 295 9 1 0
+x crash b
+x ok c
+x crash c
+x add b always good
+x add d never flaky
+x err a
+x del b
+x ok d
+x err b
+x add d never sup
+x crash d.2
+S 296 9 0 2
+x err d
+x del d
+x add b always good
+x del b
+x err b
+x ok a
+x add c always good
+x crash c
+x add b always flaky
+x crash b
+S 297 3 2 0
+x crash d
+x add d always good
+x add a failure good
+x add c never stubborn
+x add b always good
+x add a always sup
+x ok b
+x ok a.1
+S 298 9 1 1
+x err b
+x add b failure good
+x crash b
+x crash b
+x add a failure stubborn
+S 299 3 0 2
+x crash b
+x ok b
+x err c
+x err b
+x del d
+S 300 3 2 1
+x crash b
+x err b
+x ok c
+x ok d
+x err d
+x del b
+x add c always flaky
+x err c
+S 301 9 1 0
+x ok d
+x add c always good
+x del c
+x add a always noinit
+x add b never good
+x crash d
+x crash b
+x err b
+x ok b
+x add c failure good
+x add a always good
+S 302 9 3 1
+x ok d
+x crash d
+x add a always good
+x err a
+x err a
+x names
+x add d failure sup
+x add d always good
+x crash b
+S 303 3 0 0
+x crash b
+x crash c
+x add b always noinit
+x add d always flaky
+x names
+x add a always noinit
+S 304 3 1 2
+x crash c
+x add b failure good
+x names
+x add a never sup
+x add d always bad
+x add b always flaky
+x add b failure bad
+x ok a.1
+S 305 3 3 1
+x crash d
+x del a
+x crash c
+x add b never good
+x names
+x add d never good
+x names
+x crash d
+x names
+x add c failure good
+x crash b
+S 306 3 3 1
+x err a
+x crash d
+x ok b
+x names
+x crash a
+x crash c
+S 307 9 0 0
+x crash a
+x del d
+x err a
+x names
+x add d always sup
+S 308 9 1 0
+x crash a
+x ok c
+x ok b
+x ok c
+x add d failure good
+x names
+x crash d
+x add a always stubborn
+x err d
+x add b failure stubborn
+x add d failure stubborn
+x err a
+S 309 9 1 1
+x add d never stubborn
+x err d
+x ok d
+x crash c
+x ok d
+x add b always good
+x err b
+S 310 2 1 0
+x crash d
+x add d failure flaky
+x add a never noinit
+x del d
+x add b never good
+S 311 9 1 0
+x add d always sup
+x ok d.2
+x add d never stubborn
+x del d
+x crash d.2
+x del c
+x del d
+x crash d.2
+x add b failure flaky
+x err d
+S 312 9 3 2
+x del c
+x crash b
+x ok c
+x names
+x del b
+S 313 9 1 0
+x add a failure good
+x add c always bad
+x add c always good
+x add a always flaky
+x add d never good
+x del d
+x names
+x ok c
+x add d always flaky
+x add a always good
+S 314 2 0 0
+x add c always good
+x del c
+x err c
+x add d always flaky
+x add d never good
+x add b always good
+x add a always good
+S 315 3 2 0
+x names
+x ok a
+x add d always flaky
+x crash d
+x ok d
+x add c always flaky
+x err c
+x del d
+x ok d
+S 316 9 1 2
+x ok a
+x add c never good
+x ok b
+x add b always good
+x ok b
+x crash b
+x err c
+x names
+x del c
+x ok c
+x add d always flaky
+S 317 9 2 1
+x add b always stubborn
+x add a always good
+x ok b
+x add b always flaky
+x add b failure bad
+x crash a
+x crash b
+x add b always noinit
+S 318 3 1 1
+x add b failure sup
+x crash b.1
+x add c always noinit
+x ok c
+x del c
+x add c always sup
+S 319 3 2 1
+x crash a
+x add b always good
+x add a always good
+x err a
+x err b
+x add a failure good
+S 320 3 1 1
+x add d failure noinit
+x del c
+x crash d
+x add a never noinit
+x err a
+x crash d
+x add b always good
+x err b
+x add c failure good
+x ok c
+S 321 9 3 1
+x add a always sup
+x add b failure sup
+x ok b.2
+x add a always stubborn
+x add c always stubborn
+x add d always good
+x del b
+x add a always flaky
+x del d
+x add c always good
+x crash b.2
+S 322 9 2 0
+x add b failure noinit
+x add d always noinit
+x err d
+x crash a
+x crash b
+S 323 9 0 0
+x add c failure stubborn
+x names
+x crash c
+x err c
+x add c always good
+x crash d
+S 324 9 1 1
+x add d failure good
+x crash d
+x ok c
+x crash d
+x names
+x add b failure bad
+x crash d
+x add a always good
+x add d never bad
+x names
+x crash b
+x add c never sup
+S 325 3 1 2
+x add d always stubborn
+x crash d
+x names
+x add c never good
+x del c
+x crash c
+x ok a
+x err c
+x add a always good
+x crash a
+x crash c
+x crash a
+S 326 2 3 0
+x err d
+x crash c
+x crash b
+x add d failure bad
+x add b always good
+x add a always good
+x crash a
+x add a always sup
+x add b always good
+S 327 9 0 1
+x crash b
+x crash a
+x add b failure flaky
+x crash b
+x ok b
+x add c always good
+x del c
+x del c
+S 328 3 1 0
+x add a failure good
+x crash a
+x del a
+x crash a
+x del a
+S 329 2 3 2
+x crash b
+x ok d
+x crash c
+x names
+x add d never good
+x add c failure good
+x ok c
+x crash c
+x ok d
+x add b failure sup
+x add b never good
+x err b
+S 330 9 3 0
+x del d
+x crash c
+x add c never bad
+x add b never good
+x names
+x add a never good
+x add a never sup
+x del c
+x ok b
+x names
+x names
+x add c always good
+S 331 2 1 2
+x crash c
+x del c
+x crash b
+x add a never sup
+x del a
+x del a
+x add d always good
+x add c always good
+S 332 3 1 1
+x add d always good
+x add b never good
+x add b always good
+x crash d
+x crash d
+x crash d
+x err b
+x crash b
+x ok a
+x crash d
+x del d
+x crash d
+S 333 9 3 0
+x names
+x crash d
+x add a never sup
+x add c never sup
+x add a failure noinit
+x add a failure stubborn
+x ok a
+x err d
+S 334 3 3 2
+x add a never flaky
+x crash a
+x crash b
+x err b
+x add c never good
+S 335 2 1 1
+x crash a
+x del c
+x ok c
+x ok a
+x del a
+x add d always good
+x ok d
+x crash d
+x add b always good
+S 336 3 3 2
+x add b never good
+x add b always stubborn
+x ok b
+x add c failure good
+x crash a
+x add a never good
+x crash a
+x add c always flaky
+S 337 3 0 0
+x crash d
+x del c
+x add a failure sup
+x del a
+x crash a.2
+x names
+x ok a.2
+x add d failure sup
+x del a
+x del a
+x names
+x crash d
+S 338 9 1 2
+x ok d
+x add b always sup
+x add b failure flaky
+x names
+x del b
+S 339 9 1 0
+x names
+x add d always bad
+x add c never sup
+x crash c
+x err d
+x add b failure noinit
+x names
+x add b failure sup
+x add b always sup
+S 340 2 3 1
+x crash a
+x ok b
+x err b
+x add c never sup
+x crash c.2
+x add b always sup
+x del c
+x ok c.2
+x ok b.2
+x err c.2
+x ok b.2
+S 341 9 1 0
+x crash c
+x add d always good
+x add d failure sup
+x ok d.2
+x ok d.2
+x crash d.2
+x ok c
+x add d always good
+x add b failure good
+S 342 9 3 0
+x add d failure good
+x add d always flaky
+x crash d
+x crash b
+x del d
+x add a never good
+x crash d
+x add c failure good
+S 343 9 0 0
+x ok c
+x add b always good
+x add c always good
+x crash c
+x err b
+x del c
+x crash c
+x add d always flaky
+x ok d
+x add d always flaky
+S 344 9 1 1
+x crash b
+x add a always bad
+x add c always bad
+x err c
+x err a
+x ok a
+x ok c
+x add a always bad
+x ok b
+x add c never good
+x ok a
+S 345 9 0 0
+x crash b
+x err a
+x add c never sup
+x add d always flaky
+x add a failure flaky
+x del a
+x add b failure good
+S 346 9 3 1
+x err a
+x del c
+x del a
+x del c
+x add d always bad
+x add a always flaky
+x crash a
+x add d failure good
+x add c never stubborn
+x add c always good
+S 347 9 2 1
+x add c never stubborn
+x add a never good
+x err a
+x crash d
+x ok c
+x del c
+x add d never flaky
+S 348 3 2 0
+x add c failure good
+x crash c
+x add c always good
+x crash c
+x err c
+S 349 9 0 0
+x add c always good
+x add d always good
+x err b
+x add b never good
+x add a always good
+S 350 3 1 2
+x crash d
+x add a always good
+x add b never stubborn
+x crash a
+x crash b
+x crash a
+x del b
+x add a never good
+x del b
+x crash a
+x ok a
+x del a
+S 351 2 3 2
+x crash b
+x err b
+x del c
+x add a always sup
+x crash a.1
+x add d failure good
+S 352 9 2 2
+x crash c
+x err d
+x add c never sup
+x crash c.2
+x add a failure good
+x ok a
+x ok b
+x del c
+x add b failure bad
+S 353 9 2 0
+x crash b
+x add d never sup
+x del d
+x err d.1
+x names
+x crash a
+S 354 2 1 2
+x crash a
+x add c never noinit
+x ok c
+x add c never good
+x add b never good
+x add b always good
+x add b never good
+x crash c
+x ok b
+x add c never stubborn
+x crash c
+x crash b
+S 355 9 1 0
+x crash a
+x add d never flaky
+x err d
+x add b failure good
+x add c failure noinit
+x add c failure good
+S 356 3 2 0
+x add a always stubborn
+x err a
+x names
+x add b always stubborn
+x add a always good
+x del b
+x add c failure good
+x names
+x add d always good
+x del b
+x crash b
+S 357 2 1 0
+x crash b
+x del a
+x err d
+x add d always flaky
+x add b never stubborn
+x names
+x err b
+S 358 9 1 0
+x names
+x add c never good
+x add b never stubborn
+x crash b
+x crash b
+x del c
+x ok c
+x ok c
+x crash b
+x del b
+S 359 9 1 1
+x add a never good
+x add c never good
+x add c always sup
+x ok c.2
+x add a failure sup
+x add b never good
+x names
+x add c failure good
+x crash c.2
+S 360 9 2 0
+x crash a
+x crash c
+x add d never bad
+x crash d
+x err d
+x ok d
+x del d
+x err b
+x ok d
+S 361 2 1 0
+x del d
+x del d
+x ok c
+x crash c
+x crash a
+x add c never bad
+x add b never bad
+x del b
+x crash b
+S 362 9 2 0
+x ok d
+x add c always good
+x add b failure noinit
+x ok c
+x crash b
+x ok c
+x ok b
+x add c always stubborn
+x add b always flaky
+x add c always stubborn
+x add d always good
+S 363 2 3 0
+x add a never good
+x crash a
+x ok a
+x add c never flaky
+x del c
+x add a always good
+x names
+x ok a
+S 364 9 1 0
+x del c
+x crash b
+x err a
+x crash c
+x names
+x add c always good
+x add b never sup
+x add a failure flaky
+S 365 3 1 2
+x add c never flaky
+x crash c
+x ok c
+x del c
+x add c always good
+S 366 9 0 0
+x add d failure sup
+x del d
+x ok a
+x crash d.1
+x add b failure stubborn
+x add b never sup
+x crash d.1
+x add d failure good
+x add d always good
+x ok d
+x add b failure bad
+S 367 9 0 1
+x crash b
+x crash b
+x err b
+x add a never good
+x crash a
+x add a always sup
+x add b failure good
+x del a
+x add a always sup
+S 368 9 2 0
+x crash c
+x add a never noinit
+x crash d
+x add b never good
+x ok a
+x crash a
+x err b
+x ok b
+x add c always good
+x add b failure stubborn
+S 369 3 3 1
+x add b never flaky
+x crash b
+x err d
+x add b always noinit
+x add b failure noinit
+x err c
+x ok b
+S 370 9 3 0
+x crash b
+x add c always good
+x add d failure noinit
+x err d
+x ok a
+x crash d
+S 371 2 3 0
+x crash b
+x del b
+x add b never sup
+x del b
+x add d failure sup
+x crash b.2
+x add c always noinit
+x err c
+x err d.1
+x add c always sup
+x crash b.2
+x err c
+S 372 9 3 2
+x crash d
+x del b
+x add b always good
+x del b
+x del b
+x names
+x crash b
+x add d always good
+x add a failure bad
+x add a always sup
+x add a always sup
+x ok a.1
+S 373 3 1 0
+x names
+x add b always good
+x add a failure sup
+x ok a.2
+x add c always stubborn
+x add b always stubborn
+x ok a.2
+x add a always good
+S 374 3 2 0
+x del b
+x add a always stubborn
+x err a
+x del a
+x add b always good
+S 375 9 2 2
+x add b always good
+x crash b
+x add a never bad
+x ok b
+x add d failure sup
+x err a
+x add d always noinit
+x crash a
+x del d
+S 376 9 3 2
+x add d always good
+x names
+x err d
+x add d failure good
+x add d never good
+x crash d
+x add d always noinit
+S 377 2 0 0
+x crash d
+x crash d
+x crash b
+x err d
+x err c
+x add c always good
+x ok c
+x add a always good
+x add d never stubborn
+x crash a
+x err d
+S 378 3 3 0
+x names
+x add c failure good
+x del b
+x add c always good
+x err c
+x add a always sup
+x add a never good
+x add a failure good
+x del c
+x names
+S 379 9 1 0
+x add d failure bad
+x del d
+x crash d
+x names
+x add c always flaky
+x crash d
+x err c
+S 380 9 3 2
+x del a
+x crash d
+x names
+x add c never noinit
+x add a always sup
+x add a always bad
+x add c always noinit
+x err c
+x err a.1
+x err c
+S 381 3 3 1
+x add c never flaky
+x add b failure sup
+x crash a
+x crash b.2
+x err c
+x ok b.2
+x del b
+x ok b.2
+x add d failure good
+S 382 3 2 2
+x add c never good
+x err c
+x crash c
+x add b failure good
+x err d
+x add a never sup
+x crash b
+x err a
+x add c always flaky
+x add a always good
+x del c
+x add d never good
+S 383 2 1 0
+x names
+x add c failure stubborn
+x crash c
+x add c always good
+x crash c
+x add b always good
+x crash a
+S 384 9 2 0
+x add c always good
+x ok b
+x add b always flaky
+x add b always good
+x del b
+x add b always good
+x add a never good
+x ok c
+x add c failure sup
+S 385 9 2 1
+x crash c
+x del c
+x crash c
+x del b
+x add b failure sup
+x ok b.2
+x crash b.2
+S 386 9 3 0
+x ok b
+x del d
+x err b
+x add d failure good
+x add d failure good
+x add d always good
+S 387 9 1 0
+x add b always good
+x crash d
+x del b
+x add b always good
+x ok b
+x add c always stubborn
+x add b always bad
+x crash b
+x del b
+x crash b
+S 388 9 1 0
+x add d always good
+x add b always sup
+x err d
+x crash a
+x crash c
+S 389 9 1 1
+x ok c
+x crash a
+x names
+x del b
+x add d always good
+S 390 9 3 2
+x add a always good
+x names
+x del a
+x err a
+x ok a
+x del a
+x add d always good
+x del c
+x add d always noinit
+x add b failure flaky
+x ok b
+S 391 9 1 1
+x add a failure good
+x add b failure noinit
+x ok a
+x crash a
+x add c never flaky
+S 392 9 0 0
+x add d never sup
+x add d never good
+x ok b
+x crash d.1
+x ok d
+x del d
+S 393 2 2 0
+x add b failure good
+x add b always good
+x crash b
+x names
+x crash b
+x ok b
+x crash b
+x crash b
+x add c always good
+x add a failure stubborn
+x add a never flaky
+S 394 2 1 0
+x crash d
+x err b
+x ok a
+x crash a
+x add c always sup
+x add d never good
+x crash d
+S 395 9 1 0
+x err c
+x crash b
+x add c always sup
+x crash d
+x err c.2
+x ok c.2
+x crash c.2
+x add b never noinit
+S 396 9 1 1
+x names
+x del a
+x add c never sup
+x crash d
+x add d always good
+x ok d
+x add a never flaky
+x add b failure good
+x add d always bad
+x err c.1
+x add d never sup
+x err b
+S 397 9 3 0
+x crash b
+x add a never good
+x err a
+x add c always good
+x crash c
+x crash c
+x err b
+x crash c
+x err c
+x add a never flaky
+x add c failure flaky
+S 398 9 2 1
+x err c
+x names
+x add b failure sup
+x add a failure bad
+x crash b.1
+x add d always good
+S 399 2 3 2
+x crash d
+x crash d
+x crash d
+x ok b
+x add b always good
+x add a always noinit
+x names
+x del a
+x names
+x add b failure bad
+x del b

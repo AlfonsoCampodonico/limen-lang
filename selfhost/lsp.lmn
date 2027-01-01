@@ -1148,7 +1148,7 @@ fn members(a: Analysis, p: refs.Program, c: typecheck.Checked, e: ast.Expr, safe
     }
     let methods = match t {
         TGroup(r) => [item(2, "go", "go(fn() -> {show(r)}) -> ()")],
-        TNamed(n, _) => {
+        TNamed(n, _) | TRefined(n, _) | TDistinct(n, _) => {
             // methods declared with `self: n`, in this file or another
             // module, those struct embedding promotes included
             let pre = n + "::"

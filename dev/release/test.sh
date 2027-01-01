@@ -107,7 +107,8 @@ mode() {
       (cd test && python3 mcp_stdio.py "$limen" && python3 mcp_timeout.py "$limen") &&
       python3 test/sandbox.py "$limen" &&
       python3 test/limits.py "$limen" &&
-      python3 test/packages.py "$limen"
+      python3 test/packages.py "$limen" &&
+      python3 test/compat.py "$limen"
       ;;
     grammar) PATH="$(dirname "$limen"):$PATH" sh grammar/check-suite.sh ;;
   esac

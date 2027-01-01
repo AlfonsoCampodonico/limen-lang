@@ -1,0 +1,9 @@
+{
+  "kind": "errs",
+  "file": "distinct-value-taken.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0106"
+  ]
+}

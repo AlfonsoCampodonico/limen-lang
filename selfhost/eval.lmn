@@ -1289,6 +1289,7 @@ fn compare(op: ast.BinOp, c: Int) -> Bool {
 // tests it.
 fn matches(self: Ev, v: eval_value.Value, t: types.Ty, p: ast.Pat) -> Bool {
     match p.desc {
+        PBytes(_) => panic("a byte pattern becomes reads in lowering"),
         PWild | PBind(_) | PRest(_) => true,
         PInt(n) => eval_value.int_of(v) == n,
         PBool(b) => eval_value.bool_of(v) == b,

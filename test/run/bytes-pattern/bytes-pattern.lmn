@@ -1,0 +1,68 @@
+// Every form an item of a byte pattern has.
+bits Flags: UInt8 {
+    fin: Bool at 0,
+    syn: Bool at 1,
+    kind: UInt8 at 4..=7,
+}
+
+bits Head: UInt16 {
+    size: UInt16 at 0..=11,
+    version: UInt8 at 12..=15,
+}
+
+fn b(xs: List[Int]) -> Bytes {
+    bytes(xs)
+}
+
+fn numbers(x: Bytes) -> Str {
+    match x {
+        bytes[a: u8, b: i8, c: u16_be, d: u16_le, e: i16_be, f: i16_le] => "{a} {b} {c} {d} {e} {f}",
+        bytes[a: u24_be, b: u24_le, c: u32_be, d: u32_le, e: i32_be, f: i32_le] => "{a} {b} {c} {d} {e} {f}",
+        bytes[a: u64_be, b: u64_le, c: i64_be, d: i64_le] => "{a} {b} {c} {d}",
+        _ => "none",
+    }
+}
+
+fn shape(x: Bytes) -> Str {
+    match x {
+        bytes[] => "empty",
+        bytes[7] => "a seven",
+        bytes[one] => "one byte, {one}",
+        bytes["PING", 0x0d, 0x0a] => "ping",
+        bytes["GET ", ..path] => "get {path.to_str()}",
+        bytes["a longer literal than eight bytes", ..] => "long",
+        bytes[0x0102: u16_be, ..] => "big",
+        bytes[0x0102: u16_le, x, ..] => "little, then {x}",
+        bytes[-2: i32_be, 1 | 2 as n] => "minus two, {n}",
+        bytes[_: u24_be, 0xabcdef: u24_le, ..] => "three",
+        bytes[.., 0xff] => "ends in ff",
+        bytes[..body, 0x1234: u16_be, last] => "{body} before the end, {last}",
+        _ => "{x.len()} bytes",
+    }
+}
+
+fn packed(x: Bytes) -> Str {
+    match x {
+        bytes[Flags { syn: true, kind, .. }: Flags, ..] => "syn of kind {kind}",
+        bytes[Head { version: 4, size }: Head(u16_be), ..] => "version 4, {size}",
+        bytes[h: Head(u16_le), f: Flags] => "{h} {f}",
+        _ => "none",
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(numbers(b([255, 255, 1, 2, 1, 2, 255, 254, 255, 254])))
+    out.print(numbers(b([1, 2, 3, 1, 2, 3, 255, 0, 0, 1, 255, 0, 0, 1, 255, 255, 255, 254, 254, 255, 255, 255])))
+    out.print(numbers(bytes_of(255, 32)))
+    out.print(numbers(bytes_of(255, 31)))
+    for x in ["", "PING\r\n", "PING\r", "GET /a", "GET", "a longer literal than eight bytes, and more", "a longer literal than eight byteZ"] {
+        out.print(shape(x.to_bytes()))
+    }
+    for x in [[7], [8], [1, 2], [2, 1, 9], [255, 255, 255, 254, 2], [255, 255, 255, 254, 3], [0, 0, 0, 239, 205, 171], [3, 4, 255], [18, 52, 5], [9, 9, 18, 52, 5]] {
+        out.print(shape(b(x)))
+    }
+    for x in [[0x52, 1], [0x40, 9], [0x41, 0x20], [0x34, 0x10, 0x71], [0, 0, 0, 0]] {
+        out.print(packed(b(x)))
+    }
+}

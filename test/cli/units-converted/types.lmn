@@ -1,0 +1,14 @@
+use json
+
+pub struct Spec {
+    pub size: Int,
+    pub id: Id,
+}
+
+pub struct Id {
+    pub n: Int,
+}
+
+pub fn to(x: Spec) -> json.Value {
+    json.to_value(x)
+}

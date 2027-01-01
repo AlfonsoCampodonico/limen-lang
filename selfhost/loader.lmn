@@ -786,10 +786,12 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, h
 // where that build found them. `files` and `placed` are the whole program's,
 // so each file has the number it had, and each module the ids and names; the
 // modules not in `full` are parsed without their bodies, or with `copies` with
-// those other modules get copies of (parser.parse_file_lazy). None when a module
+// those other modules get copies of (parser.parse_file_lazy). `embed_roots`: the
+// directories the files that a module embeds may come from, by its path; the
+// result's inputs are the embed calls, each read. None when a module
 // has a mistake or uses something else than it did: the load of the whole
 // program says what there is to say.
-pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Placed], want: Map[Int, Bool], full: Map[Int, Bool], copies: Bool, tm: Option[phases.Timer]) -> Option[Program] {
+pub fn load_part(fs: Fs, place: disk.Place, std: Map[Str, Str], files: List[diag.Source], placed: List[Placed], want: Map[Int, Bool], full: Map[Int, Bool], copies: Bool, embed_roots: Map[Str, List[Str]], tm: Option[phases.Timer]) -> Option[Program] {
     let t0 = phases.now(tm)
     let trusted = package.parse(-1, "<std>/limen.toml", std.get("limen.toml") ?? "").map(|m| m.trust) ?? []
     // (in the order `loaded` renames them)
@@ -841,9 +843,21 @@ pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Plac
         Some(v) => rename.outer_items(v.0),
         None => map(),
     }
-    let apart = par.tasks(views, |x| {
-        let (m, v) = x
-        let cx = rename.Context { module: m, mods: v, views: seen_by, own: rename.own_items(m.items), gens: [], found: map(), trusted, olds: [], outer: if m.name == "" { map() } else { outer } }
+    let mut read: List[(rename.Module, Map[Str, rename.Module], List[embeds.Call])] = []
+    let mut inputs: List[Input] = []
+    for (m, v) in views {
+        let roots = embed_roots.get(m.path)
+        let calls = if full.contains(m.file) && !rename.is_std(m) { embeds.calls(fs, place, m.path, roots, files[m.file].text, m.items) } else { [] }
+        // (the first one in its module)
+        if !calls.is_empty() && roots.is_none() {
+            return None
+        }
+        read.push((m, v, calls))
+        inputs = inputs + calls.map(|c| Embed(m.path, roots, c))
+    }
+    let apart = par.tasks(read, |x| {
+        let (m, v, calls) = x
+        let cx = rename.Context { module: m, mods: v, views: seen_by, own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted, olds: [], outer: if m.name == "" { map() } else { outer } }
         renamed_module({ st with next_id: m.file * block() + block() / 2 }, cx, files[m.file].text, [])
     })
     let mut items: List[ast.Item] = []
@@ -863,7 +877,7 @@ pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Plac
     let packages = placed.flat_map(|p| p.package.map(|x| [(p.name, x)]) ?? [])
     let uses = views.map(|x| (x.0.file, x.1.values().map(|m| m.name)))
     let _ = phases.mark(tm, "rename", t0)
-    Some({ failed(files, []) with items: items + promoted, warnings, packages, uses, next_id, forwarders: promoted.map(rename.item_name) })
+    Some({ failed(files, []) with items: items + promoted, warnings, packages, uses, next_id, forwarders: promoted.map(rename.item_name), inputs: Some(inputs) })
 }
 
 struct RenamedModule {
@@ -1410,6 +1424,9 @@ fn vias(f: ast.IfaceDecl) -> List[ast.FnDecl] {
 // check it where a value comes in): `Port$from(v: Int) -> Result[Port, Str]`,
 // which `Port.from(v)` calls, and `Port$to(x: Port) -> Int`. Inside
 // `Port$from`, `#refine(v)` is `v` as a `Port`, which no program can write.
+// A distinct type without a range, `type UserId = distinct Int`, has nothing
+// to check, so `UserId$from(v: Int) -> UserId`, and its `@decode` is
+// `UserId$check(v: Int) -> Result[UserId, Str]`, which never fails.
 fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
     let sp = r.span
     let e = |d: ast.ExprDesc| ast.Expr { desc: d, span: sp, id: 0 }
@@ -1448,7 +1465,7 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
         },
     }
     let body = if conds.is_empty() { block(ok) } else { block(e(EIf(cond, block(ok), Some(fail(msg))))) }
-    let fn_item = |name: Str, p: Str, pty: ast.TyExpr, ret: ast.TyExpr, b: ast.Block, conv: Str| IFn(ast.FnDecl {
+    let fn_item = |name: Str, p: Str, pty: ast.TyExpr, ret: ast.TyExpr, b: ast.Block, conv: Option[Str]| IFn(ast.FnDecl {
         name: a.name + "$" + name,
         span: a.span,
         generics: [],
@@ -1466,15 +1483,24 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
         deprecated: None,
         plat: None,
         konst: None,
-        convert: Some((conv, sp)),
+        convert: conv.map(|c| (c, sp)),
         export: None,
         forall: [],
         contracts: [],
     })
-    [
-        fn_item("from", "v", a.body, ast.TyExpr { desc: TyName("Result", [self_ty, named("Str")]), span: sp }, body, "decode"),
-        fn_item("to", "x", self_ty, a.body, ast.Block { stmts: [], tail: Some(e(EVar("x"))), span: sp }, "encode"),
-    ]
+    let checked = |name: Str| fn_item(name, "v", a.body, ast.TyExpr { desc: TyName("Result", [self_ty, named("Str")]), span: sp }, body, Some("decode"))
+    // a distinct value is made its base by `#base(x)`, as `#refine(v)` makes one
+    let as_base = if r.distinct {
+        let let_r = ast.Stmt { desc: SLet(false, "r", sp, Some(a.body), e(ECall(e(EVar("#base")), [e(EVar("x"))]))), span: sp }
+        ast.Block { stmts: [let_r], tail: Some(e(EVar("r"))), span: sp }
+    } else {
+        block(e(EVar("x")))
+    }
+    let to = fn_item("to", "x", self_ty, a.body, as_base, Some("encode"))
+    if r.limited() {
+        return [checked("from"), to]
+    }
+    [checked("check"), to, fn_item("from", "v", a.body, self_ty, ast.Block { stmts: [let_r], tail: Some(e(EVar("r"))), span: sp }, None)]
 }
 
 // The functions a `bits` type comes with, written beside it. A program

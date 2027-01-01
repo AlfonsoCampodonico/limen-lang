@@ -1,0 +1,400 @@
+0 | . | . | +d ok | +a ok | +b ok | -a -b -d ok
+1 | . | . | +a.1 +a.2 ok | +a.1 . | +b ok | a,b | -a.1 -a.2 -b ok
+2 |  | . | no | . | . | +a ok | -a ok
+3 | . | . | . | +c ok | +d ok | -c . | . | +b ok | +c ok | -c . | no | no | gaveup
+4 | !b notup | +b ok | taken | . | . | +a ok | a | taken | . | +b ok | . | -b ok
+5 | +a ok | +a . | +a . | +b ok | -a yes | . | -b yes | !d notup | ok
+6 | +d.1 +d.2 ok | +b ok | b,d | . | full | full | . | -b -d.1 -d.2 ok
+7 | . | +d.1 +d.2 ok | +d.1 . | +c ok | +d.1 +d.2 -d.2 . | -c -d.1 -d.2 ok
+8 |  |  | . | . | +d ok | +c ok | !b notup | -d yes | . | -c ok
+9 | +c ok | -c yes |  | +b ok | . | . | +b . | no | . | !a notup | -b ok
+10 | +b ok | +c.1 +c.2 ok | +a ok | a,b,c | +d ok | . | taken | taken | . | -a -b -c.1 -c.2 ok
+11 | !c notup | . | +b ok | taken | +a ok | -a -b ok
+12 | . | . | +b ok | . | +a ok | . | -a ok
+13 | +a ok | !a !a !a . | . | down | . | down | down | no | . | . | . | down | gaveup
+14 | . | . | . | !a notup | no | . | . | . | no | +d ok | -d ok
+15 | +c ok | . | . | . | . | +d ok | -d yes | . | +d ok | -d ok
+16 | . | +a ok | +a . | +c ok | +b ok | no | . | . | +d ok | -a -d . | . | ok
+17 | +a.1 +a.2 ok | +a.2 . | a | taken | . | -a.1 -a.2 ok
+18 | . | +d.1 +d.2 ok | +d.2 . | +d.1 +d.2 -d.1 . | +c ok | +b ok | taken | +d.2 . | -b -c -d.1 -d.2 ok
+19 | no | +d ok | +b.1 +b.2 ok | +b.2 . | +c ok | -b.1 -b.2 -c -d ok
+20 | . | +d ok | !c notup | . | no | +a.1 +a.2 ok | +c ok | +b ok | . | . | +c ok | -a.1 -a.2 -b -c ok
+21 |  | . | !a notup | . | !d notup | no | . | +c ok | no | +b ok | -b -c ok
+22 | . | !b notup | +a ok | a | +a . | +c ok | +b ok | taken | -a -b -c ok
+23 | +d.1 +d.2 ok | +d.1 . | no | -d.1 -d.2 yes | . | . | ok
+24 | . | . | +b.1 +b.2 ok | +b.2 . | taken | !a notup | -b.1 -b.2 ok
+25 | . | . | +b ok | -b yes | . | . | ok
+26 | +b ok | b | . | . | no | no |  | . | . | ok
+27 | . | +d ok | +c.1 +c.2 ok | +c.2 . | full | full | . | -c.1 -c.2 -d ok
+28 | . | . | +c.1 +c.2 ok | -c.1 -c.2 yes | +c ok | taken | +b.1 +b.2 ok | full | . | full | -b.1 -b.2 -c ok
+29 | no | . | . | +a ok | +b ok | taken | a,b | -a -b ok
+30 | !d notup | +a ok | +c ok | -c yes | . | taken | . | +b ok | . | +a . | . | down | gaveup
+31 | +b.1 +b.2 ok | +b.1 . | +b.1 +b.2 -b.2 . | +a ok | no | +c ok | -b.1 -b.2 -c . | ok
+32 | . |  | +a ok | !a . |  | +d ok | . | . | . | -d ok
+33 | . | +d ok | +c ok | !b notup | . | c,d | -c -d ok
+34 | no | . | no |  | +b ok | +c ok | +a ok | -a -b -c ok
+35 | +a.1 +a.2 ok | -a.1 -a.2 yes | . | +d ok | +d . | . | +a ok | -d . |  | ok
+36 | . | . | +b ok | +b . | b | b | taken | -b ok
+37 | no | +d ok | taken | -d yes | . | . | no | . | +d.1 +d.2 ok | -d.1 -d.2 ok
+38 | +c ok | . | . | . | . | . | . | +b ok | . | -b ok
+39 |  | . | +b ok | b | taken | -b yes | . | +c.1 +c.2 ok | +c.1 . | c | +d.1 +d.2 ok | +b ok | -b -c.1 -c.2 -d.1 -d.2 ok
+40 | +d ok | +d . | +d . | +a ok | . | -d ok
+41 | +d.1 +d.2 ok | taken | -d.1 -d.2 yes | +b ok | -b yes | ok
+42 | . | . | no | . | . | ok
+43 | no | . | +a ok | -a yes | +b ok | -b yes | . | ok
+44 | no | . | . | . | . | ok
+45 | no | . | +c.1 +c.2 ok | +c.1 . | +c.1 +c.2 -c.2 . | . | +a ok | full | -c.1 -c.2 . | . | . | gaveup
+46 | . | +c ok | +b ok | taken | +a ok | full | full | -c yes | taken | taken | a,b | -a -b ok
+47 | +b.1 +b.2 ok | taken | . | . | taken | . | -b.1 -b.2 ok
+48 | no |  | no | . | . | +b ok | +b . | . | taken | +a ok | -a -b ok
+49 | no | +c.1 +c.2 ok | c | +a.1 +a.2 ok | +b ok | . | +a.1 . | -a.1 -a.2 -c.1 -c.2 ok
+50 |  | +c ok | +b ok | +c . | . | taken | . | b | . | . | down | . | gaveup
+51 | +b ok | !a notup | +a ok | taken | +d ok | taken | -a -b -d ok
+52 | +a ok | . | . | . | no | +b ok | . | . | . | +d ok | . | +c.1 +c.2 ok | -c.1 -c.2 -d ok
+53 | no | +c ok | !b notup | . | . | . | ok
+54 | no | +c ok | +c . | +b ok | -c . | +a.1 +a.2 ok | -a.1 -a.2 yes | . | no | ok
+55 | . | . | . | . | no | no | . | . | . | ok
+56 | . | no |  | no | . | +b ok | +c.1 +c.2 ok | b,c | no | -c.1 -c.2 yes | -b ok
+57 | +d.1 +d.2 ok | -d.1 -d.2 yes | . | +a ok | . | . | gaveup
+58 | . | . | +a ok | . | +c.1 +c.2 ok | taken | a,c | -a -c.1 -c.2 ok
+59 | . | . | +c.1 +c.2 ok | +c.1 . | +c.1 +c.2 -c.2 . | -c.1 -c.2 ok
+60 | +b ok | !c notup | . | . | taken | no | b | . | -b ok
+61 | no | +a ok | +b ok | +a . | +c ok | +d ok | -a -b -c . | . | . | . | . | gaveup
+62 | no | . | +a ok | +c ok | full | full | full | full | -c yes | -a ok
+63 | . | . | . | +c ok | taken | -c ok
+64 |  | . | . | . | . | . | +b.1 +b.2 ok | +c ok | -b.1 -b.2 -c ok
+65 | . | +d ok | +d . | +a ok | -a . | . | . | gaveup
+66 | . | !c notup | no | . | +c.1 +c.2 ok | -c.1 -c.2 ok
+67 | +a.1 +a.2 ok | taken | +b ok | +c ok | +b . | +d ok | +c . | taken | -a.1 -a.2 -b -c -d ok
+68 | no | . | . | +a ok | -a yes | ok
+69 | no | . | . | . | . | . | . |  | +c ok | -c ok
+70 | . | +b.1 +b.2 ok | taken | . | . | +b.2 . | -b.1 -b.2 ok
+71 | . | . | . | . | . | . | +c ok | -c yes | no | . | . | ok
+72 | . | +c.1 +c.2 ok | !b notup | !a notup | taken | c | . | c | +c.1 . | -c.1 . | gaveup
+73 | +b ok | !c notup | . | +a ok | . | +c ok | -b -c ok
+74 | . | . | . | . | . | +c.1 +c.2 ok | +c.2 . | +d ok | -c.1 -c.2 -d ok
+75 | +c ok | +c . | . | . | . | . | !d notup | ok
+76 | . | +c ok | +c . | . | . | . | . | . | gaveup
+77 | . | +b ok | +c ok | +b . | . | -b ok
+78 |  | +a ok | +b ok | full | full | +b . | full | full | full | -a -b ok
+79 | . | +c ok | !b notup | . | c | -c ok
+80 | . | +d ok | . | +c ok | -d yes | +d ok | +d . | -c . | +c ok | +c . | . |  | gaveup
+81 | . | +c ok | -c yes | +c ok | . |  | no | . | ok
+82 | . | . | no | . | no | no |  | +d ok | +d . | +d . | +d . | -d ok
+83 | +c ok | +b ok | taken | +a ok | -c yes | +d ok | . | +b.1 +b.2 ok | -a -b.1 -b.2 -d ok
+84 | . | +c ok | +d ok | +d . | +a ok | . | +b.1 +b.2 ok | . | -b.1 -b.2 -c -d ok
+85 | . | . | . | . | no | +a.1 +a.2 ok | +a.1 . | +a.1 +a.2 -a.2 . | +a.1 . | +a.1 +a.2 -a.2 . | +a.1 . | -a.1 -a.2 ok
+86 | . | +b ok | b | +c ok | . | . | !c notup | +c ok | . | . | . | -b ok
+87 | +b ok | +a.1 +a.2 ok | a,b | +a.2 . | a,b | +b . | -a.1 -b . | . | +b.1 +b.2 ok | taken | taken | -b.1 -b.2 ok
+88 | . | . | . | . |  | . | +c ok | +b.1 +b.2 ok | -b.1 -b.2 . | . | no | down | gaveup
+89 | no | +a ok | +b ok | full | +a . | a,b | full | -a -b ok
+90 | . | . | . | . | . | . | . | . | . | +a ok | +b ok | -a -b ok
+91 | . | +b ok | +b . | +b . | +c ok | -b -c ok
+92 | . | . | +c ok | no | . | . | . | no | . | . | . | ok
+93 | no | no | . | no | . | +c ok | -c ok
+94 | . | . | +b ok | +c ok | -b yes | !b notup | -c ok
+95 | . | no | +d ok | d | +a ok | -a . |  | ok
+96 | . | . | . | . | . | . | +d ok | d | -d ok
+97 | . | . | +d ok | +c ok | full | full | . | -d ok
+98 | +a ok | +b ok | +b . | -a . | . | . |  | +c.1 +c.2 ok | . | -c.1 -c.2 ok
+99 | . | +b ok | . | !b !b . | . | +c.1 +c.2 ok | taken | no | -c.1 -c.2 ok
+100 |  | +b ok | taken | +c ok | +a.1 +a.2 ok | -a.1 -a.2 -b -c ok
+101 | . | +d.1 +d.2 ok | +b ok | !a notup | +c ok | +d.1 . | -b yes | +c . | -c -d.1 -d.2 ok
+102 | +b ok | . | !d notup | no | . | +a ok | . | taken | taken | -a ok
+103 | . | . | +c ok | +c . | +c . | no | +c . | . | down | . | gaveup
+104 | no | +b.1 +b.2 ok | -b.1 -b.2 yes | . | . | ok
+105 | . | . | no | . | +d ok | -d ok
+106 | . | . | +c ok | +c . | +b ok | . | -c ok
+107 | . | !c notup | . | +d ok | +b ok | -b -d ok
+108 | . | . | . | +c ok | . | . | . | +a ok | -a ok
+109 | . | +a ok | +a . | taken | taken | taken | -a yes | ok
+110 | +b ok | +a ok | +b . | full | full | . | full | full | full | +a . | -a -b ok
+111 | +d ok | -d yes | . |  | no | ok
+112 | +d ok | d | . |  |  | !c notup | ok
+113 | +c ok | c | . |  | . | no | . | . | no | no | ok
+114 | . | . | . | no | . | +d ok | +c ok | . | +a ok | . | -a -d ok
+115 | . | . | . | +b ok | . | . | ok
+116 | . | . | no | . | +c ok | . | ok
+117 | . | . | . | no | no | . | +b ok | . | no | +b.1 +b.2 ok | -b.1 -b.2 ok
+118 | . | . | . | +d ok | . | . | . | . | . | down | down | gaveup
+119 | . | +c ok | . | down | down | . | gaveup
+120 | !a notup | !d notup | . | +d ok | d | +a ok | +a . | +d . | +c.1 +c.2 ok | -a -c.1 -c.2 -d ok
+121 | +a ok | -a yes | . |  | . | ok
+122 | no | . |  | . | +c ok | +a ok | -c yes | +a . | a | -a ok
+123 | +d ok | -d yes | !d notup | . | . | . | . | +c.1 +c.2 ok | . | . | taken | -c.1 -c.2 ok
+124 | +b ok | . | . | no | +c.1 +c.2 ok | . | . | . | +a ok | taken | +c.1 . | -a -c.1 -c.2 ok
+125 | +c ok | +c . | +b ok | +b . | -c yes | . | b | +a ok | taken | -a -b ok
+126 | . | . | +a.1 +a.2 ok | a | a | +d ok | . | -a.1 -a.2 ok
+127 | . | . | +b ok | +b . | +d ok | -b -d ok
+128 | . | +b.1 +b.2 ok | +b.1 . | +d ok | -b.1 -b.2 yes | +c ok | -c -d ok
+129 | no | no |  | +d ok | taken | taken | +a.1 +a.2 ok | +a.1 . | . | taken | taken | +c ok | -a.1 -a.2 -c -d ok
+130 | . | . | +d ok | +d . | taken | . | ok
+131 | . | +b.1 +b.2 ok | +a ok | taken | +a . | -a -b.1 -b.2 ok
+132 | no | +a.1 +a.2 ok | +a.1 . | -a.2 . | . | . | +a ok | no | . | . | ok
+133 | . | +c.1 +c.2 ok | +c.2 . | +a.1 +a.2 ok | +a.2 . | taken | . | taken | taken | -a.1 -a.2 -c.1 -c.2 ok
+134 | . | +b.1 +b.2 ok | +d ok | no | +b.2 . | +d . | -b.1 -b.2 . | . | . | +a ok | -a ok
+135 | !d notup | !d notup |  | no | . | . | +a ok | a | no | . | . | -a ok
+136 | . | +b ok | +b . | +b . | +b . | . | +d ok | d | +b ok | +c.1 +c.2 ok | taken | +a ok | -a -b -c.1 -c.2 -d ok
+137 | . | . | . | +a.1 +a.2 ok | +a.1 . | +a.1 +a.2 -a.2 . | +a.1 . | -a.1 -a.2 ok
+138 | . | no | !a notup | +c ok | . |  | ok
+139 | no | . | . | . | +a ok | a | -a yes | ok
+140 | . | +a ok | +c ok | taken | -a . |  | . | . |  | down | down | no | gaveup
+141 | +a ok | . | . | +c ok | . | !b notup |  | . | no |  | . | . | ok
+142 | . | . | . | +c.1 +c.2 ok | . | +a ok | +a . | +d ok | taken | -a -c.1 -c.2 . | +b ok | -b ok
+143 | . | no | . | !c notup | . | . | +a.1 +a.2 ok | +b ok | -a.1 -a.2 . |  | gaveup
+144 | +c ok | +d ok | +a ok | -a yes | . | taken | -c -d ok
+145 | +b ok | +a ok | . | +d ok | taken | +a.1 +a.2 ok | +a.2 . | full | full | full | full | -a.1 -a.2 -b . | ok
+146 | +b.1 +b.2 ok | +b.1 . | taken | . | +b.1 +b.2 -b.2 . | +b.1 . | +a ok | -a -b.1 -b.2 ok
+147 | +c.1 +c.2 ok | +c.1 . | taken | . | -c.1 . | +a.1 +a.2 ok | -a.1 -a.2 yes | . | ok
+148 | no | +d ok | +c ok | +c . | -d yes | . | +a ok | -a -c ok
+149 | . | no | . | . | . | . | . | +a ok | +d ok | -a -d ok
+150 | no | no | . | no |  | . | . | +d ok | -d ok
+151 | . | +a ok | a | +a . | +b ok | -a yes | -b ok
+152 | +d ok | taken | . | . | . | . | +d.1 +d.2 ok | . | -d.1 -d.2 ok
+153 | +d ok | +a ok | +a . | -a . | . | ok
+154 | +d ok | -d yes | . | . | . | . | ok
+155 | . | . | +d.1 +d.2 ok | +a ok | +d.2 . | taken | +d.1 +d.2 -d.1 . | -a yes | . | +d.2 . | -d.1 . | gaveup
+156 | +d ok | +c.1 +c.2 ok | taken | taken | . | +b ok | taken | -c.1 -c.2 yes | +a ok | -a -b -d ok
+157 | no | +c ok | -c yes | . | +a ok | . | !a !a . | down | gaveup
+158 | . | +c ok | +d ok | . | no | -c yes | +c ok | -c ok
+159 | . | . | +d ok | +d . | +c ok | !c !c -d . | gaveup
+160 | no | . | +b ok | !c notup | +b . | +a ok | . | +b . | . | . | . | . | -b ok
+161 | . | . | . |  | +a ok | . | . | . | . | +c.1 +c.2 ok | . | no | -c.1 -c.2 ok
+162 | . | . | +a ok | . | +a . | +a . | +a . | . | a | . | no | down | gaveup
+163 |  |  | +b ok | . | +b . | . | gaveup
+164 | . | . | +a.1 +a.2 ok | taken | no | . | +d ok | taken | taken | -a.1 -a.2 -d ok
+165 | +c ok | -c yes | +a ok | . | +b ok | b | +a ok | taken | +d.1 +d.2 ok | -a yes | taken | -b -d.1 -d.2 ok
+166 | . | . | +d ok | -d yes |  | . | . | +d ok | . | +c ok | no | -c ok
+167 | +b ok | taken | !a notup | no | -b yes | ok
+168 | +d ok | +d . | . | . | down | . | . | down | down | no | no | down | gaveup
+169 | . | +c ok | -c yes | . | +d ok | . | +b ok | -b -d ok
+170 | +c ok | +b ok | b,c | taken | +b . | -b -c ok
+171 | . | . |  | +d ok | -d yes | +c ok | c | . | -c ok
+172 | !c notup | . | !d notup | . | . | +c ok | !d notup | +a ok | . | +c . | +c . | -a -c ok
+173 | . |  | +b ok | +d ok | b,d | +d . | b,d | +b . | b,d | -b -d ok
+174 | +c.1 +c.2 ok | +a ok | +b ok | . | +a . | -a -c.1 -c.2 . | ok
+175 | . | no | . | . | . | . | no | +b ok | -b ok
+176 | !a notup | no | +b.1 +b.2 ok | . | . | -b.1 -b.2 yes | . | . | +d.1 +d.2 ok | taken | +c ok | -c -d.1 -d.2 ok
+177 | . | +b.1 +b.2 ok | +b.2 . | . | -b.1 -b.2 yes | +d ok | -d ok
+178 | . | . | . | . | . | . | no | ok
+179 |  | +c.1 +c.2 ok | taken | . | . | +c.2 . | taken | +d ok | +a ok | taken | -a -c.1 -c.2 -d ok
+180 | . | . | . | +b.1 +b.2 ok | +b.2 . | +d.1 +d.2 ok | -b.1 -b.2 -d.1 -d.2 ok
+181 | . | . | +a ok | !a . | no | gaveup
+182 | no | . | . | . | . | . | +d ok | -d ok
+183 | +c ok | . | +c ok | +d.1 +d.2 ok | !c -d.1 -d.2 . | +d ok | . | +b ok | +d . | -b -d ok
+184 | . |  | !d notup | . | . | ok
+185 | . | . | +d ok | +d . | taken | . | . | . | . | . | +c ok | +d.1 +d.2 ok | -c -d.1 -d.2 ok
+186 | +d.1 +d.2 ok | +d.2 . | +a ok | -a yes | +c ok | +d.1 +d.2 -d.1 . | +b ok | . | b,c,d | -b -c -d.1 -d.2 ok
+187 | . | . | no | +c ok | taken | +c . | +c . | +c . | -c yes | +a ok | -a ok
+188 | no | no | . | +b ok | +a ok | +b . | taken | -a -b ok
+189 | . | no | +d ok | -d yes | +b.1 +b.2 ok | -b.1 -b.2 yes | . | +a.1 +a.2 ok | +a.1 . | -a.2 . | no | ok
+190 | +c ok | . | . | +c ok | +c . | +a ok | taken | . | . | down | gaveup
+191 | +c ok | +c . | +c . | . | +b ok | +b . | -b . | +c ok | +b ok | b,c | . | +c ok | -b -c ok
+192 | +c ok | !c !c !c . | . | no | . | no | ok
+193 | . | . | . | +b.1 +b.2 ok | +c ok | taken | taken | . | !d notup | -b.1 -b.2 -c ok
+194 | +b.1 +b.2 ok | +c ok | +d ok | taken | -b.1 -b.2 yes | taken | c,d | +b ok | +b . | . | . | taken | -b -c -d ok
+195 | . | !d notup | !a notup | . | . | no | . | ok
+196 |  | . | . |  | . | . | ok
+197 | !d notup | . | +d.1 +d.2 ok | . | . | +c ok | taken | . | . | . | -c -d.1 -d.2 ok
+198 | . | !b notup | . | !c notup | . | . | +b ok | +b . | +c ok | . | taken | +b . | -b -c ok
+199 | +d ok | taken | +d . | +a ok | -a . | down | . | down | . | down | gaveup
+200 | . | +b ok | +c ok | +b . | full | . | -c . | gaveup
+201 | . | . | +c.1 +c.2 ok | +c.2 . | +c.1 +c.2 -c.1 . | -c.1 -c.2 ok
+202 |  | no | +c ok | +a.1 +a.2 ok | full | full | . | +a.2 . | full | -a.1 -a.2 -c ok
+203 | +a ok | . | . | +d ok | +a ok | -d . | +b ok | . | . | . | -b ok
+204 | . |  | +b ok | +c ok | full | . | -b ok
+205 | !a notup | !d notup | +d ok | . | +d . | +a.1 +a.2 ok | taken | +a.1 . | taken | -a.1 -a.2 -d ok
+206 | +b ok | !b !b !b . | +b ok | +b . | +c ok | +c . | -b -c ok
+207 | !a notup |  | +b ok | +c ok | -c yes | +b . | . | !a notup | +d ok | . | -b -d ok
+208 |  | . | +b ok | +d ok | taken | +c ok | +a ok | taken | -a -b -c -d ok
+209 | +b.1 +b.2 ok | +b.1 . | +a.1 +a.2 ok | . | taken | +c ok | -a.1 -a.2 -b.1 -b.2 -c ok
+210 | . | . | . | no | . | +c ok | +a ok | !b notup | taken | a,c | -a -c ok
+211 | +d ok | -d yes | +b.1 +b.2 ok | . | . | +a ok | -a -b.1 -b.2 ok
+212 | . | . | +d ok | taken | no | . | . | . | . | +a ok | +b ok | -a -b ok
+213 | no | !a notup | +a ok | . | +c.1 +c.2 ok | no | -c.1 -c.2 ok
+214 | . | . | +c ok | +b ok | +b . | +d ok | +a.1 +a.2 ok | +b . | -a.1 -a.2 -b -d . | down | down | . | gaveup
+215 | . | +a ok | taken | +d ok | . | +a . | +b ok | . | a,b | -b . | gaveup
+216 | +a ok | +d ok | !c notup | !d !d !d -a . | . | . | no | ok
+217 | . | +a ok | !b notup | . | +a . | . | -a ok
+218 | +d ok | taken | +d . | taken | . | ok
+219 | . | . | !c notup | . | +b ok | . |  | . | gaveup
+220 | +c ok | +c . | c | taken | . | . |  | gaveup
+221 | . |  | +a.1 +a.2 ok | +d ok | taken | +a.1 . | -a.1 -a.2 yes | . | . | ok
+222 | !b notup | !a notup | . | no |  | . | +c ok | +c . | no | -c ok
+223 | +c ok | +b.1 +b.2 ok | taken | +c . | . | taken | . | +c . | taken | taken | taken | -b.1 -b.2 -c ok
+224 | . | +b ok | !b . | . | down | gaveup
+225 | . | . | no | . | . | +b ok | -b yes | . | . | . | ok
+226 | !c notup | +a ok | taken | +b ok | +c ok | . | full | a,b,c | -a -b -c ok
+227 | no | . | . | . | +c ok | +c . | +d ok | -c yes | -d ok
+228 | no | +b ok | +a ok | +a . | . | +a . | a,b | +c ok | +a . | . | -b -c . | ok
+229 | +c ok | +b ok | b,c | +c . | !b !b -c . | . | . | +b ok | . | +c ok | +b . | b,c | -b -c ok
+230 | . | . | +c ok | -c yes | . | +c ok | +b ok | taken | -b -c ok
+231 | !b notup | +d.1 +d.2 ok | taken | no | . | +c ok | -c -d.1 -d.2 ok
+232 | +a.1 +a.2 ok | +a.2 . | -a.1 . | down | down | gaveup
+233 |  | no | . | +a ok | . | +d ok | no | d | . | taken | -d ok
+234 | . | no | +d ok | -d yes | +b ok | !b . | down | . | down | no | gaveup
+235 | . |  |  | no | . | +b.1 +b.2 ok | +b.2 . | +b.1 +b.2 -b.1 . | +b.2 . | +d ok | !c notup | -b.1 -b.2 -d ok
+236 | . | . | . | +b ok | +b . | +b . | . | down | . | . | gaveup
+237 | . | . | +c ok | +a ok | . | c | . | +d.1 +d.2 ok | taken | -c -d.1 -d.2 ok
+238 | . | . | . | +b ok | . | ok
+239 | . | +b ok | +a ok | . | -a yes | +d ok | no | -d ok
+240 | . | . | . | . | +a ok | +a . | taken | +d.1 +d.2 ok | . | -a -d.1 -d.2 ok
+241 | . | +a ok | -a yes | . | +d.1 +d.2 ok | +c ok | taken | -c -d.1 -d.2 ok
+242 | . | . | +d ok | . | +d.1 +d.2 ok | d | +d.1 . | -d.2 . | +d ok | taken | -d ok
+243 | +a ok | . | . | no | !a notup | no | !b notup | . | . | ok
+244 | . | . | +a ok | +d ok | !a -d . | down | down | down | down | . | no | gaveup
+245 | . | +d ok | . | . | . | +a ok | +d.1 +d.2 ok | taken | taken | -a -d.1 -d.2 ok
+246 | . | . | +d ok | +a ok | +d . | -a -d ok
+247 | . | !c notup |  | +b.1 +b.2 ok | +a ok | taken | +b.2 . | . | . | . | -b.1 -b.2 ok
+248 | no | . | +c ok | +c . | +a.1 +a.2 ok | taken | +a.1 . | +a.1 +a.2 -a.2 . | +a.1 . | -c yes | . | . | -a.1 -a.2 ok
+249 | . | . | . | no | . | ok
+250 | . | +d ok | +d . | taken | . | down | no | down | down | down | down | gaveup
+251 | no | . | +c.1 +c.2 ok | . | +b ok | +c.1 . | taken | . | -b yes | -c.1 -c.2 ok
+252 | no | +b ok | . | +b ok | . | no | ok
+253 | . | +b ok | b | -b yes | +d ok | taken | . | no | no | -d ok
+254 | no | . | . | +c ok | +c . | +d ok | c,d | -c yes | -d ok
+255 | +a ok | taken | taken | +a . | +b ok | +d ok | taken | -a -b -d ok
+256 | no | +a ok | a | . | . | . | . | . | . |  | . | . | ok
+257 | +d.1 +d.2 ok | +a ok | a,d | !a -d.1 -d.2 . | +a ok | taken | taken | taken | . | -a yes | . | ok
+258 | no | +c ok | +d ok | taken | c,d | taken | c,d | . | taken | . | . | no | -c ok
+259 | +a.1 +a.2 ok | +d.1 +d.2 ok | -d.1 -d.2 yes | . | +b.1 +b.2 ok | . | -b.1 -b.2 yes | . | +d.1 +d.2 ok | +a.2 . | +c ok | a,c,d | -a.1 -a.2 -c -d.1 -d.2 ok
+260 | no | +c ok | +c . | . | +b ok | . | . | -b ok
+261 | +b ok | +a ok | !d notup | . | +b ok | . | +c ok | -c yes | taken | taken | -a -b ok
+262 | no | . | +b ok | . | no | down | . | down | . | . | gaveup
+263 | . | no | . | . | . | . | ok
+264 | . | +d ok | +d . | . | . |  | . | +b ok | . | -b ok
+265 |  | . | +c ok | +d ok | . | -d ok
+266 | +c ok | -c yes | +a ok | taken | . | +d ok | -a -d ok
+267 | +a.1 +a.2 ok | +a.2 . | +d ok | !d -a.1 -a.2 . | +a ok | +b ok | +d ok | taken | +b . | -a -b -d ok
+268 | +b ok | . | . | . | . | . | +d ok | +a ok | taken | -a . | down | gaveup
+269 | +d ok | +d . | taken | +c.1 +c.2 ok | -c.1 -c.2 yes | +d . | -d ok
+270 |  | . | +d ok | +d . | +a ok | -a yes | no | . | . | +b ok | -b -d ok
+271 | no | . | . | !b notup | +a.1 +a.2 ok | +a.1 . | +d ok | . | -a.1 -a.2 yes | no | +c ok | -c -d ok
+272 | +a ok | . | down | down | . | . |  | gaveup
+273 |  | +b ok | +b . | b | +c ok | taken | +a ok | a,b,c | taken | -a -b -c ok
+274 | no | . | . | . | . | +d ok | +b ok | -d . | down | . | no | gaveup
+275 | no |  | +c.1 +c.2 ok | +a.1 +a.2 ok | !b notup | +c.2 . | +a.1 . | -a.2 -c.1 -c.2 . | no | no | . | ok
+276 | no | . | . | . | no | no | . | ok
+277 |  | . | . | +d ok | d | -d yes | +d ok | +c ok | -d yes | +c . | -c ok
+278 | +a ok | taken | +a . | -a yes | . | . | . | . | . | . | ok
+279 | . | +d.1 +d.2 ok | taken | !c notup | d | . | d | +a ok | . | full | -a -d.1 -d.2 ok
+280 | +b ok | +c ok | b,c | +b . | b,c | . | +d.1 +d.2 ok | taken | -b -d.1 -d.2 ok
+281 | no | +a ok | +a . | +a . | +d.1 +d.2 ok | +d.1 . | -a yes | -d.1 -d.2 ok
+282 | +b ok | +b . | . | +d.1 +d.2 ok | +c ok | +b ok | +d.1 . | +d.1 +d.2 -d.2 . | -c -d.1 -d.2 . | . | gaveup
+283 | +d.1 +d.2 ok | +d.1 . | d | d | +b ok | +b . | taken | -d.1 -d.2 yes | . | -b ok
+284 | +b ok | +b . | taken | +a ok | +b . | +c.1 +c.2 ok | -a -b -c.1 -c.2 ok
+285 |  | !a notup | . | . | . | . | . | ok
+286 | . | . | +d ok | !b notup | -d yes | no | . | . | . | ok
+287 | . | . | no | . | . | +c ok | . | -c ok
+288 | !b notup | . | +d ok | +d . | +c.1 +c.2 ok | +a ok | +b ok | -a -c.1 -c.2 -d . | down | . | gaveup
+289 | +c ok | +a ok | taken | taken | +b.1 +b.2 ok | . | +b.1 . | . | taken | -b.1 -b.2 -c ok
+290 | . | +d ok | +d . | +a ok | taken | . | -d ok
+291 | . | +c ok | +b.1 +b.2 ok | +b.1 . | +c . | -b.1 -b.2 . | gaveup
+292 | . | +c ok | +a ok | . | -c . |  | . | no | . | gaveup
+293 | +a ok | a | . | . | +c ok | . | +a ok | +a . | -a yes | +b ok | no | . | -b -c ok
+294 | +b ok | +c ok | . | . | +d ok | -d yes | . | -b yes | no | +d ok | -d ok
+295 | . | . | . | +b ok | +d ok | . | -b yes | . | . | +d.1 +d.2 ok | +d.2 . | -d.1 -d.2 ok
+296 | . | no | +b ok | -b yes | . | . | +c ok | . | +b ok | . | ok
+297 | . | +d ok | +a ok | +c ok | full | full | . | . | -a -c -d ok
+298 | . | +b ok | +b . | . | +a ok | -a ok
+299 | . | . | . | . | no | ok
+300 | . | . | . | . | . | no | +c ok | !c !c . | ok
+301 | . | +c ok | -c yes | !a notup | +b ok | . | . | . | . | +c ok | +a ok | -a -c ok
+302 | . | . | +a ok | +a . | +a . | a | +d.1 +d.2 ok | taken | . | -a -d.1 -d.2 ok
+303 | . | . | !b notup | +d ok | d | !a notup | -d ok
+304 | . | +b ok | b | +a.1 +a.2 ok | +d ok | full | full | +a.1 . | -a.1 -a.2 -b -d ok
+305 | . | no | . | +b ok | b | +d ok | b,d | . | b | +c ok | . | -c ok
+306 | . | . | . |  | . | . | ok
+307 | . | no | . |  | +d.1 +d.2 ok | -d.1 -d.2 ok
+308 | . | . | . | . | +d ok | d | +d . | +a ok | -a . | down | down | . | gaveup
+309 | +d ok | . | . | . | . | +b ok | +b . | -b ok
+310 | . | +d ok | !a notup | -d yes | +b ok | -b ok
+311 | +d.1 +d.2 ok | +d.2 . | taken | -d.1 -d.2 yes | . | no | no | . | +b ok | . | -b ok
+312 | no | . | . |  | no | ok
+313 | +a ok | +c ok | taken | taken | +d ok | -d yes | a,c | +c . | +d ok | taken | -a -c -d ok
+314 | +c ok | -c yes | . | +d ok | taken | +b ok | full | -b -d ok
+315 |  | . | +d ok | !d !d . | . | down | . | no | . | gaveup
+316 | . | +c ok | . | +b ok | +b . | -c . | . |  | no | . | +d ok | -d ok
+317 | +b ok | +a ok | +b . | taken | taken | +a . | -a . | !b notup | ok
+318 | +b.1 +b.2 ok | +b.1 . | !c notup | . | no | +c.1 +c.2 ok | -b.1 -b.2 -c.1 -c.2 ok
+319 | . | +b ok | +a ok | +a . | +b . | taken | -a -b ok
+320 | !d notup | no | . | !a notup | . | . | +b ok | +b . | +c ok | . | -b ok
+321 | +a.1 +a.2 ok | +b.1 +b.2 ok | +b.2 . | taken | +c ok | +d ok | -b.1 -b.2 yes | taken | -d yes | taken | . | -a.1 -a.2 -c ok
+322 | !b notup | !d notup | . | . | . | ok
+323 | +c ok | c | . | . | down | . | gaveup
+324 | +d ok | +d . | . | . |  | +b ok | . | +a ok | +d ok | a,b,d | +b . | +c.1 +c.2 ok | -a -b -c.1 -c.2 -d ok
+325 | +d ok | +d . | d | +c ok | -c yes | . | . | . | +a ok | -d . | . | . | ok
+326 | . | . | . | +d ok | +b ok | full | . | full | full | -b -d ok
+327 | . | . | +b ok | . | . | +c ok | -c yes | no | ok
+328 | +a ok | +a . | -a yes | . | no | ok
+329 | . | . | . |  | +d ok | +c ok | . | . | . | +b.1 +b.2 ok | taken | . | -b.1 -b.2 ok
+330 | no | . | +c ok | +b ok | b,c | +a ok | taken | -c yes | . | a | a | +c ok | -a -c ok
+331 | . | no | . | +a.1 +a.2 ok | -a.1 -a.2 yes | no | +d ok | +c ok | -c -d ok
+332 | +d ok | +b ok | taken | +d . | -b . | . | . | . | . | . | no | . | ok
+333 |  | . | +a.1 +a.2 ok | +c.1 +c.2 ok | taken | taken | . | . | -a.1 -a.2 -c.1 -c.2 ok
+334 | +a ok | . | . | . | +c ok | -c ok
+335 | . | no | . | . | no | +d ok | +d . | . | +b ok | -b ok
+336 | +b ok | taken | . | +c ok | . | +a ok | . | taken | -c ok
+337 | . | no | +a.1 +a.2 ok | -a.1 -a.2 yes | . |  | . | +d.1 +d.2 ok | no | no | d | . | -d.1 -d.2 ok
+338 | . | +b.1 +b.2 ok | taken | b | -b.1 -b.2 yes | ok
+339 |  | +d ok | +c.1 +c.2 ok | . | +d . | !b notup | c,d | +b.1 +b.2 ok | taken | -b.1 -b.2 -c.1 -c.2 -d ok
+340 | . | . | . | +c.1 +c.2 ok | +c.2 . | +b.1 +b.2 ok | -c.1 -c.2 yes | . | +b.2 . | . | +b.1 +b.2 -b.1 . | -b.1 -b.2 ok
+341 | . | +d ok | taken | . | . | . | . | taken | +b ok | -b -d ok
+342 | +d ok | taken | +d . | . | -d yes | +a ok | . | +c ok | -a -c ok
+343 | . | +b ok | +c ok | -b . | . | no | . | down | . | down | gaveup
+344 | . | +a ok | +c ok | +c . | -c . | . | . | +a ok | . | +c ok | +a . | -a -c ok
+345 | . | . | +c.1 +c.2 ok | +d ok | +a ok | -a yes | +b ok | -b -c.1 -c.2 -d ok
+346 | . | no | no | no | +d ok | +a ok | !a !a !a -d . | +d ok | +c ok | taken | -c -d ok
+347 | +c ok | +a ok | . | . | . | no | +d ok | -d ok
+348 | +c ok | +c . | taken | +c . | . | gaveup
+349 | +c ok | +d ok | . | +b ok | +a ok | -a -b -c -d ok
+350 | . | +a ok | +b ok | +a . | . | . | no | +a ok | no | . | . | no | ok
+351 | . | . | no | +a.1 +a.2 ok | +a.1 . | +d ok | -a.1 -a.2 -d ok
+352 | . | . | +c.1 +c.2 ok | +c.2 . | +a ok | . | . | -c.1 -c.2 yes | +b ok | -b ok
+353 | . | +d.1 +d.2 ok | -d.1 -d.2 yes | . |  | . | ok
+354 | . | !c notup | . | +c ok | +b ok | full | full | . | . | +c ok | . | . | ok
+355 | . | +d ok | . | +b ok | !c notup | +c ok | -b -c ok
+356 | +a ok | +a . | a | +b ok | taken | -b yes | +c ok | a,c | +d ok | no | . | -a -c -d ok
+357 | . | no | . | +d ok | +b ok | b,d | . | -d ok
+358 |  | +c ok | +b ok | . | . | -c yes | . | . | . | no | ok
+359 | +a ok | +c ok | taken | . | taken | +b ok | a,b,c | taken | . | -a -b -c ok
+360 | . | . | +d ok | . | . | . | no | . | . | ok
+361 | no | no | . | . | . | +c ok | +b ok | -b yes | . | -c ok
+362 | . | +c ok | !b notup | +c . | . | +c . | . | taken | +b ok | taken | +d ok | -b -c -d ok
+363 | +a ok | . | . | +c ok | -c yes | +a ok | a | +a . | -a ok
+364 | no | . | . | . |  | +c ok | +b.1 +b.2 ok | +a ok | -a -b.1 -b.2 -c ok
+365 | +c ok | . | . | no | +c ok | -c ok
+366 | +d.1 +d.2 ok | -d.1 -d.2 yes | . | . | +b ok | taken | . | +d ok | taken | . | taken | -b ok
+367 | . | . | . | +a ok | . | +a.1 +a.2 ok | +b ok | -a.1 -a.2 yes | +a.1 +a.2 ok | -a.1 -a.2 -b ok
+368 | . | !a notup | . | +b ok | . | . | . | . | +c ok | +b ok | -b -c ok
+369 | +b ok | . | . | !b notup | !b notup | . | . | ok
+370 | . | +c ok | !d notup | . | . | . | -c ok
+371 | . | no | +b.1 +b.2 ok | -b.1 -b.2 yes | +d.1 +d.2 ok | . | !c notup | . | +d.1 . | +c.1 +c.2 ok | . | . | -c.1 -c.2 -d.1 -d.2 ok
+372 | . | no | +b ok | -b yes | no |  | . | +d ok | +a ok | taken | taken | . | -a -d ok
+373 |  | +b ok | +a.1 +a.2 ok | +a.2 . | +c ok | full | +a.1 +a.2 -a.1 . | full | -a.1 -a.2 -b -c ok
+374 | no | +a ok | +a . | -a yes | +b ok | -b ok
+375 | +b ok | +b . | +a ok | +b . | +d.1 +d.2 ok | . | taken | . | -d.1 -d.2 yes | -b ok
+376 | +d ok | d | +d . | taken | taken | +d . | taken | -d ok
+377 | . | . | . | . | . | +c ok | . | down | down | . | . | gaveup
+378 |  | +c ok | no | taken | +c . | +a.1 +a.2 ok | taken | taken | -c yes | a | -a.1 -a.2 ok
+379 | +d ok | -d yes | . |  | +c ok | . | !c . | gaveup
+380 | no | . |  | !c notup | +a.1 +a.2 ok | taken | !c notup | . | +a.1 . | . | -a.1 -a.2 ok
+381 | +c ok | +b.1 +b.2 ok | . | +b.2 . | . | +b.1 +b.2 -b.1 . | -b.1 -b.2 yes | . | +d ok | -d ok
+382 | +c ok | . | . | +b ok | . | +a.1 +a.2 ok | +b . | . | +c ok | full | -c yes | +d ok | -a.1 -a.2 -b -d ok
+383 |  | +c ok | +c . | taken | . | down | . | gaveup
+384 | +c ok | . | +b ok | taken | -b yes | +b ok | +a ok | +c . | taken | -a -b -c ok
+385 | . | no | . | no | +b.1 +b.2 ok | +b.2 . | +b.1 +b.2 -b.1 . | -b.1 -b.2 ok
+386 | . | no | . | +d ok | taken | taken | -d ok
+387 | +b ok | . | -b yes | +b ok | +b . | +c ok | taken | -c . | no | . | gaveup
+388 | +d ok | +b.1 +b.2 ok | +d . | . | . | -b.1 -b.2 -d ok
+389 | . | . |  | no | +d ok | -d ok
+390 | +a ok | a | -a yes | . | . | no | +d ok | no | taken | +b ok | . | -d ok
+391 | +a ok | !b notup | . | . | +c ok | -c ok
+392 | +d.1 +d.2 ok | taken | . | +d.1 . | . | -d.1 -d.2 yes | ok
+393 | +b ok | taken | +b . | b | +b . | . | . | . | +c ok | +a ok | full | -a -c ok
+394 | . | . | . | . | +c.1 +c.2 ok | +d ok | . | -c.1 -c.2 ok
+395 | . | . | +c.1 +c.2 ok | . | +c.2 . | +c.1 +c.2 -c.1 . | +c.2 . | !b notup | -c.1 -c.2 ok
+396 |  | no | +c.1 +c.2 ok | . | +d ok | +d . | +a ok | +b ok | taken | +c.1 . | taken | -a -c.1 -c.2 -d . | ok
+397 | . | +a ok | . | +c ok | +c . | +c . | . | +c . | . | down | down | gaveup
+398 | . |  | +b.1 +b.2 ok | +a ok | +b.1 . | +d ok | -a -b.1 -b.2 -d ok
+399 | . | . | . | . | +b ok | !a notup | b | no | b | taken | -b yes | ok

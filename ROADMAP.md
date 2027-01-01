@@ -24,24 +24,18 @@ keep what was done and why, release by release.
 
 For web services and small APIs:
 
-- Clients for NATS and Kafka.
+- A client for Kafka.
 
 For Kubernetes:
 
 - In the API gateway: HTTP/2 to clients, gRPC, and TLS to the services.
-- Faster builds of an operator after an edit.
 
 The language, the library and the tools:
 
 - Contracts proven when the program builds, where they are mostly checked
   when it runs today.
 - Distinct types that need no range (`type UserId = Int` is an alias today).
-- Patterns over bytes.
-- More lazy methods on `Iter`.
-- Children added to a supervisor while it runs.
 - Tests that try every order of a program's tasks.
-- `limen test` skips what can't have changed since it last passed.
-- Faster reading of TOML.
 
 ### Waiting
 
@@ -68,8 +62,16 @@ out on iOS.
 
 ### Done since 2026-12-30
 
+- After 0.9.32: a client for NATS and JetStream (`nats`).
 - After 0.9.32: SQL checked against the database's tables when the program
-  builds (`[sql]` in limen.toml).
+  builds (`[sql]` in limen.toml), TOML read in one pass, into structs more
+  than twice as fast, children added to a supervisor while it runs,
+  `limen audit`, which finds packages with known security problems,
+  requests to an API that are carried out once however often they are sent
+  (`once` in `api`, and `idempotency`), and an `http` client that asks a
+  failing server again and leaves one alone that keeps failing (`http.guard`).
+  A Kubernetes operator builds again in 0.2 to 0.5 s after most edits, where
+  it took 1.6 to 3 s.
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
   WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
   `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,
@@ -77,6 +79,9 @@ out on iOS.
   Helm charts from `limen deploy`, `[modules]` limits for a program's own
   modules, proxies, programs that are a virtual machine's kernel, and faster
   builds after an edit to a type.
+- On main, for the next release: more lazy methods on `Iter` (`skip`,
+  `flat_map`, `chunks`, ...), and the ones that read it to an answer (`fold`,
+  `find`, `group_by`, ...).
 - `edit`, `image`, `mcp`, `pdf`, `solid` and `workflow` through `limen add`.
 - A GitHub action that installs Limen (`actions/setup`).
 
@@ -519,6 +524,10 @@ kubeconfig.
   `limen remove` takes a package out, `limen deps` shows them as a tree.
   A package that uses one it does not list is E0401 (done; it was
   warning W0005 before 1.0).
+- Saying when a new version of a package breaks the programs that use it.
+  Done: `limen compat` compares a package with its last version by its
+  types, and `limen index entry` warns when a version that `limen update`
+  would take without asking breaks one (SPEC 18).
 - Limits on what each module of a program's own may reach, as `caps` does
   for dependencies. Done: `[modules]` in limen.toml, `pricing = []`,
   `"handlers/*" = ["net"]` or `"*" = []` for every module with no line of
@@ -617,6 +626,13 @@ decided, and built, before it, though none breaks a program written today:
   `compress.Level`, `url.Port`, and the sizes of pools, buffers, chunks
   and worker groups. `limen gen` writes a schema's `pattern` as one, beside
   its ranges and lengths.
+- Distinct types (done): `type UserId = distinct Int` is a type that does not
+  mix with `Int` or with another made from it, where a refined type goes
+  wherever its base does. `UserId.from(n)` makes one and `id.value()` gives
+  the number; literals, printing, comparing, map keys, JSON and `sql"..."`
+  values need neither (SPEC.md section 4). Not built: type parameters
+  (`type Id[T] = distinct Int`), and a distinct type's methods satisfying an
+  interface.
 - Units of measure (done): `Int[ms]`, `Float[MB/s]`,
   `5ms`, and `unit cpu = 1000 mcpu` for a program's own. Two units do not
   mix, `t.to(s)` converts, and the value is the plain number at run time
@@ -652,8 +668,10 @@ of it breaks code, so it can land in a 1.x.
   Done: compiled to a state machine, so it needs no fiber and runs in
   `limen eval` as natively. A function whose body has a
   `yield` returns an `Iter[T]` (the prelude's `interface Iter[T]`, a
-  `dyn` value), and `for` reads it; `map`, `filter`, `take` and `zip` on
-  an `Iter` are lazy, `.iter()` reads a `List`, `Map` or `Set`, and
+  `dyn` value), and `for` reads it; `map`, `filter`, `take`, `zip`,
+  `skip`, `flat_map`, `chunks` and the other steps over an `Iter` are
+  lazy, `fold`, `find`, `group_by` and others read one to an answer
+  without a list, `.iter()` reads a `List`, `Map` or `Set`, and
   `stream.lines` and `stream.chunks` read a file. E0134 for a `yield`
   where no generator can take it.
 - Derive, and macros only if derive is not enough. The compiler writes
@@ -752,6 +770,13 @@ of it breaks code, so it can land in a 1.x.
   (L0006), with a fix. Counted on the repository before: 366 `match`es
   with a second arm that does nothing, 24 `let x = match ... { _ => { return } }`
   and 8 loops that end when a pattern fails.
+- Byte patterns, done: `bytes[len: u16_be, body: bytes(len), ..rest]` takes
+  binary data apart, as Elixir's `<<len::16, body::binary-size(len),
+  rest::binary>>` does (SPEC.md section 7). A size that is negative, past
+  the end or overflows does not match, so a length from the network can't
+  make a program panic. Lowering turns them into the reads and compares a
+  program would do by hand, so no backend knows of them. Not yet: making
+  bytes the same way, floats, and numbers of varying length.
 - `limen lint`. Checks the type checker does not make: results and
   variables never used, a capability passed and never used, copies that
   could be borrows, needless `clone`s, a `match` that a `?` would say,
@@ -782,7 +807,8 @@ of it breaks code, so it can land in a 1.x.
   (`LIMEN_STAMP=off` turns it off), so that `check`, `build` and `run`
   on an unchanged program neither parse nor check it: an unchanged
   rebuild of a 60,000-line program takes 0.01 s instead of 0.5 s.
-  `limen test` without `--bench` still runs in full. Done, the third:
+  `limen test` without `--bench` still runs in full (since 2027-01-01 it
+  skips the tests whose result can't have changed, SPEC 12). Done, the third:
   the language server checks each module's function bodies again only
   when the module's text or the program's declarations changed
   (`Check.check_incremental`). It keeps, for each file, the functions it
@@ -1013,8 +1039,13 @@ of it breaks code, so it can land in a 1.x.
   `supervisor` module (SPEC.md section 19), with Elixir's strategies,
   restart limits and order of stopping, checked against Elixir itself.
   `examples/site_operator.lmn` runs its watchers, its worker and its lease
-  under them.
-  Not yet: adding children while it runs (Elixir's `DynamicSupervisor`).
+  under them. Children can also be added and removed while it runs
+  (`supervisor.crew()`), checked against Elixir's `DynamicSupervisor`.
+- Actors: tasks that own a state and take messages one at a time. Done: the
+  `actor` module (SPEC.md section 19), with questions that carry the type of
+  their answer, actors found by key and started on demand, restarts that keep
+  the messages that wait, timers, and an end for those that are idle.
+  Not yet: actors that send to each other between programs.
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
   Zig's `@Vector` does, for hashing, parsing and compression. Done:

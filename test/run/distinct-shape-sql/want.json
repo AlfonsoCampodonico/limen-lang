@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "distinct-shape-sql.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "sql.Query { text: \"SELECT ?, ?\", params: [Int(7), Null] }\n{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"format\":\"int64\"},\"email\":{\"type\":\"string\"}},\"required\":[\"id\"]}\nOk(User { id: 7, email: Some(\"a@b\") })\n",
+  "stderr": "",
+  "exit": 0
+}

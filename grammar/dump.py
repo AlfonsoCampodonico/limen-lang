@@ -31,6 +31,8 @@ SUPERSET = {
     "select-bad-arm", "group-until-bad", "group-until-other", "pipe-not-callable", "pipe-binary-rhs",
     "trailing-in-if", "trailing-in-while", "trailing-in-for", "trailing-in-match",
     "pattern-two-rests", "pattern-tuple-named-rest", "pattern-variant-named-rest", "pattern-list-two-rests",
+    # nor tell a number from a variable in a product
+    "bytes-pattern-product",
     # a grammar does not count the names of a `@derive`
     "derive-name-twice",
     # nor a field's `@tag`s, or compare their words

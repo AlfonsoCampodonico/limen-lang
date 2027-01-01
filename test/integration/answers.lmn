@@ -1,0 +1,68 @@
+// The stores of the idempotency module, against real servers.
+use http
+use idempotency
+use mysql
+use postgres
+use redis
+use sql
+
+fn asked(key: Str, body: Str = "b") -> http.Request {
+    http.new_request("POST", "/pay", [http.Header { name: "Idempotency-Key", value: key }], body)
+}
+
+fn try_it(clock: Clock, report: fn(Str), store: idempotency.Store) -> Str {
+    let new = || idempotency.new(store, clock, |_| Ok(Some("")), lasts: 3s, longest: 2s)
+    let copies = (0..<4).map(|_| new())
+    let made = group g {
+        for k in copies {
+            g.go(|| k.setup())
+        }
+    }
+    let keys = copies[0]
+    let mut lines = ["{made}"]
+    // every byte there is comes back
+    let all = bytes((0..<256).map(|i| i)).to_str()
+    let odd = |_: Option[Str]| http.respond(201, [http.Header { name: "X-Odd", value: "é '\\ $1 ?" }], all + "\n")
+    let first = keys.answer(asked("k"), report, odd)
+    let again = keys.answer(asked("k"), report, |_| panic("it ran again"))
+    lines.push("again {again.status} {again.body == first.body} {again.header("x-odd")} {again.header("idempotency-replayed")} {keys.answer(asked("k", "c"), report, odd).status}")
+    // more than one packet of MySQL's, were it larger
+    let big = (0..<20000).map(|i| "{i},").join("")
+    keys.answer(asked("big"), report, |_| http.text(200, big))
+    lines.push("big {keys.answer(asked("big"), report, odd).body == big}")
+    let runs = (0..<20).map(|_| atomic(0))
+    let many = group g {
+        for i in 0..<400 {
+            g.go(|| {
+                let key = i % 20
+                copies[i % 4].answer(asked("many{key}"), report, |_| {
+                    clock.sleep(30ms)
+                    http.text(200, "{key}: {runs[key].add(1)}")
+                }).body == "{key}: 1"
+            })
+        }
+    }
+    lines.push("many {many.all(|x| x)} {runs.all(|n| n.get() == 1)}")
+    // it fails at first
+    let tries = atomic(0)
+    let shaky = |_: Option[Str]| http.text(if tries.add(1) == 1 { 503 } else { 200 }, "")
+    let busy = keys.answer(asked("s"), report, shaky).status
+    lines.push("free {busy} {keys.answer(asked("s"), report, shaky).status}")
+    clock.sleep(3100ms)
+    lines.push("ends {keys.answer(asked("k"), report, |_| http.text(200, "new")).body}")
+    lines.join("\n")
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let say = |name: Str, store: idempotency.Store| root.stdout.print("{name}\n{try_it(root.clock, |why| root.stdout.print("reported: {why}"), store)}")
+    say("memory", idempotency.in_memory())
+    say("sqlite", sql.answers(sql.memory()?))
+    let pg = postgres.pool(root.net, root.rand, "postgres://app:secret@127.0.0.1:PGPORT/app?sslmode=disable", 8)?
+    say("postgres", postgres.answers(pg))
+    let left = postgres.using(pg, |db| db.query_one(postgres"SELECT count(*) AS n FROM limen_answers"))?
+    root.stdout.print("left {left.flat_map(|r| r.int("n"))}")
+    say("mysql", mysql.answers(mysql.pool(root.net, root.rand, "mysql://app:secret@127.0.0.1:MYSQLPORT/app?ssl-mode=disabled", 8, weak_login: true)?))
+    say("mariadb", mysql.answers(mysql.pool(root.net, root.rand, "mysql://app:secret@127.0.0.1:MARIAPORT/app?ssl-mode=disabled", 8, weak_login: true)?))
+    say("redis", redis.answers(redis.pool(root.net, "127.0.0.1:REDISPORT", 8)?))
+    Ok(())
+}

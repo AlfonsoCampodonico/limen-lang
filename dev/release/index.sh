@@ -40,6 +40,8 @@ for toml in "$tmp"/src/packages/*/limen.toml; do
   "$limen" index entry "$tmp/src/packages/$name" > "$tmp/entry" 2> "$tmp/said" || { cat "$tmp/said" >&2; exit 1; }
   # a commit can have more tags than the release's
   grep -q "^tag = \"$tag\"\$" "$tmp/entry" || { echo "index.sh: $name's entry is not for $tag:" >&2; cat "$tmp/entry" >&2; exit 1; }
+  # what it says besides the entry: that the version breaks programs
+  sed -n '/^limen: warning/,$p' "$tmp/said" >&2
   if [ -f "$file" ]; then echo >> "$file"; fi
   cat "$tmp/entry" >> "$file"
   echo "$name: $tag"

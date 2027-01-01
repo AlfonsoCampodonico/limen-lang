@@ -1,0 +1,130 @@
+use nats
+use json
+
+// Streams, consumers and key-value buckets.
+fn code(r: Result[(), IoError]) -> Int {
+    match r {
+        Err(e) => nats.error_code(e),
+        _ => -1,
+    }
+}
+
+fn many(n: Int) -> Iter[Result[(Str, Str), IoError]] {
+    for i in 0..<n {
+        yield Ok(("js.bulk", "{i}"))
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let nc = nats.connect(root.net, root.rand, clock, "nats://127.0.0.1:{root.args()[0]}", report: Some(|l| root.stderr.print("# {l}")))?
+    let js = nc.jetstream()
+    for s in ["T", "W", "KV_cfg"] {
+        let _ = js.delete_stream(s)
+    }
+    out.print("none: {js.stream_info("T").map(|_| ())} {code(js.stream_info("T").map(|_| ()))}")
+    let st = js.stream("T", ["js.>"], max_messages: 1000000, duplicates: 1min)?
+    out.print("made {st.name} {st.subjects} {st.messages}")
+    let st = js.stream("T", ["js.>"])?
+    out.print("kept {json.stringify(st.config.get("max_msgs") ?? json.Null)}")
+    let st = js.stream("T", ["js.>", "more.>"], max_messages: 2000000)?
+    out.print("changed {st.subjects} {json.stringify(st.config.get("max_msgs") ?? json.Null)} {json.stringify(st.config.get("duplicate_window") ?? json.Null)}")
+    out.print("{js.publish("js.a", "one", id: "x1", headers: [("A", "b: c")])}")
+    out.print("{js.publish("js.a", "one", id: "x1")}")
+    out.print("{js.publish("js.a", "two", expect: Some(7))}")
+    out.print("{js.publish("js.a", "two", expect: Some(1))}")
+    out.print("{js.publish("nowhere.a", "two")}")
+    let m = js.last_message("T", "js.a")?
+    out.print("last {m.subject} {m.data} {m.seq} near {(clock.now_ms() - m.at).abs() < 5s}; first {(js.message("T", 1)?).headers}")
+    out.print("{js.message("T", 99).map(|_| ())}")
+    let c = js.consumer("T", "c1", filter: ["js.a"], ack_wait: 1s, max_tries: 5)?
+    let c = js.consumer("T", "c1", filter: ["js.a", "js.b"], ack_wait: 1s)?
+    let config = (c.progress()?).config
+    out.print("{json.stringify(config.get("max_deliver") ?? json.Null)} {json.stringify(config.get("filter_subjects") ?? json.Null)}")
+    let got = c.fetch(10)?
+    for d in got { out.print("got {d.subject} {d.data} seq {d.seq} try {d.tries} pending {d.pending} {d.header("a")}") }
+    c.ack(got[0])?
+    c.nak(got[1])?
+    let Some(d) = c.next()? else { panic("none") }
+    out.print("again {d.data} try {d.tries}")
+    c.confirm(d)?
+    let p = c.progress()?
+    out.print("progress {p.pending} {p.unacknowledged}")
+    let a = clock.now_ms()
+    out.print("nothing {c.fetch(5, within: 300ms)} {(clock.now_ms() - a) < 800ms}")
+    out.print("{(js.consumer("T", "gone")?).progress().map(|p| p.pending)}")
+    js.delete_consumer("T", "gone")?
+    out.print("bulk {js.publish_all(many(200000))}")
+    let w = js.consumer("T", "bulk", filter: ["js.bulk"], max_unacknowledged: 5000)?
+    let stop: Chan[()] = channel(0)
+    let seen = shared(0)
+    let sum = shared(0)
+    let r = w.run(stop, |d| {
+        let n = d.data.parse_int() ?? 0
+        sum.update(|s| s + n)
+        if seen.update(|s| s + 1) == 200000 { stop.close() }
+        Ok(())
+    }, tasks: 16, ahead: 1000)
+    nc.flush()?
+    out.print("run {r} {seen.get()} {sum.get() == 200000 * 199999 / 2} left {(w.progress()?).unacknowledged}")
+    // errors, panics and slow handlers
+    let _ = js.stream("W", ["w.>"], retention: "workqueue")?
+    for x in ["ok", "slow", "err", "panic"] {
+        let _ = js.publish("w.{x}", x)?
+    }
+    let c = js.consumer("W", "w", ack_wait: 500ms)?
+    let stop: Chan[()] = channel(0)
+    let log: Shared[List[Str]] = shared([])
+    let r = c.run(stop, |d| {
+        let _ = log.update(|l| l + ["{d.data} {d.tries}"])
+        if d.data == "slow" { clock.sleep(1700ms) }
+        if d.data == "err" && d.tries < 2 { return Err("no good") }
+        if d.data == "panic" && d.tries < 2 { panic("ouch") }
+        if d.data == "panic" {
+            clock.sleep(1s)
+            stop.close()
+        }
+        Ok(())
+    })
+    nc.flush()?
+    out.print("{r} {log.get().sort()} {(js.stream_info("W")?).messages}")
+    let r = group g interleaved {
+        g.go(|| c.run(channel(0), |_| Ok(())))
+        g.go(|| {
+            clock.sleep(200ms)
+            js.delete_consumer("W", "w")
+        })
+    }
+    out.print("{r}")
+    // buckets
+    let kv = js.bucket("cfg", history: 5)?
+    let _ = js.bucket("cfg")?
+    out.print("{kv.get("a")} {kv.put("a", "1")} {kv.put("a", "2")} {kv.create("a", "3")} {kv.update("a", "3", 1)} {kv.update("a", "3", 2)} {kv.put("b.c", "x")}")
+    out.print("{(kv.get("a")?).map(|e| (e.key, e.value, e.revision))} {kv.keys()} {kv.keys("b.*")} {(kv.history("a")?).map(|e| e.value)}")
+    kv.delete("a")?
+    out.print("{kv.get("a")} {kv.keys()} {kv.create("a", "4")} {(kv.history("a")?).map(|e| (e.value, e.deleted))}")
+    kv.purge("a")?
+    out.print("{(kv.history("a")?).map(|e| (e.value, e.deleted))} {kv.put("a b", "")} {kv.get("x")} {js.bucket("no.t").map(|_| ())}")
+    let w = kv.watch()?
+    while !w.caught_up()? { out.print("{(w.next()?).map(|e| (e.key, e.value, e.deleted))}") }
+    let r = group g interleaved {
+        g.go(|| {
+            clock.sleep(50ms)
+            let _ = kv.put("z", "9")
+            clock.sleep(50ms)
+            w.stop()
+        })
+        g.go(|| {
+            while let Ok(Some(e)) = w.next() { out.print("change {e.key} {e.value}") }
+        })
+    }
+    let w = kv.watch("q")?
+    out.print("{w.next_within(100ms)}")
+    w.stop()
+    js.delete_bucket("cfg")?
+    out.print("{kv.get("a")} {kv.put("a", "1")}")
+    nc.close()
+    out.print("{js.publish("js.a", "x")}")
+    Ok(())
+}

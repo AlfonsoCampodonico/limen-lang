@@ -1,0 +1,7 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "idempotency", "run": ["limen", "test", "idempotency_test.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["13 tests, 0 failed"]},
+    {"name": "idempotency-fmt", "run": ["limen", "fmt", "--check", "idempotency_test.lmn"], "exit": 0}
+  ]
+}

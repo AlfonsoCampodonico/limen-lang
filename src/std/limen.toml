@@ -29,6 +29,7 @@ compress = { path = ".", caps = [] }
 postgres = { path = ".", caps = ["net", "rand"] }
 mysql = { path = ".", caps = ["net", "rand"] }
 redis = { path = ".", caps = ["net"] }
+nats = { path = ".", caps = ["net", "clock", "rand"] }
 stream = { path = ".", caps = ["fs"] }
 websocket = { path = ".", caps = ["net", "rand"] }
 crypto = { path = ".", caps = ["rand"] }
@@ -36,7 +37,8 @@ password = { path = ".", caps = ["rand"] }
 session = { path = ".", caps = ["rand", "clock"] }
 schedule = { path = ".", caps = ["clock"] }
 jwt = { path = ".", caps = ["net", "clock"] }
-api = { path = ".", caps = [] }
+idempotency = { path = ".", caps = ["clock"] }
+api = { path = ".", caps = ["clock"] }
 unicode = { path = ".", caps = [] }
 yaml = { path = ".", caps = [] }
 kube = { path = ".", caps = ["net", "listen", "fs", "env", "exec", "clock", "rand"] }
@@ -61,6 +63,7 @@ mmio = { path = ".", caps = ["mmio", "foreign=mmio"] }
 arena = { path = ".", caps = [] }
 secret = { path = ".", caps = [] }
 supervisor = { path = ".", caps = ["clock"] }
+actor = { path = ".", caps = ["clock"] }
 vmnet = { path = ".", caps = [] }
 ui = { path = ".", caps = ["ui", "foreign=limen_ui"] }
 
@@ -68,4 +71,4 @@ ui = { path = ".", caps = ["ui", "foreign=limen_ui"] }
 # base: their C calls need no Foreign capability, so a program using them
 # only grants what the module's own functions take (sql: an Fs).
 [trust]
-foreign = ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "inspect", "prop", "arena", "ui", "quic", "http3", "supervisor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "jwt", "vmnet", "grpc"]
+foreign = ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "inspect", "prop", "arena", "ui", "quic", "http3", "supervisor", "actor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "nats", "jwt", "vmnet", "grpc"]

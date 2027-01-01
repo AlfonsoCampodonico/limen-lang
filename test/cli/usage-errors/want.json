@@ -28,6 +28,19 @@
       ]
     },
     {
+      "name": "usage: audit --ignore",
+      "run": [
+        "limen",
+        "audit",
+        "--ignore"
+      ],
+      "exit": 2,
+      "stdout": "",
+      "stderr_has": [
+        "limen: audit takes only --ignore ID"
+      ]
+    },
+    {
       "name": "usage: fmt --check",
       "run": [
         "limen",

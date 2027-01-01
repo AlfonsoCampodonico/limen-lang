@@ -1,0 +1,7 @@
+use made
+use notes
+use tags
+
+fn main(root: Root) {
+    root.stdout.print("{notes.n()} {tags.n()} {made.n()}")
+}

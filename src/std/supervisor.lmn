@@ -11,6 +11,13 @@
 // captured. When that happens too often the supervisor stops the others
 // and returns `Err` itself, for whoever runs it to deal with: a supervisor
 // above, or `main`, which ends the program.
+//
+// For children that come and go, one for each customer or connection, a
+// crew takes them while it runs, as Elixir's `DynamicSupervisor` does:
+//
+//     let crew = supervisor.crew()
+//     // one task: supervisor.run_crew(clock, stop, report, crew)?
+//     // any other: supervisor.add(crew, supervisor.child(id, supervisor.OnFailure, |stop| serve(id, stop)))?
 
 foreign "limen" {
     // where the panic the last `catch` stopped happened, `main.lmn:7:3`
@@ -146,6 +153,113 @@ pub fn run(clock: Clock, stop: Chan[()], report: fn(Event), strategy: Strategy, 
     supervise(clock, stop, || (), report, strategy, children, max_restarts, within_ms)
 }
 
+// Children that are added and removed while their supervisor runs. Tasks
+// share it as they share a channel. Its parts are the module's own.
+pub type Crew = (Chan[(Child, Chan[Result[(), NotAdded]])], Chan[(Str, Chan[Bool])], Chan[Chan[List[Str]]], Shared[Chan[()]], Atomic)
+
+// Why `add` did not add a child.
+pub enum NotAdded {
+    // the crew has a child of that name, which may be stopping still
+    Taken(Str),
+    // it has as many children as it may
+    Full(Int),
+    // its `start` failed, or it was removed before that was done; why
+    NotUp(Str, Str),
+    // the crew is stopping, has stopped or gave up
+    NotRunning,
+}
+
+pub fn message(self: NotAdded) -> Str {
+    match self {
+        Taken(name) => "{name} is there already",
+        Full(n) => "there are {n} children already",
+        NotUp(name, why) => "{name} did not start: {why}",
+        NotRunning => "the supervisor is not running",
+    }
+}
+
+// A crew with nobody in it, for `run_crew` or `nested_crew` to run.
+pub fn crew() -> Crew {
+    (channel(0), channel(0), channel(0), shared(channel(0)), atomic(0))
+}
+
+// Run the children `add` gives `crew` until `stop` closes, starting again
+// those that fail, each by itself as under `OneForOne`. With `max_children`
+// it takes no more than that at a time.
+//
+// It goes on when it has no children. A child that ended and does not start
+// again is forgotten, and its name is free. More than `max_restarts`
+// restarts in `within_ms`, of all children together, and it gives up, as
+// `run` does. The children do not depend on each other, so at the end all
+// are told to stop at once.
+//
+// `report` gets every event, in this task: it must not call `add`, `remove`
+// or `names` on the same crew, which would wait for itself.
+pub fn run_crew(clock: Clock, stop: Chan[()], report: fn(Event), crew: Crew, max_children: Option[Int] = None, max_restarts: Int = 3, within_ms: Int[ms] = 5s) -> Result[(), GaveUp] {
+    tend(clock, stop, || (), report, crew, max_children, max_restarts, within_ms)
+}
+
+// A crew as the child of a supervisor, started again when it gives up: with
+// no children then, for whoever added them to add again.
+pub fn nested_crew(name: Str, clock: Clock, crew: Crew, max_children: Option[Int] = None, max_restarts: Int = 3, within_ms: Int[ms] = 5s) -> Child {
+    (name, OnFailure, None, |stop, up, report| {
+        tend(clock, stop, up, |e| report(Event { child: "{name}/{e.child}", what: e.what }), crew, max_children, max_restarts, within_ms)?
+        Ok(())
+    })
+}
+
+// Start `child` in `crew`, and wait until it is up. One whose `start` fails
+// now is not kept, and not tried again. Before the crew runs for the first
+// time this waits for it.
+pub fn add(crew: Crew, child: Child) -> Result[(), NotAdded] {
+    let over = crew.3.get()
+    let answer: Chan[Result[(), NotAdded]] = channel(1)
+    let heard = select {
+        crew.0.send((child, answer)) => true,
+        _o = over.recv() => false,
+    }
+    if !heard {
+        return Err(NotRunning)
+    }
+    select {
+        a = answer.recv() => a ?? Err(NotRunning),
+        _o = over.recv() => Err(NotRunning),
+    }
+}
+
+// Stop the child `name` of `crew` and wait until it has stopped; it does not
+// start again. `false` when there is none. A child that is done returns
+// instead: removing itself, it would wait for its own end.
+pub fn remove(crew: Crew, name: Str) -> Bool {
+    let over = crew.3.get()
+    let answer: Chan[Bool] = channel(1)
+    let heard = select {
+        crew.1.send((name, answer)) => true,
+        _o = over.recv() => false,
+    }
+    heard && select {
+        a = answer.recv() => a ?? false,
+        _o = over.recv() => false,
+    }
+}
+
+// The children `crew` has now, in the order they were added.
+pub fn names(crew: Crew) -> List[Str] {
+    let over = crew.3.get()
+    let answer: Chan[List[Str]] = channel(1)
+    let heard = select {
+        crew.2.send(answer) => true,
+        _o = over.recv() => false,
+    }
+    if !heard {
+        return []
+    }
+    select {
+        a = answer.recv() => a ?? [],
+        _o = over.recv() => [],
+    }
+}
+
 enum State {
     // to be started, in its turn
     Waiting,
@@ -204,7 +318,7 @@ fn supervise(clock: Clock, stop: Chan[()], up: fn(), report: fn(Event), strategy
             // start what waits, in order, up to one that is not up yet
             let mut i = 0
             while i < slots.len() && !is_starting(slots[i]) {
-                if is_waiting(slots[i]) {
+                if is_waiting(slots[i].state) {
                     let at = i
                     let n = slots[i].run + 1
                     let body = children[i].3
@@ -253,11 +367,8 @@ fn supervise(clock: Clock, stop: Chan[()], up: fn(), report: fn(Event), strategy
                                     let (what, failed) = ended(exit)
                                     say(report, mut broken, slots[at].name, what)
                                     slots[at].state = after(slots[at].restart, failed)
-                                    if is_waiting(slots[at]) {
-                                        let now = clock.now_ms()
-                                        restarts = restarts.filter(|t| t <= now && now - t <= within_ms)
-                                        restarts.push(now)
-                                        if restarts.len() > max_restarts {
+                                    if is_waiting(slots[at].state) {
+                                        if too_many(clock, mut restarts, max_restarts, within_ms) {
                                             result = Err(GaveUp { last: Event { child: slots[at].name, what }, restarts: max_restarts, within_ms })
                                             slots[at].state = Ended
                                             going = false
@@ -285,6 +396,186 @@ fn supervise(clock: Clock, stop: Chan[()], up: fn(), report: fn(Event), strategy
     result
 }
 
+// A crew's child: what it runs, which run this is, how often it was started
+// before, and its channels: told to stop, cancelled, ended.
+type Member = (Child, Int, Int, Chan[()], Chan[()], Chan[()])
+
+fn tend(clock: Clock, stop: Chan[()], up: fn(), report: fn(Event), crew: Crew, max_children: Option[Int], max_restarts: Int, within_ms: Int[ms]) -> Result[(), GaveUp] {
+    // closes when this run of the crew is over, for those who wait on it
+    let over = opened(crew)
+    defer {
+        over.close()
+        crew.4.set(2)
+    }
+    let notes: Chan[(Str, Int, Exit)] = channel(0)
+    let mut result: Result[(), GaveUp] = Ok(())
+    // a panic of `report`, for after the children have stopped
+    let mut broken: Option[Str] = None
+    let _ = group g interleaved {
+        let mut members: Map[Str, Member] = map()
+        // who waits for a child to be up, and for one to have stopped;
+        // `leaving` has every child that was told to stop
+        let mut adding: Map[Str, Chan[Result[(), NotAdded]]] = map()
+        let mut leaving: Map[Str, List[Chan[Bool]]] = map()
+        let mut restarts: List[Int[ms]] = []
+        let mut runs = 0
+        let mut going = true
+        // all were told to stop, which happens once
+        let mut halted = false
+        up()
+        while going || !members.is_empty() {
+            let mut start: Option[(Child, Int)] = None
+            let mut halt: List[Str] = []
+            select {
+                _s = stop.recv() if going => { going = false },
+                note = notes.recv() => if let Some((name, n, exit)) = note {
+                    if let Some(m) = members.get(name) {
+                        if m.1 == n {
+                            match exit {
+                                IsUp => if let Some(answer) = adding.get(name) {
+                                    adding.remove(name)
+                                    answer.send(Ok(()))
+                                },
+                                _ => {
+                                    m.5.close()
+                                    let told = leaving.get(name)
+                                    let (what, failed) = match told {
+                                        Some(_) => (stopped(exit) ?? Stopped(None), false),
+                                        None => ended(exit),
+                                    }
+                                    say(report, mut broken, name, what)
+                                    let mut again = false
+                                    if let Some(answer) = adding.get(name) {
+                                        adding.remove(name)
+                                        answer.send(Err(NotUp(name, reason(what))))
+                                    } else if told.is_none() {
+                                        again = is_waiting(after(m.0.1, failed))
+                                    }
+                                    if again && going && broken.is_none() {
+                                        if too_many(clock, mut restarts, max_restarts, within_ms) {
+                                            result = Err(GaveUp { last: Event { child: name, what }, restarts: max_restarts, within_ms })
+                                            going = false
+                                        } else {
+                                            start = Some((m.0, m.2 + 1))
+                                        }
+                                    }
+                                    if start.is_none() {
+                                        members.remove(name)
+                                        leaving.remove(name)
+                                    }
+                                    for answer in told ?? [] {
+                                        answer.send(true)
+                                    }
+                                },
+                            }
+                        }
+                    }
+                },
+                asked = crew.0.recv() => if let Some((child, answer)) = asked {
+                    if !going {
+                        answer.send(Err(NotRunning))
+                    } else if let Some(most) = max_children && members.len() >= most {
+                        answer.send(Err(Full(most)))
+                    } else if members.contains(child.0) {
+                        answer.send(Err(Taken(child.0)))
+                    } else {
+                        adding[child.0] = answer
+                        start = Some((child, 0))
+                    }
+                },
+                asked = crew.1.recv() => if let Some((name, answer)) = asked {
+                    if !members.contains(name) {
+                        answer.send(false)
+                    } else {
+                        if !leaving.contains(name) { halt.push(name) }
+                        leaving[name] = (leaving.get(name) ?? []) + [answer]
+                    }
+                },
+                asked = crew.2.recv() => if let Some(answer) = asked {
+                    answer.send(members.keys())
+                },
+            }
+            if let Some((child, times)) = start {
+                runs = runs + 1
+                let n = runs
+                let name = child.0
+                let body = child.3
+                let told: Chan[()] = channel(0)
+                let cut: Chan[()] = channel(0)
+                members[name] = (child, n, times, told, cut, channel(0))
+                say(report, mut broken, name, Started(times))
+                g.go(|| {
+                    let got = group k interleaved until cut.recv() {
+                        k.go(|| ending(|| body(told, || notes.send((name, n, IsUp)), report)))
+                    }
+                    notes.send((name, n, got[0] ?? Cut))
+                })
+            }
+            if broken.is_some() {
+                going = false
+            }
+            if !going && !halted {
+                halted = true
+                for name in members.keys() {
+                    if !leaving.contains(name) {
+                        leaving[name] = []
+                        halt.push(name)
+                    }
+                }
+            }
+            for name in halt {
+                if let Some((child, _, _, told, cut, gone)) = members.get(name) {
+                    told.close()
+                    if let Some(grace_ms) = child.2 {
+                        g.go(|| {
+                            select {
+                                _g = gone.recv() => (),
+                                clock.after(grace_ms) => cut.close(),
+                            }
+                        })
+                    }
+                }
+            }
+        }
+    }
+    if let Some(why) = broken {
+        panic(why)
+    }
+    result
+}
+
+// Mark `crew` as running, and the channel to close when it no longer is:
+// the one it was made with the first time, a new one after that.
+fn opened(crew: Crew) -> Chan[()] {
+    if crew.4.compare_and_set(0, 1) {
+        return crew.3.get()
+    }
+    if !crew.4.compare_and_set(2, 1) {
+        panic("supervisor: this crew runs already")
+    }
+    let over: Chan[()] = channel(0)
+    crew.3.set(over)
+    over
+}
+
+// Count a restart now, and whether that is more than `max_restarts` in
+// `within_ms`.
+fn too_many(clock: Clock, mut restarts: List[Int[ms]], max_restarts: Int, within_ms: Int[ms]) -> Bool {
+    let now = clock.now_ms()
+    restarts = restarts.filter(|t| t <= now && now - t <= within_ms)
+    restarts.push(now)
+    restarts.len() > max_restarts
+}
+
+// Why a child that was being added is not up.
+fn reason(what: What) -> Str {
+    match what {
+        Failed(why) => why,
+        Panicked(why, at) => "{why} ({at})",
+        _ => "it was told to stop",
+    }
+}
+
 // Run `f`, and how it ended.
 fn ending(f: fn() -> Result[(), dyn Error]) -> Exit {
     match catch(f) {
@@ -294,8 +585,8 @@ fn ending(f: fn() -> Result[(), dyn Error]) -> Exit {
     }
 }
 
-fn is_waiting(s: Slot) -> Bool {
-    match s.state {
+fn is_waiting(s: State) -> Bool {
+    match s {
         Waiting => true,
         _ => false,
     }

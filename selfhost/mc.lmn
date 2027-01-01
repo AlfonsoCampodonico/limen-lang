@@ -3399,6 +3399,7 @@ fn follow(mut self: Mc, v: ir.Var, path: List[Hop]) {
 // Whether the backend tests pattern `p` on a value of type `t` itself.
 pub fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
     match p.desc {
+        PBytes(_) => panic("a byte pattern becomes reads in lowering"),
         PWild | PBind(_) | PRest(_) => true,
         PInt(_) => match t {
             TInt | TFixed(..) => true,
@@ -3474,6 +3475,7 @@ pub fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
 // does.
 fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fails: List[Int]) {
     match p.desc {
+        PBytes(_) => panic("a byte pattern becomes reads in lowering"),
         PWild | PBind(_) | PRest(_) | PTuple([]) => {},
         PInt(n) => {
             self.follow(v, path)

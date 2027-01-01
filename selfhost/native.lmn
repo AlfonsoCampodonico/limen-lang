@@ -614,6 +614,12 @@ pub fn prune(self: Setting, fs: Fs, dir: Str) {
     self.prune_by(fs, dir, |n| !n.contains("."), keep())
 }
 
+// The records of programs' tests (selfhost/unchanged.lmn): a project has one for
+// each of its files with tests.
+pub fn prune_tests(self: Setting, fs: Fs, dir: Str) {
+    self.prune_by(fs, dir, |n| !n.contains("."), 2000)
+}
+
 // Keep the newest precompiled headers and the headers they were made from:
 // the runtime's declarations, and each version of a program's own header that
 // was built.
@@ -2018,7 +2024,17 @@ pub fn unit_objects(self: Builder, units: List[Unit], program: Str, make: fn(Str
         }
         // the libraries' units as the last build left them, when the
         // program's own ask what they asked then
-        if let Some(l) = last && round == users {
+        if let Some(l) = last && !l.sure && !seeded {
+            seeded = true
+            for (v, roots) in l.roots {
+                let mut t = wanted.get(v) ?? map()
+                for x in roots {
+                    t[x] = true
+                }
+                wanted[v] = t
+            }
+        }
+        if let Some(l) = last && l.sure && round == users {
             let was = users.map(|r| match l.keys.get(r.0) {
                 Some(key) => self.unit_entry(dir, unit_at(udir, Unit { name: r.0, key, lib: false }, None, ctx), ctx, ours),
                 None => done.get(r.0),
@@ -2175,6 +2191,9 @@ pub struct Last {
     pub keys: Map[Str, Str],
     pub roots: List[(Str, List[Str])],
     pub parts: List[(Str, List[Str])],
+    // whether they are only for when the program's own ask the same; otherwise
+    // they are where to begin, for fewer rounds
+    pub sure: Bool,
 }
 
 // What a unit asks of the libraries' units and of the shared part.

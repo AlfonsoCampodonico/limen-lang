@@ -1,6 +1,6 @@
 #!/bin/sh
-# The postgres, mysql and redis modules, and the stores of the session
-# and schedule modules, against real servers: Postgres 17
+# The postgres, mysql and redis modules, and the stores of the session,
+# schedule and idempotency modules, against real servers: Postgres 17
 # (with SCRAM-SHA-256, MD5 and cleartext logins), MySQL 8.4, MariaDB 11.4
 # and Redis 7, in Docker, plain and over TLS (a throwaway CA, trusted
 # through SSL_CERT_FILE).
@@ -94,6 +94,7 @@ run redis 127.0.0.1
 run tls localhost
 run sessions 127.0.0.1
 run schedule 127.0.0.1
+run answers 127.0.0.1
 # `postgres.scratch`, `migrate`, COPY and notifications, from `limen test`
 for name in scratch migrate copy notify; do
   mkdir -p "$out/$name" && cp "test/integration/$name.lmn" "$out/$name/main.lmn"

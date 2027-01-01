@@ -1,0 +1,19 @@
+// A distinct type's method does not satisfy an interface.
+type Id = distinct Int
+
+interface Named {
+    fn name(self) -> Str
+}
+
+fn name(self: Id) -> Str {
+    "id {self}"
+}
+
+fn show[T: Named](x: T) -> Str {
+    x.name()
+}
+
+fn main(root: Root) {
+    let id: Id = 3
+    root.stdout.print(show(id))
+}

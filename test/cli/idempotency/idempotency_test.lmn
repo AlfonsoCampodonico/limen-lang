@@ -1,0 +1,334 @@
+// The `idempotency` module and `once` of `api`, on virtual time. The stores
+// for Postgres, MySQL and Redis are in test/integration/answers.lmn.
+use api
+use http
+use idempotency
+use json
+use shape
+use sql
+
+@derive(shape)
+struct Pay {
+    amount: Int,
+}
+
+@derive(shape)
+struct Paid {
+    id: Int,
+    amount: Int,
+}
+
+fn nobody_in_particular(_: http.Request) -> Result[Option[Str], IoError] {
+    Ok(Some(""))
+}
+
+// The user named by the header `User`.
+fn by_header(r: http.Request) -> Result[Option[Str], IoError] {
+    Ok(r.header("user"))
+}
+
+fn silent(_: Str) {}
+
+fn asked(key: Str, body: Str = `{"amount":5}`, user: Str = "ada", path: Str = "/pay") -> http.Request {
+    http.new_request("POST", path, [
+        http.Header { name: "Content-Type", value: "application/json" },
+        http.Header { name: "Idempotency-Key", value: key },
+        http.Header { name: "User", value: user },
+    ], body)
+}
+
+fn stores() -> List[(Str, idempotency.Store)] {
+    let db = sql.memory() ?? panic("no database")
+    let all = [("memory", idempotency.in_memory()), ("sqlite", sql.answers(db))]
+    for (_, s) in all {
+        assert_eq((s.setup)(), Ok(()))
+        assert_eq((s.setup)(), Ok(()))
+    }
+    all
+}
+
+fn replayed(r: http.Response) -> Bool {
+    r.header("idempotency-replayed") == Some("true")
+}
+
+test "a repeat gets the first answer" (clock: virtual Clock) {
+    for (_, store) in stores() {
+        let keys = idempotency.new(store, clock, by_header)
+        let runs = atomic(0)
+        let pay = |r: http.Request| keys.answer(r, silent, |_| {
+            let n = runs.add(1)
+            http.respond(201, [http.Header { name: "Location", value: "/p/{n}" }, http.Header { name: "Set-Cookie", value: "a=é" }], "one\ntwo \u{0}é{n}")
+        })
+        let first = pay(asked("k1"))
+        let again = pay(asked("k1"))
+        assert_eq(runs.get(), 1)
+        assert_eq((again.status, again.body, again.header("location"), again.header("set-cookie")), (201, first.body, first.header("location"), Some("a=é")))
+        assert(!replayed(first) && replayed(again))
+        // a key in quotes, as the draft of the standard has it, is the same
+        assert(replayed(pay(asked("\"k1\""))))
+        assert(!replayed(pay(asked("k2"))))
+        // with no key it just runs
+        let bare = http.new_request("POST", "/pay")
+        pay(bare)
+        pay(bare)
+        assert_eq(runs.get(), 4)
+    }
+}
+
+test "a key belongs to who sent it" (clock: virtual Clock) {
+    for (_, store) in stores() {
+        let keys = idempotency.new(store, clock, by_header)
+        let ids: Shared[List[Str]] = shared([])
+        let pay = |r: http.Request| keys.answer(r, silent, |id| {
+            ids.update(|xs| xs + [id ?? "none"])
+            http.text(200, r.header("user") ?? "")
+        })
+        assert_eq(pay(asked("k")).body, "ada")
+        assert_eq(pay(asked("k", user: "bo")).body, "bo")
+        // where one ends and the other starts counts
+        assert_eq(pay(asked("dak", user: "a")).body, "a")
+        assert_eq(pay(asked("k", user: "bo")).body, "bo")
+        let all = ids.get()
+        assert_eq(all.len(), 3)
+        assert(all.all(|i| i.len() == 64) && all[0] != all[1] && all[0] != all[2])
+        // nobody gets nothing
+        let r = http.new_request("POST", "/pay", [http.Header { name: "Idempotency-Key", value: "k" }])
+        assert_eq(pay(r).status, 401)
+        assert_eq(ids.get().len(), 3)
+    }
+}
+
+test "a key with another request is refused" (clock: virtual Clock) {
+    for (_, store) in stores() {
+        let keys = idempotency.new(store, clock, by_header)
+        let pay = |r: http.Request| keys.answer(r, silent, |_| http.text(200, "ok"))
+        assert_eq(pay(asked("k")).status, 200)
+        assert_eq(pay(asked("k", body: `{"amount":6}`)).status, 422)
+        assert_eq(pay(asked("k", path: "/refund")).status, 422)
+        assert_eq(pay(asked("k")).status, 200)
+        assert_eq(pay(asked("")).status, 400)
+        assert_eq(pay(asked("\"\"")).status, 400)
+        assert_eq(pay(asked((0..<256).map(|_| "x").join(""))).status, 400)
+        assert_eq(pay(asked((0..<255).map(|_| "x").join(""))).status, 200)
+    }
+}
+
+test "requests at the same moment run once" (clock: virtual Clock) {
+    for (_, store) in stores() {
+        // two copies of the program
+        let copies = [idempotency.new(store, clock, by_header), idempotency.new(store, clock, by_header)]
+        let runs = atomic(0)
+        let all = group g {
+            for i in 0..<40 {
+                g.go(|| copies[i % 2].answer(asked("k{i % 4}"), silent, |_| {
+                    clock.sleep(3s)
+                    http.text(200, "{runs.add(1)}")
+                }))
+            }
+        }
+        assert_eq(runs.get(), 4)
+        for (i, r) in all.with_index() {
+            assert_eq((r.status, r.body), (200, all[i % 4].body))
+        }
+        assert_eq(all.filter(replayed).len(), 36)
+    }
+}
+
+test "one that waits too long is told so" (clock: virtual Clock) {
+    for (_, store) in stores() {
+        let keys = idempotency.new(store, clock, by_header)
+        let slow = |r: http.Request| keys.answer(r, silent, |_| {
+            clock.sleep(30s)
+            http.text(200, "done")
+        })
+        let all = group g {
+            g.go(|| slow(asked("k")))
+            g.go(|| {
+                clock.sleep(1s)
+                slow(asked("k"))
+            })
+        }
+        assert_eq(all.map(|r| r.status), [200, 409])
+        assert_eq(all[1].header("retry-after"), Some("1"))
+        assert_eq(slow(asked("k")).body, "done")
+    }
+}
+
+test "answers last as long as they should" (clock: virtual Clock) {
+    for (_, store) in stores() {
+        let keys = idempotency.new(store, clock, by_header, lasts: 1h)
+        let runs = atomic(0)
+        let pay = |r: http.Request| keys.answer(r, silent, |_| http.text(200, "{runs.add(1)}"))
+        let first = pay(asked("k")).body
+        clock.sleep(59min.to(ms))
+        assert_eq(pay(asked("k")).body, first)
+        clock.sleep(2min.to(ms))
+        // another request may have the key then
+        assert(pay(asked("k", body: "other")).body != first)
+        assert_eq(runs.get(), 2)
+    }
+}
+
+test "an answer that says nothing was done is not kept" (clock: virtual Clock) {
+    for (_, store) in stores() {
+        let keys = idempotency.new(store, clock, by_header)
+        for status in [401, 403, 429, 503] {
+            let runs = atomic(0)
+            let pay = |r: http.Request| keys.answer(r, silent, |_| http.text(if runs.add(1) == 1 { status } else { 200 }, ""))
+            assert_eq(pay(asked("k{status}")).status, status)
+            assert_eq(pay(asked("k{status}")).status, 200)
+            assert(replayed(pay(asked("k{status}"))))
+            assert_eq(runs.get(), 2)
+        }
+        for status in [400, 402, 404, 409, 500, 502] {
+            let pay = |r: http.Request| keys.answer(r, silent, |_| http.text(status, ""))
+            pay(asked("k{status}"))
+            assert(replayed(pay(asked("k{status}"))))
+        }
+    }
+}
+
+test "what failed runs again only with redo" (clock: virtual Clock) {
+    for (_, store) in stores() {
+        let keys = idempotency.new(store, clock, by_header)
+        for (i, redo) in [false, true].with_index() {
+            let runs = atomic(0)
+            let pay = |r: http.Request| keys.answer(r, silent, |_| {
+                if runs.add(1) == 1 {
+                    panic("halfway")
+                }
+                http.text(200, "")
+            }, redo: redo)
+            assert(catch(|| pay(asked("k{i}"))).is_err())
+            assert_eq(pay(asked("k{i}")).status, if redo { 200 } else { 500 })
+            assert_eq(runs.get(), if redo { 2 } else { 1 })
+        }
+    }
+}
+
+test "a request that takes too long is stopped" (clock: virtual Clock) {
+    for (_, store) in stores() {
+        let keys = idempotency.new(store, clock, by_header, longest: 5s)
+        let told: Shared[List[Str]] = shared([])
+        let ends = atomic(0)
+        let pay = |r: http.Request| keys.answer(r, |why| {
+            told.update(|t| t + [why]);
+        }, |_| {
+            clock.sleep(6s)
+            ends.add(1)
+            http.text(200, "")
+        })
+        assert_eq(pay(asked("k", path: "/pay?card=1")).status, 500)
+        assert_eq(told.get(), ["POST /pay: stopped after 5000 ms, the longest a request with an `Idempotency-Key` may take"])
+        assert(replayed(pay(asked("k", path: "/pay?card=1"))))
+        assert_eq(ends.get(), 0)
+    }
+}
+
+// What a program that is killed leaves: a request that runs for ever.
+test "a program that stopped halfway" (clock: virtual Clock) {
+    for (_, store) in stores() {
+        for (i, redo) in [false, true].with_index() {
+            let keys = idempotency.new(store, clock, by_header)
+            let dead = idempotency.new({ store with change: |_, _| Err(Failed("gone")) }, clock, by_header)
+            dead.answer(asked("k{i}"), silent, |_| http.text(200, "lost"))
+            let pay = || keys.answer(asked("k{i}"), silent, |_| http.text(200, "new"), redo: redo)
+            // it may still be at work
+            assert_eq(pay().status, 409)
+            clock.sleep(2min.to(ms))
+            let r = pay()
+            assert_eq((r.status, r.body.contains("may have been carried out")), if redo { (200, false) } else { (500, true) })
+            assert_eq(replayed(pay()), redo)
+        }
+    }
+}
+
+test "a store that fails runs nothing" (clock: virtual Clock) {
+    let gone: fn() -> IoError = || Failed("no database")
+    let broken = idempotency.Store { setup: || Err(gone()), add: |_, _| Err(gone()), change: |_, _| Err(gone()), find: |_| Err(gone()) }
+    let told: Shared[List[Str]] = shared([])
+    let tell = |why: Str| {
+        told.update(|t| t + [why]);
+    }
+    let keys = idempotency.new(broken, clock, by_header)
+    assert(keys.setup().is_err())
+    let r = keys.answer(asked("k"), tell, |_| panic("it ran"))
+    assert_eq(r.status, 500)
+    assert_eq(told.get(), ["POST /pay: idempotency: no database"])
+    // one that fails for a moment, after the request ran, is asked again
+    let tries = atomic(0)
+    let whole = idempotency.in_memory()
+    let shaky = idempotency.new({ whole with change: |e, now| if tries.add(1) == 1 { Err(gone()) } else { (whole.change)(e, now) } }, clock, by_header)
+    assert_eq(shaky.answer(asked("k"), tell, |_| http.text(200, "a")).body, "a")
+    assert_eq(shaky.answer(asked("k"), tell, |_| http.text(200, "b")).body, "a")
+    assert_eq(told.get().len(), 1)
+}
+
+fn paying(keys: idempotency.Keys, runs: Atomic, seen: Shared[List[Option[Str]]], redo: Bool = false, required: Bool = false) -> List[api.Route] {
+    [
+        api.post("pay", "/pay", shape.of(), shape.of(), |c, p: Pay| {
+            seen.update(|s| s + [c.key])
+            let id = runs.add(1)
+            if p.amount == 13 {
+                return Err(api.fault(402, "declined"))
+            }
+            if p.amount == 500 && id == 1 {
+                return Err(Failed("the database went away"))
+            }
+            Ok(Paid { id, amount: p.amount })
+        }).once(keys, redo: redo, required: required),
+        api.delete("drop", "/pay/:id", |c| {
+            c.int("id")?
+            Ok(())
+        }).once(keys),
+        api.get("paid", "/pay/:id", shape.of(), |c| Ok(c.key.is_none())),
+    ]
+}
+
+test "routes of api" (clock: virtual Clock) {
+    let keys = idempotency.new(idempotency.in_memory(), clock, nobody_in_particular)
+    let runs = atomic(0)
+    let seen: Shared[List[Option[Str]]] = shared([])
+    let rs = api.routes(paying(keys, runs, seen), silent)
+    let send = |r: http.Request| http.route(r, rs)
+    let first = send(asked("k"))
+    let again = send(asked("k"))
+    assert_eq((first.status, first.body), (201, `{"id":1,"amount":5}`))
+    assert_eq((again.status, again.body, again.header("content-type")), (201, first.body, Some("application/json")))
+    assert_eq(send(asked("d", body: `{"amount":13}`)).body, `{"error":"declined"}`)
+    assert_eq(send(asked("d", body: `{"amount":13}`)).status, 402)
+    assert_eq(runs.get(), 2)
+    send(http.new_request("POST", "/pay", [http.Header { name: "Content-Type", value: "application/json" }], `{"amount":1}`))
+    assert_eq(seen.get().map(|k| k.is_some()), [true, true, false])
+    let drop = http.new_request("DELETE", "/pay/3", [http.Header { name: "Idempotency-Key", value: "x" }])
+    assert_eq(send(drop).status, 204)
+    assert(replayed(send(drop)))
+    assert_eq(send(http.new_request("GET", "/pay/3", [http.Header { name: "Idempotency-Key", value: "k" }])).body, "true")
+    assert(catch(|| api.get("a", "/", shape.of(), |_| Ok(1)).once(keys)).is_err())
+    // an IoError: done in part, perhaps, or all or nothing
+    for (i, redo) in [false, true].with_index() {
+        let rs = api.routes(paying(keys, atomic(0), seen, redo: redo), silent)
+        let r = asked("io{i}", body: `{"amount":500}`)
+        assert_eq(http.route(r, rs).status, 500)
+        assert_eq(http.route(r, rs).status, if redo { 201 } else { 500 })
+    }
+    let strict = api.routes(paying(keys, runs, seen, required: true), silent)
+    assert_eq(http.route(http.new_request("POST", "/pay"), strict).status, 400)
+}
+
+test "the client and the description" (clock: virtual Clock) {
+    let keys = idempotency.new(idempotency.in_memory(), clock, nobody_in_particular)
+    let rs = paying(keys, atomic(0), shared([]), required: true)
+    let ts = api.typescript(rs)
+    assert(ts.contains("export type Keyed = RequestInit & \{ key?: string };"))
+    assert(ts.contains("pay: (body: Pay, init?: Keyed): Promise<Paid> =>\n      once(\"POST\""))
+    assert(ts.contains("paid: (id: string | number, init?: RequestInit): Promise<boolean> =>\n      call(\"GET\""))
+    let plain = api.typescript([api.get("a", "/", shape.of(), |_| Ok(1))])
+    assert(!plain.contains("Keyed") && !plain.contains("once"))
+    let about = json.parse(api.openapi(rs, "Pay", "1")) ?? panic("not JSON")
+    let params = |path: Str, method: Str| about.get("paths").flat_map(|p| p.get(path)).flat_map(|p| p.get(method)).flat_map(|o| o.get("parameters"))
+    let json.Arr([p]) = params("/pay", "post") ?? json.Null else { panic("no parameter") }
+    assert_eq((p.get("name"), p.get("in"), p.get("required")), (Some(json.Str("Idempotency-Key")), Some(json.Str("header")), Some(json.Bool(true))))
+    let json.Arr(ps) = params("/pay/\{id}", "delete") ?? json.Null else { panic("no parameters") }
+    assert_eq(ps.map(|p| p.get("required")), [Some(json.Bool(true)), Some(json.Bool(false))])
+}

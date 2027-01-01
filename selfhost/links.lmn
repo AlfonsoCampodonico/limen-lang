@@ -16,6 +16,7 @@
 //     that reaches their file by its `use`s depends on them.
 // A file of the standard library is the compiler's own, so it is one region
 // that never changes.
+use embeds as embed_calls
 use hash
 use identity
 use lexer
@@ -28,7 +29,8 @@ pub struct Region {
     pub names: List[Str],
     // an enum's variants, each `Enum.Variant`
     pub variants: List[Str],
-    // the type a method is on, as written, `Point` or `geo.Point`; or ""
+    // the type a method is on, as written, `Point` or `geo.Point`, or the one
+    // an `@encode` or `@decode` function converts; or ""
     pub on: Str,
     // a digest of its tokens, and one of them with the lines a generic
     // function's are at, which its instances say when they panic
@@ -41,8 +43,13 @@ pub struct Region {
 
 // What a file says to the rest of the program, and what it says of the rest.
 pub struct Declared {
-    // whether it can't be parsed without its bodies (limen.lazy_refused)
+    // whether its bodies always have to be looked at; whether it may embed
+    // files; whether it names a module that conversions are written into; and
+    // whether it names one that has queries
     pub refused: Bool,
+    pub embeds: Bool,
+    pub converts: Bool,
+    pub queries: Bool,
     // a digest of its `use` lines, and one of all it declares
     pub uses: Str,
     pub whole: Str,
@@ -68,6 +75,8 @@ pub struct Spots {
     // generic functions, whose instances' code does
     pub foreign: List[(Int, Int)],
     pub generic: List[(Int, Int)],
+    // whether the tests are to be regions too (selfhost/unchanged.lmn)
+    pub tests: Bool,
 }
 
 // A digest of `text`, 128 bits in hex: two multiplicative hashes of its
@@ -92,6 +101,68 @@ pub fn text_id(text: Str) -> Str {
         i = i + 1
     }
     identity.hex64(h1) + identity.hex64(h2)
+}
+
+// For each name of `texts`, a digest of its text and of those of all that
+// `leads` leads to from it (those that are not in `texts` say nothing).
+pub fn led(texts: Map[Str, Str], leads: Map[Str, List[Str]]) -> Map[Str, Str] {
+    let mut l = Led { texts, leads, order: map(), low: map(), stack: [], out: map() }
+    for n in texts.keys().sort() {
+        if !l.order.contains(n) {
+            l.visit(n)
+        }
+    }
+    l.out
+}
+
+// Names that lead to each other are found together (Tarjan's strongly
+// connected components) and share a digest.
+struct Led {
+    texts: Map[Str, Str],
+    leads: Map[Str, List[Str]],
+    order: Map[Str, Int],
+    low: Map[Str, Int],
+    stack: List[Str],
+    out: Map[Str, Str],
+}
+
+fn visit(mut self: Led, n: Str) {
+    let at = self.order.len()
+    self.order[n] = at
+    self.low[n] = at
+    self.stack.push(n)
+    for m in self.leads.get(n) ?? [] {
+        if !self.texts.contains(m) {
+            continue
+        }
+        if !self.order.contains(m) {
+            self.visit(m)
+            self.low[n] = self.low[n].min(self.low[m])
+        } else if !self.out.contains(m) {
+            self.low[n] = self.low[n].min(self.order[m])
+        }
+    }
+    if self.low[n] != at {
+        return
+    }
+    let mut first = self.stack.len() - 1
+    while self.stack[first] != n {
+        first = first - 1
+    }
+    let together = self.stack.skip(first)
+    self.stack.truncate(first)
+    let mut beyond: Map[Str, Bool] = map()
+    for m in together {
+        for o in self.leads.get(m) ?? [] {
+            if let Some(d) = self.out.get(o) {
+                beyond[d] = true
+            }
+        }
+    }
+    let d = text_id((together.map(|m| self.texts[m]).sort() + beyond.keys().sort()).join("\0"))
+    for m in together {
+        self.out[m] = d
+    }
 }
 
 // ---------- a file's regions ----------
@@ -142,6 +213,18 @@ fn words_in(toks: List[lexer.Token], uses: Map[Str, Bool], keep: fn(Str) -> Bool
     ok
 }
 
+// What the Limen `code` of a file says, as a region's `says`: the file uses
+// the modules `uses` and declares `own`. None when it does not lex.
+pub fn said(code: Str, uses: List[Str], own: Map[Str, Bool]) -> Option[List[Str]] {
+    let toks = lexer.lex(code).ok()?
+    let mut used: Map[Str, Bool] = map()
+    for u in uses {
+        used[u] = true
+    }
+    let mut out: Map[Str, Bool] = map()
+    if words_in(toks, used, |w| own.contains(w) || maybe_variant(w), mut out) { Some(out.keys().sort()) } else { None }
+}
+
 // The words with a capital that mean something in every program. An enum of
 // the program may still have a variant of one's name (Graph.odd).
 fn common() -> List[Str] {
@@ -174,6 +257,34 @@ fn begins(toks: List[lexer.Token], j: Int) -> Bool {
     }
 }
 
+// The type a function with `@encode` or `@decode` converts, as written; or "".
+// A conversion of the type calls it, and nothing that converts one names it.
+fn converted(toks: List[lexer.Token]) -> Str {
+    let marked = |w: Str| toks.zip(toks.skip(1)).any(|p| p.0.kind == Symbol("@") && p.1.kind == Ident(w))
+    let after = |from: Int, kind: lexer.Kind| toks.with_index().find(|t| t.0 > from && t.1.kind == kind).map(|t| t.0) ?? toks.len()
+    // `fn name(x: T) -> R`, `fn name(v: R) -> Result[T, Str]`
+    if marked("encode") {
+        type_at(toks, after(after(-1, Keyword("fn")), Symbol("(")) + 3)
+    } else if marked("decode") {
+        type_at(toks, after(after(-1, Keyword("fn")), Symbol("->")) + 3)
+    } else { "" }
+}
+
+// The name of the type written from token `j` on, `Point` or `geo.Point`.
+fn type_at(toks: List[lexer.Token], j: Int) -> Str {
+    let word = |k: Int| if k < toks.len() {
+        match toks[k].kind {
+            Ident(w) => w,
+            _ => "",
+        }
+    } else { "" }
+    if word(j) == "" {
+        "?"
+    } else if word(j + 2) != "" && toks[j + 1].kind == Symbol(".") {
+        word(j) + "." + word(j + 2)
+    } else { word(j) }
+}
+
 // The type a method is on, as written, when the tokens of a region are a
 // function's whose first parameter is `self`.
 fn method_on(toks: List[lexer.Token]) -> Str {
@@ -203,10 +314,51 @@ fn method_on(toks: List[lexer.Token]) -> Str {
     }
 }
 
+// Where the declaration that the attributes at `j` are of begins.
+fn past_attributes(toks: List[lexer.Token], j: Int) -> Int {
+    let mut j = j
+    while j + 1 < toks.len() && toks[j].kind == Symbol("@") {
+        j = j + 2
+        if j < toks.len() && toks[j].kind == Symbol("(") {
+            let mut depth = 0
+            while j < toks.len() {
+                if toks[j].kind == Symbol("(") {
+                    depth = depth + 1
+                } else if toks[j].kind == Symbol(")") {
+                    depth = depth - 1
+                }
+                j = j + 1
+                if depth == 0 {
+                    break
+                }
+            }
+        }
+    }
+    j
+}
+
+// A test's name as a region has it, which no declaration's can be: with none
+// of what keeps the words of a record apart (`words`).
+pub fn of_test(name: Str) -> Str {
+    "test:" + name.replace("%", "%0").replace(" ", "%1").replace(";", "%2").replace("\t", "%3").replace("\n", "%4")
+}
+
+fn test_name(toks: List[lexer.Token]) -> Str {
+    for t in toks.skip(past_attributes(toks, 0)) {
+        if let StrLit(parts) = t.kind {
+            return of_test(parts.map(|p| match p {
+                Lit(s) => s,
+                Interp(_, _) => "",
+            }).join(""))
+        }
+    }
+    of_test("")
+}
+
 // A file that does not lex: its text is all there is to say of it.
 fn unread(text: Str) -> Declared {
     let d = hash.md5_hex(text.to_bytes())
-    Declared { refused: true, uses: d, whole: d, regions: [Region { names: [], variants: [], on: "", digest: d, lined: d, says: [] }], says: [] }
+    Declared { refused: true, embeds: true, converts: true, queries: true, uses: d, whole: d, regions: [Region { names: [], variants: [], on: "", digest: d, lined: d, says: [] }], says: [] }
 }
 
 struct Open {
@@ -219,11 +371,11 @@ struct Open {
 }
 
 // The file `text`, whose functions and types are at `at`, and which uses the
-// modules `uses`. `std`: it is one of the standard library's. `refuses`: a
-// name then the symbol after it that keep the file from being parsed without
-// its bodies. A property test, `for all (...)`, does too: the shape of its
-// inputs is written once their types are known, as a conversion is.
-pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, refuses: fn(Str, Str) -> Bool) -> Declared {
+// modules `uses`. `std`: it is one of the standard library's. `converting`: the
+// names that say it may have a conversion. Its bodies always have to be looked
+// at with a property test in it, `for all (...)`: the shape of its inputs is
+// written once their types are known.
+pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, converting: List[Str]) -> Declared {
     let n = text.len()
     let Ok((toks, _)) = lexer.lex_comments(text) else {
         return unread(text)
@@ -233,6 +385,13 @@ pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, refuses: fn(Str, S
         used[u] = true
     }
     let mut says: Map[Str, Bool] = map()
+    let named = |ms: List[Str]| toks.any(|t| match t.kind {
+        Ident(x) => ms.contains(x),
+        _ => false,
+    })
+    let converts = named(converting)
+    let queries = named(["sql", "postgres", "mysql"])
+    let mut embeds = false
     let mut refused = !words_in(toks, used, maybe_variant, mut says)
     let mut before = ""
     let mut after_for = false
@@ -241,8 +400,8 @@ pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, refuses: fn(Str, S
             Symbol(x) => x,
             _ => "",
         }
-        if (sym == "(" || sym == ".") && before != "" && refuses(before, sym) {
-            refused = true
+        if sym == "(" && embed_calls.is_embed(before) {
+            embeds = true
         }
         if sym == "(" && before == "all" && after_for {
             refused = true
@@ -258,7 +417,7 @@ pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, refuses: fn(Str, S
     if std {
         let variants = at.items.flat_map(|i| i.variants.map(|v| i.name + "." + v))
         let all = says.keys().sort()
-        return Declared { refused, uses: "", whole: "", regions: [Region { names: ["*"], variants, on: "", digest: "", lined: "", says: all }], says: all }
+        return Declared { refused, embeds, converts, queries, uses: "", whole: "", regions: [Region { names: ["*"], variants, on: "", digest: "", lined: "", says: all }], says: all }
     }
     let opens = split(text, toks.filter(|t| t.lo < n), at)
     // the names in each
@@ -281,7 +440,7 @@ pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, refuses: fn(Str, S
             names = names + [it.name] + it.variants
             variants = variants + it.variants.map(|v| it.name + "." + v)
         }
-        let names = if loose { [] } else { names.distinct() }
+        let names = if at.tests && o.test { [test_name(o.toks)] } else if loose { [] } else { names.distinct() }
         if !o.use_line && !o.test {
             for x in names {
                 own[x] = true
@@ -298,7 +457,7 @@ pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, refuses: fn(Str, S
             continue
         }
         // (no other module can name a test)
-        if o.test {
+        if o.test && !at.tests {
             continue
         }
         let mut words: Map[Str, Bool] = map()
@@ -307,10 +466,10 @@ pub fn scan(text: Str, at: Spots, uses: List[Str], std: Bool, refuses: fn(Str, S
         }
         let digest = text_id(o.text.join(""))
         let lined = if o.lined.len() == o.text.len() { digest } else { text_id(o.lined.join("")) }
-        regions.push(Region { names, variants, on: method_on(o.toks), digest, lined, says: words.keys().sort() })
+        regions.push(Region { names, variants, on: if method_on(o.toks) == "" { converted(o.toks) } else { method_on(o.toks) }, digest, lined, says: words.keys().sort() })
     }
     let whole = text_id(regions.map(|r| r.names.join(" ") + "\0" + r.digest).join("\0"))
-    Declared { refused, uses: text_id(lines.join("\n")), whole, regions, says: says.keys().sort() }
+    Declared { refused, embeds, converts, queries, uses: text_id(lines.join("\n")), whole, regions, says: says.keys().sort() }
 }
 
 // The tokens of a file by declaration: one begins at the first token of a
@@ -352,6 +511,7 @@ fn split(text: Str, toks: List[lexer.Token], at: Spots) -> List[Open] {
                     }
                 } else { "" }
                 let what = if word(j) == "pub" { word(j + 1) } else { word(j) }
+                let what = if at.tests && what == "" { word(past_attributes(toks, j)) } else { what }
                 out.push(Open { lo: t.lo, use_line: what == "use", test: ["test", "bench", "fuzz"].contains(what), toks: [], text: [], lined: [] })
             }
             after_at = t.kind == Symbol("@")
@@ -402,11 +562,11 @@ fn split(text: Str, toks: List[lexer.Token], at: Spots) -> List[Open] {
 // region is its lists, words with spaces between, and `;` between those.
 pub fn words(d: Declared) -> Str {
     let one = |r: Region| [r.digest, if r.lined == r.digest { "" } else { r.lined }, r.on, r.names.join(" "), r.variants.join(" "), r.says.join(" ")].join(";")
-    ([if d.refused { "1" } else { "0" }, d.uses, d.whole, d.says.join(" ")] + d.regions.map(one)).join("\t")
+    ([(if d.refused { "r" } else { "" }) + (if d.embeds { "e" } else { "" }) + (if d.converts { "c" } else { "" }) + if d.queries { "q" } else { "" }, d.uses, d.whole, d.says.join(" ")] + d.regions.map(one)).join("\t")
 }
 
 pub fn of_words(words: List[Str]) -> Option[Declared] {
-    let [refused, uses, whole, says, ..rest] = words else {
+    let [kind, uses, whole, says, ..rest] = words else {
         return None
     }
     let list = |s: Str| if s == "" { [] } else { s.split(" ") }
@@ -417,7 +577,7 @@ pub fn of_words(words: List[Str]) -> Option[Declared] {
         }
         regions.push(Region { digest, lined: if lined == "" { digest } else { lined }, on, names: list(names), variants: list(variants), says: list(said) })
     }
-    Some(Declared { refused: refused == "1", uses, whole, regions, says: list(says) })
+    Some(Declared { refused: kind.contains("r"), embeds: kind.contains("e"), converts: kind.contains("c"), queries: kind.contains("q"), uses, whole, regions, says: list(says) })
 }
 
 // Whether the regions of a file are what they were, lines and all.
@@ -458,7 +618,7 @@ pub struct Graph {
     // the loose regions, by file, and the files each file reaches one of
     loose: Map[Int, List[Int]],
     // the variants named as something common is
-    odd: Str,
+    pub odd: Str,
     lined: Bool,
     order: Map[Int, Int],
     low: Map[Int, Int],
@@ -626,6 +786,31 @@ fn follow(self: Graph, k: Int, says: List[Str], mut out: Map[Int, Bool]) -> List
         }
     }
     also
+}
+
+// The regions of the file `k` named `name`.
+pub fn regions(self: Graph, k: Int, name: Str) -> List[Int] {
+    self.names.get(k).flat_map(|m| m.get(name)) ?? []
+}
+
+// All the regions that `from` lead to, themselves included, those that are
+// loose for the file `k` too: each one's file, and what it is.
+pub fn closure(self: Graph, k: Int, from: List[Int]) -> List[(Int, Str)] {
+    let mut seen: Map[Int, Bool] = map()
+    let mut next = from + (self.loose.get(k) ?? [])
+    let mut out: List[(Int, Str)] = []
+    while let Some(x) = next.pop() {
+        if seen.contains(x) {
+            continue
+        }
+        seen[x] = true
+        let (to, what) = self.leads(x)
+        out.push((self.nodes[x].file, what))
+        for o in to {
+            next.push(o)
+        }
+    }
+    out
 }
 
 // Regions that lead to each other are found together (Tarjan's strongly

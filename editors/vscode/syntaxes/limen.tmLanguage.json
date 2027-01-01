@@ -282,13 +282,16 @@
       ]
     },
     "alias-decl": {
-      "match": "^\\s*(?:pub\\s+)?(type)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "match": "^\\s*(?:pub\\s+)?(type)\\s+([A-Za-z_][A-Za-z0-9_]*)(?:\\s*=\\s*(distinct)\\b(?!\\s*\\.))?",
       "captures": {
         "1": {
           "name": "storage.type.alias.limen"
         },
         "2": {
           "name": "entity.name.type.limen"
+        },
+        "3": {
+          "name": "storage.modifier.distinct.limen"
         }
       }
     },

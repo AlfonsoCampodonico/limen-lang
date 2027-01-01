@@ -1,0 +1,13 @@
+pub type Key = distinct Int
+
+pub fn make(n: Int) -> Key {
+    Key.from(n)
+}
+
+pub fn twice(self: Key) -> Key {
+    Key.from(self.value() * 2)
+}
+
+pub fn show(k: Key) -> Str {
+    "key {k}"
+}

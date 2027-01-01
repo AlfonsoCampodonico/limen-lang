@@ -248,7 +248,7 @@ fn value(c: typecheck.Checked, q: Str, x: ast.Expr) -> Option[sqlcheck.Param] {
 
 fn given(c: typecheck.Checked, t: types.Ty) -> sqlcheck.Given {
     match c.state.subst.repr(t) {
-        TRefined(_, b) | TUnits(b, _) => given(c, b),
+        TRefined(_, b) | TDistinct(_, b) | TUnits(b, _) => given(c, b),
         TInt | TFixed(..) => GWhole,
         TFloat => GReal,
         TStr => GText,

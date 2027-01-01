@@ -1,0 +1,207 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "the whole program",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stderr_has": [
+        "(0 units kept)"
+      ]
+    },
+    {
+      "run": [
+        "./p"
+      ],
+      "stdout": "{\"size\":2,\"id\":{\"n\":1}}{\"size\":2,\"id\":{\"n\":1}} role 1\n"
+    },
+    {
+      "write": {
+        "work.lmn": "use json\nuse types\n\npub fn go(n: Int) -> Str {\n    let n = n + 1\n    let s = types.Spec { size: n, id: types.Id { n: 1 } }\n    json.encode(s) + json.stringify(types.to(s))\n}\n\npub fn role() -> Str {\n    embed(\"role.txt\")\n}\n"
+      }
+    },
+    {
+      "name": "a body that converts to json, in a file that embeds another: only its module",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stderr_has": [
+        "(1 made)"
+      ],
+      "stderr_lacks": [
+        "units kept)"
+      ]
+    },
+    {
+      "run": [
+        "./p"
+      ],
+      "stdout": "{\"size\":3,\"id\":{\"n\":1}}{\"size\":3,\"id\":{\"n\":1}} role 1\n"
+    },
+    {
+      "write": {
+        "work.lmn": "use json\nuse types\n\npub fn go(n: Int) -> Str {\n    let n = n + 1\n    let s = types.Spec { size: n, id: types.Id { n: 1 } }\n    json.encode([s]) + json.stringify(types.to(s))\n}\n\npub fn role() -> Str {\n    embed(\"role.txt\")\n}\n"
+      }
+    },
+    {
+      "name": "a conversion no build has written yet",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stderr_has": [
+        "units kept)"
+      ]
+    },
+    {
+      "run": [
+        "./p"
+      ],
+      "stdout": "[{\"size\":3,\"id\":{\"n\":1}}]{\"size\":3,\"id\":{\"n\":1}} role 1\n"
+    },
+    {
+      "write": {
+        "work.lmn": "use json\nuse types\n\npub fn go(n: Int) -> Str {\n    let n = n + 2\n    let s = types.Spec { size: n, id: types.Id { n: 1 } }\n    json.encode([s]) + json.stringify(types.to(s))\n}\n\npub fn role() -> Str {\n    embed(\"role.txt\")\n}\n"
+      }
+    },
+    {
+      "name": "and then it is there",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0,
+      "stderr_has": [
+        "(1 made)"
+      ],
+      "stderr_lacks": [
+        "units kept)"
+      ]
+    },
+    {
+      "run": [
+        "./p"
+      ],
+      "stdout": "[{\"size\":4,\"id\":{\"n\":1}}]{\"size\":4,\"id\":{\"n\":1}} role 1\n"
+    },
+    {
+      "write": {
+        "types.lmn": "use json\n\npub struct Spec {\n    pub size: Int @key(\"bytes\"),\n    pub id: Id,\n}\n\npub struct Id {\n    pub n: Int,\n}\n\npub fn to(x: Spec) -> json.Value {\n    json.to_value(x)\n}\n"
+      }
+    },
+    {
+      "name": "another name in the JSON, for the modules that convert the type too",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0
+    },
+    {
+      "run": [
+        "./p"
+      ],
+      "stdout": "[{\"bytes\":4,\"id\":{\"n\":1}}]{\"bytes\":4,\"id\":{\"n\":1}} role 1\n"
+    },
+    {
+      "write": {
+        "types.lmn": "use json\n\npub struct Spec {\n    pub size: Int @key(\"bytes\"),\n    pub id: Id,\n}\n\npub struct Id {\n    pub n: Int,\n}\n\npub fn to(x: Spec) -> json.Value {\n    json.to_value(x)\n}\n\n@encode\npub fn out(x: Id) -> Str {\n    \"id-{x.n}\"\n}\n\n@decode\npub fn read(s: Str) -> Result[Id, Str] {\n    Ok(Id { n: s.len() })\n}\n"
+      }
+    },
+    {
+      "name": "how a type converts, said by functions that no other names",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0
+    },
+    {
+      "run": [
+        "./p"
+      ],
+      "stdout": "[{\"bytes\":4,\"id\":\"id-1\"}]{\"bytes\":4,\"id\":\"id-1\"} role 1\n"
+    },
+    {
+      "write": {
+        "role.txt": "other"
+      }
+    },
+    {
+      "name": "another text in the embedded file",
+      "run": [
+        "limen",
+        "build",
+        "--dev",
+        "main.lmn",
+        "-o",
+        "p"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/cache",
+        "LIMEN_PHASES": "1"
+      },
+      "exit": 0
+    },
+    {
+      "run": [
+        "./p"
+      ],
+      "stdout": "[{\"bytes\":4,\"id\":\"id-1\"}]{\"bytes\":4,\"id\":\"id-1\"} other 1\n"
+    }
+  ]
+}

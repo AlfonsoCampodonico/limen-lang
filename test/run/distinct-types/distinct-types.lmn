@@ -1,0 +1,81 @@
+// Types made with `distinct`: what works on one, and what it comes out as.
+use json
+use ids
+
+// An account's number.
+type UserId = distinct Int
+type OrderId = distinct Int
+type Name = distinct Str
+type Meters = distinct Float
+type Flag = distinct Bool
+type Seat = distinct Int where 1..=400
+type Code = distinct Str where matches "[A-Z]+"
+type Small = distinct UInt8
+type Raw = distinct Bytes
+
+fn add(self: Meters, o: Meters) -> Meters {
+    Meters.from(self.value() + o.value())
+}
+
+fn neg(self: Meters) -> Meters {
+    Meters.from(-self.value())
+}
+
+fn guest(self: UserId) -> Bool {
+    self == 0
+}
+
+@derive(shape)
+struct Order {
+    id: OrderId,
+    user: UserId,
+    name: Name,
+    seat: Option[Seat],
+    tags: Map[Str, UserId],
+}
+
+fn find(u: UserId) -> Str {
+    match u {
+        0 => "nobody",
+        7 => "seven",
+        _ => "user {u}",
+    }
+}
+
+fn biggest[T: Ordered](xs: List[T]) -> Option[T] {
+    xs.max()
+}
+
+fn main(root: Root) {
+    let n = 41
+    let u = UserId.from(n + 1)
+    let out = root.stdout
+    out.print("{u} {u.value() + 1} {find(u)} {find(7)} {find(0)} {u.guest()}")
+    out.print("{u == 42} {42 == u} {u < 50} {50 > u} {u != UserId.from(3)}")
+    let us = [3, 1, 2].map(UserId.from)
+    out.print("{us.sort()} {biggest(us)} {us.contains(2)} {us.map(|x| x.value()).sum()}")
+    let mut m: Map[UserId, Name] = map()
+    m[u] = "ann"
+    m[7] = Name.from("bob")
+    out.print("{m} {m[7] == "bob"} {"bob" == m[7]}")
+    let d: Meters = 1.5
+    out.print("{d + 2.5} {2.5 + d} {-d} {d < 2.0} {2.0 > d}")
+    let f: Flag = true
+    out.print("{f} {f.value()} {match f { true => "y", false => "n" }}")
+    out.print("{Seat.from(0)} {Seat.from(12)} {Code.from("ab")} {Code.from("AB")}")
+    let s: Small = 200
+    out.print("{s} {s.value() +% 100} {Raw.from("hi".to_bytes()).value().len()}")
+    let mut tags: Map[Str, UserId] = map()
+    tags["x"] = 5
+    let o = Order { id: 1, user: u, name: "ann", seat: Some(3), tags }
+    let t = json.encode(o)
+    out.print(t)
+    let b: Result[Order, Str] = json.decode(t)
+    out.print("{b} {b == Ok(o)}")
+    let e: Result[Order, Str] = json.decode("\{\"id\":1,\"user\":2,\"name\":\"a\",\"seat\":900,\"tags\":\{}}")
+    out.print("{e}")
+    let k = ids.make(5)
+    out.print("{k} {k.twice()} {ids.Key.from(8).value()} {ids.show(9)}")
+    let g = [u, 3].group_by(|x| x)
+    out.print("{g}")
+}

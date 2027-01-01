@@ -22,6 +22,12 @@
    ]},
   {"name": "the place in a query of several lines", "run": ["sh", "-c", "limen check wrong.lmn 2>&1 | grep -A4 emial | sed -n '2,5p'"],
    "stdout": "  --> wrong.lmn:14:15\n    |\n 14 |         WHERE emial = {word}\")\n    |               ^^^^^\n"},
+  {"name": "distinct types", "run": ["limen", "check", "--json", "ids.lmn"],
+   "codes": ["E0172", "E0172"],
+   "diags_say": [
+    "this value is an `Email`, but `id` is `bigserial`",
+    "`Swapped.id` is an `Email`, but the column `id` is `bigserial`"
+   ]},
   {"name": "SQLite and MySQL", "run": ["limen", "check", "--json", "lite/main.lmn"],
    "codes": ["E0172", "E0172", "E0172"],
    "diags_say": [

@@ -1,0 +1,11 @@
+// `distinct` is a name everywhere but after the `=` of a `type`.
+use distinct
+
+type Key = distinct.Key
+type Id = distinct Int
+
+fn main(root: Root) {
+    let id: Id = 3
+    let k: Key = "k"
+    root.stdout.print("{id} {k} {[1, 1, 2].distinct()}")
+}

@@ -28,8 +28,9 @@ stsep   ::= sp (";" | "\n") ws
 # ---------- items ----------
 top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
-# another name for a type: `type Pair[T] = (T, T)`
-alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
+# another name for a type: `type Pair[T] = (T, T)`, or a new one:
+# `type Port = Int where 1..=65535`, `type UserId = distinct Int`
+alias    ::= "type" sp1 ident sp generics? sp "=" sp ("distinct" sp1)? type (sp "where" sp1 refine)?
 # a unit of measure: `unit mcpu`, `unit cpu = 1000 mcpu`, `unit m = kube.mcpu`
 unit     ::= "unit" sp1 ident (sp "=" sp (int sp)? ident ("." ident)?)?
 refine   ::= ("len" sp1)? (rbound sp (".." | "..=" sp rbound | "..<" sp rbound) | ("..=" | "..<") sp rbound) (sp "," sp "matches" sp1 plainstr)? | "matches" sp1 plainstr
@@ -253,9 +254,15 @@ group     ::= "group" sp1 ident (sp1 "interleaved")? (sp1 "until" sp1 expr)? sp 
 pattern ::= palt (ws "|" ws palt)* (sp1 "as" sp1 asname)?
 # the name `as` gives: any name but `_`
 asname  ::= [A-Za-z] [A-Za-z0-9_]* | "_" [A-Za-z0-9_]+
-palt    ::= "-"? int | plainstr | ident ("." ident ("." ident)?)? (sp "(" ws pitems ws ")")? | spat | "(" ws pitems? ws ")" | "[" ws pitems? ws "]"
+palt    ::= "-"? int | plainstr | ident ("." ident ("." ident)?)? (sp "(" ws pitems ws ")")? | spat | "(" ws pitems? ws ")" | "[" ws pitems? ws "]" | bpat
 pitems  ::= pitem (isep pitem)* (ws ",")?
 pitem   ::= pattern | ".." (sp ident)?
+# a byte pattern: `bytes[0x82, len: u8, body: bytes(len - 4), ..rest]`
+bpat    ::= "bytes[" ws (bitem (isep bitem)* (ws ",")?)? ws "]"
+bitem   ::= pattern (sp ":" ws bform)? | ".." (sp ident)?
+bform   ::= [ui] "8" | [ui] ("16" | "32" | "64") ("_be" | "_le") | "u24" ("_be" | "_le") | "bytes(" ws bsize ws ")" | (ident ".")? upper ("(" ident ")")?
+bsize   ::= bterm (sp [-+*] ws bterm)*
+bterm   ::= int | ident | "(" ws bsize ws ")"
 # a struct pattern: `Point { x, y: 0, .. }`, with `..` last
 spat    ::= (ident ".")? upper sp "{" ws (fpat (isep fpat)* (isep "..")? (ws ",")? | ".." (ws ",")?)? ws "}"
 fpat    ::= ident (sp ":" ws pattern)?

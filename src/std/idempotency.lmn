@@ -1,0 +1,314 @@
+// Requests that can be sent twice and are carried out once: the client sends
+// an `Idempotency-Key`, a text of its own for each thing it wants done, and a
+// request with a key that was seen before gets the first one's answer.
+//
+//     let keys = idempotency.new(postgres.answers(pool), root.clock, |r| sessions.user(r))
+//     keys.setup()?                                     // makes the table
+//
+//     // a route of `api`
+//     api.post("pay", "/v1/payments", shape.of(), shape.of(), |c, p| pay(db, p)).once(keys)
+//
+//     // any other
+//     http.on("POST /pay", |r, _| keys.answer(r, |why| l.error(why), |_| pay_page(r)))
+//
+// A client that lost its connection cannot know whether its payment went
+// through. With a key it sends the same again, as often as it takes.
+//
+// What is taken care of: requests that come at the same moment, to this copy
+// of the program or another, run once, and the others wait for the answer. A
+// key belongs to who sent it, so nobody gets an answer of somebody else. A
+// key that comes back with another request is refused. And when the program
+// stopped halfway, so that nobody knows what was done, the request is not run
+// again unless the route says that it may be (`redo`).
+//
+// Stores are `sql.answers(db)`, `postgres.answers(pool)`,
+// `mysql.answers(pool)`, `redis.answers(pool)` and, for tests and programs
+// with one copy that may forget when they restart, `in_memory()`. They hold
+// the answers as they were sent, for `lasts`.
+use hash
+use http
+use json
+
+// What a store keeps of a request.
+pub struct Entry {
+    // whose key it is, as 64 hex digits
+    pub id: Str,
+    // what was asked, as 64 hex digits
+    pub request: Str,
+    // goes up by one with each change
+    pub version: Int,
+    // how long the one that runs it has, 0 for a request that may run again
+    pub until: Int[ms],
+    // when it can be removed
+    pub expires: Int[ms],
+    // None while it runs
+    pub answer: Option[Bytes],
+}
+
+// Where the answers are kept, for a store of your own. `add` and `change`
+// are each one step, whatever other copies of the program do meanwhile.
+pub struct Store {
+    // makes what the store needs, such as its table, if it is not there
+    pub setup: fn() -> Result[(), IoError],
+    // keeps an entry, and says false when there is one with its `id`. The
+    // time is for removing those that have expired
+    pub add: fn(Entry, Int[ms]) -> Result[Bool, IoError],
+    // puts an entry in the place of the one with its `id` and the version
+    // before its own, and says false when that is not there. The time is now
+    pub change: fn(Entry, Int[ms]) -> Result[Bool, IoError],
+    pub find: fn(Str) -> Result[Option[Entry], IoError],
+}
+
+pub struct Keys {
+    store: Store,
+    clock: Clock,
+    who: fn(http.Request) -> Result[Option[Str], IoError],
+    lasts: Int[ms],
+    longest: Int[ms],
+    wait: Int[ms],
+}
+
+// Keys whose answers are kept in `store` for `lasts`.
+//
+// `who` says who sent a request, by a name or an id that stays the same when
+// they sign in again: `|r| sessions.user(r)`, say. None is nobody, whose
+// request is refused with a 401. For an API that anyone may call, where a
+// key is known only to who made it up, it is `|_| Ok(Some(""))`.
+//
+// A request that takes longer than `longest` is stopped, and one that finds
+// another with its key running waits up to `wait` for that one's answer.
+pub fn new(store: Store, clock: Clock, who: fn(http.Request) -> Result[Option[Str], IoError], lasts: Int[ms] = 1d, longest: Int[ms] = 1min, wait: Int[ms] = 10s) -> Keys {
+    if longest <= 0ms || lasts <= longest {
+        panic("idempotency: `lasts` must be more than `longest`, and that more than 0")
+    }
+    Keys { store, clock, who, lasts, longest, wait }
+}
+
+// Make what the store needs, such as its table. Call it when the program
+// starts; it does nothing when all is there.
+pub fn setup(self: Keys) -> Result[(), IoError] {
+    (self.store.setup)()
+}
+
+// The answer to `r`: what `f` makes, or, when the request was here before,
+// what it made then, with the header `Idempotency-Replayed: true`. Without a
+// key `f` just runs.
+//
+// `f` gets a text that stands for who asks and their key, the same each time.
+// Hand it to a service that takes such keys itself, or keep it in a unique
+// column beside what was made.
+//
+// Every answer is kept but a 401, 403, 429 or 503, which say that nothing
+// was done: after one of those the request may run again. `redo` is for a
+// request that does all or nothing, in one transaction say, or that hands on
+// the text it gets: it runs again after any answer of 500 or more, and when
+// the program stopped halfway. `required` refuses a request with no key.
+//
+// What is refused here is answered in JSON, `{"error": "..."}`: with 400 a
+// key that is missing, empty or longer than 255 bytes, with 401 a request of
+// nobody, with 409 one whose first is still running, with 422 a key that
+// came with another request before, and with 500 a store that fails, before
+// `f` has run. `report` gets a line for what went wrong here.
+pub fn answer(self: Keys, r: http.Request, report: fn(Str), f: fn(Option[Str]) -> http.Response, redo: Bool = false, required: Bool = false) -> http.Response {
+    let Some(key) = key_of(r) else {
+        return if required { refused(400, "this request needs an `Idempotency-Key` header") } else { f(None) }
+    }
+    if key.is_empty() || key.len() > 255 {
+        return refused(400, "an `Idempotency-Key` is 1 to 255 bytes long")
+    }
+    let tell = |why: Str| report("{r.method} {r.path.split("?")[0]}: {why}")
+    match self.start(r, key, redo) {
+        Ok(Run(e)) => self.run(e, tell, f, redo),
+        Ok(Answer(resp)) => resp,
+        Err(e) => {
+            tell("idempotency: {e.message()}")
+            refused(500, "internal error")
+        },
+    }
+}
+
+enum Start {
+    // the request is this one's to run
+    Run(Entry),
+    Answer(http.Response),
+}
+
+fn start(self: Keys, r: http.Request, key: Str, redo: Bool) -> Result[Start, IoError] {
+    let Some(who) = (self.who)(r)? else { return Ok(Answer(refused(401, "sign in first"))) }
+    // the length keeps "ab" with "c" apart from "a" with "bc"
+    let id = hash.sha256_hex("{who.len()} {who}{key}".to_bytes())
+    let request = hash.sha256_hex("{r.method} {r.path}\n{r.body}".to_bytes())
+    let first = self.clock.now_ms()
+    let mine = |version: Int, now: Int[ms]| Entry {
+        id,
+        request,
+        version,
+        // the clocks of two machines may differ a little
+        until: now + self.longest + 30s,
+        expires: now + self.lasts,
+        answer: None,
+    }
+    let e = mine(1, first)
+    if (self.store.add)(e, first)? {
+        return Ok(Run(e))
+    }
+    let mut now = first
+    let mut pause = 20ms
+    while now - first <= self.wait {
+        // whether the entry there is to be taken over
+        let old = match (self.store.find)(id)? {
+            None => {
+                let e = mine(1, now)
+                if (self.store.add)(e, now)? {
+                    return Ok(Run(e))
+                }
+                None
+            },
+            Some(e) if e.expires <= now || (e.answer.is_none() && e.until == 0ms) => Some(e),
+            Some(e) if e.request != request => {
+                return Ok(Answer(refused(422, "this `Idempotency-Key` came with another request before: each needs its own")))
+            },
+            Some(e) => match e.answer {
+                Some(a) => {
+                    return Ok(Answer(unpacked(a)?))
+                },
+                None if e.until > now => None,
+                None if redo => Some(e),
+                None => {
+                    return Ok(Answer(refused(500, "this request was cut off the first time, and may have been carried out")))
+                },
+            },
+        }
+        if let Some(old) = old {
+            let e = mine(old.version + 1, now)
+            if (self.store.change)(e, now)? {
+                return Ok(Run(e))
+            }
+        }
+        self.clock.sleep(pause)
+        pause = (pause * 2).min(500ms)
+        now = self.clock.now_ms()
+    }
+    let busy = refused(409, "the same request is still running")
+    Ok(Answer({ busy with headers: busy.headers + [http.Header { name: "Retry-After", value: "1" }] }))
+}
+
+fn run(self: Keys, e: Entry, tell: fn(Str), f: fn(Option[Str]) -> http.Response, redo: Bool) -> http.Response {
+    let failed = refused(500, "internal error")
+    // a panic goes on to the server, which answers 500 as well
+    let ended = atomic(0)
+    defer if ended.get() == 0 {
+        self.keep(e, failed, tell, redo)
+    }
+    let got = group g until self.clock.after(self.longest) {
+        g.go(|| f(Some(e.id)))
+    }
+    let resp = match got {
+        [Some(resp)] => resp,
+        _ => {
+            tell("stopped after {self.longest.value()} ms, the longest a request with an `Idempotency-Key` may take")
+            failed
+        },
+    }
+    ended.set(1)
+    self.keep(e, resp, tell, redo)
+    resp
+}
+
+// Keep `resp` as the answer of `e`, or that it may run again.
+fn keep(self: Keys, e: Entry, resp: http.Response, tell: fn(Str), redo: Bool) {
+    let again = [401, 403, 429, 503].contains(resp.status) || (redo && resp.status >= 500)
+    let next = { e with version: e.version + 1, until: if again { 0ms } else { e.until }, answer: if again { None } else { Some(packed(resp)) } }
+    let mut tries = 1
+    while true {
+        match (self.store.change)(next, self.clock.now_ms()) {
+            Ok(true) => {
+                return
+            },
+            // an answer that was lost on the way back may have been kept
+            Ok(false) if tries > 1 && (self.store.find)(e.id) == Ok(Some(next)) => {
+                return
+            },
+            Ok(false) => {
+                tell("idempotency: the answer was not kept: the request was taken over")
+                return
+            },
+            Err(why) if tries == 3 => {
+                tell("idempotency: the answer was not kept: {why.message()}")
+                return
+            },
+            Err(_) => {
+                self.clock.sleep(100ms * tries)
+                tries = tries + 1
+            },
+        }
+    }
+}
+
+// The key of `r`. The header is a text in quotes by the draft of its
+// standard, and most clients leave those out.
+fn key_of(r: http.Request) -> Option[Str] {
+    r.header("idempotency-key").map(|k| {
+        let k = k.trim()
+        if k.len() >= 2 && k.starts_with("\"") && k.ends_with("\"") { k.slice(1, k.len() - 1) } else { k }
+    })
+}
+
+fn refused(status: Int, error: Str) -> http.Response {
+    http.json(status, json.stringify(json.Obj([json.field("error", json.Str(error))])))
+}
+
+// An answer as bytes: a line of JSON with the status and the headers, and
+// the body.
+fn packed(r: http.Response) -> Bytes {
+    "{json.encode((r.status, r.headers.map(|h| (h.name, h.value))))}\n{r.body}".to_bytes()
+}
+
+fn unpacked(b: Bytes) -> Result[http.Response, IoError] {
+    let s = b.to_str()
+    let end = s.index_of("\n") ?? 0
+    let head: Result[(Int, List[(Str, Str)]), Str] = json.decode(s.slice(0, end))
+    match head {
+        Ok((status, hs)) => Ok(http.respond(status, hs.map(|h| http.Header { name: h.0, value: h.1 }) + [http.Header { name: "Idempotency-Replayed", value: "true" }], s.slice(end + 1, s.len()))),
+        Err(_) => Err(Failed("idempotency: the answer that was kept cannot be read")),
+    }
+}
+
+struct Kept {
+    all: Map[Str, Entry],
+    // how many there are when those that expired are next looked for
+    full: Int,
+}
+
+// Answers kept in this program's memory: they are gone when it stops, and no
+// other copy of the program knows them.
+pub fn in_memory() -> Store {
+    // a change copies the map it is in, so there are many small ones
+    let parts: List[Shared[Kept]] = (0..<256).map(|_| shared(Kept { all: map(), full: 100 }))
+    let digit = |s: Str| "0123456789abcdef".index_of(s) ?? 0
+    let part = |id: Str| parts[digit(id.slice(0, 1)) * 16 + digit(id.slice(1, 2))]
+    // whether `e` went in, in the place of `version`, 0 for none
+    let put = |e: Entry, version: Int, now: Int[ms]| {
+        let went = atomic(0)
+        part(e.id).update(|k| {
+            if (k.all.get(e.id).map(|o| o.version) ?? 0) != version {
+                return k
+            }
+            went.set(1)
+            let mut k = k
+            if k.all.len() >= k.full {
+                k.all = k.all.filter(|_, o| o.expires > now)
+                k.full = (k.all.len() * 2).max(100)
+            }
+            k.all[e.id] = e
+            k
+        })
+        Ok(went.get() == 1)
+    }
+    Store {
+        setup: || Ok(()),
+        add: |e, now| put(e, 0, now),
+        change: |e, now| put(e, e.version - 1, now),
+        find: |id| Ok(part(id).get().all.get(id)),
+    }
+}

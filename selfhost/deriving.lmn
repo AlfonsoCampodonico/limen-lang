@@ -314,7 +314,10 @@ fn shape_in(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: 
             // `Port$to`
             if let Some(a) = t.refined.get(n) && args.is_empty() {
                 let base = shape_in(t, q, params, seen, path, sp, a.body)?
-                return Ok(call(sp, "{q}.limited", [ex(sp, EStr([SPLit(naming.without_module(n))])), limits(q, sp, a), base, ex(sp, EVar(n + "$from")), ex(sp, EVar(n + "$to"))]))
+                // a distinct type without a range is made by a `from` that
+                // cannot fail, and its `$check` is the one shaped as Port's
+                let check = if a.refine.map(|r| r.limited()) ?? true { "$from" } else { "$check" }
+                return Ok(call(sp, "{q}.limited", [ex(sp, EStr([SPLit(naming.without_module(n))])), limits(q, sp, a), base, ex(sp, EVar(n + check)), ex(sp, EVar(n + "$to"))]))
             }
             // a struct or an enum with `@derive(shape)`, and what its parts lack
             let lacks: Option[List[(Str, ast.TyExpr, Lack)]] = match (t.structs.get(n), t.enums.get(n)) {

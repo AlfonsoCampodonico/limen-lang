@@ -7,7 +7,7 @@
 #     built-in C generation knows;
 #   - `lint` (selfhost/tests/lint): the text, the JSON and the fixes;
 #   - `gen` (selfhost/tests/gen): the files each schema gives;
-#   - `update`, `remove` and `deps` (selfhost/tests/pkgcmds);
+#   - `update`, `remove`, `deps` and `audit` (selfhost/tests/pkgcmds);
 #   - with CHECK_STAMP=1, the front-end stamp (selfhost/stamp.lmn);
 #   - with a wasm32-wasip1 toolchain, the compiler built to WebAssembly
 #     gives the JSON this one does (dev/wasm/check.sh).

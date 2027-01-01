@@ -367,6 +367,7 @@ fn ast_pat(p: ast.Pat) -> Str {
         POr(alts) => "or(" + alts.map(ast_pat).join("|") + ")",
         PStruct(n, _, fields, rest) => n + "\{" + (fields.map(|f| f.name + ":" + ast_pat(f.pat)) + (if rest { [".."] } else { [] })).join(",") + "\}",
         PMask(tests) => "mask({tests})",
+        PBytes(_) => panic("a byte pattern becomes reads in lowering"),
         PAs(q, n, _) => "as(" + ast_pat(q) + "," + n + ")",
     }
 }

@@ -466,6 +466,7 @@ fn names_in(p: ast.Pat) -> List[Str] {
         PVariant(_, _, ps) | PTuple(ps) | PList(ps) => ps.flat_map(names_in),
         PStruct(_, _, fs, _) => fs.flat_map(|f| names_in(f.pat)),
         PAs(q, n, _) => names_in(q) + [n],
+        PBytes(items) => items.flat_map(|i| names_in(i.pat)),
         POr(ps) => names_in(ps[0]),
         _ => [],
     }
@@ -494,7 +495,7 @@ fn written(t: types.Ty, span: ast.Span) -> Option[ast.TyExpr] {
     match t {
         TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(..) | TAtomic => named(lower.show(t), []),
         TUnit => Some(ast.TyExpr { desc: TyUnit, span }),
-        TRefined(n, _) => named(n, []),
+        TRefined(n, _) | TDistinct(n, _) => named(n, []),
         TUnits(b, us) => {
             let factors = us.map(|u| ast.TyExpr { desc: TyName(u.0, [ast.TyExpr { desc: TyInt(u.1), span }]), span })
             let unit = ast.TyExpr { desc: TyName("#unit", factors), span }
@@ -538,7 +539,7 @@ fn own_types(cx: env.Cx, t: types.Ty) -> List[Str] {
     let mut todo = [t]
     while !todo.is_empty() {
         let t = todo.pop() ?? TUnit
-        if let TNamed(n, _) | TRefined(n, _) | TDyn(n, _) = t && !seen.contains(n) {
+        if let TNamed(n, _) | TRefined(n, _) | TDistinct(n, _) | TDyn(n, _) = t && !seen.contains(n) {
             seen[n] = true
             for f in cx.sfields.get(n) ?? [] {
                 todo.push(f.1)

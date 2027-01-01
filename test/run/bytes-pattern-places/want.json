@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "bytes-pattern-places.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "nothing\n5: 256\n6: 257\n2 of bytes([4, 5])\nbytes([3, 4, 5])\nbye\nbye\ntwins\n4 of 2\nempty\nnone\nfirst bytes([5, 6])\n1\nlast bytes([6]) bytes([7])\n2\n3 1 bytes([2, 3])\nno data\n1 bytes([7, 8]) bytes([9]) bytes([4, 5])\nnine or none bytes([9, 9])\nnine or none bytes([])\n1 bytes([6])\n7 bytes([]) bytes([2]) bytes([])\n2 bytes([6, 6])\nno\n[\"ab\", \"\", \"c\", \"end\"]\n[\"ab\", \"left 5 99\"]\n1\n256\n1 bytes([5]) bytes([6])\n2 bytes([5]) bytes([6, 6])\n10 bytes([3])\n11 bytes([4, 5])\nno\nbytes([1, 2])\nno\nfour, bytes([5])\nbytes([1, 2]) bytes([2, 3]) bytes([]) bytes([])\n9 bytes([1, 2]), 2, none\nif let\n2\n",
+  "stderr": ""
+}

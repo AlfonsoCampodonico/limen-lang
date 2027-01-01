@@ -13,18 +13,24 @@
 // `dir = "packages/color"` after `git` is for a package that is one
 // directory of its repository.
 //
+// Known security problems of packages are in the .toml files of its
+// directory `advisories` (selfhost/advisories.lmn); compilers up to 0.9.32
+// read only the files at the top.
+//
 // The index is the git repository `default_index()`, cloned on each use;
 // LIMEN_INDEX names another: a git URL, a directory (every .toml file at its
 // top) or one file. Packages are fetched as git dependencies are
 // (selfhost/gitdeps.lmn), and what a package's functions take comes from
 // type-checking an empty program that uses it, which the compiler hands in
 // as `check` (selfhost/limen.lmn's front).
+use advisories
 use ast
 use caps
 use choose
 use cluster
 use diag
 use disk
+use env
 use gitdeps
 use loader
 use package
@@ -49,6 +55,11 @@ pub struct Examined {
     pub infos: List[typecheck.FnInfo],
     pub packages: List[(Str, Str)],
     pub warnings: List[diag.Diag],
+    // what the checker knows of its declarations and types, and the files
+    // that spans number
+    pub cx: env.Cx,
+    pub st: env.State,
+    pub files: List[diag.Source],
 }
 
 pub fn modules_of(self: Examined, name: Str) -> List[(Str, Str)] {
@@ -70,15 +81,21 @@ pub struct Ctx {
     pub check: fn(Str) -> Result[Examined, Str],
 }
 
-struct Entry {
-    name: Str,
-    git: Str,
+pub struct Entry {
+    pub name: Str,
+    pub git: Str,
     // the package's directory in the repository, "" for its top
-    dir: Str,
-    tag: Str,
-    commit: Str,
-    description: Str,
-    caps: List[Str],
+    pub dir: Str,
+    pub tag: Str,
+    pub commit: Str,
+    pub description: Str,
+    pub caps: List[Str],
+}
+
+pub struct Index {
+    pub entries: List[Entry],
+    // or why they cannot be read, which is no reason not to find a package
+    pub advisories: Result[List[advisories.Advisory], Str],
 }
 
 // A failed command: its sentence, then status 1.
@@ -176,38 +193,46 @@ fn parse_index(shown: Str, src: Str) -> Result[List[Entry], Str] {
     Ok(entries.map(|x| x.0))
 }
 
-// `files` are (path in the Fs, name to show in errors).
-fn read_files(cx: Ctx, files: List[(Str, Str)]) -> Result[List[Entry], Str] {
-    let mut out: List[Entry] = []
-    for (path, shown) in files {
-        let src = match cx.fs.read(cx.place.locate(path)) {
-            Ok(s) => s,
-            Err(e) => {
-                return Err("cannot read the package index: {path}: {e}")
-            },
-        }
-        out = out + parse_index(shown, src)?
-    }
-    Ok(out)
+fn read_file(cx: Ctx, path: Str) -> Result[Str, Str] {
+    cx.fs.read(cx.place.locate(path)).map_error(|e| "cannot read the package index: {path}: {e}")
 }
 
 fn toml_files(cx: Ctx, dir: Str) -> List[Str] {
     (cx.fs.list(cx.place.locate(dir)) ?? []).sort().filter(|f| f.ends_with(".toml"))
 }
 
-fn load(cx: Ctx) -> Result[List[Entry], Str] {
+// The index in directory `dir`, whose .toml files are `names`; `shown` is
+// what errors put before a file's name.
+fn read_dir(cx: Ctx, dir: Str, names: List[Str], shown: Str) -> Result[Index, Str] {
+    let mut entries: List[Entry] = []
+    for f in names {
+        entries = entries + parse_index(shown + f, read_file(cx, paths.concat(dir, f))?)?
+    }
+    Ok(Index { entries, advisories: read_advisories(cx, paths.concat(dir, "advisories"), shown + "advisories/") })
+}
+
+fn read_advisories(cx: Ctx, dir: Str, shown: Str) -> Result[List[advisories.Advisory], Str] {
+    let mut out: List[advisories.Advisory] = []
+    for f in toml_files(cx, dir) {
+        let src = read_file(cx, paths.concat(dir, f))?
+        out = out + advisories.parse(src).map_error(|d| where(shown + f, src, d.span.lo) + ": " + d.message)?
+    }
+    Ok(out)
+}
+
+pub fn load(cx: Ctx) -> Result[Index, Str] {
     let (loc, default) = if cx.index.trim() != "" { (cx.index, false) } else { (default_index(), true) }
     let fs = cx.fs
     let at = cx.place.locate(loc)
     if fs.exists(at) {
         if !fs.is_dir(at) {
-            return read_files(cx, [(loc, loc)])
+            return Ok(Index { entries: parse_index(loc, read_file(cx, loc)?)?, advisories: Ok([]) })
         }
         let names = toml_files(cx, loc)
         if names.is_empty() {
             return Err("the package index {loc} has no .toml files")
         }
-        return read_files(cx, names.map(|f| (paths.concat(loc, f), paths.concat(loc, f))))
+        return read_dir(cx, loc, names, paths.concat(loc, ""))
     }
     if !package.git_url_ok(loc) {
         return Err("LIMEN_INDEX is `{loc}`, which is neither a directory, a file nor a git URL; {help()}")
@@ -219,7 +244,7 @@ fn load(cx: Ctx) -> Result[List[Entry], Str] {
     got
 }
 
-fn fetch_index(cx: Ctx, loc: Str, default: Bool, tmp: Str) -> Result[List[Entry], Str] {
+fn fetch_index(cx: Ctx, loc: Str, default: Bool, tmp: Str) -> Result[Index, Str] {
     if let Err(m) = cx.git.git(["clone", "--quiet", "--depth", "1", "--", loc, tmp]) {
         return Err("cannot reach the package index at {loc}: {m}{if default { "; to use another index, " + help() } else { "" }}")
     }
@@ -227,14 +252,14 @@ fn fetch_index(cx: Ctx, loc: Str, default: Bool, tmp: Str) -> Result[List[Entry]
     if names.is_empty() {
         return Err("the package index at {loc} has no .toml files at its top")
     }
-    read_files(cx, names.map(|f| (paths.concat(tmp, f), loc + " " + f)))
+    read_dir(cx, tmp, names, loc + " ")
 }
 
 // ---------- versions ----------
 
 // The versions of `name`, newest first; equal versions keep the index's
 // order.
-fn versions_of(entries: List[Entry], name: Str) -> List[Entry] {
+pub fn versions_of(entries: List[Entry], name: Str) -> List[Entry] {
     let mut out: List[Entry] = []
     for e in entries.filter(|e| e.name == name) {
         let mut k = out.len()
@@ -244,6 +269,51 @@ fn versions_of(entries: List[Entry], name: Str) -> List[Entry] {
         out = out.take(k) + [e] + out.skip(k)
     }
     out
+}
+
+// ---------- known security problems ----------
+
+// What the index knows of a package fetched with git.
+pub struct Known {
+    // its versions there, latest first; none when it is not in the index
+    pub versions: List[Entry],
+    // the one the program has, when the index or its tag tells
+    pub version: Option[Str],
+    // the problems that version has, or may have when it is not known,
+    // worst first
+    pub problems: List[advisories.Advisory],
+}
+
+pub fn known(entries: List[Entry], all: List[advisories.Advisory], g: package.Git) -> Known {
+    // a program may spell the repository's URL in its own way
+    let same = entries.filter(|e| e.dir == g.dir && versions.repository(e.git) == versions.repository(g.url))
+    let names = same.map(|e| e.name)
+    let version = match g.source() {
+        Tag(t) => Some(t),
+        Commit(c) => same.find(|e| e.commit.starts_with(c) || c.starts_with(e.commit)).map(|e| e.tag),
+    }
+    let problems = all.filter(|a| names.contains(a.package) && (version.flat_map(|v| a.affects(v)) ?? true))
+    Known {
+        versions: names.get(0).map(|n| versions_of(same, n)) ?? [],
+        version: version.flat_map(|v| if versions.parse(v).is_some() { Some(v) } else { None }),
+        problems: advisories.worst_first(problems),
+    }
+}
+
+// On stderr, the problems of packages that `limen add` just brought.
+fn warn(cx: Ctx, index: Index, deps: List[package.Dep]) {
+    let all = match index.advisories {
+        Ok(all) => all,
+        Err(m) => {
+            cx.err.print("limen: cannot tell whether it has known security problems: " + m)
+            return
+        },
+    }
+    for d in deps {
+        for a in d.git.map(|g| known(index.entries, all, g).problems) ?? [] {
+            cx.err.print("limen: warning: {d.name} {package.version_text(d)} has a known security problem, {a.severity}: {a.title} ({a.id}); `limen audit` says what to do")
+        }
+    }
 }
 
 fn caps_text(cs: List[Str]) -> Str {
@@ -263,7 +333,7 @@ pub fn search(cx: Ctx, words: List[Str]) -> Int {
 }
 
 fn search_in(cx: Ctx, words: List[Str]) -> Result[Bool, Str] {
-    let entries = load(cx)?
+    let entries = (load(cx)?).entries
     let words = words.map(|w| w.to_lower())
     let mut names: List[Str] = []
     for n in entries.map(|e| e.name).sort() {
@@ -397,7 +467,23 @@ pub fn entry(cx: Ctx, dir: Str) -> Int {
     finish(cx, entry_of(cx, dir))
 }
 
-fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
+// A package in a directory of a git repository.
+pub struct Here {
+    pub dir: Str,
+    // the repository's own directory, and the package's in it, "" for its top
+    pub top: Str,
+    pub part: Str,
+    pub name: Str,
+    // [package] description, "" without one
+    pub description: Str,
+}
+
+pub fn git(self: Here, cx: Ctx, args: List[Str]) -> Result[Str, Str] {
+    cx.git.git(["-C", self.dir] + args)
+}
+
+// The package in directory `given`.
+pub fn here(cx: Ctx, given: Str) -> Result[Here, Str] {
     let fs = cx.fs
     let dir = match real_dir(cx, given) {
         Some(d) => d,
@@ -406,7 +492,7 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
         },
     }
     let git = |args: List[Str]| cx.git.git(["-C", dir] + args)
-    let not_repo = "{dir} is not in a git repository; an index entry is a tag of a git repository"
+    let not_repo = "{dir} is not in a git repository; a version of a package is a tag of one"
     let top = match git(["rev-parse", "--show-toplevel"]) {
         Ok(t) => match real_dir(cx, t) {
             Some(d) => d,
@@ -442,6 +528,19 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
     if !fs.exists(cx.place.locate(file)) {
         return Err("there is no {name}.lmn in {dir}: a package is a directory holding NAME.lmn")
     }
+    Ok(Here { dir, top, part, name, description: package_key("description") ?? "" })
+}
+
+// The package `name` in directory `dir`, as a dependency.
+pub fn at_dir(name: Str, dir: Str) -> package.Dep {
+    package.Dep { name, dir, caps: [], span: diag.nowhere(), git: None, listed: true, by: [], needs: [], modules: [] }
+}
+
+fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
+    let pkg = here(cx, given)?
+    let (dir, part, name) = (pkg.dir, pkg.part, pkg.name)
+    let git = |args: List[Str]| pkg.git(cx, args)
+    let file = paths.concat(dir, name + ".lmn")
     if (git(["status", "--porcelain", "--untracked-files=no", "--", "."]) ?? "") != "" {
         return Err("{dir} has uncommitted changes; commit them and tag the commit, so the entry describes what is in the tag")
     }
@@ -457,8 +556,7 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
             return Err("its dependency `{d.name}` is at {d.dir}, outside {if part == "" { "the repository" } else { "the package's directory" }}, where nobody who fetches it with git has it: give it as `git`, with a `tag`")
         }
     }
-    let itself = package.Dep { name, dir, caps: [], span: diag.nowhere(), git: None, listed: true, by: [], needs: [], modules: [] }
-    let x = examine(cx, [itself] + deps.filter(|d| d.name != name), name)?
+    let x = examine(cx, [at_dir(name, dir)] + deps.filter(|d| d.name != name), name)?
     let cs = caps_used(x.modules_of(name), x.infos)?
     let out = cx.out
     out.print("[[package]]")
@@ -472,7 +570,7 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
     }
     out.print("tag = {quote(tag)}")
     out.print("commit = {quote(commit)}")
-    out.print("description = {quote(package_key("description") ?? "")}")
+    out.print("description = {quote(pkg.description)}")
     out.print("caps = {list(cs)}")
     cx.err.print("limen: to publish this version, add the entry above to the package index, for example in a pull request to its repository")
     Ok(true)
@@ -553,8 +651,8 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
         Some(i) => (spec.slice(0, i), Some(spec.slice(i + 1, spec.len()))),
         None => (spec, None),
     }
-    let entries = load(cx)?
-    let all = versions_of(entries, name)
+    let index = load(cx)?
+    let all = versions_of(index.entries, name)
     if all.is_empty() {
         return Err("the index has no package named `{name}`; try `limen search {name}`")
     }
@@ -670,5 +768,6 @@ fn add_to(cx: Ctx, spec: Str) -> Result[Bool, Str] {
         }
         out.print("if you trust {users.join(" and ")} with everything your program can do, add this to limen.toml yourself:\n\n[trust]\nforeign = {list(users)}")
     }
+    warn(cx, index, [got] + brought.map(|b| b.0))
     Ok(true)
 }

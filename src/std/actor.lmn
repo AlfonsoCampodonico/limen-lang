@@ -1,0 +1,892 @@
+// Actors: tasks that each own a state nobody else can touch, and take
+// messages one at a time.
+//
+//     enum Msg {
+//         Join(Str),
+//         Who(fn(List[Str])),
+//     }
+//
+//     let rooms = actor.many(root.clock, "room",
+//         start: |_id: Int, _| Ok([]),
+//         step: |mut names: List[Str], m: Msg, _| match m {
+//             Join(name) => names.push(name),
+//             Who(reply) => reply(names),
+//         },
+//     )
+//
+//     g.go(|| rooms.run(stop, |e| log.info(e.line())))
+//     ...
+//     rooms.tell(42, Join("ana"))
+//     let names = rooms.ask(42, Who, 1s)?      // ["ana"]
+//
+// A question is a message that carries a function to answer with. An actor
+// starts with the first message for its key. One that panics is started
+// again with a new state, and goes on with the messages that wait: only the
+// one it was at is lost, and who asked it hears of that at once.
+use supervisor
+
+foreign "limen" {
+    // where the panic the last `catch` stopped happened, `main.lmn:7:3`
+    fn limen_panic_where() -> Str
+    // lets the tasks that are ready run first
+    fn limen_yield()
+}
+
+// Why a question got no answer.
+pub enum Lost {
+    // none came in time. The actor may still be at it
+    TimedOut,
+    // the actor panicked before it answered, with the panic's message
+    Crashed(Str),
+    // `start` returned this error
+    NotStarted(Str),
+    // the actor ended without an answer, or nothing runs the actors any more
+    Stopped,
+}
+
+pub fn message(self: Lost) -> Str {
+    match self {
+        TimedOut => "the actor did not answer in time",
+        Crashed(why) => "the actor panicked: {why}",
+        NotStarted(why) => "the actor could not start: {why}",
+        Stopped => "the actor has stopped",
+    }
+}
+
+// What became of a message.
+enum Put {
+    // it is in the mailbox
+    Taken,
+    // there was no room in time
+    Full,
+    // nothing runs the actors any more
+    Closed,
+    // this actor takes no more, and the next one will
+    Over,
+    // there is no task for the actor yet
+    NoTask,
+}
+
+// Of a question: with `None` whether somebody still waits for the answer,
+// with `Some` the word that there will be none.
+type Settle = fn(Option[Lost]) -> Bool
+
+// An actor to send messages to. It can be kept in a struct, sent in a
+// message and used from any task, and stays good when the actor starts
+// again.
+pub struct Ref[M] {
+    clock: Clock,
+    // waits for room in the mailbox this long, `None`: as long as it takes
+    put: fn(M, Option[Settle], Option[Int[ms]]) -> Put,
+}
+
+// Sends `m`, waiting while the mailbox is full. Once the actors' `run` is
+// over, nothing comes of it.
+pub fn tell[M](self: Ref[M], m: M) {
+    let _ = (self.put)(m, None, None)
+}
+
+// Sends `m` if there is room for it now, and whether there was.
+pub fn try_tell[M](self: Ref[M], m: M) -> Bool {
+    match (self.put)(m, None, Some(0ms)) {
+        Taken => true,
+        _ => false,
+    }
+}
+
+// Sends the message that `make` builds around a function to answer with, and
+// waits for the answer: `counter.ask(Get)` for a `Get(fn(Int))`. Only the
+// first answer counts. An actor leaves out a question whose time is over
+// before its turn comes.
+pub fn ask[M, R](self: Ref[M], make: fn(fn(R)) -> M, within: Int[ms] = 5s) -> Result[R, Lost] {
+    let answer: Chan[Result[R, Lost]] = channel(1)
+    let open = atomic(1)
+    let m = make(|r| {
+        if open.compare_and_set(1, 0) {
+            answer.send(Ok(r))
+        }
+    })
+    let settle = |why: Option[Lost]| match why {
+        None => open.get() == 1,
+        Some(w) => {
+            if open.compare_and_set(1, 0) {
+                answer.send(Err(w))
+            }
+            false
+        },
+    }
+    // also when the task that asks is cancelled
+    defer open.set(0)
+    let end = self.clock.now_ms() + within
+    match (self.put)(m, Some(settle), Some(within)) {
+        Closed | Over | NoTask => Err(Stopped),
+        Full => Err(TimedOut),
+        Taken => select {
+            r = answer.recv() => r ?? Err(Stopped),
+            self.clock.after(end - self.clock.now_ms()) => Err(TimedOut),
+        },
+    }
+}
+
+// What an actor can do about itself, in `start` and `step`. It is good until
+// the actor ends or starts again.
+pub struct Me[M] {
+    // the actor, for others to answer to. It should not `ask` itself, which
+    // only waits until the time is over
+    pub ref: Ref[M],
+    later: fn(Int[ms], M),
+    ending: fn(),
+    last: fn(M),
+}
+
+// Hands `m` to this actor's own `step` once `wait` is over; `0ms` is after
+// this step. It needs no room in the mailbox. An actor that starts again or
+// ends forgets it.
+pub fn after[M](self: Me[M], wait: Int[ms], m: M) {
+    (self.later)(wait, m)
+}
+
+// Ends the actor after this step. Messages that wait for it, and later ones,
+// start it again.
+pub fn stop[M](self: Me[M]) {
+    (self.ending)()
+}
+
+// Hands `m` to `step` as the last message before the actor ends, to save its
+// state for instance. That is when it is idle, when it asked to `stop`, and
+// when `run` stops; not when it panics. If a message arrives meanwhile the
+// actor goes on, and gets `m` again the next time.
+pub fn at_end[M](self: Me[M], m: M) {
+    (self.last)(m)
+}
+
+// One actor, made by `one`.
+pub struct One[M] {
+    pub ref: Ref[M],
+    host: Host,
+}
+
+// Actors of one kind, each with a key, made by `many`.
+pub struct Many[K, M] {
+    clock: Clock,
+    put: fn(K, M, Option[Settle], Option[Int[ms]]) -> Put,
+    seek: fn(K) -> Option[Cell[M]],
+    alive: fn() -> List[K],
+    host: Host,
+}
+
+// How `run` reaches what the functions of a `One` or a `Many` share.
+struct Host {
+    run: fn(fn(supervisor.Event), Int[ms]) -> Result[(), supervisor.GaveUp],
+    halt: fn(),
+}
+
+// One actor. `start` makes its state and `step` changes it for a message.
+// It starts when `run` does, and runs until that stops.
+//
+// `mailbox` is how many messages can wait; who sends one more waits too.
+// When it fails more than `max_restarts` times in `within_ms`, `run` ends
+// with an error, as a supervisor does.
+pub fn one[S, M](
+    clock: Clock,
+    name: Str,
+    start: fn(Me[M]) -> Result[S, dyn Error],
+    step: fn(mut S, M, Me[M]),
+    mailbox: Int = 64,
+    max_restarts: Int = 3,
+    within_ms: Int[ms] = 5s,
+) -> One[M] {
+    let all = make(clock, |_| name, |_: Int, me| start(me), step, [0], None, mailbox, max_restarts, within_ms)
+    One { ref: all.at(0), host: all.host }
+}
+
+// As many actors as there are keys with something to do. `start` makes the
+// state for a key when a first message comes for it, and `step` changes it
+// for a message. They are called `name/key` in what `run` reports.
+//
+// With `idle`, an actor that got no message for that long ends, and the next
+// message starts it again; without it they stay until `run` stops. `mailbox`
+// is how many messages can wait for one actor; who sends one more waits too.
+//
+// One whose `start` fails ends, and so does one that panics more than
+// `max_restarts` times in `within_ms`. The messages it had are lost, and the
+// next one starts it again. The others do not notice.
+pub fn many[K: Key, S, M](
+    clock: Clock,
+    name: Str,
+    start: fn(K, Me[M]) -> Result[S, dyn Error],
+    step: fn(mut S, M, Me[M]),
+    idle: Option[Int[ms]] = None,
+    mailbox: Int = 64,
+    max_restarts: Int = 3,
+    within_ms: Int[ms] = 5s,
+) -> Many[K, M] {
+    make(clock, |k| "{name}/{k}", start, step, [], idle, mailbox, max_restarts, within_ms)
+}
+
+// The actor for `key`. It starts with its first message, not with this.
+pub fn at[K, M](self: Many[K, M], key: K) -> Ref[M] {
+    let put = match (self.seek)(key) {
+        // straight to it, for as long as it is there
+        Some(cell) => |m: M, settle: Option[Settle], wait: Option[Int[ms]]| match (cell.1)(Send(m, settle, wait)) {
+            Over | NoTask => (self.put)(key, m, settle, wait),
+            done => done,
+        },
+        None => |m: M, settle: Option[Settle], wait: Option[Int[ms]]| (self.put)(key, m, settle, wait),
+    }
+    Ref { clock: self.clock, put }
+}
+
+// The keys of the actors there are now, in order. To tell them all:
+//
+//     for id in rooms.keys() { rooms.tell(id, Closing) }
+pub fn keys[K: Key, M](self: Many[K, M]) -> List[K] {
+    (self.alive)().sort()
+}
+
+// `tell`, `try_tell` and `ask` of the actor for `key`.
+pub fn tell[K, M](self: Many[K, M], key: K, m: M) {
+    let _ = (self.put)(key, m, None, None)
+}
+
+pub fn try_tell[K, M](self: Many[K, M], key: K, m: M) -> Bool {
+    self.at(key).try_tell(m)
+}
+
+pub fn ask[K, M, R](self: Many[K, M], key: K, make: fn(fn(R)) -> M, within: Int[ms] = 5s) -> Result[R, Lost] {
+    self.at(key).ask(make, within)
+}
+
+// `tell`, `try_tell` and `ask` of the actor.
+pub fn tell[M](self: One[M], m: M) {
+    self.ref.tell(m)
+}
+
+pub fn try_tell[M](self: One[M], m: M) -> Bool {
+    self.ref.try_tell(m)
+}
+
+pub fn ask[M, R](self: One[M], make: fn(fn(R)) -> M, within: Int[ms] = 5s) -> Result[R, Lost] {
+    self.ref.ask(make, within)
+}
+
+// Runs the actor until `stop` closes. What was sent before waits for this.
+//
+// At the stop it takes the messages that wait and ends; if it is not done
+// after `grace_ms` it is cancelled. `report` gets what a supervisor's does:
+// write it to a log. `Err` when the actor failed too often.
+pub fn run[M](self: One[M], stop: Chan[()], report: fn(supervisor.Event), grace_ms: Int[ms] = 5s) -> Result[(), supervisor.GaveUp] {
+    hosting(self.host, stop, report, grace_ms)
+}
+
+// Runs the actors until `stop` closes, each in a task of its own. What was
+// sent before waits for this.
+//
+// At the stop each takes the messages that wait for it and ends; those not
+// done after `grace_ms` are cancelled. `report` gets what a supervisor's
+// does, from the actors' tasks: write it to a log.
+pub fn run[K, M](self: Many[K, M], stop: Chan[()], report: fn(supervisor.Event), grace_ms: Int[ms] = 5s) {
+    let _ = hosting(self.host, stop, report, grace_ms)
+}
+
+fn hosting(host: Host, stop: Chan[()], report: fn(supervisor.Event), grace_ms: Int[ms]) -> Result[(), supervisor.GaveUp] {
+    let over: Chan[()] = channel(0)
+    let mut result: Result[(), supervisor.GaveUp] = Ok(())
+    let _ = group g interleaved until over.recv() {
+        defer over.close()
+        g.go(|| {
+            let _ = stop.recv()
+            (host.halt)()
+        })
+        result = (host.run)(report, grace_ms)
+    }
+    result
+}
+
+// ---------- how it works ----------
+
+// What a mailbox holds: a message and, of a question, how to settle it.
+// `None` only wakes the actor to look around.
+type Mail[M] = Option[(M, Option[Settle])]
+
+// An actor's place, by a number of its own, and what can be done there.
+type Cell[M] = (Int, fn(Op[M]) -> Put)
+
+enum Op[M] {
+    // put a message in the mailbox
+    Send(M, Option[Settle], Option[Int[ms]]),
+    // ask for a task for the actor, if nobody did; `Closed` when there are
+    // to be no more
+    Start,
+    // have the actor look around
+    Wake,
+    // lose what is in the mailbox: the actor is gone
+    Clear,
+}
+
+// What counts something to see it end gets this added to it once there is to
+// be no more. An actor's `gate` counts the messages in its mailbox and those
+// about to be: so an actor that turns 0 into `shut` knows that it leaves
+// nothing behind.
+fn shut() -> Int { 1 << 40 }
+
+// How a life of an actor ended, other than by a panic.
+enum End {
+    // the gate is shut and the mailbox empty
+    Ended,
+    // it asked to stop, and there are messages for the next life
+    Again,
+    Refused(Str),
+}
+
+fn make[K: Key, S, M](
+    clock: Clock,
+    name: fn(K) -> Str,
+    start: fn(K, Me[M]) -> Result[S, dyn Error],
+    step: fn(mut S, M, Me[M]),
+    fixed: List[K],
+    idle: Option[Int[ms]],
+    mailbox: Int,
+    max_restarts: Int,
+    within_ms: Int[ms],
+) -> Many[K, M] {
+    // those to start with `run`, which fails when one of them does
+    // the actors by key, in many small maps, as adding to one copies it
+    let places: List[Shared[Map[K, Cell[M]]]] = (0..<(if fixed.is_empty() { 1024 } else { 1 })).map(|_| shared(map()))
+    let ids = atomic(0)
+    // the tasks to start, and how many there are or will be, plus `shut`
+    // when there are to be no more
+    let tasks: Chan[fn(fn(supervisor.Event))] = channel(256)
+    let door = atomic(0)
+    let halts: Chan[()] = channel(1)
+    let drained: Chan[()] = channel(1)
+    let running = atomic(0)
+    let halting = atomic(0)
+    let gave_up: Shared[Option[supervisor.GaveUp]] = shared(None)
+
+    let leave = || {
+        if door.add(-1) == shut() {
+            nudge(drained, ())
+        }
+    }
+    let forget = |k: K, id: Int| {
+        places[place(k, places.len())].update(|m| match m.get(k) {
+            Some(c) if c.0 == id => {
+                let mut m = m
+                m.remove(k)
+                m
+            },
+            _ => m,
+        })
+        ()
+    }
+
+    // what comes after a life of an actor: whether it has another one
+    let after_life = |k: K, id: Int, gate: Atomic, box: Chan[Mail[M]], report: fn(supervisor.Event), end: Result[End, Str], at: Str, asked: Option[Settle], owed: List[Settle], failures: Shared[List[Int[ms]]]| {
+        let child = name(k)
+        let say = |what: supervisor.What| report(supervisor.Event { child, what })
+        let (lost, what, failed) = match end {
+            Ok(Ended | Again) => (Stopped, supervisor.Finished, false),
+            Ok(Refused(why)) => (NotStarted(why), supervisor.Failed(why), true),
+            Err(why) => (Crashed(why), supervisor.Panicked(why, at), true),
+        }
+        if let Some(settle) = asked {
+            let _ = settle(Some(lost))
+        }
+        for settle in owed {
+            let _ = settle(Some(lost))
+        }
+        if !failed {
+            let again = match end {
+                Ok(Again) => true,
+                _ => false,
+            }
+            if !again {
+                forget(k, id)
+            }
+            say(what)
+            return again
+        }
+        say(what)
+        let now = clock.now_ms()
+        let count = failures.update(|ts| ts.filter(|t| t <= now && now - t <= within_ms) + [now]).len()
+        let refused = end.is_ok() && fixed.is_empty()
+        if !refused && count <= max_restarts {
+            return true
+        }
+        if !fixed.is_empty() {
+            bar(door)
+        }
+        let _ = gate.add(shut())
+        forget(k, id)
+        // also what is on its way in
+        while gate.get() > shut() {
+            select {
+                mail = box.recv() => lose(gate, mail ?? None, lost),
+                clock.after(1ms) => (),
+            }
+        }
+        if !fixed.is_empty() {
+            gave_up.set(Some(supervisor.GaveUp { last: supervisor.Event { child, what }, restarts: max_restarts, within_ms }))
+            nudge(halts, ())
+        } else if !refused {
+            say(supervisor.Failed("gave up after {max_restarts} restarts in {within_ms} ms"))
+        }
+        false
+    }
+    let started = |k: K, times: Int, report: fn(supervisor.Event)| report(supervisor.Event { child: name(k), what: supervisor.Started(times) })
+
+    // an actor, from its first life to its last. What it does between two of
+    // them is elsewhere, as its stack is there while it waits
+    let live = |k: K, id: Int, ref: Ref[M], gate: Atomic, box: Chan[Mail[M]], report: fn(supervisor.Event)| {
+        defer leave()
+        let failures: Shared[List[Int[ms]]] = shared([])
+        let asked: Shared[Option[Settle]] = shared(None)
+        let owed: Shared[List[Settle]] = shared([])
+        let begins = |me: Me[M]| start(k, me)
+        let mut times = 0
+        let mut going = gate.get() < shut()
+        while going {
+            started(k, times, report)
+            times = times + 1
+            asked.set(None)
+            owed.set([])
+            let end = catch(|| life(clock, begins, step, ref, gate, box, halting, idle, asked, owed))
+            going = after_life(k, id, gate, box, report, end, limen_panic_where(), asked.get(), owed.get(), failures)
+        }
+    }
+
+    let new_cell = |k: K, ref: Ref[M]| {
+        let id = ids.add(1)
+        let gate = atomic(0)
+        let box: Chan[Mail[M]] = channel(mailbox)
+        let hosted = atomic(0)
+        let cell: Cell[M] = (id, |op| match op {
+            Send(m, settle, wait) => if hosted.get() == 0 { NoTask } else { deliver(clock, gate, box, Some((m, settle)), wait) },
+            Start => {
+                let mut asked = true
+                if hosted.compare_and_set(0, 1) {
+                    asked = false
+                    // if this task is cancelled here, the next to come asks
+                    defer if !asked {
+                        hosted.set(0)
+                        leave()
+                    }
+                    if door.add(1) <= shut() {
+                        tasks.send(|report| live(k, id, ref, gate, box, report))
+                        asked = true
+                    }
+                }
+                if asked { Taken } else { Closed }
+            },
+            Wake => {
+                nudge(box, None)
+                Taken
+            },
+            Clear => {
+                let _ = gate.add(shut())
+                let mut more = true
+                while more {
+                    more = select {
+                        mail = box.recv() => {
+                            lose(gate, mail ?? None, Stopped)
+                            true
+                        },
+                        _ => false,
+                    }
+                }
+                Over
+            },
+        })
+        cell
+    }
+
+    let seek = |k: K| places[place(k, places.len())].get().get(k)
+    // the place of `k`, made if there is none, with a task for it on its
+    // way; `None` when there are to be no more
+    let begin = |k: K, ref: Ref[M]| if door.get() >= shut() { None } else {
+        let cell = seek(k) ?? {
+            let new = new_cell(k, ref)
+            let now = places[place(k, places.len())].update(|m| if m.contains(k) { m } else {
+                let mut m = m
+                m[k] = new
+                m
+            })
+            now.get(k) ?? new
+        }
+        match (cell.1)(Start) {
+            Taken => Some(cell),
+            _ => None,
+        }
+    }
+
+    let put = |k: K, m: M, settle: Option[Settle], wait: Option[Int[ms]]| to(clock, k, m, settle, wait, seek, begin, forget)
+
+    // so that the `Ref` of a `One` goes straight to it
+    for k in fixed {
+        let cell = new_cell(k, Ref { clock, put: |m, settle, wait| put(k, m, settle, wait) })
+        places[0].set(map([(k, cell)]))
+    }
+
+    let sweep = || {
+        // nobody is left to take these
+        let mut more = true
+        while more {
+            more = select {
+                _t = tasks.recv() => true,
+                _ => false,
+            }
+        }
+        for p in places {
+            let cells = p.get()
+            p.set(map())
+            for c in cells.values() {
+                let _ = (c.1)(Clear)
+            }
+        }
+    }
+
+    let run = |report: fn(supervisor.Event), grace_ms: Int[ms]| {
+        if !running.compare_and_set(0, 1) {
+            panic("actor: these actors run already")
+        }
+        defer running.set(0)
+        halting.set(0)
+        gave_up.set(None)
+        let _ = select {
+            _h = halts.recv() => (),
+            _ => (),
+        }
+        if door.get() >= shut() {
+            door.set(0)
+        }
+        // a panic of `report`, for after the actors have stopped
+        let broken: Shared[Option[Str]] = shared(None)
+        let tell = |e: supervisor.Event| {
+            if let Err(why) = catch(|| report(e)) {
+                broken.set(Some("actor: reporting on {e.child}: {why} ({limen_panic_where()})"))
+                nudge(halts, ())
+            }
+        }
+        let cut: Chan[()] = channel(0)
+        defer sweep()
+        defer bar(door)
+        let _ = group g interleaved until cut.recv() {
+            for k in fixed {
+                let _ = begin(k, Ref { clock, put: |m, settle, wait| put(k, m, settle, wait) })
+            }
+            let mut going = true
+            while going {
+                select {
+                    _h = halts.recv() => { going = false },
+                    t = tasks.recv() => {
+                        if let Some(f) = t {
+                            g.go(|| f(tell))
+                        }
+                    },
+                }
+            }
+            let end = clock.now_ms() + grace_ms
+            halting.set(1)
+            bar(door)
+            for p in places {
+                for c in p.get().values() {
+                    let _ = (c.1)(Wake)
+                }
+            }
+            let mut waits = true
+            while waits && door.get() > shut() {
+                select {
+                    t = tasks.recv() => {
+                        if let Some(f) = t {
+                            g.go(|| f(tell))
+                        }
+                    },
+                    _d = drained.recv() => (),
+                    clock.after(end - clock.now_ms()) => {
+                        waits = false
+                        cut.close()
+                    },
+                }
+            }
+        }
+        if let Some(why) = broken.get() {
+            panic(why)
+        }
+        match gave_up.get() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    Many {
+        clock,
+        put,
+        seek,
+        alive: || places.flat_map(|p| p.get().keys()),
+        host: Host { run, halt: || nudge(halts, ()) },
+    }
+}
+
+// Puts a message in the mailbox of the actor for `k`, or of the next one
+// when that one is ending.
+fn to[K, M](
+    clock: Clock,
+    k: K,
+    m: M,
+    settle: Option[Settle],
+    wait: Option[Int[ms]],
+    seek: fn(K) -> Option[Cell[M]],
+    begin: fn(K, Ref[M]) -> Option[Cell[M]],
+    forget: fn(K, Int),
+) -> Put {
+    let mut found = seek(k)
+    while true {
+        if let Some(cell) = found {
+            match (cell.1)(Send(m, settle, wait)) {
+                // the actor does this itself, perhaps later
+                Over => forget(k, cell.0),
+                NoTask => (),
+                done => { return done },
+            }
+        }
+        found = begin(k, Ref { clock, put: |m, settle, wait| to(clock, k, m, settle, wait, seek, begin, forget) })
+        if found.is_none() {
+            return Closed
+        }
+    }
+    Closed
+}
+
+fn deliver[M](clock: Clock, gate: Atomic, box: Chan[Mail[M]], mail: Mail[M], wait: Option[Int[ms]]) -> Put {
+    if gate.add(1) > shut() {
+        let _ = gate.add(-1)
+        return Over
+    }
+    let mut sent = false
+    // also when this task is cancelled while it waits
+    defer if !sent {
+        let _ = gate.add(-1)
+        nudge(box, None)
+    }
+    match wait {
+        None => {
+            box.send(mail)
+            sent = true
+        },
+        Some(ms) if ms <= 0ms => select {
+            box.send(mail) => { sent = true },
+            _ => (),
+        },
+        Some(ms) => select {
+            box.send(mail) => { sent = true },
+            clock.after(ms) => (),
+        },
+    }
+    if sent { Taken } else { Full }
+}
+
+// Lets no more tasks in, if it did.
+fn bar(door: Atomic) {
+    let mut n = door.get()
+    while n < shut() && !door.compare_and_set(n, n + shut()) {
+        n = door.get()
+    }
+}
+
+// Sends if there is room, and else not.
+fn nudge[T](c: Chan[T], x: T) {
+    select {
+        c.send(x) => (),
+        _ => (),
+    }
+}
+
+// A message nobody will take.
+fn lose[M](gate: Atomic, mail: Mail[M], why: Lost) {
+    if let Some((_, settle)) = mail {
+        let _ = gate.add(-1)
+        if let Some(s) = settle {
+            let _ = s(Some(why))
+        }
+    }
+}
+
+// Which of `n` maps `k` is in.
+fn place[K: Key](k: K, n: Int) -> Int {
+    if n == 1 {
+        return 0
+    }
+    let mut h = 0
+    let text = "{k}".to_bytes()
+    for i in 0..<text.len() {
+        h = (h ^ text[i]) *% 1099511628211
+    }
+    ((h >> 32) ^ h) & (n - 1)
+}
+
+// One life of an actor: from `start` until it ends. `asked` has the question
+// it is at, and `owed` those it still owes an answer, for when it panics.
+fn life[S, M](
+    clock: Clock,
+    start: fn(Me[M]) -> Result[S, dyn Error],
+    step: fn(mut S, M, Me[M]),
+    ref: Ref[M],
+    gate: Atomic,
+    box: Chan[Mail[M]],
+    halting: Atomic,
+    idle: Option[Int[ms]],
+    asked: Shared[Option[Settle]],
+    owed: Shared[List[Settle]],
+) -> End {
+    let (me, sides) = prepare(clock, ref, box)
+    let mut s = match start(me) {
+        Ok(s) => s,
+        Err(e) => { return Refused(e.message()) },
+    }
+    let mut w = Waiting { owed: [], look_at: 16, heard: if idle.is_some() { clock.now_ms() } else { 0ms }, timer_last: false, said: false }
+    while true {
+        match next(mut w, clock, gate, box, halting, sides, idle) {
+            Take(m, None) => step(mut s, m, me),
+            Take(m, Some(waits)) => {
+                asked.set(Some(waits))
+                step(mut s, m, me)
+                if waits(None) {
+                    w.owed.push(waits)
+                    if w.owed.len() >= w.look_at {
+                        w.owed = w.owed.filter(|o| o(None))
+                        w.look_at = 16 + w.owed.len() * 2
+                    }
+                    owed.set(w.owed)
+                }
+            },
+            Leave(end) => { return end },
+        }
+    }
+    Ended
+}
+
+// What a `Me` asked for: to end (1), the last message, and what `after` left,
+// the next first, and how many of those there are.
+type Sides[M] = (Atomic, Shared[Option[M]], Shared[List[(Int[ms], Int, M)]], Atomic)
+
+fn prepare[M](clock: Clock, ref: Ref[M], box: Chan[Mail[M]]) -> (Me[M], Sides[M]) {
+    let timers: Shared[List[(Int[ms], Int, M)]] = shared([])
+    let timed = atomic(0)
+    let numbers = atomic(0)
+    let ending = atomic(0)
+    let last: Shared[Option[M]] = shared(None)
+    (Me {
+        ref,
+        later: |wait, m| {
+            let at = clock.now_ms() + wait
+            let n = numbers.add(1)
+            timers.update(|ts| {
+                let i = ts.count(|t| t.0 <= at)
+                ts.take(i) + [(at, n, m)] + ts.skip(i)
+            })
+            let _ = timed.add(1)
+            nudge(box, None)
+        },
+        ending: || {
+            ending.set(1)
+            nudge(box, None)
+        },
+        last: |m| last.set(Some(m)),
+    }, (ending, last, timers, timed))
+}
+
+struct Waiting {
+    // the questions without an answer yet, and at how many of them to look
+    // whether all still are
+    owed: List[Settle],
+    look_at: Int,
+    // when the last message came, if the actor is to end when idle
+    heard: Int[ms],
+    // a timer was served last: now the mailbox has its turn
+    timer_last: Bool,
+    // the message of `at_end` was given
+    said: Bool,
+}
+
+enum Turn[M] {
+    Take(M, Option[Settle]),
+    Leave(End),
+}
+
+// Waits for what an actor is to do next.
+fn next[M](
+    mut w: Waiting,
+    clock: Clock,
+    gate: Atomic,
+    box: Chan[Mail[M]],
+    halting: Atomic,
+    sides: Sides[M],
+    idle: Option[Int[ms]],
+) -> Turn[M] {
+    let (ending, last, timers, timed) = sides
+    while true {
+        let stops = ending.get() == 1
+        let mut ends = stops || (halting.get() == 1 && gate.get() == 0)
+        // how long to wait for a message, `None`: as long as it takes
+        let mut wait: Option[Int[ms]] = None
+        if !ends && timed.get() > 0 {
+            if let Some((at, n, m)) = timers.get().first() {
+                let rest = at - clock.now_ms()
+                if rest <= 0ms {
+                    if !w.timer_last {
+                        timers.update(|ts| ts.filter(|t| t.1 != n))
+                        let _ = timed.add(-1)
+                        w.timer_last = true
+                        return Take(m, None)
+                    }
+                    // this actor always has something to do: others too
+                    limen_yield()
+                }
+                wait = Some(rest)
+            }
+        } else if let Some(ms) = idle && !ends {
+            w.owed = w.owed.filter(|o| o(None))
+            if w.owed.is_empty() {
+                let rest = w.heard + ms - clock.now_ms()
+                ends = rest <= 0ms && gate.get() == 0
+                wait = Some(rest)
+            }
+        }
+        if ends {
+            if !w.said {
+                w.said = true
+                if let Some(m) = last.get() {
+                    return Take(m, None)
+                }
+            }
+            if gate.compare_and_set(0, shut()) {
+                return Leave(Ended)
+            }
+            if stops {
+                return Leave(Again)
+            }
+        }
+        w.said = false
+        w.timer_last = false
+        let mail = match wait {
+            None => box.recv() ?? None,
+            Some(ms) => select {
+                got = box.recv() => got ?? None,
+                clock.after(ms) => None,
+            },
+        }
+        if let Some((m, settle)) = mail {
+            let _ = gate.add(-1)
+            if idle.is_some() {
+                w.heard = clock.now_ms()
+            }
+            match settle {
+                // nobody waits for this answer any more
+                Some(waits) if !waits(None) => (),
+                _ => { return Take(m, settle) },
+            }
+        }
+    }
+    Leave(Ended)
+}

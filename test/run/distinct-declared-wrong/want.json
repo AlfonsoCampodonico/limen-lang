@@ -1,0 +1,14 @@
+{
+  "kind": "errs",
+  "file": "distinct-declared-wrong.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0141",
+    "E0141",
+    "E0141",
+    "E0141",
+    "E0141",
+    "E0141"
+  ]
+}

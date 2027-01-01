@@ -134,6 +134,14 @@ c = complete(with_line("    let ys = [1, 2]\n    ys."), "    ys.", 7)
 ok("lsp-complete-list", all(x in c for x in ["len", "group_by", "tally"]), c)
 c = complete(with_line("    let op = Some(pt)\n    op?."), "    op?.", 8)
 ok("lsp-complete-safe", "x" in c and "y" in c and "is_some" not in c, c)
+# a distinct type: its own methods and `value`, and its declaration, not
+# the functions written for it
+distinct = "type Id = distinct Int\n\nfn guest(self: Id) -> Bool {\n    self == 0\n}\n\n" + with_line("    let id: Id = 3\n    id.")
+c = complete(distinct, "    id.", 7)
+ok("lsp-complete-distinct", sorted(c) == ["guest", "value"], c)
+st.change(uri, distinct.replace("    id.\n", "    id.value()\n"))
+h = hover("id: Id", 4, text=distinct)
+ok("lsp-hover-distinct", h == "```limen\ntype Id = distinct Int\n```", h)
 c = complete(with_line("    let q = dist(pt."), "dist(pt.", 8)
 ok("lsp-complete-in-a-call", "x" in c and "y" in c, c)
 c = complete(doc, "    let n", 4)
@@ -269,6 +277,13 @@ h = hover("to_bits", 1, u=bits_uri, text=bits_doc)
 ok("lsp-hover-to-bits", h == "```limen\nUInt8\n```", h)
 r = st.result("textDocument/rename", dict(tdp(bits_uri, bits_doc, "syn: Bool", 0), newName="start"))
 ok("lsp-rename-flag", len((r or {}).get("changes", {}).get(bits_uri, [])) == 3, r)
+
+# a name a byte pattern binds, used in a size of the same pattern
+frame_doc = "fn f(b: Bytes) -> Int {\n    match b {\n        bytes[len: u8, x: bytes(len - 1), ..] => x.len() + len.to_int(),\n        _ => 0,\n    }\n}\n"
+frame_uri = bits_uri.rsplit("/", 1)[0] + "/byte_pattern.lmn"
+ok("lsp-byte-pattern", not [d for m in st.open(frame_uri, frame_doc) if m.get("method") == "textDocument/publishDiagnostics" and m["params"]["uri"] == frame_uri for d in m["params"]["diagnostics"]])
+r = st.result("textDocument/rename", dict(tdp(frame_uri, frame_doc, "len: u8", 0), newName="size"))
+ok("lsp-rename-size", len((r or {}).get("changes", {}).get(frame_uri, [])) == 3, r)
 r = st.result("textDocument/documentSymbol", {"textDocument": {"uri": bits_uri}})
 ok("lsp-bits-symbols", [x["name"] for x in r] == ["Flags", "main"], r)
 bits_toks = tokens(bits_uri, bits_doc)

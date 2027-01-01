@@ -2114,6 +2114,7 @@ fn tag_is(mut self: Quick, t: types.Ty, r: Rep, k: Int) -> lir.Ins {
 // Go to `no` unless the value matches the pattern (mc.pat).
 fn pat(mut self: Quick, r: Rep, t: types.Ty, p: ast.Pat, no: Int) {
     match p.desc {
+        PBytes(_) => panic("a byte pattern becomes reads in lowering"),
         PWild | PBind(_) | PRest(_) | PTuple([]) => {},
         PInt(n) => {
             let v = self.part(r, 0, t)

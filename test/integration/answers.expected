@@ -1,0 +1,43 @@
+memory
+[Ok(()), Ok(()), Ok(()), Ok(())]
+again 201 true Some("\195\169 '\\ $1 ?") Some("true") 422
+big true
+many true true
+free 503 200
+ends new
+sqlite
+[Ok(()), Ok(()), Ok(()), Ok(())]
+again 201 true Some("\195\169 '\\ $1 ?") Some("true") 422
+big true
+many true true
+free 503 200
+ends new
+postgres
+[Ok(()), Ok(()), Ok(()), Ok(())]
+again 201 true Some("\195\169 '\\ $1 ?") Some("true") 422
+big true
+many true true
+free 503 200
+ends new
+left Some(1)
+mysql
+[Ok(()), Ok(()), Ok(()), Ok(())]
+again 201 true Some("\195\169 '\\ $1 ?") Some("true") 422
+big true
+many true true
+free 503 200
+ends new
+mariadb
+[Ok(()), Ok(()), Ok(()), Ok(())]
+again 201 true Some("\195\169 '\\ $1 ?") Some("true") 422
+big true
+many true true
+free 503 200
+ends new
+redis
+[Ok(()), Ok(()), Ok(()), Ok(())]
+again 201 true Some("\195\169 '\\ $1 ?") Some("true") 422
+big true
+many true true
+free 503 200
+ends new

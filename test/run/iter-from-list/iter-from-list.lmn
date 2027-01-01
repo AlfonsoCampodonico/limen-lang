@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let twice = [1, 2].iter().flat_map(|x| [x, x]).to_list()
+    root.stdout.print("{twice}")
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "net-ready-after-deadline.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "stdout": "lost 0\n",
+  "stderr": "",
+  "exit": 0
+}

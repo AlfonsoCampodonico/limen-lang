@@ -213,6 +213,8 @@ fn value_of(mut src: Source, t: shape.Type, size: Int) -> shape.Value {
             shape.Items(items)
         },
         shape.Tuple(ts) => shape.Fields(values_of(mut src, ts, size)),
+        // a distinct type without a range is as its base
+        shape.Refined(_, [a], l) if l.low.is_none() && l.high.is_none() && l.pattern.is_none() => value_of(mut src, a, size),
         shape.Refined(_, [a], l) => match (shape.base(a), l.pattern) {
             (shape.StrType, None) => shape.Str(str_within(mut src, l, size)),
             // no text is made for a pattern: one that does not match is refused

@@ -1,0 +1,9 @@
+fn f(b: Bytes) -> Bool {
+    match b {
+        bytes[n: u8, m: u8, _: bytes(n * m)] => true,
+        _ => false,
+    }
+}
+
+fn main(root: Root) {
+}

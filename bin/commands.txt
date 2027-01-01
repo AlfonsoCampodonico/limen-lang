@@ -8,7 +8,7 @@ eval	Run a program in the interpreter.	FILE [-- ARGS...]
 repl	Run code as you type it, keeping its variables.	[--grant KIND=VALUE]... [-- ARGS...]
 Check and test
 check	Check a file or the current project.	[FILE] [--strict] [--json]
-test	Run tests, benchmarks or fuzz tests.	[FILE] [--run TEXT] [--bench] [--bench-time 1s|100x]\       [--fuzz] [--fuzz-time 10s|1000x] [--coverage] [--seed N]\       [--grant net=HOST] [--grant env=NAME] [--limit KIND=VALUE]...\       [--target BOARD] [--json]
+test	Run tests, benchmarks or fuzz tests.	[FILE] [--run TEXT] [--all] [--bench] [--bench-time 1s|100x]\       [--fuzz] [--fuzz-time 10s|1000x] [--coverage] [--seed N]\       [--grant net=HOST] [--grant env=NAME] [--limit KIND=VALUE]...\       [--target BOARD] [--json]
 fmt	Format source files.	FILE... [--write | --check]
 lint	Find or fix lint issues.	FILE... [--fix] [--all] [--json]
 caps	Inspect the capabilities a program uses, or the grants built into one.	FILE|PROGRAM [--all] [--json]\       limen caps [FILE] --diff COMMIT [--strict] [--json | --markdown]
@@ -18,6 +18,8 @@ add	Add a dependency to limen.toml.	NAME[@VERSION]
 update	Update project dependencies.	[NAME[@VERSION]...]
 remove	Remove a dependency from limen.toml.	NAME
 deps	Show the dependency tree or what pulls in NAME.	[NAME]
+audit	Find packages with known security problems.	[--ignore ID]...
+compat	Say what breaks programs that use this package, against its last version.	[DIR] [--from VERSION] [--to VERSION] [--json]
 index entry	Print the index entry for a tagged package.	[DIR]
 Inspect and integrate
 doc	Generate API documentation.	FILE|MODULE... [--std] [--all] [--html] [-o OUT]

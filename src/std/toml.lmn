@@ -205,20 +205,18 @@ pub fn max_depth() -> Int {
 // from 1: "line 3, column 1: the table `server` is defined twice". The text
 // must be UTF-8; a byte-order mark at the start is skipped.
 pub fn parse(s: Str) -> Result[Value, Str] {
-    let mut r = read(s, false)?
+    if let Some(v) = quick(s) { return Ok(v) }
+    let mut r = read(s)?
     Ok(r.build(0))
 }
 
-// The tables of the document `s`, the first one the document itself. With
-// `lazy` the pairs of an item of an array of tables may be left in the text.
-fn read(s: Str, lazy: Bool) -> Result[Rd, Str] {
-    let bs = s.to_bytes()
-    let mut r = Rd { s, bs, n: bs.len(), tabs: [], made: 0, index: map(), keys: (0..<slots()).map(|_| ""), last: [], none: [], lazy }
+// The tables of the document `s`, the first one the document itself.
+fn read(s: Str) -> Result[Reader, Str] {
+    let mut r = reader(s)
     r.check_utf8()?
     let root = r.table(1)
     let mut cur = root
-    let mut i = if r.n >= 3 && r.bs[0] == 239 && r.bs[1] == 187 && r.bs[2] == 191 { 3 } else { 0 }
-    i = r.body(cur, i)?
+    let mut i = r.body(cur, r.start())?
     while i < r.n {
         i = r.blanks(i)
         if i >= r.n {
@@ -236,7 +234,7 @@ fn read(s: Str, lazy: Bool) -> Result[Rd, Str] {
             }
             cur = r.header(path, aot, i)?
             let from = r.line_end(j + open)?
-            i = if r.lazy && aot { r.row(cur, from)? } else { r.body(cur, from)? }
+            i = r.body(cur, from)?
         } else {
             let (path, j) = r.key(i)?
             if j >= r.n || r.bs[j] != 61 {
@@ -254,7 +252,7 @@ fn read(s: Str, lazy: Bool) -> Result[Rd, Str] {
 // The reader: the text, and the tables read so far that may still get
 // keys, numbered in the order they were made, so the tables in a table come
 // after it. An inline table is one of them until its `\}`, and then a value.
-struct Rd {
+struct Reader {
     s: Str,
     bs: Bytes,
     n: Int,
@@ -271,9 +269,51 @@ struct Rd {
     // next table often has the same ones
     last: List[Str],
     none: List[Int],
-    // whether the items of an array of tables are left in the text, until
-    // one that cannot be shows that it may not pay
-    lazy: Bool,
+
+    // the rest is for reading in one pass (see `quick`): where the value is,
+    // or where the last one ended
+    at: Int,
+    // how many arrays and inline tables are open
+    inner: Int,
+    // how many parts of a header's name the open table has, 0 for the
+    // document; the tables and arrays in `inner` do not count
+    deep: Int,
+    // the last header: where it starts, and where its table's lines do;
+    // where its parts start and end, and how many there are; whether it is
+    // `[[a]]`, until its table is read, and after that
+    head: Int,
+    from: Int,
+    parts: List[(Int, Int)],
+    names: Int,
+    many: Bool,
+    was_many: Bool,
+    // how many of its parts are those of the header before it, and below 0
+    // at the end of the text
+    shared: Int,
+    // whether it, or the end, is what comes next
+    pending: Bool,
+    // the key read last, and whether it has no quotes
+    key_from: Int,
+    key_to: Int,
+    key_bare: Bool,
+    // see `next_place`
+    place: Int,
+    // see `named`
+    mark: Int,
+    marks: List[Int],
+    turn: Int,
+    // see `deeper`
+    depth: Int,
+}
+
+fn reader(s: Str) -> Reader {
+    let bs = s.to_bytes()
+    Reader { s, bs, n: bs.len(), tabs: [], made: 0, index: map(), keys: [], last: [], none: [], at: 0, inner: 0, deep: -1, head: -1, from: 0, parts: [], names: 0, many: false, was_many: false, shared: 0, pending: false, key_from: 0, key_to: 0, key_bare: false, place: 0, mark: 0, marks: [], turn: 0, depth: 0 }
+}
+
+// Where the document starts: after its byte-order mark.
+fn start(self: Reader) -> Int {
+    if self.n >= 3 && self.bs[0] == 239 && self.bs[1] == 187 && self.bs[2] == 191 { 3 } else { 0 }
 }
 
 fn slots() -> Int {
@@ -281,7 +321,10 @@ fn slots() -> Int {
 }
 
 // The bare key from `j` to `k`.
-fn bare_key(mut self: Rd, j: Int, k: Int) -> Str {
+fn bare_key(mut self: Reader, j: Int, k: Int) -> Str {
+    if self.keys.is_empty() {
+        self.keys = (0..<slots()).map(|_| "")
+    }
     let len = k - j
     let slot = (self.bs[j] +% len *% 7 +% self.bs[k - 1] *% 3) & (slots() - 1)
     let old = self.keys[slot]
@@ -304,15 +347,13 @@ fn bare_key(mut self: Rd, j: Int, k: Int) -> Str {
 // says what made a table: 0 a header naming a table under it (`[a.b]` makes
 // `a`), 1 its own header, 2 a dotted key (`a.b = 1` makes `a`), 3 an inline
 // table. For each of its pairs `subs` has the number of the table or array of
-// tables that is its value, or -1 when `pairs` has the value itself. When
-// `from` is not -1, the table's pairs are still in the text from there on.
+// tables that is its value, or -1 when `pairs` has the value itself.
 struct Tab {
     serial: Int,
     aot: Bool,
     how: Int,
     pairs: List[Pair],
     subs: List[Int],
-    from: Int,
 }
 
 // How many keys of a table are looked through one by one.
@@ -321,7 +362,7 @@ fn few() -> Int {
 }
 
 // "line L, column C: what", for the byte at `i`.
-fn fail(self: Rd, i: Int, what: Str) -> Str {
+fn fail(self: Reader, i: Int, what: Str) -> Str {
     let mut line = 1
     let mut col = 1
     let end = i.min(self.n)
@@ -339,7 +380,7 @@ fn fail(self: Rd, i: Int, what: Str) -> Str {
 
 // Text that is not UTF-8, or encodes a surrogate or a number past U+10FFFF,
 // is refused where it starts.
-fn check_utf8(self: Rd) -> Result[(), Str] {
+fn check_utf8(self: Reader) -> Result[(), Str] {
     let mut i = 0
     while i < self.n {
         // most text is ASCII: 8 bytes at a time
@@ -388,15 +429,15 @@ fn check_utf8(self: Rd) -> Result[(), Str] {
 }
 
 // A new table made `how`; its number.
-fn table(mut self: Rd, how: Int) -> Int {
+fn table(mut self: Reader, how: Int) -> Int {
     self.made = self.made + 1
-    self.tabs.push(Tab { serial: self.made, aot: false, how, pairs: [], subs: [], from: -1 })
+    self.tabs.push(Tab { serial: self.made, aot: false, how, pairs: [], subs: [] })
     self.tabs.len() - 1
 }
 
 // `key` added to table `t` with the table `sub` as its value, or -1 and its
 // value put there later; its position.
-fn add(mut self: Rd, t: Int, key: Str, sub: Int) -> Int {
+fn add(mut self: Reader, t: Int, key: Str, sub: Int) -> Int {
     let pos = self.tabs[t].pairs.len()
     self.tabs[t].pairs.push(Pair { key, value: Bool(false) })
     self.tabs[t].subs.push(sub)
@@ -413,7 +454,7 @@ fn add(mut self: Rd, t: Int, key: Str, sub: Int) -> Int {
 }
 
 // The position of `key` in table `t`, -1 when there is none.
-fn find(self: Rd, t: Int, key: Str) -> Int {
+fn find(self: Reader, t: Int, key: Str) -> Int {
     let n = self.tabs[t].pairs.len()
     if n > few() {
         return self.index.get((self.tabs[t].serial, key)) ?? -1
@@ -427,7 +468,7 @@ fn find(self: Rd, t: Int, key: Str) -> Int {
 }
 
 // Spaces and tabs from `i`: where they end.
-fn blanks(self: Rd, i: Int) -> Int {
+fn blanks(self: Reader, i: Int) -> Int {
     let mut j = i
     while j < self.n && (self.bs[j] == 32 || self.bs[j] == 9) {
         j = j + 1
@@ -436,7 +477,7 @@ fn blanks(self: Rd, i: Int) -> Int {
 }
 
 // A comment from its `#` at `i`: where its line ends.
-fn comment(self: Rd, i: Int) -> Result[Int, Str] {
+fn comment(self: Reader, i: Int) -> Result[Int, Str] {
     let mut j = i + 1
     while j < self.n && self.bs[j] != 10 {
         let b = self.bs[j]
@@ -471,7 +512,7 @@ fn pad_hex(b: Int) -> Str {
 
 // After a key-value pair or a header: blanks, maybe a comment, then the
 // end of the line or of the text. Where the next line starts.
-fn line_end(self: Rd, i: Int) -> Result[Int, Str] {
+fn line_end(self: Reader, i: Int) -> Result[Int, Str] {
     let mut j = self.blanks(i)
     if j < self.n && self.bs[j] == 35 {
         j = self.comment(j)?
@@ -492,7 +533,7 @@ fn line_end(self: Rd, i: Int) -> Result[Int, Str] {
 }
 
 // Between an array's items: blanks, line breaks and comments.
-fn gaps(self: Rd, i: Int) -> Result[Int, Str] {
+fn gaps(self: Reader, i: Int) -> Result[Int, Str] {
     let mut j = i
     while true {
         j = self.blanks(j)
@@ -522,7 +563,7 @@ fn is_bare(b: Int) -> Bool {
 }
 
 // Where the bare key at `i` ends.
-fn bare_end(self: Rd, i: Int) -> Int {
+fn bare_end(self: Reader, i: Int) -> Int {
     let mut k = i
     while k < self.n && is_bare(self.bs[k]) {
         k = k + 1
@@ -532,7 +573,7 @@ fn bare_end(self: Rd, i: Int) -> Int {
 
 // A key, bare or quoted, dotted or not, from `i` (blanks before it are
 // skipped): its parts, and where the blanks after it end.
-fn key(mut self: Rd, i: Int) -> Result[(List[Str], Int), Str] {
+fn key(mut self: Reader, i: Int) -> Result[(List[Str], Int), Str] {
     let mut parts: List[Str] = []
     let mut j = self.blanks(i)
     while true {
@@ -586,7 +627,7 @@ fn path_text(parts: List[Str]) -> Str {
 // The key-value pair `path = ...` in table `t`, its key at `at`: the
 // tables of a dotted key made or gone through, and the last part added to
 // the last of them with no value yet. The table and the key's position.
-fn place(mut self: Rd, t: Int, path: List[Str], at: Int) -> Result[(Int, Int), Str] {
+fn place(mut self: Reader, t: Int, path: List[Str], at: Int) -> Result[(Int, Int), Str] {
     let mut cur = t
     let last = path.len() - 1
     for k in 0..<last {
@@ -613,7 +654,7 @@ fn place(mut self: Rd, t: Int, path: List[Str], at: Int) -> Result[(Int, Int), S
 
 // A table header, `[a.b]` or (`aot`) `[[a.b]]`, at `at`: the table that
 // the pairs after it go in.
-fn header(mut self: Rd, path: List[Str], aot: Bool, at: Int) -> Result[Int, Str] {
+fn header(mut self: Reader, path: List[Str], aot: Bool, at: Int) -> Result[Int, Str] {
     let mut cur = 0
     let last = path.len() - 1
     for k in 0..<last {
@@ -629,7 +670,6 @@ fn header(mut self: Rd, path: List[Str], aot: Bool, at: Int) -> Result[Int, Str]
             return Err(self.fail(at, "`{path_text(path.take(k + 1))}` is a value already, not a table"))
         }
         cur = if self.tabs[c].aot { self.tabs[c].subs[self.tabs[c].subs.len() - 1] } else { c }
-        self.fill(cur)
     }
     let pos = self.find(cur, path[last])
     let c = if pos < 0 { -1 } else { self.tabs[cur].subs[pos] }
@@ -663,7 +703,7 @@ fn header(mut self: Rd, path: List[Str], aot: Bool, at: Int) -> Result[Int, Str]
 
 // The first pairs of table `t` from the line at `i0` on, when it has none
 // yet, put in it all at once. Gives the line to go on from.
-fn body(mut self: Rd, t: Int, i0: Int) -> Result[Int, Str] {
+fn body(mut self: Reader, t: Int, i0: Int) -> Result[Int, Str] {
     if !self.tabs[t].pairs.is_empty() {
         return Ok(i0)
     }
@@ -677,7 +717,7 @@ fn body(mut self: Rd, t: Int, i0: Int) -> Result[Int, Str] {
 
 // The pairs from the line at `i0` on: those with a bare key and an `=`
 // after it, up to `few()` of them; and the line after them.
-fn first_pairs(mut self: Rd, i0: Int) -> Result[(List[Pair], Int), Str] {
+fn first_pairs(mut self: Reader, i0: Int) -> Result[(List[Pair], Int), Str] {
     let mut pairs: List[Pair] = []
     let mut i = i0
     // whether the keys so far are those of the last table read here, which
@@ -698,7 +738,7 @@ fn first_pairs(mut self: Rd, i0: Int) -> Result[(List[Pair], Int), Str] {
             continue
         }
         let at = pairs.len()
-        same = same && at < self.last.len() && key_at(self.last[at], self.bs, j)
+        same = same && at < self.last.len() && starts_key(self.last[at], self.bs, j)
         let k = if same { j + self.last[at].len() } else { self.bare_end(j) }
         let e = self.blanks(k)
         if k == j || e >= self.n || self.bs[e] != 61 {
@@ -719,125 +759,8 @@ fn first_pairs(mut self: Rd, i0: Int) -> Result[(List[Pair], Int), Str] {
     Ok((pairs, i))
 }
 
-// `body` for an item of an array of tables, whose pairs stay in the text
-// when they are all that comes before the next header.
-fn row(mut self: Rd, t: Int, i0: Int) -> Result[Int, Str] {
-    let end = self.skim(i0)
-    if end >= 0 {
-        self.tabs[t].from = i0
-        return Ok(end)
-    }
-    let i = self.body(t, i0)?
-    if i == self.n || self.bs[i] == 91 {
-        self.tabs[t].from = i0
-        self.tabs[t].pairs = []
-        self.tabs[t].subs = []
-    } else {
-        self.lazy = false
-    }
-    Ok(i)
-}
-
-// Where the pairs of the table whose first line is at `i0` end, when they
-// are plain to see: keys in the order of `last`, and values that are whole
-// numbers, strings without escapes, `true` and `false`, and arrays of them,
-// each at the end of its line. -1 when there is anything else, right or
-// wrong. `first_pairs` reads what this goes past.
-fn skim(self: Rd, i0: Int) -> Int {
-    let mut i = i0
-    let mut at = 0
-    while i < self.n {
-        let b = self.bs[i]
-        if b == 10 {
-            i = i + 1
-            continue
-        }
-        if b == 91 {
-            return i
-        }
-        if at == self.last.len() || !key_at(self.last[at], self.bs, i) {
-            return -1
-        }
-        let e = self.blanks(i + self.last[at].len())
-        if e >= self.n || self.bs[e] != 61 {
-            return -1
-        }
-        let v = self.blanks(e + 1)
-        i = if v < self.n && self.bs[v] == 91 { self.skim_array(v) } else { self.skim_scalar(v) }
-        if i < 0 || i >= self.n || self.bs[i] != 10 {
-            return -1
-        }
-        i = i + 1
-        at = at + 1
-    }
-    self.n
-}
-
-// The end of the scalar at `i`, or -1.
-fn skim_scalar(self: Rd, i: Int) -> Int {
-    if i + 8 > self.n {
-        return -1
-    }
-    let b = self.bs[i]
-    if b == 34 {
-        let e = plain_end(self.bs, i + 1)
-        return if e < 0 || (e == i + 1 && self.bs[i + 2] == 34) { -1 } else { e + 1 }
-    }
-    if is_digit(b) {
-        let mut j = i + 1
-        while j < self.n && is_digit(self.bs[j]) {
-            j = j + 1
-        }
-        // more digits may be too many, and a zero comes alone
-        return if j - i > 18 || (b == 48 && j > i + 1) || j == self.n || !(self.bs[j] == 10 || self.bs[j] == 44 || self.bs[j] == 93) { -1 } else { j }
-    }
-    if b == 116 && self.s.slice(i, i + 4) == "true" {
-        return i + 4
-    }
-    if b == 102 && self.s.slice(i, i + 5) == "false" {
-        return i + 5
-    }
-    -1
-}
-
-// The end of the array at `i`, or -1.
-fn skim_array(self: Rd, i: Int) -> Int {
-    let mut j = self.skim_gaps(i + 1)
-    while j < self.n && self.bs[j] != 93 {
-        let k = self.skim_scalar(j)
-        if k < 0 {
-            return -1
-        }
-        j = self.skim_gaps(k)
-        if j < self.n && self.bs[j] == 44 {
-            j = self.skim_gaps(j + 1)
-        } else if j < self.n && self.bs[j] != 93 {
-            return -1
-        }
-    }
-    if j < self.n { j + 1 } else { -1 }
-}
-
-fn skim_gaps(self: Rd, i: Int) -> Int {
-    let mut j = i
-    while j < self.n && (self.bs[j] == 32 || self.bs[j] == 10) {
-        j = j + 1
-    }
-    j
-}
-
-// Reads the pairs of table `t` that are still in the text.
-fn fill(mut self: Rd, t: Int) {
-    let from = self.tabs[t].from
-    if from >= 0 {
-        self.lazy = false
-        self.tabs[t].from = -1
-        if let Err(e) = self.body(t, from) { panic("toml: {e}") }
-    }
-}
-
 // Whether the bare key at `i` is `key`; false near the end of the text.
-fn key_at(key: Str, bs: Bytes, i: Int) -> Bool {
+fn starts_key(key: Str, bs: Bytes, i: Int) -> Bool {
     let k = key.to_bytes()
     let n = k.len()
     if i + n + 8 > bs.len() || is_bare(bs[i + n]) {
@@ -870,7 +793,7 @@ fn has_key(pairs: List[Pair], key: Str) -> Bool {
 
 // The array of scalars at `i0`, and where it ends; None for one that has
 // another array or a table in it.
-fn flat(self: Rd, i0: Int) -> Result[Option[(Value, Int)], Str] {
+fn flat(self: Reader, i0: Int) -> Result[Option[(Value, Int)], Str] {
     let mut items: List[Value] = []
     let mut i = self.gaps(i0 + 1)?
     while i < self.n {
@@ -905,7 +828,7 @@ struct Frame {
 
 // The value starting at `i`, and where it ends. Arrays and inline tables are
 // kept in a list rather than by recursion.
-fn value(mut self: Rd, i0: Int) -> Result[(Value, Int), Str] {
+fn value(mut self: Reader, i0: Int) -> Result[(Value, Int), Str] {
     if i0 < self.n && self.bs[i0] != 91 && self.bs[i0] != 123 {
         return self.scalar(i0)
     }
@@ -1007,7 +930,7 @@ fn value(mut self: Rd, i0: Int) -> Result[(Value, Int), Str] {
 
 // A key and its `=` in the inline table `t`, from `i`: the table the value
 // goes in, its position there, and where the value starts.
-fn entry(mut self: Rd, t: Int, i: Int) -> Result[(Int, Int, Int), Str] {
+fn entry(mut self: Reader, t: Int, i: Int) -> Result[(Int, Int, Int), Str] {
     let start = self.blanks(i)
     let (path, j) = self.key(start)?
     if j >= self.n || self.bs[j] != 61 {
@@ -1022,7 +945,7 @@ fn is_digit(b: Int) -> Bool {
 }
 
 // The digits at `j` read as a number of exactly `count` digits, or -1.
-fn digits_at(self: Rd, j: Int, count: Int) -> Int {
+fn digits_at(self: Reader, j: Int, count: Int) -> Int {
     if j + count > self.n {
         return -1
     }
@@ -1037,16 +960,16 @@ fn digits_at(self: Rd, j: Int, count: Int) -> Int {
 }
 
 // A date starts `YYYY-`, a time `HH:`.
-fn date_at(self: Rd, i: Int) -> Bool {
+fn date_at(self: Reader, i: Int) -> Bool {
     self.digits_at(i, 4) >= 0 && i + 4 < self.n && self.bs[i + 4] == 45
 }
 
-fn time_at(self: Rd, i: Int) -> Bool {
+fn time_at(self: Reader, i: Int) -> Bool {
     self.digits_at(i, 2) >= 0 && i + 2 < self.n && self.bs[i + 2] == 58
 }
 
 // A string, number, boolean or date-time at `i`, and where it ends.
-fn scalar(self: Rd, i: Int) -> Result[(Value, Int), Str] {
+fn scalar(self: Reader, i: Int) -> Result[(Value, Int), Str] {
     let b = self.bs[i]
     if b == 34 {
         let e = plain_end(self.bs, i + 1)
@@ -1086,7 +1009,7 @@ fn days_in(year: Int, month: Int) -> Int {
 }
 
 // An offset date-time, local date-time, local date or local time at `i`.
-fn datetime(self: Rd, i: Int) -> Result[(Value, Int), Str] {
+fn datetime(self: Reader, i: Int) -> Result[(Value, Int), Str] {
     let mut date: Option[Date] = None
     let mut j = i
     if self.date_at(i) {
@@ -1181,7 +1104,7 @@ fn digit_in(b: Int, base: Int) -> Int {
 
 // The digits of `base` from `j`, a `_` only between two of them: where
 // they end, or -1 when there are none or a `_` is misplaced.
-fn digit_run(self: Rd, j: Int, base: Int) -> Int {
+fn digit_run(self: Reader, j: Int, base: Int) -> Int {
     if j >= self.n || digit_in(self.bs[j], base) < 0 {
         return -1
     }
@@ -1204,7 +1127,7 @@ fn digit_run(self: Rd, j: Int, base: Int) -> Int {
 }
 
 // An integer or float at `i`.
-fn number(self: Rd, i: Int) -> Result[(Value, Int), Str] {
+fn number(self: Reader, i: Int) -> Result[(Value, Int), Str] {
     let mut j = i
     let neg = self.bs[j] == 45
     if neg || self.bs[j] == 43 {
@@ -1294,7 +1217,7 @@ fn number(self: Rd, i: Int) -> Result[(Value, Int), Str] {
 }
 
 // An escape at `j`, its `\`: the text it stands for, and where it ends.
-fn escape(self: Rd, j: Int) -> Result[(Str, Int), Str] {
+fn escape(self: Reader, j: Int) -> Result[(Str, Int), Str] {
     if j + 1 >= self.n {
         return Err(self.fail(j, "expected an escape"))
     }
@@ -1357,7 +1280,7 @@ fn first_mark(m: Int) -> Int {
 }
 
 // The `"` that ends the string whose text starts at `i`, or -1 when there is
-// anything in it to look at closely, or the text ends soon.
+// anything in it to look at closely.
 fn plain_end(bs: Bytes, i: Int) -> Int {
     let mut j = i
     while j + 8 <= bs.len() {
@@ -1367,6 +1290,16 @@ fn plain_end(bs: Bytes, i: Int) -> Int {
             return if bs[e] == 34 { e } else { -1 }
         }
         j = j + 8
+    }
+    while j < bs.len() {
+        let b = bs[j]
+        if b == 34 {
+            return j
+        }
+        if b == 92 || bad_in_string(b) {
+            return -1
+        }
+        j = j + 1
     }
     -1
 }
@@ -1383,7 +1316,7 @@ fn stops(w: Int) -> Int {
 }
 
 // A basic string, `"..."`, at `i`: its text, and where it ends.
-fn basic(self: Rd, i: Int) -> Result[(Str, Int), Str] {
+fn basic(self: Reader, i: Int) -> Result[(Str, Int), Str] {
     let mut out = ""
     let mut start = i + 1
     let mut j = i + 1
@@ -1420,7 +1353,7 @@ fn basic(self: Rd, i: Int) -> Result[(Str, Int), Str] {
 }
 
 // A literal string, `'...'`, at `i`.
-fn literal(self: Rd, i: Int) -> Result[(Str, Int), Str] {
+fn literal(self: Reader, i: Int) -> Result[(Str, Int), Str] {
     let mut j = i + 1
     while j < self.n {
         let b = self.bs[j]
@@ -1438,7 +1371,7 @@ fn literal(self: Rd, i: Int) -> Result[(Str, Int), Str] {
 
 // After the opening quotes of a multi-line string at `j`: a line break
 // right after them is not part of it.
-fn skip_first_break(self: Rd, j: Int) -> Int {
+fn skip_first_break(self: Reader, j: Int) -> Int {
     if j < self.n && self.bs[j] == 10 {
         j + 1
     } else if j + 1 < self.n && self.bs[j] == 13 && self.bs[j + 1] == 10 {
@@ -1449,7 +1382,7 @@ fn skip_first_break(self: Rd, j: Int) -> Int {
 }
 
 // How many `q` quotes there are from `j`.
-fn quotes(self: Rd, j: Int, q: Int) -> Int {
+fn quotes(self: Reader, j: Int, q: Int) -> Int {
     let mut k = j
     while k < self.n && self.bs[k] == q {
         k = k + 1
@@ -1460,7 +1393,7 @@ fn quotes(self: Rd, j: Int, q: Int) -> Int {
 // A multi-line basic string, `"""..."""`, at `i`. A line break is a
 // line feed (a CRLF reads as one); a `\` at the end of a line takes away
 // the break and the blanks after it.
-fn multi_basic(self: Rd, i: Int) -> Result[(Str, Int), Str] {
+fn multi_basic(self: Reader, i: Int) -> Result[(Str, Int), Str] {
     let mut out = ""
     let mut j = self.skip_first_break(i + 3)
     let mut start = j
@@ -1516,7 +1449,7 @@ fn multi_basic(self: Rd, i: Int) -> Result[(Str, Int), Str] {
 }
 
 // A multi-line literal string, `'''...'''`, at `i`.
-fn multi_literal(self: Rd, i: Int) -> Result[(Str, Int), Str] {
+fn multi_literal(self: Reader, i: Int) -> Result[(Str, Int), Str] {
     let mut out = ""
     let mut j = self.skip_first_break(i + 3)
     let mut start = j
@@ -1551,7 +1484,7 @@ fn multi_literal(self: Rd, i: Int) -> Result[(Str, Int), Str] {
 // Table `t`, the last one that is not in a table after it, as a value. The
 // tables in it are made from the last to the first, so what is in a table is
 // made before it: no recursion. They are gone from the list after it.
-fn build(mut self: Rd, t: Int) -> Value {
+fn build(mut self: Reader, t: Int) -> Value {
     // the values made, the last table's first
     let end = self.tabs.len() - 1
     let mut vals: List[Value] = []
@@ -1571,6 +1504,848 @@ fn build(mut self: Rd, t: Int) -> Value {
         }
     }
     vals[end - t]
+}
+
+// ---------- what most texts take ----------
+
+// A document is first read in one pass, straight into the values it makes
+// (`quick`) or into the type it is decoded to (the functions the compiler
+// writes, `toml.read$N(mut r: Reader)`, out of those below). That pass takes
+// what most documents have and gives up on anything else, right or wrong, by
+// making `at` -1: an escape in a key, very deep nesting, most tables whose
+// parts are not together. `read` then reads the text again, and says what is wrong
+// with it, if anything is.
+//
+// A value starts where `at >> 8` says, with the byte `at & 255`. Two bytes
+// stand for values that are not written in one place: 0 for the table, or the
+// array of tables, that the header there goes into, and 46 for the table that
+// a dotted key makes, whose next part is there. After a value `at` is where it
+// ended.
+
+// The document `s`, if that one pass can read it.
+fn quick(s: Str) -> Option[Value] {
+    let mut r = started_at(s)
+    let v = read_value(mut r, 0)
+    if r.at < 0 { None } else { Some(v) }
+}
+
+// At the start of the document, which is as the table of a header with no
+// name in it.
+fn started_at(s: Str) -> Reader {
+    let mut r = reader(s)
+    r.from = r.start()
+    r.at = if r.check_utf8().is_ok() { 0 } else { -1 }
+    r
+}
+
+// A document's table ends where the text does.
+fn all_read(r: Reader) -> Bool {
+    r.at >= 0
+}
+
+fn lost(mut r: Reader) {
+    r.at = -1
+}
+
+fn is_lost(r: Reader) -> Bool {
+    r.at < 0
+}
+
+fn nothing() -> Value {
+    Bool(false)
+}
+
+// Whether what was read is what there had to be.
+fn all_there(mut r: Reader, got: Int, need: Int) {
+    if got != need {
+        r.at = -1
+    }
+}
+
+fn read_levels() -> Int {
+    32
+}
+
+// The value that starts at `i`.
+fn value_at(mut r: Reader, i: Int) {
+    let b = if i < r.n { r.bs[i] } else { 0 }
+    r.at = if b == 0 || b == 46 { -1 } else { i << 8 | b }
+}
+
+// Whether the `n` bytes of `a` from `i` on are those of `b` from `j` on.
+fn same(a: Bytes, i: Int, b: Bytes, j: Int, n: Int) -> Bool {
+    if i + n > a.len() || j + n > b.len() {
+        return false
+    }
+    let mut k = 0
+    while k + 8 <= n {
+        if a.i64_le(i + k) != b.i64_le(j + k) {
+            return false
+        }
+        k = k + 8
+    }
+    if k < n && i + k + 8 <= a.len() && j + k + 8 <= b.len() {
+        return (a.i64_le(i + k) ^ b.i64_le(j + k)) << (64 - (n - k) * 8) == 0
+    }
+    while k < n {
+        if a[i + k] != b[j + k] {
+            return false
+        }
+        k = k + 1
+    }
+    true
+}
+
+// Where the key at `i` ends, its text put in `key_from` and `key_to`; or -1.
+fn key_end(mut r: Reader, i: Int) -> Int {
+    if i >= r.n {
+        return -1
+    }
+    let b = r.bs[i]
+    r.key_from = i
+    r.key_bare = is_bare(b)
+    if r.key_bare {
+        r.key_to = r.bare_end(i)
+        return r.key_to
+    }
+    let mut e = -1
+    if b == 34 {
+        e = plain_end(r.bs, i + 1)
+    } else if b == 39 {
+        e = i + 1
+        while e < r.n && r.bs[e] != 39 {
+            if bad_in_string(r.bs[e]) {
+                return -1
+            }
+            e = e + 1
+        }
+    }
+    // `"""` is no key
+    if e < 0 || e >= r.n || (e == i + 1 && e + 1 < r.n && r.bs[e + 1] == b) {
+        return -1
+    }
+    r.key_from = i + 1
+    r.key_to = e
+    e + 1
+}
+
+// From the end of a key, `i`, to its value.
+fn after_key(mut r: Reader, i: Int) {
+    let j = r.blanks(i)
+    let b = if j < r.n { r.bs[j] } else { 0 }
+    if b == 61 {
+        value_at(mut r, r.blanks(j + 1))
+    } else {
+        r.at = if b == 46 { (j + 1) << 8 | 46 } else { -1 }
+    }
+}
+
+fn key_at(mut r: Reader, i: Int) {
+    let e = key_end(mut r, i)
+    if e < 0 {
+        r.at = -1
+    } else {
+        after_key(mut r, e)
+    }
+}
+
+// The header at `i`: its parts, how many of them, from the first on, it has
+// in common with the header before it, and where its table's lines start.
+fn header_at(mut r: Reader, i: Int) -> Bool {
+    r.at = i
+    r.pending = true
+    r.turn = 0
+    // mostly one more table of the same array
+    let len = r.from - r.head
+    if r.head >= 0 && same(r.bs, i, r.bs, r.head, len) {
+        r.head = i
+        r.from = i + len
+        r.many = r.was_many
+        r.shared = r.names
+        return true
+    }
+    let many = i + 1 < r.n && r.bs[i + 1] == 91
+    let open = if many { 2 } else { 1 }
+    let mut j = i + open
+    let mut k = 0
+    let mut shared = 0
+    while true {
+        let e = key_end(mut r, r.blanks(j))
+        if e < 0 || k == read_levels() {
+            return false
+        }
+        let (from, to) = (r.key_from, r.key_to)
+        if r.parts.len() == k {
+            r.parts.push((from, to))
+        } else {
+            let (f, t) = r.parts[k]
+            if shared == k && k < r.names && t - f == to - from && same(r.bs, f, r.bs, from, to - from) {
+                shared = k + 1
+            }
+            r.parts[k] = (from, to)
+        }
+        k = k + 1
+        j = r.blanks(e)
+        if j >= r.n || r.bs[j] != 46 {
+            break
+        }
+        j = j + 1
+    }
+    if j + open > r.n || r.bs[j] != 93 || r.bs[j + open - 1] != 93 {
+        return false
+    }
+    let Ok(from) = r.line_end(j + open) else { return false }
+    r.names = k
+    r.shared = shared
+    r.many = many
+    r.was_many = many
+    r.head = i
+    r.from = from
+    true
+}
+
+// The header that comes next: -2 when what it is for is in the table that is
+// open, its next part being the key; else -1, and that table ends.
+fn under(mut r: Reader) -> Int {
+    if r.shared >= r.deep && r.names > r.deep {
+        r.shared = r.names
+        let (from, to) = r.parts[r.deep]
+        r.key_from = from
+        r.key_to = to
+        r.key_bare = false
+        r.at = r.head << 8
+        return -2
+    }
+    r.deep = r.deep - 1
+    -1
+}
+
+// Where the next key of a table is, the `first` or one after a value: -1 for
+// none, and then `at` is after the table, and -2 for one that is in a header.
+fn next_place(mut r: Reader, first: Bool) -> Int {
+    let mut i = r.at
+    if i < 0 {
+        return -1
+    }
+    if first {
+        let b = i & 255
+        i = i >> 8
+        if b == 123 {
+            i = r.blanks(i + 1)
+            if i < r.n && r.bs[i] == 125 {
+                r.at = i + 1
+                return -1
+            }
+            r.inner = r.inner + 1
+            return i
+        }
+        if b != 0 || (r.many && r.names == r.deep + 1) {
+            r.at = -1
+            return -1
+        }
+        r.deep = r.deep + 1
+        if r.names != r.deep {
+            return under(mut r)
+        }
+        r.pending = false
+        i = r.from
+    } else if r.inner > 0 {
+        i = r.blanks(i)
+        let b = if i < r.n { r.bs[i] } else { 0 }
+        if b == 44 {
+            return r.blanks(i + 1)
+        }
+        r.inner = r.inner - 1
+        r.at = if b == 125 { i + 1 } else { -1 }
+        return -1
+    } else if r.pending {
+        return under(mut r)
+    } else if i < r.n && r.bs[i] == 10 {
+        i = i + 1
+    } else {
+        let Ok(e) = r.line_end(i) else {
+            r.at = -1
+            return -1
+        }
+        i = e
+    }
+    while i < r.n {
+        let b = r.bs[i]
+        if b == 10 || b == 32 || b == 9 {
+            i = i + 1
+        } else if b == 91 {
+            if header_at(mut r, i) {
+                return under(mut r)
+            }
+            r.at = -1
+            return -1
+        } else if b == 35 || b == 13 {
+            let Ok(e) = r.line_end(i) else {
+                r.at = -1
+                return -1
+            }
+            i = e
+        } else {
+            return i
+        }
+    }
+    // the end of the text ends every table
+    r.at = i
+    r.pending = true
+    r.shared = -1
+    under(mut r)
+}
+
+// Goes into an array (`open` is its `[`) or a table; whether there is
+// anything in it.
+fn enter(mut r: Reader, open: Int, close: Int) -> Bool {
+    if open == 123 {
+        r.place = next_place(mut r, true)
+        return r.place != -1
+    }
+    if (r.at & 255) == 0 {
+        if r.many && r.names == r.deep + 1 {
+            // the first of its tables, and then a table as any
+            r.many = false
+            return true
+        }
+        r.at = -1
+        return false
+    }
+    if (r.at & 255) != open {
+        r.at = -1
+        return false
+    }
+    r.inner = r.inner + 1
+    next_item(mut r, (r.at >> 8) + 1, close)
+}
+
+// The item of an array from `i` on, or its end.
+fn next_item(mut r: Reader, i: Int, close: Int) -> Bool {
+    let mut j = i
+    let b = if j < r.n { r.bs[j] } else { 0 }
+    if b <= 35 && b != 34 {
+        match r.gaps(j) {
+            Ok(k) => { j = k },
+            Err(_) => { j = r.n },
+        }
+    }
+    if j < r.n && r.bs[j] == close {
+        r.inner = r.inner - 1
+        r.at = j + 1
+        return false
+    }
+    value_at(mut r, j)
+    r.at >= 0
+}
+
+// Whether there is more after an item; if not, `at` is after the end.
+fn more(mut r: Reader, close: Int) -> Bool {
+    if close == 125 {
+        r.place = next_place(mut r, false)
+        return r.place != -1
+    }
+    if r.at < 0 {
+        return false
+    }
+    if r.inner == 0 {
+        // an array of tables goes on with the same header
+        if r.pending && r.many && r.names == r.deep + 1 && r.shared == r.names {
+            r.many = false
+            r.at = r.head << 8
+            return true
+        }
+        return false
+    }
+    let mut i = r.at
+    if i < r.n && r.bs[i] != 44 {
+        match r.gaps(i) {
+            Ok(k) => { i = k },
+            Err(_) => { i = r.n },
+        }
+    }
+    let b = if i < r.n { r.bs[i] } else { 0 }
+    if b == 44 {
+        return next_item(mut r, i + 1, close)
+    }
+    r.inner = r.inner - 1
+    r.at = if b == close { i + 1 } else { -1 }
+    false
+}
+
+// The same for an array that has to have so many items.
+fn item_next(mut r: Reader, first: Bool) {
+    if !if first { enter(mut r, 91, 93) } else { more(mut r, 93) } {
+        r.at = -1
+    }
+}
+
+fn items_end(mut r: Reader) {
+    if more(mut r, 93) {
+        r.at = -1
+    }
+}
+
+// Two bits for a key, out of the 64 that the keys of a table share.
+fn mark_of(bs: Bytes, from: Int, to: Int) -> Int {
+    let h = hash_of(bs, from, to)
+    (1 << ((h >> 52) & 63)) | (1 << ((h >> 46) & 63))
+}
+
+fn hash_of(bs: Bytes, from: Int, to: Int) -> Int {
+    let mut h = to - from
+    for i in from..<to {
+        h = (h ^ bs[i]) *% 0x100000001b3
+    }
+    h *% 0x9e3779b97f4a7c1
+}
+
+// The key at the place `p`, and its marks in `mark`; `at` is then its value.
+// The keys that came before are in `last`: tables with the same header mostly
+// have the same keys in the same order, and then share their texts.
+fn named(mut r: Reader, p: Int) -> Str {
+    let turn = r.turn & 63
+    r.turn = turn + 1
+    if p >= 0 {
+        if turn < r.last.len() && r.last[turn].len() > 0 && starts_key(r.last[turn], r.bs, p) {
+            let key = r.last[turn]
+            r.key_from = p
+            r.key_to = p + key.len()
+            r.key_bare = true
+            r.mark = r.marks[turn]
+            after_key(mut r, p + key.len())
+            return key
+        }
+        key_at(mut r, p)
+        if r.at < 0 {
+            return ""
+        }
+    }
+    let key = if r.key_to > r.key_from { r.bare_key(r.key_from, r.key_to) } else { "" }
+    r.mark = mark_of(r.bs, r.key_from, r.key_to)
+    // one in quotes, or in a header, is looked at each time
+    let known = if r.key_bare { key } else { "" }
+    if turn < r.last.len() {
+        r.last[turn] = known
+        r.marks[turn] = r.mark
+    } else if turn == r.last.len() {
+        r.last.push(known)
+        r.marks.push(r.mark)
+    }
+    key
+}
+
+// The key of a map's next entry.
+fn get_key(mut r: Reader) -> Str {
+    named(mut r, r.place)
+}
+
+// Any value.
+fn get_value(mut r: Reader) -> Value {
+    read_value(mut r, 0)
+}
+
+fn read_value(mut r: Reader, depth: Int) -> Value {
+    if r.at < 0 {
+        return nothing()
+    }
+    let i = r.at >> 8
+    let b = r.at & 255
+    if b == 34 {
+        let e = plain_end(r.bs, i + 1)
+        if e > i + 1 {
+            r.at = e + 1
+            return Str(r.s.slice(i + 1, e))
+        }
+    } else if b == 0 || b == 46 || b == 91 || b == 123 {
+        if depth == read_levels() {
+            r.at = -1
+            return nothing()
+        }
+        if b == 46 {
+            return Table(read_dotted(mut r, depth))
+        }
+        if b == 91 || (b == 0 && r.many && r.names == r.deep + 1) {
+            let mut items: List[Value] = []
+            let mut going = enter(mut r, 91, 93)
+            while going {
+                items.push(read_value(mut r, depth + 1))
+                going = more(mut r, 93)
+            }
+            return Array(items)
+        }
+        return Table(read_table(mut r, depth))
+    } else if b >= 48 && b <= 57 {
+        let e = plain_digits(r.bs, i)
+        if e > 0 {
+            r.at = e
+            return Int(number_of(r.bs, i, e))
+        }
+    }
+    match r.scalar(i) {
+        Ok(x) => {
+            r.at = x.1
+            x.0
+        },
+        Err(_) => {
+            r.at = -1
+            nothing()
+        },
+    }
+}
+
+// Where the whole number at `i` ends, if it is only digits that fit in an Int
+// and what comes after them can be nothing of it, or 0.
+fn plain_digits(bs: Bytes, i: Int) -> Int {
+    let mut j = i
+    while j < bs.len() && is_digit(bs[j]) {
+        j = j + 1
+    }
+    if j == bs.len() || j - i > 18 || (bs[i] == 48 && j > i + 1) {
+        return 0
+    }
+    let b = bs[j]
+    if b == 10 || b == 32 || b == 44 || b == 93 || b == 125 || b == 13 { j } else { 0 }
+}
+
+fn number_of(bs: Bytes, from: Int, to: Int) -> Int {
+    let mut x = 0
+    for i in from..<to {
+        x = x * 10 + (bs[i] - 48)
+    }
+    x
+}
+
+// How many keys a table has before they go into a map.
+fn many_keys() -> Int {
+    16
+}
+
+fn read_table(mut r: Reader, depth: Int) -> List[Pair] {
+    let mut pairs: List[Pair] = []
+    let mut marks = 0
+    // a bit for each of the first 64 that a header made, and for each of those
+    // that had its own
+    let mut opened = 0
+    let mut own = 0
+    let mut seen: List[Map[Str, Bool]] = []
+    let mut p = next_place(mut r, true)
+    while p != -1 {
+        let key = named(mut r, p)
+        if r.at < 0 {
+            break
+        }
+        let mark = r.mark
+        let n = pairs.len()
+        if n == many_keys() {
+            let mut keys: Map[Str, Bool] = map()
+            for x in pairs {
+                keys[x.key] = true
+            }
+            seen.push(keys)
+        }
+        let its = p == -2 && r.names == r.deep + 1
+        if p == -2 && n < 64 && !(its && r.many) {
+            // a table whose parts are not together: one more for it
+            let mut k = 0
+            while k < n && !((opened >> k) & 1 != 0 && pairs[k].key == key) {
+                k = k + 1
+            }
+            if k < n && its && (own >> k) & 1 != 0 {
+                r.at = -1
+                break
+            }
+            if k < n {
+                if its {
+                    own = own | (1 << k)
+                }
+                let rest = read_value(mut r, depth + 1)
+                match (pairs[k].value, rest) {
+                    (Table(old), Table(new)) if new.len() + old.len() <= 64 && !new.any(|x| has_key(old, x.key)) => {
+                        pairs[k].value = Table(old + new)
+                    },
+                    _ => { r.at = -1 },
+                }
+                p = next_place(mut r, false)
+                continue
+            }
+        }
+        let twice = if n < many_keys() { (marks & mark) == mark && has_key(pairs, key) } else { seen[0].contains(key) }
+        if twice {
+            r.at = -1
+            break
+        }
+        marks = marks | mark
+        if n >= many_keys() {
+            seen[0][key] = true
+        }
+        if p == -2 && n < 64 {
+            opened = opened | (1 << n)
+            if its {
+                own = own | (1 << n)
+            }
+        }
+        let value = read_value(mut r, depth + 1)
+        pairs.push(Pair { key, value })
+        p = next_place(mut r, false)
+    }
+    pairs
+}
+
+// The table that dotted keys make: of this line, and of those right after it
+// that start with the same part, if this one is at the start of its line.
+fn read_dotted(mut r: Reader, depth: Int) -> List[Pair] {
+    let (from, len) = (r.key_from, r.key_to - r.key_from)
+    let first = r.key_bare && r.inner == 0 && (from == 0 || r.bs[from - 1] == 10)
+    let mut pairs: List[Pair] = []
+    while r.at >= 0 {
+        key_at(mut r, r.blanks(r.at >> 8))
+        if r.at < 0 {
+            break
+        }
+        let key = r.s.slice(r.key_from, r.key_to)
+        if pairs.len() == 64 || has_key(pairs, key) {
+            r.at = -1
+            break
+        }
+        let value = read_value(mut r, depth + 1)
+        pairs.push(Pair { key, value })
+        let j = r.at + 1
+        if r.at < 0 || !first || j + len >= r.n || r.bs[r.at] != 10 || r.bs[j + len] != 46 || !same(r.bs, j, r.bs, from, len) {
+            break
+        }
+        r.at = (j + len + 1) << 8 | 46
+    }
+    pairs
+}
+
+// What the compiler's functions read each value with.
+
+fn get_int(mut r: Reader) -> Int {
+    let b = r.at & 255
+    if b >= 48 && b <= 57 {
+        let i = r.at >> 8
+        let e = plain_digits(r.bs, i)
+        if e > 0 {
+            r.at = e
+            return number_of(r.bs, i, e)
+        }
+    }
+    match one(mut r) {
+        Int(x) => x,
+        _ => {
+            r.at = -1
+            0
+        },
+    }
+}
+
+// A value that is no array and no table.
+fn one(mut r: Reader) -> Value {
+    let b = r.at & 255
+    if b == 0 || b == 46 || b == 91 || b == 123 {
+        r.at = -1
+    }
+    read_value(mut r, 0)
+}
+
+fn get_within(mut r: Reader, lo: Int, hi: Int) -> Int {
+    let n = get_int(mut r)
+    if n >= lo && n <= hi {
+        return n
+    }
+    r.at = -1
+    0
+}
+
+fn get_int8(mut r: Reader) -> Int8 {
+    get_within(mut r, -128, 127).to_int8()
+}
+
+fn get_int16(mut r: Reader) -> Int16 {
+    get_within(mut r, -32768, 32767).to_int16()
+}
+
+fn get_int32(mut r: Reader) -> Int32 {
+    get_within(mut r, -2147483648, 2147483647).to_int32()
+}
+
+fn get_uint8(mut r: Reader) -> UInt8 {
+    get_within(mut r, 0, 255).to_uint8()
+}
+
+fn get_uint16(mut r: Reader) -> UInt16 {
+    get_within(mut r, 0, 65535).to_uint16()
+}
+
+fn get_uint32(mut r: Reader) -> UInt32 {
+    get_within(mut r, 0, 4294967295).to_uint32()
+}
+
+fn get_uint64(mut r: Reader) -> UInt64 {
+    get_within(mut r, 0, 9223372036854775807).to_uint64()
+}
+
+fn get_float(mut r: Reader) -> Float {
+    if let Some(x) = one(mut r).as_float() { return x }
+    r.at = -1
+    0.0
+}
+
+fn get_float32(mut r: Reader) -> Float32 {
+    let x = get_float(mut r)
+    let y = x.to_float32()
+    if x - x == 0.0 && y - y != 0.0 {
+        r.at = -1
+    }
+    y
+}
+
+fn get_str(mut r: Reader) -> Str {
+    if (r.at & 255) == 34 {
+        let i = (r.at >> 8) + 1
+        let e = plain_end(r.bs, i)
+        if e > i {
+            r.at = e + 1
+            return r.s.slice(i, e)
+        }
+    }
+    match one(mut r) {
+        Str(x) => x,
+        Datetime(d) => datetime_text(d),
+        _ => {
+            r.at = -1
+            ""
+        },
+    }
+}
+
+fn get_bool(mut r: Reader) -> Bool {
+    match one(mut r) {
+        Bool(x) => x,
+        _ => {
+            r.at = -1
+            false
+        },
+    }
+}
+
+// TOML has no null.
+fn get_null(mut r: Reader) -> Bool {
+    false
+}
+
+// Which of the struct's fields the next key is: below 0 for none of them,
+// 1000 when there is no next one. `keys` has each name after its length and
+// one more, and before a `"`; `want` is where in it to look first, and which
+// field that is, since keys mostly come in the order that they are written in.
+// None of them needs quotes.
+fn field_at(mut r: Reader, mut want: Int, keys: Str) -> Int {
+    let p = next_place(mut r, want < 0)
+    if p == -1 {
+        return 1000
+    }
+    let names = keys.to_bytes()
+    let mut from = if want < 0 { 0 } else { want }
+    want = from
+    if p >= 0 {
+        let at = from >> 16
+        let n = names[at] - 1
+        if at + 8 < names.len() && p + n + 8 <= r.n && !is_bare(r.bs[p + n]) && same(names, at + 1, r.bs, p, n) {
+            want = after_name(names, from)
+            r.key_from = p
+            r.key_to = p + n
+            r.key_bare = true
+            after_key(mut r, p + n)
+            return from & 65535
+        }
+        key_at(mut r, p)
+        if r.at < 0 {
+            return 1000
+        }
+    }
+    let k = name_at(r, names, mut from)
+    if k >= 0 {
+        want = from
+        return k
+    }
+    k
+}
+
+// The place in `names` after `from`, and which name that is.
+fn after_name(names: Bytes, from: Int) -> Int {
+    let next = (from >> 16) + names[from >> 16] + 1
+    if next + 8 >= names.len() { 0 } else { next << 16 | ((from & 65535) + 1) }
+}
+
+// Which of `names` the key is, looked for from `from` on, which is then the
+// one after it; below 0 for none, a number made of the key.
+fn name_at(r: Reader, names: Bytes, mut from: Int) -> Int {
+    let n = r.key_to - r.key_from
+    let first = from
+    while names.len() > 8 {
+        let k = from
+        from = after_name(names, k)
+        let at = k >> 16
+        if names[at] == n + 1 && same(names, at + 1, r.bs, r.key_from, n) {
+            return k & 65535
+        }
+        if from == first {
+            break
+        }
+    }
+    -1 - (hash_of(r.bs, r.key_from, r.key_to) & 0x3fffffffffffffff)
+}
+
+// Goes past the value of a key that is not a field. `others` holds the keys of
+// the table that are none, as `field_at` gives them.
+fn not_field(mut r: Reader, mut others: List[Int], key: Int) {
+    if others.contains(key) || others.len() == 64 {
+        r.at = -1
+        return
+    }
+    others.push(key)
+    let _ = read_value(mut r, 0)
+}
+
+// Which of the enum's variants comes next, or -1: its place in `keys` for one
+// that is only a name, and 1000 more for one with a payload, which is read
+// next, and then `closed`.
+fn variant_at(mut r: Reader, keys: Str) -> Int {
+    let b = r.at & 255
+    let mut want = -1
+    let k = if b == 34 || b == 39 {
+        let e = key_end(mut r, r.at >> 8)
+        r.at = e
+        want = 0
+        if e < 0 { -1 } else { name_at(r, keys.to_bytes(), mut want) }
+    } else {
+        let k = field_at(mut r, mut want, keys)
+        if k >= 0 && k < 1000 { k + 1000 } else { -1 }
+    }
+    if r.at < 0 || k < 0 || (k < 1000 && b != 34 && b != 39) {
+        r.at = -1
+        return -1
+    }
+    k
+}
+
+fn closed(mut r: Reader) {
+    if more(mut r, 125) {
+        r.at = -1
+    }
+}
+
+// A type that holds itself is read by recursion, down to so many levels.
+fn deeper(mut r: Reader) {
+    r.depth = r.depth + 1
+    if r.depth > read_levels() {
+        r.at = -1
+    }
+}
+
+fn back(mut r: Reader) {
+    r.depth = r.depth - 1
 }
 
 // ---------- writing ----------
@@ -1866,8 +2641,6 @@ enum Node {
     // as `Seq`, of so many tables made one by one as they are written: with
     // all of them made first, most of the time goes to memory
     Each(Int, fn(Int) -> Node),
-    // an array of tables being read: where the pairs of each are in the text
-    Rows(Rd, List[Int]),
     Map(List[Field]),
 }
 
@@ -2021,9 +2794,6 @@ fn settle(n: Node) -> Result[Value, Str] {
             },
             Text(x) => {
                 done = Some(Str(x))
-            },
-            Rows(rd, froms) => {
-                done = Some(Array(tables_at(rd, froms)))
             },
             Each(n, f) => open.push(Settling { table: false, items: (0..<n).map(f), fields: [], at: 0, vals: [], pairs: [] }),
             Seq(items) => open.push(Settling { table: false, items, fields: [], at: 0, vals: [], pairs: [] }),
@@ -2213,7 +2983,6 @@ fn put_node_inline(mut out: Bytes, n: Node, depth: Int) -> Bool {
             true
         },
         Each(n, item) => put_node_inline(mut out, Seq((0..<n).map(item)), depth),
-        Rows(_, _) => false,
         Seq(items) => {
             out.push(91)
             for (i, x) in items.with_index() {
@@ -2455,64 +3224,11 @@ fn put_variant(name: Str, payload: List[Part]) -> List[Part] {
 // Decoding. A syntax error keeps its line and column; a value of the wrong
 // kind names where it is.
 fn from_text[T](s: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[T, Str] {
-    match f(document(s)?, nowhere()) {
+    let v = parse(s)?
+    match f(Is(v), nowhere()) {
         Ok(x) => Ok(x),
-        // again, for where it went wrong, and with nothing left in the text
-        Err(_) => f(Is(parse(s)?), ""),
-    }
-}
-
-// The document `s`, its arrays of tables as `Rows` when they can be: each
-// table is then made when it is converted, so there are never many.
-fn document(s: Str) -> Result[Node, Str] {
-    let mut r = read(s, true)?
-    // the document's keys that are such arrays, and where their tables are
-    let mut rows: Map[Int, List[Int]] = map()
-    for (k, c) in r.tabs[0].subs.with_index() {
-        if c < 0 || !r.tabs[c].aot {
-            continue
-        }
-        let froms = r.tabs[c].subs.map(|t| r.tabs[t].from)
-        if froms.all(|i| i >= 0) {
-            rows[k] = froms
-            for t in r.tabs[c].subs {
-                r.tabs[t].from = -1
-            }
-            r.tabs[c].subs = []
-        }
-    }
-    for t in 0..<r.tabs.len() {
-        r.fill(t)
-    }
-    let v = r.build(0)
-    if rows.is_empty() {
-        return Ok(Is(v))
-    }
-    let mut fields: List[Field] = []
-    for (k, p) in (v.pairs() ?? []).with_index() {
-        fields.push(Field { key: p.key, value: match rows.get(k) {
-            Some(froms) => Rows(r, froms),
-            None => Is(p.value),
-        } })
-    }
-    Ok(Map(fields))
-}
-
-// The tables of `Rows`, as values.
-fn tables_at(rd: Rd, froms: List[Int]) -> List[Value] {
-    let mut r = rd
-    let mut out: List[Value] = []
-    for i in froms {
-        out.push(Table(r.pairs_at(i)))
-    }
-    out
-}
-
-// The pairs of a table, which `skim` has gone past, from the line at `i`.
-fn pairs_at(mut self: Rd, i: Int) -> List[Pair] {
-    match self.first_pairs(i) {
-        Ok(x) => x.0,
-        Err(e) => panic("toml: {e}"),
+        // again, for where it went wrong
+        Err(_) => f(Is(v), ""),
     }
 }
 
@@ -2527,7 +3243,7 @@ fn node_kind(n: Node) -> Str {
         Null => "nothing",
         Is(v) => value_kind(v),
         Text(_) => "a string",
-        Seq(_) | Each(_, _) | Rows(_, _) => "an array",
+        Seq(_) | Each(_, _) => "an array",
         Map(_) => "a table",
     }
 }
@@ -2677,7 +3393,6 @@ fn from_itself(n: Node, at: Str) -> Result[Node, Str] {
 fn from_other(n: Node, at: Str) -> Result[Value, Str] {
     match n {
         Is(v) => Ok(v),
-        Rows(rd, froms) => Ok(Array(tables_at(rd, froms))),
         _ => Err(wrong(at, "a value", n)),
     }
 }
@@ -2695,14 +3410,6 @@ fn from_list[T](n: Node, at: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[
             let mut out: List[T] = []
             for x in items {
                 out.push(f(Is(x), item_at(at, out.len()))?)
-            }
-            Ok(out)
-        },
-        Rows(rd, froms) => {
-            let mut r = rd
-            let mut out: List[T] = []
-            for i in froms {
-                out.push(f(Is(Table(r.pairs_at(i))), item_at(at, out.len()))?)
             }
             Ok(out)
         },

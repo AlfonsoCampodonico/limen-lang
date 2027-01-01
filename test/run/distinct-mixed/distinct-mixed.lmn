@@ -1,0 +1,21 @@
+// A distinct type mixes neither with its base nor with another made from it.
+type UserId = distinct Int
+type OrderId = distinct Int
+
+fn find(u: UserId) -> Int {
+    u
+}
+
+fn main(root: Root) {
+    let n = 5
+    let u = UserId.from(n)
+    let o = OrderId.from(n)
+    find(o)
+    find(n)
+    let a = u == o
+    let b = n == u
+    let c = u + 1
+    let xs: List[Int] = [u]
+    let x = [1, 2][u]
+    let m: Option[Int] = Some(u)
+}

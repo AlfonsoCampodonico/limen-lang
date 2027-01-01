@@ -1,0 +1,7 @@
+// A distinct value has none of its base's methods.
+type Name = distinct Str
+
+fn main(root: Root) {
+    let n: Name = "ann"
+    root.stdout.print("{n.to_upper()}")
+}

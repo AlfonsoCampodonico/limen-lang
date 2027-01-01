@@ -1,0 +1,127 @@
+// Documents that are read in one pass, straight into values and types, and
+// those close to them that are not, or are wrong: tables in any order, dotted
+// keys, keys in quotes, and the end of the text after each kind of value.
+use toml
+
+enum Shape {
+    Dot,
+    Circle(Float),
+    Rect(Int, Float),
+}
+
+struct Dep {
+    version: Str,
+    features: Option[List[Str]],
+}
+
+struct Part {
+    a: Int,
+    shape: Option[Shape],
+    when: Option[Str],
+    small: Option[UInt8],
+}
+
+struct Tree {
+    a: Option[Int],
+    x: Option[Tree],
+    kids: Option[List[Tree]],
+}
+
+struct Doc {
+    name: Option[Str],
+    shape: Option[Shape],
+    deps: Option[Map[Str, Dep]],
+    p: Option[List[Part]],
+    t: Option[Tree],
+    any: Option[toml.Value],
+}
+
+// its key needs quotes, so this one is made from a `toml.Value`
+struct Quoted {
+    odd: Option[Int] @key("a b"),
+    even: Option[Int],
+}
+
+fn main(root: Root) {
+    let texts = [
+        // not together
+        "[t.b]\nx = 1\n[s]\n[t.c]\nd = 2\n[t]\ny = 1\n",
+        "[t.b]\n[s]\n[t]\ny = 1\n[t]\n",
+        "[t]\n[s]\n[t.b]\n[s.c]\n[t.b]\n",
+        "[t.b.c]\n[s]\n[t.b.d]\nx = 1\n",
+        "[t]\nb = 1\n[s]\n[t.b]\n",
+        "t = \{ a = 1 }\n[s]\n[t.b]\n",
+        "t.a = 1\n[t.b]\n",
+        "[[t]]\na = 1\n[s]\n[[t]]\na = 2\n[t.b]\nc = 3\n",
+        "[[t]]\n[t]\n",
+        "[t]\n[[t]]\n",
+        "[[t.u]]\na = 1\n[[t.u]]\na = 2\n[[t.u.v]]\nb = 1\n[t.u.v.w]\nc = 1\n[[t.u.v]]\n[[t.u]]\n",
+        // dotted
+        "a.b = 1\na.c = 2\nx = 3\n",
+        "a.b = 1\nx = 3\na.c = 2\n",
+        "a.b.c = 1\na.b.d = 2\na.e = 3\n",
+        "ab.a.b = 1\na.c = 2\n",
+        "\"a.b\".c = 1\na.b.d = 2\n",
+        "a.b = 1\na.b = 2\n",
+        "a . b = 1\n a.c = 2\n",
+        "q = \{ a.b = 1, a.c = 2 }\n",
+        // keys
+        "\"a\" = 1\na = 2\n",
+        "\"\" = 1\n'x y' = 2\nx y = 3\n",
+        "[ 't' . \"u\" ] # c\r\nb = 1\r\n",
+        "[\"\\u0074\"]\nb = 1\n[t.c]\n",
+        "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\nh = 8\ni = 9\nj = 10\nk = 11\nl = 12\nm = 13\nn = 14\no = 15\np = 16\nq = 17\na = 18\n",
+        // the end
+        "a = 1",
+        "a = \"x\"",
+        "a = \"\"",
+        "a = \"x",
+        "a = [1, 2]",
+        "a = [1, 2",
+        "a = \{}",
+        "a = ",
+        "a",
+        "[t]",
+        "[t",
+        "a = 1979-05-27",
+        "a = .5\n",
+        "a = \{ b = 1, }\n",
+        "a = [1,, 2]\n",
+        "a = [1 # c\n , 2,\n]\n",
+        "a = 007\n",
+        "a = 99999999999999999999\n",
+        "a = \"\u{1}\"\n",
+        "\u{feff}a = true\n",
+    ]
+    for s in texts {
+        root.stdout.print("{[s]}\n  {toml.parse(s)}")
+    }
+    let docs = [
+        "name = \"n\"\nshape = \"Dot\"\nextra = [\{ a.b = 1 }, [2]]\n[deps]\nx = \{ version = \"1\" }\n[deps.y]\nversion = \"2\"\nfeatures = [\"f\", \"g\"]\n[deps.y.more.still]\nz = 1\n",
+        "shape = \{ Circle = 1 }\n[[p]]\na = 1\nshape = \{ Rect = [1, 2.5] }\nwhen = 1979-05-27T07:32:00Z\n[[p]]\nsmall = 255\na = 2\n[p.shape]\nCircle = 0.5\n",
+        "[t]\na = 1\n[t.x]\na = 2\n[t.x.x]\n[[t.x.kids]]\na = 3\n[[t.x.kids]]\nx = \{ a = 4 }\n[t.x.kids.x.x]\n[any]\nb = 1\n[any.c]\nd = [1]\n",
+        "[t]\na = 1\n[t.x]\na = 2\n[t.x.x]\n[[t.x.kids]]\na = 3\n[[t.x.kids]]\n[t.x.kids.x.x]\na = 4\n[any]\nb = 1\n[any.c]\nd = [1]\n",
+        "deps.x.version = \"1\"\n",
+        "[deps.x]\nversion = \"1\"\n[any]\n[deps.z]\nversion = \"3\"\n",
+        "shape = \"Square\"\n",
+        "shape = \"Circle\"\n",
+        "shape = \{ Dot = 1 }\n",
+        "shape = \{ Circle = 1, Dot = 2 }\n",
+        "[[p]]\na = 1\nsmall = 256\n",
+        "[[p]]\na = 1\n[[p]]\n",
+        "[p]\na = 1\n",
+        "[[deps]]\n",
+        "[deps]\nx = \{ version = \"1\" }\nx = \{ version = \"1\" }\n",
+        "extra = 1\nextra = 2\n",
+        "extra = 1.\n",
+        "name = [\"n\"]\n",
+    ]
+    for s in docs {
+        let d: Result[Doc, Str] = toml.decode(s)
+        root.stdout.print("{[s]}\n  {d}")
+    }
+    for s in ["\"a b\" = 3\neven = 4\n", "a b = 3\n", "even = 4\n"] {
+        let q: Result[Quoted, Str] = toml.decode(s)
+        root.stdout.print("{[s]}\n  {q}")
+    }
+}

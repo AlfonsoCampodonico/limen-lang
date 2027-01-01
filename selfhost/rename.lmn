@@ -739,6 +739,7 @@ fn binds(p: ast.Pat, locals: List[Str]) -> List[Str] {
         PVariant(_, _, ps) | PTuple(ps) | PList(ps) | POr(ps) => ps.fold(locals, |acc, x| binds(x, acc)),
         PStruct(_, _, fields, _) => fields.fold(locals, |acc, f| binds(f.pat, acc)),
         PAs(q, n, _) => binds(q, [n] + locals),
+        PBytes(items) => items.fold(locals, |acc, i| binds(i.pat, acc)),
         _ => locals,
     }
 }
@@ -827,6 +828,21 @@ fn pat(mut st: State, cx: Context, locals: List[Str], p: ast.Pat) -> ast.Pat {
         PAs(q, n, nsp) => {
             let q = pat(mut st, cx, locals, q)
             { p with desc: PAs(q, n, nsp) }
+        },
+        PBytes(items) => {
+            let mut out: List[ast.ByteItem] = []
+            for i in items {
+                let q = pat(mut st, cx, locals, i.pat)
+                let form = match i.form {
+                    Some(ast.Form { desc: FormBits(n, layout), span }) => {
+                        let n = struct_name(mut st, cx, locals, n, span)
+                        Some(ast.Form { desc: FormBits(n, layout), span })
+                    },
+                    form => form,
+                }
+                out.push(ast.ByteItem { pat: q, form })
+            }
+            { p with desc: PBytes(out) }
         },
         _ => p,
     }
@@ -1159,26 +1175,38 @@ fn module_refined(cx: Context, a: Str, n: Str) -> Bool {
     }
 }
 
+fn is_distinct(items: List[ast.Item], n: Str) -> Bool {
+    items.any(|i| match i {
+        IType(t) => t.name == n && t.refine.map(|r| r.distinct) ?? false,
+        _ => false,
+    })
+}
+
+// Why a function other than `from` is not one of the type `tn`.
+fn only_from(tn: Str, distinct: Bool) -> Str {
+    if distinct { "`{tn}` is a distinct type; its one function is `{tn}.from`, which makes one" } else { "`{tn}` is a refined type; its one function is `{tn}.from`, which checks a value" }
+}
+
 // `Port.from(v)`, for a refined type `Port` (qualified `q`, written `tn`):
 // a call of the function written for it. A refined type has no other.
-fn refined_call(mut st: State, e: ast.Expr, q: Str, tn: Str, tsp: ast.Span, name: Str, nsp: ast.Span, args: List[ast.Expr]) -> ast.Expr {
+fn refined_call(mut st: State, e: ast.Expr, q: Str, tn: Str, distinct: Bool, tsp: ast.Span, name: Str, nsp: ast.Span, args: List[ast.Expr]) -> ast.Expr {
     let span = ast.merge(tsp, nsp)
     if name == "from" {
         let callee = st.node(EVar(q + "$from"), span)
         set(e, ECall(callee, args))
     } else {
-        st.fail(diag.error("E0108", span, "`{tn}` is a refined type; its one function is `{tn}.from`, which checks a value"))
+        st.fail(diag.error("E0108", span, only_from(tn, distinct)))
         e
     }
 }
 
 // `Port.from` without a call: the function written for it, as a value,
 // so it can be passed on (`p.int_as("port", Port.from)`).
-fn refined_value(mut st: State, e: ast.Expr, q: Str, tn: Str, tsp: ast.Span, name: Str, nsp: ast.Span) -> ast.Expr {
+fn refined_value(mut st: State, e: ast.Expr, q: Str, tn: Str, distinct: Bool, tsp: ast.Span, name: Str, nsp: ast.Span) -> ast.Expr {
     if name == "from" {
         set(e, EVar(q + "$from"))
     } else {
-        st.fail(diag.error("E0108", ast.merge(tsp, nsp), "`{tn}` is a refined type; its one function is `{tn}.from`, which checks a value"))
+        st.fail(diag.error("E0108", ast.merge(tsp, nsp), only_from(tn, distinct)))
         e
     }
 }
@@ -1250,7 +1278,7 @@ fn method(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Exp
             match cx.mods.get(a) {
                 Some(m) => {
                     let _ = member(mut st, m, tn, nsp)
-                    refined_call(mut st, e, qual(m, tn), tn, r.span, name, nsp, args)
+                    refined_call(mut st, e, qual(m, tn), tn, is_distinct(m.items, tn), r.span, name, nsp, args)
                 },
                 None => e,
             }
@@ -1258,7 +1286,7 @@ fn method(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Exp
         // `Port.from(v)`, for a refined type of this module
         EVar(tn) if !locals.contains(tn) && own_refined(cx, tn) => {
             let args = exprs(mut st, cx, locals, args)
-            refined_call(mut st, e, qual(cx.module, tn), tn, r.span, name, nsp, args)
+            refined_call(mut st, e, qual(cx.module, tn), tn, is_distinct(cx.module.items, tn), r.span, name, nsp, args)
         },
         // `uart.LineControl.from_bits(n)`, `LineControl.from_bits(n)`
         EField(ast.Expr { desc: EVar(a), .. }, tn, _) if is_module(cx, locals, a) && module_bits(cx, a, tn).is_some() => {
@@ -1375,12 +1403,12 @@ fn field(mut st: State, cx: Context, locals: List[Str], e: ast.Expr, r: ast.Expr
         EField(ast.Expr { desc: EVar(a), .. }, tn, _) if is_module(cx, locals, a) && module_refined(cx, a, tn) => match cx.mods.get(a) {
             Some(m) => {
                 let _ = member(mut st, m, tn, nsp)
-                refined_value(mut st, e, qual(m, tn), tn, r.span, name, nsp)
+                refined_value(mut st, e, qual(m, tn), tn, is_distinct(m.items, tn), r.span, name, nsp)
             },
             None => e,
         },
         // `Port.from`, for a refined type of this module, as a value
-        EVar(tn) if !locals.contains(tn) && own_refined(cx, tn) => refined_value(mut st, e, qual(cx.module, tn), tn, r.span, name, nsp),
+        EVar(tn) if !locals.contains(tn) && own_refined(cx, tn) => refined_value(mut st, e, qual(cx.module, tn), tn, is_distinct(cx.module.items, tn), r.span, name, nsp),
         // `net.TcpFlags.syn`, `TcpFlags.syn`: a flag of a flag set
         EField(ast.Expr { desc: EVar(a), .. }, tn, _) if is_module(cx, locals, a) && module_bits(cx, a, tn).is_some() => match (cx.mods.get(a), module_bits(cx, a, tn)) {
             (Some(m), Some(s)) => {
