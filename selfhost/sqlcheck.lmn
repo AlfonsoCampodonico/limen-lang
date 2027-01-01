@@ -1,0 +1,1129 @@
+// A query against a schema: whether the tables and columns it names are
+// there, whether its parameters are what the columns they go with hold, and
+// what the rows it gives are, for the struct they are read into.
+//
+// A problem is something the database, or reading its answer, would fail on.
+// What is not known (a function, a column of a table the schema does not
+// describe, a part of the query that is spliced in) is taken to be right.
+use env
+use sqlread
+use sqlschema
+
+// What a value of the program's is, where the query has a parameter.
+pub enum Given {
+    GWhole,
+    GReal,
+    GText,
+    GBlob,
+    GTruth,
+    GAny,
+}
+
+pub struct Param {
+    pub given: Given,
+    // its type, as Limen shows it
+    pub shown: Str,
+    // it is an Option: None is NULL
+    pub option: Bool,
+}
+
+pub struct Problem {
+    pub tok: Int,
+    pub text: Str,
+    pub notes: List[Str],
+}
+
+// Whether a value can be NULL.
+pub enum Null {
+    NullNever,
+    NullCan,
+    NullUnsure,
+}
+
+// What is known of an expression. `said`: how a message names it and its
+// type, "" for what is not a column.
+struct Info {
+    kind: sqlschema.Kind,
+    null: Null,
+    said: Str,
+}
+
+// A column of the rows a query gives; `name` is None where the database makes
+// one up.
+pub struct Out {
+    pub name: Option[Str],
+    pub key: Str,
+    pub kind: sqlschema.Kind,
+    pub typed: Str,
+    pub null: Null,
+}
+
+// The rows of a statement: their columns, None when not all are known.
+pub struct Rows {
+    pub outs: Option[List[Out]],
+    // it gives rows at all
+    pub any: Bool,
+    // where a message about them goes
+    pub tok: Int,
+}
+
+// A table of a FROM, by the name its columns go by.
+struct Rel {
+    key: Str,
+    text: Str,
+    cols: Option[List[sqlschema.Col]],
+    // an outer join can leave it without a row
+    outer: Bool,
+    // only `name.column` reaches it, as `excluded`
+    apart: Bool,
+}
+
+// The names an expression can use.
+struct Scope {
+    rels: List[Rel],
+    // the columns more than one table has and USING makes one
+    merged: List[Str],
+    natural: Bool,
+    // the columns, `rel.column`, that a condition says are not NULL
+    facts: List[Str],
+    // the names the SELECT gives, and whether they come before the tables'
+    aliases: List[Str],
+    first: Bool,
+    grouped: Bool,
+    up: List[Scope],
+}
+
+fn nothing() -> Scope {
+    Scope { rels: [], merged: [], natural: false, facts: [], aliases: [], first: false, grouped: false, up: [] }
+}
+
+struct Checker {
+    s: sqlschema.Schema,
+    params: List[Param],
+    problems: List[Problem],
+    // the WITH queries in scope, and the views being looked into
+    withs: Map[Str, Option[List[sqlschema.Col]]],
+    views: List[Str],
+}
+
+// The problems of `st`, and the rows it gives.
+pub fn check(s: sqlschema.Schema, params: List[Param], st: sqlread.Statement) -> (List[Problem], Rows) {
+    let mut c = Checker { s, params, problems: [], withs: map(), views: [] }
+    let rows = statement(mut c, [], st)
+    (c.problems, rows)
+}
+
+fn say(mut c: Checker, tok: Int, text: Str, notes: List[Str]) {
+    if !c.problems.any(|p| p.tok == tok && p.text == text) {
+        c.problems.push(Problem { tok, text, notes })
+    }
+}
+
+fn unsure() -> Info {
+    Info { kind: KAny, null: NullUnsure, said: "" }
+}
+
+fn info(kind: sqlschema.Kind, null: Null) -> Info {
+    Info { kind, null, said: "" }
+}
+
+// NULL when one of them is, as most operators are.
+fn either(ns: List[Null]) -> Null {
+    if ns.contains(NullCan) { NullCan } else if ns.contains(NullUnsure) { NullUnsure } else { NullNever }
+}
+
+// ---------- tables ----------
+
+// The tables Limen's own modules keep, and the database's own.
+fn built_in(d: sqlread.Dialect, path: List[sqlread.Name]) -> Bool {
+    let n = path[path.len() - 1].key
+    if n.starts_with("limen_") {
+        return true
+    }
+    match d {
+        Lite => n.starts_with("sqlite_") || n.starts_with("pragma_") || n == "dbstat",
+        Postgres => n.starts_with("pg_") || path.len() > 1 && ["pg_catalog", "information_schema"].contains(path[path.len() - 2].key),
+        // (another database's, of which the schema says nothing)
+        MySql => path.len() > 1,
+    }
+}
+
+// The table `path` names, by its key in the schema.
+fn find(s: sqlschema.Schema, path: List[sqlread.Name]) -> Option[Str] {
+    let key = sqlschema.table_key(s.dialect, path)
+    if s.tables.contains(key) {
+        return Some(key)
+    }
+    let last = path[path.len() - 1].key
+    if path.len() > 1 {
+        return if s.dialect == MySql && s.tables.contains(last) { Some(last) } else { None }
+    }
+    // in a schema that is on the search path, as far as anyone knows here
+    s.tables.keys().find(|k| k.ends_with("." + last))
+}
+
+// The columns of the table `path`; None when they are not known. One that is
+// not there is a problem.
+fn table(mut c: Checker, path: List[sqlread.Name]) -> Option[List[sqlschema.Col]] {
+    let n = path[path.len() - 1]
+    if path.len() == 1 && c.withs.contains(n.key) {
+        return c.withs[n.key]
+    }
+    let Some(key) = find(c.s, path) else {
+        if !c.s.loose && !built_in(c.s.dialect, path) {
+            let names = c.s.tables.keys().sort()
+            let has = if names.is_empty() { "{c.s.from} makes no tables" } else if names.len() > 12 { "{c.s.from} makes {names.len()} tables, and none of this name" } else { "{c.s.from} makes {names.join(", ")}" }
+            say(mut c, n.tok, "there is no table `{path.map(|p| p.text).join(".")}`{like(n.key, names)}", [has])
+        }
+        return None
+    }
+    let t = c.s.tables[key]
+    match (t.cols, t.view) {
+        (Some(cols), _) => Some(cols),
+        (None, Some(q)) if !c.views.contains(key) => {
+            // what is wrong in a view is not this query's problem
+            let mut inner = Checker { s: c.s, params: [], problems: [], withs: map(), views: c.views + [key] }
+            let rows = query(mut inner, [], q, 0)
+            if !inner.problems.is_empty() { return None }
+            as_cols(rows, t.named)
+        },
+        _ => None,
+    }
+}
+
+// Rows as the columns of a table, with the names `named` gives them.
+fn as_cols(rows: Rows, named: List[sqlread.Name]) -> Option[List[sqlschema.Col]] {
+    let outs = rows.outs?
+    Some(outs.with_index().map(|p| {
+        let (i, o) = p
+        let (name, key) = match named.get(i) {
+            Some(n) => (n.text, n.key),
+            None => (o.name ?? "", o.key),
+        }
+        sqlschema.Col { name, key, kind: o.kind, typed: o.typed, null: o.null == NullCan, given: false, auto: false, made: false }
+    }))
+}
+
+// ", did you mean `x`?" when one of `names` is near `name`.
+fn like(name: Str, names: List[Str]) -> Str {
+    // (any two aliases of a letter are near)
+    if name.len() < 3 { return "" }
+    match env.suggest(name, names) {
+        Some(n) => "; did you mean `{n}`?",
+        None => "",
+    }
+}
+
+fn relation(mut c: Checker, up: List[Scope], f: sqlread.From) -> Rel {
+    let named = |cols: Option[List[sqlschema.Col]]| cols.map(|cs| cs.with_index().map(|p| match f.columns.get(p.0) {
+        Some(n) => { p.1 with name: n.text, key: n.key },
+        None => p.1,
+    }))
+    let called = |other: Option[sqlread.Name]| match (f.alias, other) {
+        (Some(a), _) => (a.key, a.text),
+        (None, Some(n)) => (n.key, n.text),
+        _ => ("", ""),
+    }
+    match f.source {
+        FromTable(path) => {
+            let cols = table(mut c, path)
+            let (key, text) = called(Some(path[path.len() - 1]))
+            Rel { key, text, cols: named(cols), outer: false, apart: false }
+        },
+        FromQuery(q) => {
+            let rows = query(mut c, up, q, 0)
+            let (key, text) = called(None)
+            Rel { key, text, cols: named(as_cols(rows, [])), outer: false, apart: false }
+        },
+        FromOther(xs) => {
+            for x in xs {
+                let _ = typed(mut c, { nothing() with up }, x)
+            }
+            let (key, text) = called(None)
+            Rel { key, text, cols: None, outer: false, apart: false }
+        },
+    }
+}
+
+// The names of a FROM, its joins checked.
+fn scope_of(mut c: Checker, up: List[Scope], from: List[sqlread.From]) -> Scope {
+    let mut sc = { nothing() with up }
+    for f in from {
+        let r = relation(mut c, if f.lateral && !sc.rels.is_empty() { [sc] } else { up }, f)
+        if f.join == "right" || f.join == "full" {
+            for k in 0..<sc.rels.len() {
+                sc.rels[k].outer = true
+            }
+        }
+        sc.rels.push({ r with outer: f.join == "left" || f.join == "full" })
+        sc.merged = sc.merged + f.using.map(|n| n.key)
+        sc.natural = sc.natural || f.natural
+        if let Some(e) = f.on {
+            let _ = typed(mut c, sc, e)
+        }
+    }
+    for f in from {
+        if let Some(e) = f.on && f.join == "inner" {
+            sc.facts = sc.facts + facts(sc, e)
+        }
+    }
+    sc
+}
+
+// The columns that are not NULL where `e` holds.
+fn facts(sc: Scope, e: sqlread.Ex) -> List[Str] {
+    let of = |x: sqlread.Ex| match x {
+        XCol(path) => match holder(sc, path) {
+            Some(k) => [k],
+            None => [],
+        },
+        _ => [],
+    }
+    match e {
+        XBin("and", a, b) => facts(sc, a) + facts(sc, b),
+        XBin(op, a, b) if ["=", "==", "<>", "!=", "<", ">", "<=", ">=", "like"].contains(op) => of(a) + of(b),
+        XIsNull(a, true) => of(a),
+        XIn(a, _) | XInQuery(a, _) | XBetween(a, _, _) => of(a),
+        _ => [],
+    }
+}
+
+// `rel.column` for the column of this FROM that `path` names, if it is one.
+fn holder(sc: Scope, path: List[sqlread.Name]) -> Option[Str] {
+    let n = path[path.len() - 1].key
+    let rs = sc.rels.filter(|r| (r.cols.map(|cs| cs.any(|x| x.key == n)) ?? false) && if path.len() > 1 { r.key == path[path.len() - 2].key } else { !r.apart })
+    if rs.len() == 1 { Some(rs[0].key + "." + n) } else { None }
+}
+
+// ---------- expressions ----------
+
+// The columns every table of a kind has.
+fn hidden(d: sqlread.Dialect, n: Str) -> Bool {
+    match d {
+        Lite => ["rowid", "oid", "_rowid_"].contains(n),
+        Postgres => ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid", "user", "current_schema", "current_catalog", "current_role"].contains(n),
+        MySql => false,
+    }
+}
+
+fn of_col(sc: Scope, r: Rel, x: sqlschema.Col) -> Info {
+    let null = if sc.facts.contains(r.key + "." + x.key) { NullNever } else if x.null || r.outer { NullCan } else { NullNever }
+    Info { kind: x.kind, null, said: if x.typed == "" { "" } else { "`{x.name}` is `{x.typed}`" } }
+}
+
+fn has_cols(r: Rel) -> Str {
+    "`{r.text}` has {(r.cols ?? []).map(|x| x.name).join(", ")}"
+}
+
+fn column(mut c: Checker, sc: Scope, path: List[sqlread.Name]) -> Info {
+    let d = c.s.dialect
+    let n = path[path.len() - 1]
+    if path.len() > 1 {
+        let q = path[path.len() - 2]
+        let mut at = sc
+        while true {
+            if let Some(r) = at.rels.find(|r| r.key == q.key) {
+                let Some(cols) = r.cols else { return unsure() }
+                if let Some(x) = cols.find(|x| x.key == n.key) { return of_col(at, r, x) }
+                if !hidden(d, n.key) {
+                    say(mut c, n.tok, "`{q.text}` has no column `{n.text}`{like(n.key, cols.map(|x| x.key))}", [has_cols(r)])
+                }
+                return unsure()
+            }
+            match at.up {
+                [o] => {
+                    at = o
+                },
+                _ => { break },
+            }
+        }
+        if path.len() == 2 {
+            // (a table's own name is gone once it has another)
+            let note = if find(c.s, [q]).is_some() { ["the table `{q.text}` is not in this query's FROM, or goes by another name there"] } else { [] }
+            say(mut c, q.tok, "`{q.text}` is no table of this query{like(q.key, sc.rels.map(|r| r.key).filter(|k| k != ""))}", note)
+        }
+        return unsure()
+    }
+    if sc.first && sc.aliases.contains(n.key) {
+        return unsure()
+    }
+    let mut at = sc
+    while true {
+        let rs = at.rels.filter(|r| !r.apart && (r.cols.map(|cs| cs.any(|x| x.key == n.key)) ?? false))
+        if rs.len() > 1 && !at.natural && !at.merged.contains(n.key) && !at.aliases.contains(n.key) {
+            say(mut c, n.tok, "`{n.text}` could be a column of {rs.map(|r| "`" + r.text + "`").join(" or ")}", ["say which: `{rs[0].text}.{n.text}`"])
+            return unsure()
+        }
+        if let Some(r) = rs.get(0) {
+            if let Some(x) = (r.cols ?? []).find(|x| x.key == n.key) { return of_col(at, r, x) }
+        }
+        if at.aliases.contains(n.key) || at.rels.any(|r| r.cols.is_none() || d == Postgres && r.key == n.key) {
+            return unsure()
+        }
+        match at.up {
+            [o] => {
+                at = o
+            },
+            _ => { break },
+        }
+    }
+    // (SQLite reads an unknown name in double quotes as a string)
+    if hidden(d, n.key) || d == Lite && n.quoted {
+        return unsure()
+    }
+    let rels = sc.rels.filter(|r| !r.apart)
+    let all = rels.flat_map(|r| (r.cols ?? []).map(|x| x.key)).distinct()
+    let text = match rels {
+        [] => "there is no column `{n.text}`",
+        [r] => "`{r.text}` has no column `{n.text}`",
+        _ => "no table of this query has a column `{n.text}`",
+    }
+    say(mut c, n.tok, text + like(n.key, all), rels.map(has_cols))
+    unsure()
+}
+
+// Whether a parameter can go where a value of `kind` is.
+fn fits(d: sqlread.Dialect, g: Given, kind: sqlschema.Kind) -> Bool {
+    match (kind, g) {
+        (_, GAny) | (KAny, _) => true,
+        (KWhole(_), GWhole) => true,
+        (KWhole(_), GTruth) => d != Postgres,
+        (KWhole(_), _) => false,
+        (KReal, _) => g == GWhole || g == GReal,
+        (KDec, _) => g == GWhole || g == GReal || g == GText,
+        (KText, _) => g == GText,
+        (KTruth, _) => g == GTruth || g == GWhole && d != Postgres,
+        (KBlob, _) => g == GBlob || g == GText,
+        // (not a date as a number, which MySQL has, or a JSON number)
+        (KOther(t), _) if d == Postgres && ["date", "time", "interval", "uuid", "inet", "cidr"].any(|p| t.starts_with(p)) => g == GText,
+        (KOther(_), _) => true,
+    }
+}
+
+fn kind_name(k: sqlschema.Kind) -> Str {
+    match k {
+        KWhole(_) => "an integer",
+        KReal => "a floating-point number",
+        KDec => "a decimal",
+        KText => "text",
+        KTruth => "a boolean",
+        KBlob => "bytes",
+        KOther(t) => "`{t}`",
+        KAny => "anything",
+    }
+}
+
+// "an `Int`", "a `Str`".
+fn a(shown: Str) -> Str {
+    "{if ["I", "O", "A", "E", "U"].contains(shown.slice(0, 1)) { "an" } else { "a" }} `{shown}`"
+}
+
+// `e`, which goes with a value like `to`: a parameter must be one.
+fn with_value(mut c: Checker, e: sqlread.Ex, to: Info) {
+    if let XParam(n, tok) = e {
+        let Some(p) = c.params.get(n) else { return }
+        if !fits(c.s.dialect, p.given, to.kind) {
+            let notes = match (to.kind, p.given) {
+                (KWhole(_), GText) => ["turn it into an `Int` first (`x.parse_int()`), so that text that is no number is found in the program"],
+                (KText, GWhole) => ["turn it into text first: `\{n.to_str()}`"],
+                _ => [],
+            }
+            say(mut c, tok, if to.said == "" { "this value is {a(p.shown)}, and {kind_name(to.kind)} goes here" } else { "this value is {a(p.shown)}, but {to.said}" }, notes)
+        }
+    }
+}
+
+// Two expressions that are compared, or give one result.
+fn alike(mut c: Checker, xs: List[(sqlread.Ex, Info)]) {
+    let known = xs.find(|x| match (x.0, x.1.kind) {
+        (XParam(..), _) | (XText, _) | (_, KAny) => false,
+        _ => true,
+    })
+    if let Some((_, to)) = known {
+        for (x, _) in xs {
+            with_value(mut c, x, to)
+        }
+    }
+}
+
+fn typed(mut c: Checker, sc: Scope, e: sqlread.Ex) -> Info {
+    let d = c.s.dialect
+    match e {
+        XCol(path) => column(mut c, sc, path),
+        XParam(n, _) => match c.params.get(n) {
+            Some(p) => info(KAny, if p.given == GAny { NullUnsure } else if p.option { NullCan } else { NullNever }),
+            None => unsure(),
+        },
+        XNumber(t) => info(if t.contains(".") || t.contains("e") && !t.contains("x") {
+            if d == Lite { KReal } else { KDec }
+        } else if t.len() > 9 { KWhole(64) } else { KWhole(32) }, NullNever),
+        XText => info(KText, NullNever),
+        XNull => info(KAny, NullCan),
+        XTruth => info(KTruth, NullNever),
+        XNot(a) => info(KTruth, typed(mut c, sc, a).null),
+        XSign(a) => { typed(mut c, sc, a) with said: "" },
+        XBin(op, a, b) => {
+            let (x, y) = (typed(mut c, sc, a), typed(mut c, sc, b))
+            let null = either([x.null, y.null])
+            match op {
+                "=" | "==" | "<>" | "!=" | "<" | ">" | "<=" | ">=" => {
+                    alike(mut c, [(a, x), (b, y)])
+                    info(KTruth, null)
+                },
+                "<=>" | "is" => {
+                    alike(mut c, [(a, x), (b, y)])
+                    info(KTruth, NullNever)
+                },
+                "and" | "or" | "like" => info(KTruth, null),
+                "||" => if d == MySql { info(KTruth, null) } else if [x.kind, y.kind].any(|k| match k {
+                    KOther(_) | KAny | KBlob => true,
+                    _ => false,
+                }) { info(KAny, null) } else { info(KText, null) },
+                "->>" | "#>>" => info(if d == Lite { KAny } else { KText }, NullUnsure),
+                "+" | "-" | "*" | "/" | "%" | "div" | "mod" => {
+                    let numbers = |k: sqlschema.Kind| match k {
+                        KWhole(_) | KReal | KDec => true,
+                        _ => false,
+                    }
+                    for (x, other) in [(a, y), (b, x)] {
+                        if let XParam(n, _) = x && numbers(other.kind) && (c.params.get(n).map(|p| p.given == GText || p.given == GBlob || p.given == GTruth) ?? false) {
+                            with_value(mut c, x, other)
+                        }
+                    }
+                    let kind = match (x.kind, y.kind) {
+                        (KWhole(p), KWhole(q)) => if op == "/" && d == MySql { KDec } else { KWhole(p.max(q)) },
+                        (KReal, k) | (k, KReal) if numbers(k) => KReal,
+                        (KDec, k) | (k, KDec) if numbers(k) => KDec,
+                        _ => KAny,
+                    }
+                    // (dividing by 0 is NULL in two of the three)
+                    info(kind, if null == NullNever && (op == "/" || op == "%" || op == "div" || op == "mod") && d != Postgres { NullUnsure } else { null })
+                },
+                _ => unsure(),
+            }
+        },
+        XIsNull(a, _) => {
+            let _ = typed(mut c, sc, a)
+            info(KTruth, NullNever)
+        },
+        XIn(a, xs) => {
+            let mut all = [(a, typed(mut c, sc, a))]
+            for x in xs {
+                all.push((x, typed(mut c, sc, x)))
+            }
+            alike(mut c, all)
+            info(KTruth, either(all.map(|x| x.1.null)))
+        },
+        XInQuery(a, q) => {
+            let x = typed(mut c, sc, a)
+            let rows = query(mut c, [sc], q, 0)
+            if let Some([o]) = rows.outs {
+                with_value(mut c, a, info(o.kind, o.null))
+            }
+            info(KTruth, if x.null == NullCan { NullCan } else { NullUnsure })
+        },
+        XBetween(a, lo, hi) => {
+            let all = [(a, typed(mut c, sc, a)), (lo, typed(mut c, sc, lo)), (hi, typed(mut c, sc, hi))]
+            alike(mut c, all)
+            info(KTruth, either(all.map(|x| x.1.null)))
+        },
+        XCase(tests, results, other) => {
+            for t in tests {
+                let _ = typed(mut c, sc, t)
+            }
+            let mut all: List[(sqlread.Ex, Info)] = []
+            for x in results + (other.map(|o| [o]) ?? [XNull]) {
+                all.push((x, typed(mut c, sc, x)))
+            }
+            alike(mut c, all)
+            info(one_kind(all), either(all.map(|x| x.1.null)))
+        },
+        XCast(a, t) => {
+            let x = typed(mut c, sc, a)
+            info(sqlschema.kind_of(c.s, t), x.null)
+        },
+        XCall(f, args, late) => {
+            let mut all: List[(sqlread.Ex, Info)] = []
+            for a in args {
+                all.push((a, typed(mut c, sc, a)))
+            }
+            called(mut c, sc, f.key, all, late)
+        },
+        XSub(q) => {
+            let rows = query(mut c, [sc], q, 0)
+            let counts = match q.cores {
+                [core] => core.groups.is_empty() && core.having.is_none() && q.limit.is_empty() && match core.items {
+                    [QOne(XCall(f, _, false), _, _)] => f.key == "count",
+                    _ => false,
+                },
+                _ => false,
+            }
+            match rows.outs {
+                Some([o]) => info(o.kind, if counts { NullNever } else { NullUnsure }),
+                _ => unsure(),
+            }
+        },
+        XExists(q) => {
+            let _ = query(mut c, [sc], q, 0)
+            info(KTruth, NullNever)
+        },
+        XOther(xs) => {
+            for x in xs {
+                let _ = typed(mut c, sc, x)
+            }
+            unsure()
+        },
+        XSplice => unsure(),
+    }
+}
+
+// The kind of what is one of `all`, which are the same; KAny when they are
+// not, or are parameters.
+fn one_kind(all: List[(sqlread.Ex, Info)]) -> sqlschema.Kind {
+    let kinds = all.filter(|x| match x.0 {
+        XNull => false,
+        _ => true,
+    }).map(|x| match x.1.kind {
+        KWhole(_) => KWhole(64),
+        k => k,
+    })
+    match kinds {
+        [] => KAny,
+        [k, ..rest] => if rest.all(|o| o == k) { k } else { KAny },
+    }
+}
+
+// What the function `f` gives.
+fn called(mut c: Checker, sc: Scope, f: Str, args: List[(sqlread.Ex, Info)], late: Bool) -> Info {
+    let d = c.s.dialect
+    let null = either(args.map(|a| a.1.null))
+    let arg = args.get(0).map(|a| a.1.kind) ?? KAny
+    // of no rows, an aggregate is NULL; a group has some
+    let over_rows = if late { NullUnsure } else if sc.grouped { null } else { NullCan }
+    match f {
+        "count" | "row_number" | "rank" | "dense_rank" | "last_insert_rowid" | "last_insert_id" | "changes" => info(KWhole(64), NullNever),
+        "sum" => info(match (d, arg) {
+            (Postgres, KWhole(64)) => KDec,
+            (MySql, KWhole(_)) => KDec,
+            (_, KWhole(_)) => KWhole(64),
+            (_, KReal) => KReal,
+            (_, KDec) => KDec,
+            _ => KAny,
+        }, over_rows),
+        "total" if d == Lite => info(KReal, NullNever),
+        "avg" => info(match (d, arg) {
+            (Lite, _) => KReal,
+            (_, KWhole(_)) | (_, KDec) => KDec,
+            (_, KReal) => KReal,
+            _ => KAny,
+        }, over_rows),
+        "min" | "max" if args.len() == 1 => info(arg, over_rows),
+        "string_agg" | "group_concat" => info(KText, over_rows),
+        "coalesce" | "ifnull" => {
+            alike(mut c, args)
+            let ns = args.map(|a| a.1.null)
+            info(one_kind(args.filter(|a| match a.0 {
+                XParam(..) => false,
+                _ => true,
+            })), if ns.contains(NullNever) { NullNever } else if ns.contains(NullUnsure) { NullUnsure } else { NullCan })
+        },
+        "lower" | "upper" | "trim" | "ltrim" | "rtrim" | "btrim" | "replace" | "substr" | "substring" | "lpad" | "rpad" | "initcap" | "md5" | "hex" => info(KText, null),
+        "concat" if d == Postgres => info(KText, NullNever),
+        "concat" if d == MySql => info(KText, null),
+        "length" | "char_length" | "octet_length" => info(KWhole(32), null),
+        "abs" => info(arg, null),
+        "values" => args.get(0).map(|a| a.1) ?? unsure(),
+        "now" | "current_timestamp" | "current_date" | "current_time" | "localtimestamp" | "clock_timestamp" | "statement_timestamp" | "transaction_timestamp" | "utc_timestamp" | "curdate" => info(if d == Lite { KText } else { KOther("timestamp") }, NullNever),
+        "gen_random_uuid" => info(KOther("uuid"), NullNever),
+        _ => unsure(),
+    }
+}
+
+// ---------- queries ----------
+
+fn statement(mut c: Checker, up: List[Scope], st: sqlread.Statement) -> Rows {
+    match st {
+        Selects(q) => query(mut c, up, q, 0),
+        Inserts(i) => insert(mut c, up, i),
+        Changes(x) => change(mut c, up, x),
+    }
+}
+
+// The WITH queries, each known to those after it. What `c.withs` was is
+// given back, for the end of the statement.
+fn withs(mut c: Checker, up: List[Scope], ws: List[sqlread.With]) -> Map[Str, Option[List[sqlschema.Col]]] {
+    let before = c.withs
+    // (a recursive one names itself, and with MySQL and SQLite others can)
+    for w in ws {
+        c.withs[w.name.key] = None
+    }
+    for w in ws {
+        let rows = statement(mut c, up, w.body)
+        c.withs[w.name.key] = if w.more { None } else { as_cols(rows, w.columns) }
+    }
+    before
+}
+
+fn query(mut c: Checker, up: List[Scope], q: sqlread.Query, tok: Int) -> Rows {
+    let before = withs(mut c, up, q.with)
+    let mut all: List[Option[List[Out]]] = []
+    let mut last = nothing()
+    for core in q.cores {
+        let (sc, outs) = selected(mut c, up, core)
+        last = sc
+        all.push(outs)
+    }
+    if q.cores.len() == 1 {
+        for x in q.order {
+            let _ = typed(mut c, { last with first: true }, x)
+        }
+    }
+    limits(mut c, { nothing() with up }, q.limit)
+    c.withs = before
+    let outs = match all {
+        [one] => one,
+        [None, ..] => None,
+        [Some(first), ..rest] => if rest.any(|r| r.is_none()) { None } else {
+            // a UNION: the names of the first, and what all of them are
+            Some(first.with_index().map(|p| {
+                let (k, o) = p
+                let others = rest.flat_map(|r| (r ?? []).get(k).map(|x| [x]) ?? [])
+                let whole = |k: sqlschema.Kind| match k {
+                    KWhole(_) => KWhole(64),
+                    k => k,
+                }
+                let same = others.all(|x| whole(x.kind) == whole(o.kind))
+                { o with kind: if same { o.kind } else { KAny }, null: either([o.null] + others.map(|x| x.null)) }
+            }))
+        },
+        _ => None,
+    }
+    Rows { outs, any: true, tok: if tok > 0 { tok } else { q.cores.get(0).map(|x| x.tok) ?? 0 } }
+}
+
+fn limits(mut c: Checker, sc: Scope, xs: List[sqlread.Ex]) {
+    for x in xs {
+        let _ = typed(mut c, sc, x)
+        with_value(mut c, x, info(KWhole(64), NullNever))
+    }
+}
+
+fn selected(mut c: Checker, up: List[Scope], core: sqlread.Core) -> (Scope, Option[List[Out]]) {
+    let d = c.s.dialect
+    if !core.rows.is_empty() {
+        let mut first: List[Out] = []
+        for (k, row) in core.rows.with_index() {
+            for (j, x) in row.with_index() {
+                let i = typed(mut c, { nothing() with up }, x)
+                if k == 0 {
+                    first.push(Out { name: None, key: "column{j + 1}", kind: if core.rows.len() == 1 { i.kind } else { KAny }, typed: "", null: if core.rows.len() == 1 { i.null } else { NullUnsure } })
+                }
+            }
+        }
+        return (nothing(), Some(first.map(|o| { o with name: Some(o.key) })))
+    }
+    let mut sc = scope_of(mut c, up, core.from)
+    sc.grouped = !core.groups.is_empty()
+    let aliases = core.items.flat_map(|i| match i {
+        QOne(_, Some(a), _) => [a.key],
+        QOne(XCol(path), None, _) => [path[path.len() - 1].key],
+        _ => [],
+    })
+    if let Some(f) = core.filter {
+        let _ = typed(mut c, { sc with aliases: if d == Lite { aliases } else { [] } }, f)
+        sc.facts = sc.facts + facts(sc, f)
+    }
+    for x in core.others {
+        let _ = typed(mut c, sc, x)
+    }
+    let outs = items(mut c, sc, core.items)
+    let named = { sc with aliases }
+    for x in core.groups {
+        let _ = typed(mut c, { named with first: true }, x)
+    }
+    if let Some(h) = core.having {
+        let _ = typed(mut c, if d == Postgres { sc } else { named }, h)
+    }
+    (named, outs)
+}
+
+// The columns a list of items gives.
+fn items(mut c: Checker, sc: Scope, xs: List[sqlread.Item]) -> Option[List[Out]] {
+    let mut out: List[Out] = []
+    let mut known = true
+    for x in xs {
+        match x {
+            QEvery(of, tok) => {
+                let rels = match of {
+                    Some(n) => sc.rels.filter(|r| r.key == n.key),
+                    None => sc.rels.filter(|r| !r.apart),
+                }
+                if let Some(n) = of && rels.is_empty() {
+                    say(mut c, tok, "`{n.text}` is no table of this query{like(n.key, sc.rels.map(|r| r.key).filter(|k| k != ""))}", [])
+                    known = false
+                }
+                for r in rels {
+                    match r.cols {
+                        Some(cols) => {
+                            for col in cols {
+                                let i = of_col(sc, r, col)
+                                out.push(Out { name: Some(col.name), key: col.key, kind: i.kind, typed: col.typed, null: i.null })
+                            }
+                        },
+                        None => {
+                            known = false
+                        },
+                    }
+                }
+            },
+            QOne(e, alias, _) => {
+                let i = typed(mut c, sc, e)
+                if let XSplice = e { known = false }
+                let name = match alias {
+                    Some(a) => Some((a.text, a.key)),
+                    None => made_name(c.s.dialect, e),
+                }
+                out.push(Out { name: name.map(|n| n.0), key: name.map(|n| n.1) ?? "", kind: i.kind, typed: match i.said.split("`") {
+                    [_, _, _, t, _] => t,
+                    _ => "",
+                }, null: i.null })
+            },
+        }
+    }
+    if known { Some(out) } else { None }
+}
+
+// The name the database gives a column that has no AS: a column's own; in
+// Postgres, also a function's; None for what a field would not be called.
+fn made_name(d: sqlread.Dialect, e: sqlread.Ex) -> Option[(Str, Str)] {
+    let same = |s: Str| Some((s, s))
+    match e {
+        XCol(path) => Some((path[path.len() - 1].text, path[path.len() - 1].key)),
+        _ if d != Postgres => None,
+        XCall(f, _, _) => same(f.key),
+        XCast(XCol(path), _) => same(path[path.len() - 1].key),
+        XCase(..) => same("case"),
+        XExists(_) => same("exists"),
+        XTruth => same("bool"),
+        XSub(q) => match q.cores {
+            [core] => match core.items {
+                [QOne(_, Some(a), _)] => same(a.key),
+                [QOne(x, None, _)] => made_name(d, x),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// ---------- statements that write ----------
+
+// What a statement gives back: with no RETURNING, no rows.
+fn returned(mut c: Checker, sc: Scope, xs: List[sqlread.Item], at: Int, tok: Int) -> Rows {
+    if at < 0 {
+        return Rows { outs: Some([]), any: false, tok }
+    }
+    // (Postgres 18's rows before and after)
+    let sc = if c.s.dialect == Postgres && !sc.rels.is_empty() { { sc with rels: sc.rels + ["old", "new"].filter(|n| !sc.rels.any(|r| r.key == n)).map(|n| { sc.rels[0] with key: n, text: n, apart: true }) } } else { sc }
+    Rows { outs: items(mut c, sc, xs), any: true, tok: at }
+}
+
+// The value `e` going into the column `x`.
+fn stored(mut c: Checker, x: sqlschema.Col, e: sqlread.Ex, tok: Int, inserts: Bool, lax: Bool) {
+    with_value(mut c, e, Info { kind: x.kind, null: NullNever, said: "`{x.name}` is `{x.typed}`" })
+    if x.null || inserts && x.auto || lax {
+        return
+    }
+    match e {
+        XParam(n, at) if c.params.get(n).map(|p| p.option) ?? false => say(mut c, at, "this value can be `None`, but `{x.name}` is NOT NULL", ["a `None` is stored as NULL, which the database refuses: give the column a value (`\{x ?? y}`, or `coalesce`), or let it be NULL"]),
+        XNull => say(mut c, tok, "`{x.name}` is NOT NULL", []),
+        _ => {},
+    }
+}
+
+// `SET a = 1, b = 2` of a table with these columns.
+fn sets(mut c: Checker, sc: Scope, target: Rel, xs: List[sqlread.Set], inserts: Bool) {
+    for s in xs {
+        let _ = typed(mut c, sc, s.value)
+        let Some(cols) = target.cols else { continue }
+        match cols.find(|x| x.key == s.column.key) {
+            Some(x) if x.made => say(mut c, s.column.tok, "`{x.name}` is a generated column: the database computes it", []),
+            Some(x) => stored(mut c, x, s.value, s.column.tok, inserts, false),
+            // (MySQL can change several tables at once)
+            None if c.s.dialect == MySql && sc.rels.filter(|r| !r.apart).len() > 1 => {},
+            None => say(mut c, s.column.tok, "`{target.text}` has no column `{s.column.text}`{like(s.column.key, cols.map(|x| x.key))}", [has_cols(target)]),
+        }
+    }
+}
+
+fn insert(mut c: Checker, up: List[Scope], i: sqlread.Insert) -> Rows {
+    let d = c.s.dialect
+    let before = withs(mut c, up, i.with)
+    let cols = table(mut c, i.table)
+    let last = i.table[i.table.len() - 1]
+    let rel = Rel { key: last.key, text: last.text, cols, outer: false, apart: false }
+    let target = match i.alias {
+        Some(a) if d != MySql => { rel with key: a.key },
+        _ => rel,
+    }
+    let values = { nothing() with up }
+    // the columns the values go into, in order
+    let mut into: List[Option[sqlschema.Col]] = []
+    if let Some(cols) = cols {
+        if i.columns.is_empty() {
+            into = cols.filter(|x| !x.made).map(|x| Some(x))
+        }
+        for n in i.columns + i.conflict {
+            if !cols.any(|x| x.key == n.key) && !hidden(d, n.key) {
+                say(mut c, n.tok, "`{rel.text}` has no column `{n.text}`{like(n.key, cols.map(|x| x.key))}", [has_cols(rel)])
+            }
+        }
+        for n in i.columns {
+            let x = cols.find(|x| x.key == n.key)
+            if let Some(x) = x && x.made {
+                say(mut c, n.tok, "`{x.name}` is a generated column: the database computes it", [])
+            }
+            into.push(x)
+        }
+        // what is left out
+        let listed = if i.sets.is_empty() { i.columns.map(|n| n.key) } else { i.sets.map(|s| s.column.key) }
+        let all = i.columns.is_empty() && i.sets.is_empty() && i.rows != [[]]
+        let fills = find(c.s, i.table).map(|k| c.s.tables[k].fills) ?? true
+        if !all && !fills && !(i.lax && d == MySql) {
+            let missing = cols.filter(|x| !x.null && !x.given && !listed.contains(x.key)).map(|x| "`" + x.name + "`")
+            if !missing.is_empty() {
+                let one = missing.len() == 1
+                say(mut c, last.tok, "this INSERT leaves out {missing.join(", ")}, which {if one { "is" } else { "are" }} NOT NULL with no default", [])
+            }
+        }
+    }
+    let wide = |n: Int| if cols.is_none() { true } else if i.columns.is_empty() && d == Postgres { n <= into.len() } else { n == into.len() }
+    let expected = if i.columns.is_empty() { "`{rel.text}` has {into.len()} columns" } else { "the INSERT names {into.len()} columns" }
+    for row in i.rows {
+        for x in row {
+            let _ = typed(mut c, values, x)
+        }
+        let spliced = row.any(|x| match x {
+            XSplice => true,
+            _ => false,
+        })
+        if spliced || i.rows == [[]] { continue }
+        if !wide(row.len()) {
+            say(mut c, last.tok, "{expected}, and a row of VALUES has {row.len()}", [])
+            continue
+        }
+        for (k, x) in row.with_index() {
+            if let Some(Some(col)) = into.get(k) {
+                stored(mut c, col, x, i.columns.get(k).map(|n| n.tok) ?? last.tok, true, i.lax)
+            }
+        }
+    }
+    if let Some(q) = i.query {
+        let rows = query(mut c, up, q, 0)
+        if let Some(outs) = rows.outs && !wide(outs.len()) {
+            say(mut c, last.tok, "{expected}, and the SELECT gives {outs.len()}", [])
+        }
+    }
+    sets(mut c, { values with rels: [target] }, target, i.sets, true)
+    // the row that was to go in
+    let new = match i.alias {
+        Some(a) if d == MySql => a.key,
+        _ => "excluded",
+    }
+    let sc = { values with rels: [target, { rel with key: new, text: new, apart: d != Postgres }] }
+    sets(mut c, sc, target, i.updates, false)
+    if let Some(f) = i.filter {
+        let _ = typed(mut c, sc, f)
+    }
+    let rows = returned(mut c, { values with rels: [target] }, i.returning, i.returns, i.tok)
+    c.withs = before
+    rows
+}
+
+fn change(mut c: Checker, up: List[Scope], x: sqlread.Change) -> Rows {
+    let before = withs(mut c, up, x.with)
+    let mut sc = scope_of(mut c, up, x.from)
+    if let Some(f) = x.filter {
+        let _ = typed(mut c, sc, f)
+        sc.facts = sc.facts + facts(sc, f)
+    }
+    let target = sc.rels[0]
+    sets(mut c, sc, target, x.sets, false)
+    limits(mut c, { nothing() with up }, x.limit)
+    // a column that is set is not what the condition said of it: it is what
+    // it is set to
+    let mut after = target.cols
+    for s in x.sets {
+        let i = typed(mut c, sc, s.value)
+        sc.facts = sc.facts.filter(|f| f != target.key + "." + s.column.key)
+        if i.null != NullCan {
+            after = after.map(|cs| cs.map(|o| if o.key == s.column.key { { o with null: false } } else { o }))
+        }
+    }
+    sc.rels[0].cols = after
+    let rows = returned(mut c, sc, x.returning, x.returns, x.tok)
+    c.withs = before
+    rows
+}
+
+// ---------- rows as a struct ----------
+
+// A field the program reads a column into: its name in messages, the column,
+// and what it holds: "int", "uint8", "float", "str", "bool" or "bytes".
+pub struct Field {
+    pub name: Str,
+    pub column: Str,
+    pub holds: Str,
+    pub option: Bool,
+    // its type, as Limen shows it
+    pub shown: Str,
+}
+
+// What is wrong with reading `rows` into `fields`.
+pub fn reads(s: sqlschema.Schema, rows: Rows, fields: List[Field]) -> List[Problem] {
+    let d = s.dialect
+    let problem = |text: Str, notes: List[Str]| Problem { tok: rows.tok, text, notes }
+    if !rows.any {
+        return [problem("this statement gives no rows to read", [if d == MySql { "run it with `db.exec`" } else { "end it with RETURNING and the columns to read, or run it with `db.exec`" }])]
+    }
+    let Some(outs) = rows.outs else { return [] }
+    let mut out: List[Problem] = []
+    for f in fields {
+        let key = if d == Postgres { f.column } else { f.column.to_lower() }
+        // (Postgres gives names folded, so a field has to be as they are)
+        let Some(o) = outs.find(|o| o.name.is_some() && o.key == key) else {
+            let names = outs.flat_map(|o| o.name.map(|n| [if d == Postgres { o.key } else { n }]) ?? [])
+            let unnamed = if outs.any(|o| o.name.is_none()) { ["a column that is computed has no name of its own: give it one, `count(*) AS {f.column}`"] } else { [] }
+            out.push(problem("the query gives no column `{f.column}` for `{f.name}`{like(key, names)}", (if names.is_empty() { [] } else { ["it gives {names.join(", ")}"] }) + unnamed))
+            continue
+        }
+        let number = f.holds.starts_with("int") || f.holds.starts_with("uint")
+        let right = match o.kind {
+            KAny => true,
+            KWhole(_) | KTruth => number || f.holds == "bool" || f.holds == "float",
+            KReal => f.holds == "float",
+            KDec | KText | KOther(_) => f.holds == "str",
+            KBlob => f.holds == "bytes" || d == Lite && f.holds == "str",
+        }
+        let is = if o.typed == "" { kind_name(o.kind) } else { "`{o.typed}`" }
+        if !right {
+            let notes = match o.kind {
+                KDec if number || f.holds == "float" => [if d == Postgres { "Postgres gives a `numeric` as text, so that no digit is lost: read it into a `Str`, or cast it, `{f.column}::{if number { "bigint" } else { "float8" }} AS {f.column}`" } else { "MySQL gives a `DECIMAL` as text, so that no digit is lost: read it into a `Str`, or cast it, `CAST({f.column} AS {if number { "SIGNED" } else { "DOUBLE" }}) AS {f.column}`" }],
+                _ => [],
+            }
+            out.push(problem("`{f.name}` is {a(f.shown)}, but the column `{f.column}` is {is}", notes))
+        } else if o.null == NullCan && !f.option {
+            out.push(problem("the column `{f.column}` can be NULL, but `{f.name}` is not an `Option`", ["make the field an `Option`, give the column a value where it has none (`coalesce({f.column}, ...) AS {f.column}`), or make it NOT NULL if it never is"]))
+        }
+    }
+    out
+}
+
+// ---------- tests ----------
+
+fn tables_of(d: sqlread.Dialect) -> sqlschema.Schema {
+    let id = match d {
+        Lite => "INTEGER PRIMARY KEY",
+        Postgres => "bigserial PRIMARY KEY",
+        MySql => "BIGINT AUTO_INCREMENT PRIMARY KEY",
+    }
+    sqlschema.read(d, "migrations", [("1.sql", "
+        CREATE TABLE users (id {id}, email VARCHAR(200) NOT NULL UNIQUE, name TEXT, age INT, made_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE posts (id {id}, user_id BIGINT NOT NULL REFERENCES users (id), title TEXT NOT NULL, price NUMERIC(10, 2) NOT NULL DEFAULT 0);
+        CREATE VIEW titles AS SELECT p.id, p.title, u.name AS author FROM posts p JOIN users u ON u.id = p.user_id;
+    ")])
+}
+
+// What is said of `text`, where `?` is the next of `params`.
+fn said(d: sqlread.Dialect, text: Str, params: List[Param]) -> List[Str] {
+    let (problems, _) = judged(d, text, params)
+    problems.map(|p| p.text)
+}
+
+fn judged(d: sqlread.Dialect, text: Str, params: List[Param]) -> (List[Problem], Rows) {
+    let mut pieces: List[sqlread.Piece] = []
+    for (k, part) in text.split("?").with_index() {
+        if k > 0 { pieces.push(QValue(k - 1)) }
+        pieces.push(QRaw(part))
+    }
+    let mut r = sqlread.reader(d, sqlread.tokens(d, pieces))
+    match sqlread.whole(mut r) {
+        Ok(st) => check(tables_of(d), params, st),
+        Err(f) => ([Problem { tok: f.tok, text: "cannot read: {f.want} at {f.tok}", notes: [] }], Rows { outs: None, any: true, tok: 0 }),
+    }
+}
+
+fn int_value() -> Param {
+    Param { given: GWhole, shown: "Int", option: false }
+}
+
+fn str_value() -> Param {
+    Param { given: GText, shown: "Str", option: false }
+}
+
+test "what is right is let be" {
+    for d in [Lite, Postgres, MySql] {
+        for q in [
+            "SELECT * FROM users",
+            "SELECT u.id, count(*) AS n FROM users u LEFT JOIN posts p ON p.user_id = u.id GROUP BY u.id HAVING count(*) > 1 ORDER BY n DESC LIMIT 10 OFFSET 5",
+            "SELECT title, author FROM titles WHERE author IS NOT NULL",
+            "WITH recent AS (SELECT id, title FROM posts ORDER BY id DESC LIMIT 5) SELECT r.title FROM recent r",
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) SELECT i FROM n",
+            "SELECT name FROM users u WHERE EXISTS (SELECT 1 FROM posts WHERE user_id = u.id AND title LIKE 'a%')",
+            "SELECT x.t FROM (SELECT title AS t FROM posts) x WHERE x.t <> ''",
+            "INSERT INTO users (email) VALUES ('a'), ('b')",
+            "INSERT INTO posts (user_id, title) SELECT id, email FROM users",
+            "UPDATE users SET name = NULL, age = age + 1 WHERE id IN (SELECT user_id FROM posts)",
+            "DELETE FROM posts WHERE user_id = 3 AND title = 'x'",
+            "SELECT id AS n FROM users UNION SELECT user_id FROM posts ORDER BY n",
+            "SELECT CASE WHEN age > 17 THEN 'adult' ELSE 'child' END AS kind FROM users ORDER BY kind",
+            "SELECT row_number() OVER (PARTITION BY user_id ORDER BY id) AS nth FROM posts",
+        ] {
+            assert_eq(said(d, q, []), [])
+        }
+    }
+}
+
+test "tables and columns that are not there" {
+    for d in [Lite, Postgres, MySql] {
+        assert_eq(said(d, "SELECT * FROM user", []), ["there is no table `user`; did you mean `users`?"])
+        assert_eq(said(d, "SELECT emial FROM users", []), ["`users` has no column `emial`; did you mean `email`?"])
+        assert_eq(said(d, "SELECT u.nme FROM users u", []), ["`u` has no column `nme`; did you mean `name`?"])
+        assert_eq(said(d, "SELECT p.title FROM users u", []), ["`p` is no table of this query"])
+        assert_eq(said(d, "SELECT id FROM users u JOIN posts p ON p.user_id = u.id", []), ["`id` could be a column of `u` or `p`"])
+        assert_eq(said(d, "INSERT INTO posts (title) VALUES ('x')", []), ["this INSERT leaves out `user_id`, which is NOT NULL with no default"])
+        assert_eq(said(d, "INSERT INTO posts (title, user_id) VALUES ('x')", []), ["the INSERT names 2 columns, and a row of VALUES has 1"])
+        assert_eq(said(d, "UPDATE users SET nam = 'x'", []), ["`users` has no column `nam`; did you mean `name`?"])
+        assert_eq(said(d, "UPDATE users SET email = NULL", []), ["`email` is NOT NULL"])
+        assert_eq(said(d, "SELECT titel FROM titles", []), ["`titles` has no column `titel`; did you mean `title`?"])
+    }
+}
+
+test "values that do not go where they are" {
+    for d in [Lite, Postgres, MySql] {
+        assert_eq(said(d, "SELECT id FROM users WHERE id = ? AND email = ?", [int_value(), str_value()]), [])
+        assert_eq(said(d, "SELECT id FROM users WHERE name = ?", [int_value()]), ["this value is an `Int`, but `name` is `text`"])
+        assert_eq(said(d, "INSERT INTO users (email, age) VALUES (?, ?)", [str_value(), str_value()]).len(), 1)
+        assert_eq(said(d, "INSERT INTO users (email) VALUES (?)", [{ str_value() with option: true, shown: "Option[Str]" }]), ["this value can be `None`, but `email` is NOT NULL"])
+        assert_eq(said(d, "INSERT INTO users (email, name) VALUES ('a', ?)", [{ str_value() with option: true, shown: "Option[Str]" }]), [])
+        assert_eq(said(d, "SELECT id FROM users LIMIT ?", [str_value()]), ["this value is a `Str`, and an integer goes here"])
+    }
+}
+
+test "rows that do not fit the struct" {
+    let field = |column: Str, holds: Str, option: Bool, shown: Str| Field { name: "User.{column}", column, holds, option, shown }
+    for d in [Lite, Postgres, MySql] {
+        let s = tables_of(d)
+        let of = |q: Str, fs: List[Field]| reads(s, judged(d, q, []).1, fs).map(|p| p.text)
+        assert_eq(of("SELECT id, email, name FROM users", [field("id", "int", false, "Int"), field("email", "str", false, "Str"), field("name", "str", true, "Option[Str]")]), [])
+        assert_eq(of("SELECT id, name FROM users", [field("name", "str", false, "Str")]), ["the column `name` can be NULL, but `User.name` is not an `Option`"])
+        assert_eq(of("SELECT id, name FROM users WHERE name IS NOT NULL", [field("name", "str", false, "Str")]), [])
+        assert_eq(of("SELECT id FROM users", [field("email", "str", false, "Str")]), ["the query gives no column `email` for `User.email`"])
+        assert_eq(of("SELECT count(*) AS n FROM users", [field("n", "int", false, "Int")]), [])
+        assert_eq(of("SELECT u.email, p.title FROM users u LEFT JOIN posts p ON p.user_id = u.id", [field("title", "str", false, "Str")]), ["the column `title` can be NULL, but `User.title` is not an `Option`"])
+        assert_eq(of("SELECT email FROM users", [field("email", "int", false, "Int")]).len(), 1)
+        assert_eq(of("SELECT price FROM posts", [field("price", "float", false, "Float")]).len(), if d == Lite { 0 } else { 1 })
+        assert_eq(of("DELETE FROM posts", [field("price", "float", false, "Float")]), ["this statement gives no rows to read"])
+    }
+}

@@ -13,6 +13,11 @@ env = ["DATABASE_URL", "LOG_LEVEL"]
 # net = "127.0.0.1:5432"
 # env = "DATABASE_URL"
 
+# Each query is checked against the tables these migrations make, when
+# the program is built.
+[sql]
+postgres = "migrations"
+
 # `limen deploy` makes the image and the Kubernetes YAML from the program and
 # what follows (README.md).
 [deploy]

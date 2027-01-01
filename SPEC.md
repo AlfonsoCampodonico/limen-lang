@@ -2728,6 +2728,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | W0002 | a `match` arm, or an alternative of an or-pattern, that can never match |
 | W0003 | a use of a `@deprecated` item from another file |
 | W0006 | a file's own method on a built-in type that hides a built-in method added later (section 20) |
+| W0007 | a tagged query that `[sql]` in limen.toml asks to check and that the check cannot read (section 19, Queries checked against the tables) |
 | L0001-L0007 | `limen lint` (section 17) and `limen check --strict`, never plain `limen check`: a variable never used, a `Result` never used, a capability parameter never used, a `match` that `?` would say, a name that shadows another and is not made from it, a `match` that `if let` or `let ... else` would say, a call whose literal arguments make its `requires` false |
 | E0001-E0011 | lexing and parsing: bad character, unclosed string, unexpected token, missing newline, integer too large, bad escape, empty interpolation, untyped parameter, misshapen multi-line string, nested more than 256 deep (brackets, blocks, arguments, unary operators, interpolations, type arguments and sub-patterns inside one another; a chain such as `a + b + c`, `x.f().g()`, `x \|> f` or an `else if` ladder is not nesting), a chain of more than 50,000 links |
 | E0101 | unknown name (with a suggestion) |
@@ -2782,6 +2783,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0169 | something a microcontroller or a virtual machine has not, in a program for one (section 17, Microcontrollers, Virtual machines), or `root.chip` in a program for a computer |
 | E0170 | a `device` or `chip` that is not one: a register that overlaps another, is not at a multiple of its size or is of a type a register cannot hold; or a device used as a struct; or an interrupt whose number is taken or that the board has not (section 4, Devices, Interrupts) |
 | E0171 | a function that runs in an interrupt and takes memory, waits, or calls what is not known where it is given (section 4, Interrupts) |
+| E0172 | a query that the database would refuse, or whose rows do not fit what they are read into, by the tables `[sql]` in limen.toml names (section 19, Queries checked against the tables) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -2808,7 +2810,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |
 | E0320 | a dependency takes a capability limen.toml does not grant it (in its parameters or those of a closure it writes, on a channel, or through its bounds' methods, those of what it is given for a bounded type parameter too), or reaches a C library its caps do not name; or one that is not trusted calls C, or declares a device or a chip; or a module of the program takes what its line in `[modules]` does not let it |
-| E0321 | malformed limen.toml (a dependency's too), an embed root that is not a directory, a dependency's limen.toml that declares embed roots or names a directory outside its repository, a name in `[caps]` or `[trust]` that no package has, or a line of `[modules]` that names no file or directory |
+| E0321 | malformed limen.toml (a dependency's too), an embed root that is not a directory, a dependency's limen.toml that declares embed roots or names a directory outside its repository, a name in `[caps]` or `[trust]` that no package has, a line of `[modules]` that names no file or directory, or a line of `[sql]` that names no SQL |
 | E0322 | a git dependency could not be fetched |
 | E0323 | limen.lock does not match: a malformed line, a dependency whose files changed, or a package the program does not list that comes from another repository |
 | E0324 | a trusted dependency calls a C library that limen.lock did not record |
@@ -3447,6 +3449,9 @@ store = ["fs"]
 
 [embed]                                            # what `embed` may read besides the package
 roots = ["../assets"]
+
+[sql]                                              # the tables its queries are checked against
+postgres = "migrations"
 ```
 
 - `[package]` takes `name`, and optionally `version`, `description`, `edition` (the edition the package's files are written in, `"2027"` when it names none) `limen` (the oldest release it builds with; section 20 has these two) and `modules` (the files besides `NAME.lmn` that whoever depends on the package may use).
@@ -3465,6 +3470,7 @@ roots = ["../assets"]
   - A file with a `main` is a program, which is handed all that the program may do, so no line is for it. Nor is one for tests: a test in a limited module may ask for any capability a test can have, and only the module's functions are held to its line. A module checked or tested by itself has the limit it has in the program.
   - A line must name a file or a directory that is there (E0321), so that renaming a module cannot lose its limit without a word. Only the program's own limen.toml counts, for its own modules; the limits a dependency has for its modules are checked where that package is.
   - Like `caps`, a line is an upper bound on kinds. What a module gets is what it is passed, `fs.under("data").read_only()` say.
+- `[sql]` has each query of the program's own modules checked against its database's tables when the program is checked or built: `postgres`, `mysql` and `sqlite` name where the SQL that makes them is, relative to limen.toml (section 19, Queries checked against the tables). Only the program's own counts.
 - `[trust] foreign = ["name", ...]` names the dependencies, and the packages they bring, that may call C: declare foreign blocks and take `Foreign`, and those that may declare a `device` or a `chip`, whose addresses nothing can check (section 4, Devices). Calling C is full trust, since C code is outside every capability check, so it is a separate, explicit list rather than one more cap, and only the program's limen.toml can hold it. An untrusted dependency that calls C is E0320. limen.lock gets a line per trusted dependency that calls C, `foreign NAME LIB,LIB`, written on the first build; when an update makes the dependency declare a library the line does not have, the build stops (E0324) until you review it and delete the line.
 - Limen has no ambient authority, so a dependency can only use a capability that the program hands it: as a parameter of a function or of a closure it wrote, through a channel, or as the type for a bounded type parameter. The checker sees each of those in the types, and rejects the program (E0320) if a dependency's function takes a capability it was not granted, counting those held by the structs and enums it takes (the note names the field, `through Ctx.fs`; section 9 has the rest). Granting is still only an upper bound: at run time the dependency gets exactly the capabilities you pass it, which can be narrowed with `only` and `under`.
 - A dependency is a local directory (`path`) or a git repository (`git`) at a `tag` or a `commit` (lowercase hex, at least 7 characters). The URL is `https://`, `http://`, `ssh://`, `git://`, `file://` or `user@host:path`. No registry holds the code: the URL is the name of the source, and the package index (below) only points at URLs.
@@ -4448,6 +4454,27 @@ fn main(root: Root) -> Result[(), IoError] {
 - A `Db` is one connection, used by one task at a time. When a statement is cut short (its task was cancelled, the network failed), what is left of its answer could be taken for the next one's, so every later statement on that connection is an `Err`; so is one started while another task's is running.
 - `mysql.pool(net, rand, address, size, weak_login = false)` opens `size` connections (a `mysql.PoolSize`, `Int where 1..`) and returns them in a `Chan[Db]`; `mysql.using(pool, |db| ...)` lends one, waiting while all are in use. MySQL closes a connection that is idle for `wait_timeout` (8 hours, or less where someone set it so), so `using` connects again when the server closed a connection while it waited in the pool, which it sees without a round trip. A connection that comes back cut short, or with a transaction still open, is closed, which rolls the transaction back, and replaced when next wanted.
 - `LOAD DATA LOCAL`, by which a server asks the client for a file, is never answered.
+
+### Queries checked against the tables
+
+Each query can be checked against the database's tables when the program is checked or built, with no database running. It is off until limen.toml says where the SQL that makes the tables is:
+
+```
+[sql]
+postgres = "migrations"
+```
+
+- `postgres`, `mysql` and `sqlite` are for the modules `postgres`, `mysql` and `sql`. Each is a directory, whose .sql files are read in the order of their names, as `db.migrate` runs them (without those that end in `.down.sql`), or one .sql file with the whole schema, as `pg_dump --schema-only`, `mysqldump --no-data` and `.schema` of `sqlite3` write it. The path is relative to limen.toml, in the package's directory or under one of `[embed] roots`. One that is not there, or holds no .sql files, is E0321. Changing one of the files has the program checked again.
+- Checked is every tagged query, `postgres"..."`, `mysql"..."` and `sql"..."`, in the program's own modules and its tests, by `limen check`, `build`, `run` and `test`, in the editor and by `limen mcp`. What a dependency asks its database is not.
+- These are E0172, each shown at its place in the query, with a suggestion where a name is close:
+  - a table or a column that is not there, or a column that two tables have;
+  - a parameter of another type than the column it is compared with or stored in: an `Int` goes with an integer column, and with a `REAL` or a `NUMERIC` one; a `Float` with those two; a `Str` with text, and with a `NUMERIC`, a date, JSON, a UUID and the other types that are written as text; `Bytes` with `BYTEA` or `BLOB`; a `Bool` with `BOOLEAN`. That is stricter than a database that converts (`WHERE id = {"12"}` is right for MySQL): parse the text first, so that what is no number is found in the program;
+  - an `Option` stored in a column that is `NOT NULL`, or `NULL` itself;
+  - an `INSERT` that leaves out a column that is `NOT NULL` without a default, that has more or fewer values than columns, or that writes a generated column;
+  - a value inside quotes (`'%{word}%'`) or a comment, which is no parameter, and one where the name of a table or a column goes;
+  - for `db.all` and `db.one`, a field of the struct that no column of the query is for, one that its column's type cannot be read into, and one that is no `Option` where the column can be NULL. The query's own conditions count: after `WHERE name IS NOT NULL` the column `name` is not NULL, and the right side of a `LEFT JOIN` can be.
+- What the check does not know it takes to be right: a function and what it gives, a table made by `CREATE TABLE ... AS`, a part of a query that is spliced in, the columns of a table that the file's own code makes (`CREATE TEMP TABLE`). It does not look at the names given to `row.int("n")`, at a struct when the query was put in a variable first, at two columns compared with each other, or at what `GROUP BY` leaves out, so the tests of a program should still run its queries.
+- W0007 is a query that it cannot read: a mistake in the SQL, or something only that database has. One that is right can be written with `postgres.raw`, `mysql.raw` or `sql.raw`, which are never checked, as can one on a table that is made elsewhere.
 
 ### kube
 

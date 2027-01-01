@@ -1,0 +1,703 @@
+// A database's tables, from the SQL that makes them: the migrations of a
+// program, run in their order, or one file with the whole schema, as
+// `pg_dump --schema-only` writes it. `[sql]` in limen.toml says where they
+// are, and selfhost/sqlcheck.lmn checks queries against what is found here.
+//
+// What is not understood is never guessed: a table whose definition cannot be
+// read is known by its name alone (`cols` is None), and nothing is said of its
+// columns.
+use sqlread
+
+// What a column holds, as far as a query's check goes.
+pub enum Kind {
+    // an integer of so many bits
+    KWhole(Int),
+    KReal,
+    // NUMERIC and DECIMAL, which Postgres and MySQL give as text
+    KDec,
+    KText,
+    KTruth,
+    KBlob,
+    // a date, JSON, a UUID, an enum, ..., read and written as text
+    KOther(Str),
+    KAny,
+}
+
+pub struct Col {
+    pub name: Str,
+    pub key: Str,
+    pub kind: Kind,
+    // the type as the schema has it
+    pub typed: Str,
+    // it can hold NULL
+    pub null: Bool,
+    // an INSERT can leave it out: it has a default, or numbers itself
+    pub given: Bool,
+    // an INSERT can give it NULL all the same, which numbers it
+    pub auto: Bool,
+    // GENERATED ALWAYS AS (...): no statement writes it
+    pub made: Bool,
+}
+
+pub struct Table {
+    pub name: Str,
+    pub cols: Option[List[Col]],
+    // a view's query, and the names it gives its columns
+    pub view: Option[sqlread.Query],
+    pub named: List[sqlread.Name],
+    // it has triggers, which may fill in what an INSERT leaves out
+    pub fills: Bool,
+}
+
+pub struct Schema {
+    pub dialect: sqlread.Dialect,
+    // where it was read, as limen.toml has it
+    pub from: Str,
+    pub tables: Map[Str, Table],
+    // the types it makes: a domain's base, an enum
+    pub types: Map[Str, Kind],
+    // the domains that are NOT NULL, and those that have a default
+    pub never: List[Str],
+    pub given: List[Str],
+    // it may have tables this does not know of
+    pub loose: Bool,
+}
+
+pub fn empty(dialect: sqlread.Dialect, from: Str) -> Schema {
+    Schema { dialect, from, tables: map(), types: map(), never: [], given: [], loose: false }
+}
+
+// A table's name as `tables` has it: without the schema when that is the
+// usual one.
+pub fn table_key(d: sqlread.Dialect, path: List[sqlread.Name]) -> Str {
+    let usual = match d {
+        Lite => ["main", "temp"],
+        Postgres => ["public"],
+        MySql => [],
+    }
+    let p = if path.len() > 1 && usual.contains(path[path.len() - 2].key) { [path[path.len() - 1]] } else { path }
+    p.map(|n| n.key).join(".")
+}
+
+// The migrations among `files`, in the order `db.migrate` runs them: by the
+// number a name starts with, then by name. What undoes one, as some tools
+// keep beside it (`0001_users.down.sql`), is none.
+pub fn ordered(files: List[(Str, Str)]) -> List[(Str, Str)] {
+    files.filter(|f| f.0.ends_with(".sql") && !f.0.ends_with(".down.sql")).sort_by(|f| (number(f.0), f.0))
+}
+
+fn number(name: Str) -> Int {
+    let digits = name.bytes().take_while(|c| c >= 48 && c <= 57).len()
+    name.slice(0, digits).parse_int() ?? 9223372036854775807
+}
+
+// The tables after all of `files` ran.
+pub fn read(d: sqlread.Dialect, from: Str, files: List[(Str, Str)]) -> Schema {
+    let mut s = empty(d, from)
+    for (_, text) in ordered(files) {
+        run(mut s, text)
+    }
+    s
+}
+
+// `s` after the statements of `text`.
+pub fn run(mut s: Schema, text: Str) {
+    let d = s.dialect
+    for toks in statements(sqlread.tokens(d, [QRaw(text)])) {
+        let mut r = sqlread.reader(d, toks)
+        let _ = apply(mut s, mut r)
+    }
+}
+
+// The statements, each with an `End`. A trigger's or a function's body, from
+// BEGIN to END, is part of its statement.
+fn statements(toks: List[sqlread.Token]) -> List[List[sqlread.Token]] {
+    let mut out: List[List[sqlread.Token]] = []
+    let end = toks[toks.len() - 1]
+    let mut cur: List[sqlread.Token] = []
+    let mut body = false
+    let mut depth = 0
+    for (k, t) in toks.with_index() {
+        if t.sort == QEnd || t.sort == QSymbol && t.text == ";" && depth <= 0 {
+            if !cur.is_empty() {
+                out.push(cur + [end])
+            }
+            cur = []
+            body = false
+            depth = 0
+            continue
+        }
+        cur.push(t)
+        if t.sort != QWord {
+            continue
+        }
+        if cur[0].key == "create" && cur.len() < 9 && ["trigger", "function", "procedure", "event"].contains(t.key) {
+            body = true
+        }
+        if body && (t.key == "begin" || t.key == "case" && toks[(k - 1).max(0)].key != "end") {
+            depth = depth + 1
+        }
+        if body && t.key == "end" && !["if", "while", "loop", "repeat"].contains(toks[k + 1].key) {
+            depth = depth - 1
+        }
+    }
+    out
+}
+
+// ---------- one statement ----------
+
+type Done = Result[(), sqlread.Fail]
+
+fn apply(mut s: Schema, mut r: sqlread.Reader) -> Done {
+    if sqlread.words(mut r, "create") {
+        return create(mut s, mut r)
+    }
+    if sqlread.words(mut r, "alter table") {
+        return alter(mut s, mut r)
+    }
+    if sqlread.words(mut r, "drop table") || sqlread.words(mut r, "drop view") || sqlread.words(mut r, "drop materialized view") || sqlread.words(mut r, "drop temporary table") {
+        let _ = sqlread.words(mut r, "if exists")
+        while true {
+            s.tables.remove(table_key(s.dialect, sqlread.dotted(mut r)?))
+            if !sqlread.symbol(mut r, ",") {
+                return Ok(())
+            }
+        }
+    }
+    if sqlread.words(mut r, "rename table") {
+        while true {
+            let a = sqlread.dotted(mut r)?
+            let _ = sqlread.words(mut r, "to")
+            rename(mut s, a, sqlread.dotted(mut r)?)
+            if !sqlread.symbol(mut r, ",") {
+                return Ok(())
+            }
+        }
+    }
+    if sqlread.words(mut r, "do") {
+        // a block of code: the tables it names may be anything after it
+        for t in r.toks {
+            if t.sort == QText {
+                touched(mut s, t.text)
+            }
+        }
+        return Ok(())
+    }
+    if sqlread.word(r, "select") {
+        // SELECT ... INTO t
+        while !sqlread.ended(r) {
+            if sqlread.words(mut r, "into") {
+                let _ = sqlread.words(mut r, "table")
+                unknown(mut s, sqlread.dotted(mut r)?)
+                return Ok(())
+            }
+            sqlread.skip(mut r)
+        }
+    }
+    Ok(())
+}
+
+// A table of which only the name is known.
+fn unknown(mut s: Schema, path: List[sqlread.Name]) {
+    let key = table_key(s.dialect, path)
+    s.tables[key] = Table { name: path.map(|n| n.text).join("."), cols: None, view: None, named: [], fills: true }
+}
+
+fn touched(mut s: Schema, code: Str) {
+    let mut r = sqlread.reader(s.dialect, sqlread.tokens(s.dialect, [QRaw(code)]))
+    while !sqlread.ended(r) {
+        if sqlread.words(mut r, "execute") {
+            s.loose = true
+        } else if sqlread.words(mut r, "table") || sqlread.words(mut r, "view") {
+            let _ = sqlread.words(mut r, "if not exists") || sqlread.words(mut r, "if exists")
+            let _ = sqlread.words(mut r, "only")
+            if let Ok(path) = sqlread.dotted(mut r) {
+                unknown(mut s, path)
+            }
+        } else {
+            sqlread.skip(mut r)
+        }
+    }
+}
+
+fn rename(mut s: Schema, from: List[sqlread.Name], to: List[sqlread.Name]) {
+    let a = table_key(s.dialect, from)
+    // (the new name is in the schema the table is in)
+    let to = if to.len() == 1 { from.take(from.len() - 1) + to } else { to }
+    if let Some(t) = s.tables.get(a) {
+        s.tables.remove(a)
+        s.tables[table_key(s.dialect, to)] = { t with name: to.map(|n| n.text).join(".") }
+    }
+}
+
+fn create(mut s: Schema, mut r: sqlread.Reader) -> Done {
+    let _ = sqlread.words(mut r, "or replace")
+    while sqlread.words(mut r, "temp") || sqlread.words(mut r, "temporary") || sqlread.words(mut r, "unlogged") || sqlread.words(mut r, "global") || sqlread.words(mut r, "local") || sqlread.words(mut r, "recursive") {}
+    if sqlread.words(mut r, "type") {
+        let path = sqlread.dotted(mut r)?
+        let n = path[path.len() - 1]
+        s.types[n.key] = KOther(n.text)
+        return Ok(())
+    }
+    if sqlread.words(mut r, "domain") {
+        let path = sqlread.dotted(mut r)?
+        let _ = sqlread.words(mut r, "as")
+        let base = sqlread.type_name(mut r)?
+        let key = path[path.len() - 1].key
+        s.types[key] = kind_of(s, base)
+        while !sqlread.ended(r) {
+            if sqlread.words(mut r, "not null") {
+                s.never.push(key)
+            } else if sqlread.words(mut r, "default") {
+                s.given.push(key)
+            } else {
+                sqlread.skip(mut r)
+            }
+        }
+        return Ok(())
+    }
+    if sqlread.words(mut r, "virtual table") || sqlread.words(mut r, "foreign table") {
+        let _ = sqlread.words(mut r, "if not exists")
+        unknown(mut s, sqlread.dotted(mut r)?)
+        return Ok(())
+    }
+    if sqlread.words(mut r, "table") {
+        let keep = sqlread.words(mut r, "if not exists")
+        let path = sqlread.dotted(mut r)?
+        if keep && s.tables.contains(table_key(s.dialect, path)) {
+            return Ok(())
+        }
+        unknown(mut s, path)
+        let cols = columns(s, mut r)?
+        if let Some(cols) = cols {
+            s.tables[table_key(s.dialect, path)] = Table { name: path.map(|n| n.text).join("."), cols: Some(cols), view: None, named: [], fills: false }
+        }
+        return Ok(())
+    }
+    // a view, after what MySQL puts before the word
+    while !sqlread.ended(r) && !sqlread.word(r, "view") && !sqlread.word(r, "trigger") && !sqlread.word(r, "function") && !sqlread.word(r, "procedure") && !sqlread.word(r, "index") {
+        sqlread.skip(mut r)
+    }
+    if sqlread.words(mut r, "view") {
+        let _ = sqlread.words(mut r, "if not exists")
+        let path = sqlread.dotted(mut r)?
+        unknown(mut s, path)
+        let named = if sqlread.sym(r, "(") { sqlread.names(mut r)? } else { [] }
+        while !sqlread.ended(r) && !sqlread.words(mut r, "as") {
+            sqlread.skip(mut r)
+        }
+        let q = sqlread.query(mut r)?
+        let key = table_key(s.dialect, path)
+        s.tables[key] = { s.tables[key] with view: Some(q), named }
+        return Ok(())
+    }
+    if sqlread.words(mut r, "trigger") {
+        // ON its table
+        while !sqlread.ended(r) {
+            if sqlread.words(mut r, "on") {
+                let key = table_key(s.dialect, sqlread.dotted(mut r)?)
+                if let Some(t) = s.tables.get(key) {
+                    s.tables[key] = { t with fills: true }
+                }
+                return Ok(())
+            }
+            sqlread.skip(mut r)
+        }
+    }
+    Ok(())
+}
+
+// ---------- columns ----------
+
+// The columns of a CREATE TABLE, from after its name; None when it takes them
+// from a query.
+fn columns(s: Schema, mut r: sqlread.Reader) -> Result[Option[List[Col]], sqlread.Fail] {
+    if sqlread.words(mut r, "partition of") {
+        let of = sqlread.dotted(mut r)?
+        return Ok(s.tables.get(table_key(s.dialect, of)).flat_map(|t| t.cols))
+    }
+    if sqlread.words(mut r, "like") {
+        let of = sqlread.dotted(mut r)?
+        return Ok(s.tables.get(table_key(s.dialect, of)).flat_map(|t| t.cols))
+    }
+    if !sqlread.symbol(mut r, "(") {
+        return Ok(None)
+    }
+    let mut cols: List[Col] = []
+    let mut keys: List[Str] = []
+    while !sqlread.sym(r, ")") {
+        if sqlread.words(mut r, "like") {
+            let of = sqlread.dotted(mut r)?
+            match s.tables.get(table_key(s.dialect, of)).flat_map(|t| t.cols) {
+                Some(more) => {
+                    cols = cols + more
+                },
+                None => {
+                    return Ok(None)
+                },
+            }
+            past_part(mut r)
+        } else if is_constraint(r) {
+            keys = keys + primary_key(mut r)?
+        } else {
+            let (c, key) = column(s, mut r)?
+            cols.push(c)
+            if key { keys.push(c.key) }
+        }
+        if !sqlread.symbol(mut r, ",") { break }
+    }
+    sqlread.expect(mut r, ")")?
+    if sqlread.words(mut r, "inherits") {
+        let _ = sqlread.symbol(mut r, "(")
+        while true {
+            let of = sqlread.dotted(mut r)?
+            match s.tables.get(table_key(s.dialect, of)).flat_map(|t| t.cols) {
+                Some(more) => {
+                    let own = cols.map(|c| c.key)
+                    cols = more.filter(|c| !own.contains(c.key)) + cols
+                },
+                None => {
+                    return Ok(None)
+                },
+            }
+            if !sqlread.symbol(mut r, ",") { break }
+        }
+    }
+    // (a table with columns of its own and of a query)
+    while !sqlread.ended(r) {
+        if sqlread.word(r, "select") {
+            return Ok(None)
+        }
+        sqlread.skip(mut r)
+    }
+    Ok(Some(keyed(s.dialect, cols, keys)))
+}
+
+// `cols` with the primary key `keys`, which holds no NULL. SQLite numbers the
+// rows of a table by its one `INTEGER PRIMARY KEY`.
+fn keyed(d: sqlread.Dialect, cols: List[Col], keys: List[Str]) -> List[Col] {
+    cols.map(|c| if !keys.contains(c.key) { c } else if d == Lite && keys.len() == 1 && c.typed == "integer" {
+        { c with null: false, given: true, auto: true }
+    } else {
+        { c with null: false }
+    })
+}
+
+// Whether a constraint of the table comes next, not a column.
+fn is_constraint(r: sqlread.Reader) -> Bool {
+    if ["constraint", "primary", "foreign", "check", "exclude"].any(|w| sqlread.word(r, w)) {
+        return true
+    }
+    let next = r.toks[(r.pos + 1).min(r.toks.len() - 1)]
+    if sqlread.word(r, "unique") {
+        return next.text == "(" || ["key", "index", "nulls"].contains(next.key) || r.dialect == MySql
+    }
+    r.dialect == MySql && ["key", "index", "fulltext", "spatial"].any(|w| sqlread.word(r, w))
+}
+
+// Past a constraint; its columns when it is the primary key.
+fn primary_key(mut r: sqlread.Reader) -> Result[List[Str], sqlread.Fail] {
+    if sqlread.words(mut r, "constraint") && !sqlread.word(r, "primary") {
+        sqlread.skip(mut r)
+    }
+    let mut out: List[Str] = []
+    if sqlread.words(mut r, "primary key") {
+        while !sqlread.sym(r, "(") && !sqlread.ended(r) && !sqlread.sym(r, ",") && !sqlread.sym(r, ")") {
+            sqlread.skip(mut r)
+        }
+        if sqlread.symbol(mut r, "(") {
+            while !sqlread.symbol(mut r, ")") && !sqlread.ended(r) {
+                let n = sqlread.name(mut r)?
+                out.push(n.key)
+                if sqlread.sym(r, "(") { sqlread.skip_group(mut r)? }
+                while !sqlread.sym(r, ",") && !sqlread.sym(r, ")") && !sqlread.ended(r) { sqlread.skip(mut r) }
+                let _ = sqlread.symbol(mut r, ",")
+            }
+        }
+    }
+    past_part(mut r)
+    Ok(out)
+}
+
+// To the `,` or `)` that ends this part of a list, or the end.
+fn past_part(mut r: sqlread.Reader) {
+    while !sqlread.ended(r) && !sqlread.sym(r, ",") && !sqlread.sym(r, ")") {
+        if sqlread.sym(r, "(") {
+            if sqlread.skip_group(mut r).is_err() { return }
+        } else {
+            sqlread.skip(mut r)
+        }
+    }
+}
+
+// The words that end a column's type.
+fn after_type(w: Str) -> Bool {
+    ["constraint", "primary", "not", "null", "default", "unique", "references", "check", "generated", "collate", "auto_increment", "autoincrement", "comment", "on", "as", "storage", "compression", "key", "first", "after", "visible", "invisible", "charset", "using", "stored", "virtual", "identity"].contains(w)
+}
+
+// A column and what is said of it, and whether it is the primary key.
+fn column(s: Schema, mut r: sqlread.Reader) -> Result[(Col, Bool), sqlread.Fail] {
+    let n = sqlread.name(mut r)?
+    let mut typed: List[Str] = []
+    let mut array = false
+    while !sqlread.ended(r) && !sqlread.sym(r, ",") && !sqlread.sym(r, ")") {
+        let t = r.toks[r.pos]
+        if t.sort == QWord && (after_type(t.key) || t.key == "character" && r.toks[r.pos + 1].key == "set") {
+            break
+        }
+        if t.text == "(" {
+            sqlread.skip_group(mut r)?
+            continue
+        }
+        if t.text == "[" || t.key == "array" { array = true }
+        if t.sort == QSymbol && t.text == "." {
+            typed = []
+        } else if t.sort == QWord || t.sort == QName {
+            typed.push(t.key)
+        }
+        sqlread.skip(mut r)
+    }
+    let ty = typed.join(" ") + if array { "[]" } else { "" }
+    let serial = ty.contains("serial") && s.dialect != Lite
+    let mut c = Col { name: n.text, key: n.key, kind: kind_of(s, ty), typed: ty, null: !serial && !s.never.contains(ty), given: serial || s.given.contains(ty), auto: serial && s.dialect == MySql, made: false }
+    let mut key = false
+    while !sqlread.ended(r) && !sqlread.sym(r, ",") && !sqlread.sym(r, ")") {
+        if sqlread.sym(r, "(") {
+            sqlread.skip_group(mut r)?
+        } else if sqlread.words(mut r, "not null") {
+            c.null = false
+        } else if sqlread.words(mut r, "primary key") {
+            key = true
+        } else if sqlread.words(mut r, "default") {
+            c.given = true
+            // (`DEFAULT NULL` is no NULL constraint, and a default can be a call)
+            sqlread.skip(mut r)
+        } else if sqlread.words(mut r, "auto_increment") {
+            c.given = true
+            c.auto = true
+        } else if sqlread.words(mut r, "on update") || sqlread.words(mut r, "on delete") {
+            // (`ON DELETE SET DEFAULT` gives it none)
+            let _ = sqlread.words(mut r, "set")
+            sqlread.skip(mut r)
+        } else if sqlread.words(mut r, "generated") {
+            let _ = sqlread.words(mut r, "always") || sqlread.words(mut r, "by default")
+            let _ = sqlread.words(mut r, "on null")
+            if sqlread.words(mut r, "as identity") {
+                c.null = false
+                c.given = true
+            } else {
+                c.made = true
+                c.given = true
+            }
+        } else if sqlread.words(mut r, "as") {
+            c.made = true
+            c.given = true
+        } else {
+            sqlread.skip(mut r)
+        }
+    }
+    Ok((c, key))
+}
+
+// What a column of the type `t`, in lower case, holds.
+pub fn kind_of(s: Schema, t: Str) -> Kind {
+    let has = |ws: List[Str]| ws.any(|w| t.contains(w))
+    let first = t.split(" ")[0]
+    match s.dialect {
+        // SQLite's own rules, by what is in the name; a column of another
+        // type holds whatever it is given
+        Lite => if has(["int"]) {
+            KWhole(64)
+        } else if has(["char", "clob", "text"]) {
+            KText
+        } else if t == "blob" {
+            KBlob
+        } else if has(["real", "floa", "doub"]) {
+            KReal
+        } else if has(["bool"]) {
+            KTruth
+        } else {
+            KAny
+        },
+        Postgres => if t.ends_with("[]") {
+            KOther(t)
+        } else if let Some(k) = s.types.get(t) {
+            k
+        } else {
+            match t {
+                "smallint" | "int2" | "smallserial" | "serial2" => KWhole(16),
+                "integer" | "int" | "int4" | "serial" | "serial4" | "oid" => KWhole(32),
+                "bigint" | "int8" | "bigserial" | "serial8" => KWhole(64),
+                "real" | "float4" | "float8" | "float" | "double precision" => KReal,
+                "numeric" | "decimal" | "dec" => KDec,
+                "text" | "varchar" | "char" | "character" | "character varying" | "char varying" | "bpchar" | "name" | "citext" => KText,
+                "boolean" | "bool" => KTruth,
+                "bytea" => KBlob,
+                "" => KAny,
+                _ => KOther(t),
+            }
+        },
+        MySql => match first {
+            "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "year" => KWhole(32),
+            "bit" => KAny,
+            "bigint" | "serial" | "signed" | "unsigned" => KWhole(64),
+            "bool" | "boolean" => KTruth,
+            "float" | "double" | "real" => KReal,
+            "decimal" | "numeric" | "dec" | "fixed" => KDec,
+            "char" | "character" | "varchar" | "nchar" | "nvarchar" | "national" | "tinytext" | "text" | "mediumtext" | "longtext" | "long" => KText,
+            "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => KBlob,
+            "" => KAny,
+            _ => KOther(t),
+        },
+    }
+}
+
+// ---------- ALTER TABLE ----------
+
+fn alter(mut s: Schema, mut r: sqlread.Reader) -> Done {
+    let d = s.dialect
+    let _ = sqlread.words(mut r, "if exists")
+    let _ = sqlread.words(mut r, "only")
+    let path = sqlread.dotted(mut r)?
+    let _ = sqlread.symbol(mut r, "*")
+    let key = table_key(d, path)
+    let Some(t) = s.tables.get(key) else { return Ok(()) }
+    let Some(had) = t.cols else {
+        if sqlread.words(mut r, "rename to") { rename(mut s, path, sqlread.dotted(mut r)?) }
+        return Ok(())
+    }
+    // until all of it is read, nothing is known of the columns
+    s.tables[key] = { t with cols: None }
+    let mut cols = had
+    while true {
+        if sqlread.words(mut r, "rename to") || sqlread.words(mut r, "rename as") {
+            let to = sqlread.dotted(mut r)?
+            s.tables[key] = { t with cols: Some(cols) }
+            rename(mut s, path, to)
+            return Ok(())
+        }
+        if sqlread.words(mut r, "set schema") {
+            let to = sqlread.name(mut r)?
+            s.tables[key] = { t with cols: Some(cols) }
+            rename(mut s, path, [to, path[path.len() - 1]])
+            return Ok(())
+        }
+        if sqlread.words(mut r, "rename constraint") || sqlread.words(mut r, "rename index") || sqlread.words(mut r, "rename key") {
+            past_part(mut r)
+        } else if sqlread.words(mut r, "rename") {
+            let _ = sqlread.words(mut r, "column")
+            let a = sqlread.name(mut r)?
+            if !sqlread.words(mut r, "to") { return Err(sqlread.Fail { tok: r.pos, want: "TO" }) }
+            let b = sqlread.name(mut r)?
+            cols = cols.map(|c| if c.key == a.key { { c with name: b.text, key: b.key } } else { c })
+        } else if sqlread.words(mut r, "add") {
+            let column_word = sqlread.words(mut r, "column")
+            let keep = sqlread.words(mut r, "if not exists")
+            if !column_word && is_constraint(r) {
+                let keys = primary_key(mut r)?
+                cols = if keys.is_empty() { cols } else {
+                    cols.map(|c| if keys.contains(c.key) { { c with null: false } } else { c })
+                }
+            } else if sqlread.symbol(mut r, "(") {
+                while true {
+                    let (c, is_key) = column(s, mut r)?
+                    cols = cols + keyed(d, [c], if is_key { [c.key] } else { [] })
+                    if !sqlread.symbol(mut r, ",") { break }
+                }
+                sqlread.expect(mut r, ")")?
+            } else {
+                let (c, is_key) = column(s, mut r)?
+                if !(keep && cols.any(|o| o.key == c.key)) {
+                    cols = cols + keyed(d, [c], if is_key { [c.key] } else { [] })
+                }
+            }
+        } else if sqlread.words(mut r, "drop constraint") || sqlread.words(mut r, "drop primary key") || sqlread.words(mut r, "drop index") || sqlread.words(mut r, "drop key") || sqlread.words(mut r, "drop foreign key") || sqlread.words(mut r, "drop check") {
+            past_part(mut r)
+        } else if sqlread.words(mut r, "drop") {
+            let _ = sqlread.words(mut r, "column")
+            let _ = sqlread.words(mut r, "if exists")
+            let n = sqlread.name(mut r)?
+            cols = cols.filter(|c| c.key != n.key)
+            past_part(mut r)
+        } else if sqlread.words(mut r, "modify") || sqlread.words(mut r, "change") {
+            let change = r.toks[r.pos - 1].key == "change"
+            let _ = sqlread.words(mut r, "column")
+            let old = if change { (sqlread.name(mut r)?).key } else { r.toks[r.pos].key }
+            let (c, _) = column(s, mut r)?
+            // (a column of the primary key stays one)
+            let as_key = |o: Col| if d == MySql && !o.null { { c with null: c.null && !o.auto } } else { c }
+            cols = cols.map(|o| if o.key == old { as_key(o) } else { o })
+        } else if sqlread.words(mut r, "alter") {
+            let _ = sqlread.words(mut r, "column")
+            let n = sqlread.name(mut r)?
+            let mut change = |c: Col| c
+            if sqlread.words(mut r, "set not null") {
+                change = |c: Col| { c with null: false }
+            } else if sqlread.words(mut r, "drop not null") {
+                change = |c: Col| { c with null: true }
+            } else if sqlread.words(mut r, "set default") {
+                change = |c: Col| { c with given: true }
+            } else if sqlread.words(mut r, "drop default") || sqlread.words(mut r, "drop identity") {
+                change = |c: Col| { c with given: false }
+            } else if sqlread.words(mut r, "add generated") {
+                change = |c: Col| { c with null: false, given: true }
+            } else if sqlread.words(mut r, "drop expression") {
+                change = |c: Col| { c with made: false, given: false }
+            } else if sqlread.words(mut r, "type") || sqlread.words(mut r, "set data type") {
+                let ty = sqlread.type_name(mut r)?
+                let kind = kind_of(s, ty)
+                change = |c: Col| { c with kind, typed: ty }
+            }
+            let done = change
+            cols = cols.map(|c| if c.key == n.key { done(c) } else { c })
+            past_part(mut r)
+        } else {
+            // what says nothing of columns
+            past_part(mut r)
+        }
+        if !sqlread.symbol(mut r, ",") { break }
+    }
+    s.tables[key] = { t with cols: Some(cols) }
+    Ok(())
+}
+
+// ---------- tests ----------
+
+fn shown(s: Schema) -> List[Str] {
+    s.tables.entries().sort_by(|e| e.0).map(|e| e.0 + match e.1.cols {
+        Some(cs) => "(" + cs.map(|c| c.name + (if c.null { "?" } else { "" }) + (if c.given { "=" } else { "" })).join(", ") + ")",
+        None => " ...",
+    })
+}
+
+test "a schema is what its migrations leave" {
+    let files = [
+        ("10_last.sql", "ALTER TABLE users RENAME TO people; DROP TABLE gone;"),
+        ("2_more.sql", "ALTER TABLE users ADD COLUMN age int, DROP COLUMN nick, ALTER name SET NOT NULL; CREATE TABLE gone (x int);"),
+        ("1_first.sql", "-- the first; of them\nCREATE TABLE users (id bigserial PRIMARY KEY, name text, nick varchar(20) DEFAULT ');', UNIQUE (name));"),
+        ("2_more.down.sql", "DROP TABLE users"),
+    ]
+    assert_eq(shown(read(Postgres, "migrations", files)), ["people(id=, name, age?)"])
+}
+
+test "what pg_dump writes" {
+    let text = "SET search_path = '';\nCREATE TABLE public.todos (\n    id bigint NOT NULL,\n    title character varying(20) NOT NULL,\n    at timestamp with time zone DEFAULT now()\n);\nALTER TABLE public.todos OWNER TO app;\nALTER TABLE ONLY public.todos ALTER COLUMN id SET DEFAULT nextval('public.todos_id_seq'::regclass);\nALTER TABLE ONLY public.todos ADD CONSTRAINT todos_pkey PRIMARY KEY (id);"
+    let s = read(Postgres, "schema.sql", [("schema.sql", text)])
+    assert_eq(shown(s), ["todos(id=, title, at?=)"])
+    assert_eq((s.tables["todos"].cols ?? []).map(|c| c.typed), ["bigint", "character varying", "timestamp with time zone"])
+}
+
+test "a trigger's body is part of its statement" {
+    let text = "CREATE TABLE t (key TEXT PRIMARY KEY, n INTEGER NOT NULL);\nCREATE TRIGGER x AFTER INSERT ON t BEGIN UPDATE t SET n = CASE WHEN n > 1 THEN 1 ELSE 2 END; DELETE FROM t; END;\nCREATE TABLE u (id INTEGER PRIMARY KEY)"
+    assert_eq(shown(read(Lite, "", [("1.sql", text)])), ["t(key, n)", "u(id=)"])
+}
+
+test "MySQL's own forms" {
+    let text = "CREATE TABLE `t` (`id` int unsigned NOT NULL AUTO_INCREMENT, `s` enum('a','b') CHARACTER SET utf8mb4 DEFAULT NULL, KEY `k` (`s`), PRIMARY KEY (`id`)) ENGINE=InnoDB; # done\nALTER TABLE t MODIFY s varchar(3) NOT NULL AFTER id, CHANGE COLUMN id key_id bigint NOT NULL AUTO_INCREMENT"
+    assert_eq(shown(read(MySql, "", [("1.sql", text)])), ["t(key_id=, s)"])
+}
+
+test "what is not understood is known by name" {
+    let text = "CREATE TABLE a AS SELECT 1; DO $$ BEGIN CREATE TABLE IF NOT EXISTS b (x int); END $$; CREATE VIRTUAL TABLE c USING fts5(x)"
+    assert_eq(shown(read(Postgres, "", [("1.sql", text)])), ["a ...", "b ...", "c ..."])
+}

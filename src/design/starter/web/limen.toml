@@ -9,6 +9,11 @@ listen = "127.0.0.1:8080"
 env = "ADDRESS"
 fs = "data"
 
+# Each query is checked against the tables these migrations make, when
+# the program is built.
+[sql]
+sqlite = "migrations"
+
 # `limen deploy` makes an image and Kubernetes YAML from the program and what
 # follows (README.md).
 [deploy]

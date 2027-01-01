@@ -53,6 +53,8 @@ pub struct Program {
     // library's: what each dependency and each std module may take
     pub manifest: Option[package.Manifest],
     pub std_manifest: Option[package.Manifest],
+    // what [sql] in limen.toml names, read
+    pub schemas: List[Tables],
     // the program's own modules that [modules] in limen.toml limits
     pub limited: List[Limited],
     // the id the checker can give the next expression it makes
@@ -71,6 +73,38 @@ pub struct Program {
     pub cache: Cache,
     // with `lazy`, where each module is, for `load_part`
     pub placed: List[Placed],
+}
+
+// The SQL that makes the tables of the database that the std module `module`
+// talks to: the files, and where they are as limen.toml has it.
+pub struct Tables {
+    pub module: Str,
+    pub from: Str,
+    pub files: List[(Str, Str)],
+}
+
+// What the lines of [sql] in `m` name, read, each with the input it is. A path
+// is as an embed's is: in the package, or under an embed root.
+pub fn schemas(fs: Fs, place: disk.Place, m: package.Manifest) -> Result[List[(Tables, Input)], diag.Diag] {
+    let mut out: List[(Tables, Input)] = []
+    let dir = paths.dirname(m.path)
+    let roots = Some([dir] + m.embed_roots.map(|r| r.1))
+    for (module, path, span) in m.schemas {
+        let name = if fs.is_dir(place.locate(paths.concat(dir, path))) { "embed_dir" } else { "embed" }
+        let found = embeds.read(fs, place, m.path, roots, name, path)
+        let files = match found {
+            Text(t) => [(paths.basename(path), t)],
+            Files(fs) => fs.filter(|f| f.0.ends_with(".sql")),
+            Problem(why) => {
+                return Err(diag.error("E0321", span, "[sql]: {why}"))
+            },
+        }
+        if files.is_empty() {
+            return Err(diag.error("E0321", span, "[sql]: `{path}` has no .sql files"))
+        }
+        out.push((Tables { module, from: path, files }, Embed(m.path, roots, embeds.Call { key: "[sql] " + module, name, path, found })))
+    }
+    Ok(out)
 }
 
 // A module of the program's own and the line of [modules] in limen.toml that
@@ -176,7 +210,7 @@ pub enum Input {
 }
 
 pub fn failed(files: List[diag.Source], diags: List[diag.Diag]) -> Program {
-    Program { items: [], diags, warnings: [], files, packages: [], uses: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, limited: [], next_id: 0, forwarders: [], alias_uses: [], inputs: None, only: "", cache: no_cache(), placed: [] }
+    Program { items: [], diags, warnings: [], files, packages: [], uses: [], std_modules: [], embedded: [], manifest: None, std_manifest: None, schemas: [], limited: [], next_id: 0, forwarders: [], alias_uses: [], inputs: None, only: "", cache: no_cache(), placed: [] }
 }
 
 // What finding modules needs, the same for the whole load.
@@ -539,6 +573,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, h
     let mut root = paths.dirname(path)
     let found_toml = if how.packages { find_manifest(fs, place, path) } else { None }
     let mut inputs = [Toml(found_toml)]
+    let mut tables: List[Tables] = []
     if let Some(toml) = found_toml {
         let src = match fs.read(place.locate(toml)) {
             Ok(src) => src,
@@ -580,6 +615,15 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, h
                 return failed(files, [diag.error("E0321", l.span, "`{l.name}` in [modules] names no {what} (looked for {wanted})").note("if it has another name now, use that; if it is gone, remove the line")])
             }
             inputs.push(there)
+        }
+        match schemas(fs, place, m) {
+            Ok(found) => {
+                tables = found.map(|t| t.0)
+                inputs = inputs + found.map(|t| t.1)
+            },
+            Err(d) => {
+                return failed(files, [d])
+            },
         }
         // every package of the program, its dependencies' own included:
         // git ones fetched or found in the cache and checked against
@@ -734,7 +778,7 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, h
         })
     } else { [] }
     let _ = phases.mark(tm, "rename", t0)
-    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, uses, std_modules, embedded: st.embedded, manifest, std_manifest, limited, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), only: "", cache: Cache { parses: loading.parses, renamed: if reused { setup.how.cache.flat_map(|c| c.renamed) } else { renamed } }, placed }
+    Program { items: items + promoted, diags: [], warnings: st.warnings, files: loading.files, packages, uses, std_modules, embedded: st.embedded, manifest, std_manifest, schemas: tables, limited, next_id, forwarders: names, alias_uses: st.alias_uses, inputs: Some(inputs), only: "", cache: Cache { parses: loading.parses, renamed: if reused { setup.how.cache.flat_map(|c| c.renamed) } else { renamed } }, placed }
 }
 
 // Some modules of a program that an earlier build loaded whole

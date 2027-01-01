@@ -1,0 +1,45 @@
+use postgres
+
+struct User {
+    id: Int,
+    email: Str,
+    nick: Str,
+    balance: Float,
+    name: Str,
+}
+
+fn column(db: postgres.Db, word: Str) -> Result[List[postgres.Row], IoError] {
+    db.query(postgres"
+        SELECT id FROM users
+        WHERE emial = {word}")
+}
+
+fn table(db: postgres.Db) -> Result[List[postgres.Row], IoError] {
+    db.query(postgres"SELECT id FROM post")
+}
+
+fn types(db: postgres.Db, id: Str, title: Option[Str]) -> Result[Int, IoError] {
+    db.exec(postgres"UPDATE posts SET title = {title} WHERE id = {id}")
+}
+
+fn left_out(db: postgres.Db, title: Str) -> Result[Int, IoError] {
+    db.exec(postgres"INSERT INTO posts (title) VALUES ({title})")
+}
+
+fn quoted(db: postgres.Db, word: Str) -> Result[Int, IoError] {
+    db.exec(postgres"DELETE FROM users WHERE nick LIKE '%{word}%'")
+}
+
+fn name(db: postgres.Db, table: Str) -> Result[Int, IoError] {
+    db.exec(postgres"DELETE FROM {table}")
+}
+
+fn rows(db: postgres.Db) -> Result[List[User], IoError] {
+    db.all(postgres"SELECT id, email, nick, balance FROM users")
+}
+
+fn unread(db: postgres.Db) -> Result[Int, IoError] {
+    db.exec(postgres"DELETE FROM users WHERE")
+}
+
+fn main(root: Root) {}

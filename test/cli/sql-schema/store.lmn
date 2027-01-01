@@ -1,0 +1,48 @@
+// Queries that are right.
+use postgres
+
+pub type Id = Int where 1..=1000000000
+
+pub struct User {
+    pub id: Int,
+    pub email: Str,
+    pub name: Option[Str] @key("nick"),
+    pub admin: Bool,
+}
+
+pub struct Counted {
+    pub nick: Str,
+    pub posts: Int,
+    pub latest: Option[Str],
+}
+
+pub fn user(db: postgres.Db, id: Id) -> Result[Option[User], IoError] {
+    db.one(postgres"SELECT * FROM users WHERE id = {id}")
+}
+
+pub fn counted(db: postgres.Db, word: Str, limit: Int) -> Result[List[Counted], IoError] {
+    db.all(postgres"
+        SELECT u.nick, count(p.id) AS posts, max(p.made_at) AS latest
+        FROM users u LEFT JOIN posts p ON p.user_id = u.id
+        WHERE u.nick IS NOT NULL AND u.email ILIKE {"%" + word + "%"}
+        GROUP BY u.id ORDER BY posts DESC LIMIT {limit}")
+}
+
+pub fn add(db: postgres.Db, email: Str, nick: Option[Str]) -> Result[Int, IoError] {
+    db.exec(postgres"INSERT INTO users (email, nick) VALUES ({email}, {nick}) ON CONFLICT (email) DO UPDATE SET nick = excluded.nick")
+}
+
+// A condition made of parts, a table by a name known when it runs, a table the
+// program makes, and one in a query that is not checked.
+pub fn parts(db: postgres.Db, only: Option[Str], table: Str) -> Result[Int, IoError] {
+    let found = match only {
+        Some(email) => postgres"email = {email}",
+        None => postgres"true",
+    }
+    let n = db.exec(postgres"DELETE FROM users WHERE {found} AND NOT admin")?
+    let _ = db.exec(postgres"DELETE FROM {postgres.ident(table)}")?
+    let _ = db.exec(postgres"CREATE TEMP TABLE seen (id bigint)")?
+    let _ = db.exec(postgres"INSERT INTO seen SELECT id FROM posts")?
+    let _ = db.exec(postgres.raw("DELETE FROM elsewhere"))?
+    Ok(n)
+}

@@ -1,0 +1,6 @@
+[package]
+name = "lite"
+
+[sql]
+sqlite = "schema.sql"
+mysql = "my"

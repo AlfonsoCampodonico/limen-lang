@@ -89,7 +89,7 @@ fn secretly(g: Gen, f: Str, r: types.Ty) -> ast.Expr {
 }
 
 // R, for the type with these type arguments.
-fn rep_at(c: Conv, args: List[types.Ty]) -> types.Ty {
+pub fn rep_at(c: Conv, args: List[types.Ty]) -> types.Ty {
     field_ty(c.pars.zip(args), c.rep) ?? TErr
 }
 
@@ -286,7 +286,7 @@ fn written_all(g: Gen, ts: List[types.Ty]) -> Result[List[ast.TyExpr], Str] {
 
 // The type of a declared field or payload, with the declaration's type
 // parameters replaced by `env`.
-fn field_ty(env: List[(Str, types.Ty)], t: ast.TyExpr) -> Result[types.Ty, Str] {
+pub fn field_ty(env: List[(Str, types.Ty)], t: ast.TyExpr) -> Result[types.Ty, Str] {
     match t.desc {
         TyUnit => Ok(TUnit),
         TyName(n, []) if env.any(|p| p.0 == n) => Ok(env.find(|p| p.0 == n).map(|p| p.1) ?? TErr),
@@ -1430,7 +1430,7 @@ fn json_read(g: Gen, t: types.Ty, other: ast.Expr) -> Result[(ast.Block, Gen), F
 // ---------- SQL rows ----------
 
 // The helper suffix for a column type, if `t` is one.
-fn column(t: types.Ty) -> Option[Str] {
+pub fn column(t: types.Ty) -> Option[Str] {
     match bare(t) {
         TInt => Some("int"),
         TFixed(sg, n) => Some(types.fixed_name(sg, n).to_lower()),
@@ -1449,7 +1449,7 @@ fn short(n: Str) -> Str {
 
 // The key of the field `f` of `sd` outside Limen: its `as "key"`, or its
 // name.
-fn key_of(sd: ast.StructDecl, f: Str) -> Str {
+pub fn key_of(sd: ast.StructDecl, f: Str) -> Str {
     for x in sd.fields {
         if x.name == f {
             return ast.field_key(x)
@@ -2365,7 +2365,7 @@ fn target(g: Gen, d: ast.FnDecl, te: ast.TyExpr) -> Option[(Str, List[ast.TyExpr
 }
 
 // A type with every variable the checker linked replaced by its type.
-fn deep(s: types.Subst, t: types.Ty) -> types.Ty {
+pub fn deep(s: types.Subst, t: types.Ty) -> types.Ty {
     let all = |ts: List[types.Ty]| ts.map(|x| deep(s, x))
     match s.repr(t) {
         // a refined type converts as a named type through its functions

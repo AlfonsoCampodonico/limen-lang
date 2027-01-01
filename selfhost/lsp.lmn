@@ -12,6 +12,7 @@
 use ast
 use builtins
 use consts
+use derive
 use diag
 use disk
 use doc
@@ -30,6 +31,7 @@ use parser
 use phases
 use paths
 use prelude
+use queries
 use refs
 use sources
 use typecheck
@@ -265,7 +267,10 @@ fn analyze(sv: Server, st: State, path: Str, text: Str, overlay: Map[Str, Str], 
         _ => true,
     })
     let program = refs.Program { files, state: c.state, items: own, alias_uses: p.alias_uses }
-    Analysis { loaded: Some(p), checked: Some(c), program: Some(program), all: p.warnings + c.diags, files, cache: p.cache }
+    let asked = if p.schemas.is_empty() || c.diags.any(|d| !d.warning) { [] } else {
+        queries.problems(p, c, derive.conversions(p.items, c).convs, if whole { None } else { Some(0) })
+    }
+    Analysis { loaded: Some(p), checked: Some(c), program: Some(program), all: p.warnings + c.diags + asked, files, cache: p.cache }
 }
 
 // What an analysis of the document at `path` leaves for the next.

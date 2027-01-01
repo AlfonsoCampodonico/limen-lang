@@ -78,6 +78,7 @@ use platforms
 use prelude
 use prune
 use pure
+use queries
 use quick
 use reach
 use registry
@@ -587,6 +588,15 @@ fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How) -> Front {
         let diags = conv.diags.filter(|d| !d.warning) + p.warnings + conv.diags.filter(|d| d.warning) + c.diags.filter(|d| d.warning)
         return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
     }
+    // the queries, against the tables that [sql] in limen.toml names
+    let p = if c.diags.all(|d| d.warning) {
+        let asked = queries.problems(p, c, conv.convs)
+        if asked.any(|d| !d.warning) {
+            let diags = asked.filter(|d| !d.warning) + p.warnings + asked.filter(|d| d.warning) + c.diags
+            return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [] }
+        }
+        { p with warnings: p.warnings + asked }
+    } else { p }
     let (p, c) = match json {
         _ if c.diags.all(|d| d.warning) => match derive.expand(json, yaml, toml, rows, proto, grpc, shape, p.items, c, conv.convs, p.packages.map(|x| x.0)) {
             None => {
@@ -4088,7 +4098,11 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
         }
     }
     let part = match loaded {
-        Some(p) => Some(part_checked(tm, { w with owners }, p, files, want, full, copies, m.dev)?),
+        Some(p) => {
+            // (the files that [sql] names are as they were: `w.asked`)
+            let p = { p with schemas: schemas_of(cx, file)?, std_modules: w.placed.filter(|x| want.contains(x.file) && files[x.file].path.starts_with("<std>/")).map(|x| (x.name, paths.basename(files[x.file].path).replace(".lmn", ""))) }
+            Some(part_checked(tm, { w with owners }, p, files, want, full, copies, m.dev)?)
+        },
         None => None,
     }
     let t0 = phases.now(tm)
@@ -4298,6 +4312,15 @@ fn linked(cx: Ctx, how: Str, exe: Str, from: Str) -> List[Str] {
     }
 }
 
+// What [sql] of the limen.toml of `file` names, read; None when it cannot be.
+fn schemas_of(cx: Ctx, file: Str) -> Option[List[loader.Tables]] {
+    let Some(toml) = loader.find_manifest(cx.fs, cx.place, file) else { return Some([]) }
+    let src = cx.fs.read(cx.place.locate(toml)).ok()?
+    if !src.contains("sql") { return Some([]) }
+    let m = package.parse(0, toml, src).ok()?
+    loader.schemas(cx.fs, cx.place, m).ok().map(|ts| ts.map(|t| t.0))
+}
+
 // The files `want` of the program `w`, as `loader.load_part` gave them (`p`),
 // checked; None when there is a mistake in them. Only those in
 // `full` have their bodies, and with `copies` (a release build's) those have
@@ -4321,6 +4344,10 @@ fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: Li
     let c = typecheck.check(p, methods, how)
     let conv = derive.conversions(p.items, c)
     if (c.diags + conv.diags).any(|d| !d.warning) {
+        return None
+    }
+    let asked = queries.problems(p, c, conv.convs)
+    if asked.any(|d| !dev || !d.warning) {
         return None
     }
     // whether a dependency may have what a bound gives it, all the program

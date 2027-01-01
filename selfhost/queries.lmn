@@ -1,0 +1,324 @@
+// The program's queries against its database's tables: each `sql"..."`,
+// `postgres"..."` and `mysql"..."` of the program's own modules, when [sql] in
+// limen.toml says where the SQL that makes the tables is.
+//
+//     [sql]
+//     postgres = "migrations"
+//
+// The SQL itself is read by selfhost/sqlread.lmn, the tables are found by
+// selfhost/sqlschema.lmn, and selfhost/sqlcheck.lmn says what is wrong. Here are
+// the types of a query's values, the struct `db.all` and `db.one` read its
+// rows into, and the place in the source each message goes to.
+//
+// What is wrong is E0172. A query that cannot be read is W0007, as it may be
+// right: nothing is said when it has parts that are spliced in.
+use ast
+use derive
+use diag
+use loader
+use naming
+use sqlcheck
+use sqlread
+use sqlschema
+use typecheck
+use types
+use walk
+
+// A tagged string: its call, its literal, and the database it is for.
+struct Tagged {
+    call: ast.Expr,
+    parts: List[ast.StrPart],
+    db: Database,
+}
+
+// A database module the program uses, as the program names it, and its tables.
+struct Database {
+    q: Str,
+    schema: sqlschema.Schema,
+}
+
+// What is wrong with the queries of `p`, whose types are `c`'s, and the
+// warnings. With `only`, those of one file.
+pub fn problems(p: loader.Program, c: typecheck.Checked, convs: Map[Str, derive.Conv], only: Option[Int] = None) -> List[diag.Diag] {
+    let dbs = databases(p)
+    if dbs.is_empty() {
+        return []
+    }
+    let mine = p.items.filter(|i| match i {
+        IFn(d) => own(p, d),
+        _ => false,
+    })
+    // the tables the program makes itself, which a test may
+    let made = mine.flat_map(|i| walk.item(i).flat_map(|e| match e.desc {
+        EStr(parts) => tables_made(e.span.file, parts),
+        _ => [],
+    }))
+    let mut structs: Map[Str, ast.StructDecl] = map()
+    for i in p.items {
+        if let IStruct(s) = i { structs[s.name] = s }
+    }
+    let mut known: Map[Str, sqlschema.Schema] = map()
+    let mut out: List[diag.Diag] = []
+    for i in mine {
+        let es = walk.item(i)
+        if only.is_some() && !es.any(|e| Some(e.span.file) == only) { continue }
+        // the types that the rows of a query are read into, by its call's id
+        let mut into: Map[Int, types.Ty] = map()
+        for e in es {
+            if let EMethod(_, m, _, [x, ..]) = e.desc && (m == "all" || m == "one") {
+                if let Some([(_, t)]) = c.state.insts.get(e.id) { into[x.id] = derive.deep(c.state.subst, t) }
+            }
+        }
+        for e in es {
+            let Some(t) = tagged(dbs, e) else { continue }
+            let key = "{e.span.file} {t.db.q}"
+            let s = known.get(key) ?? with_made(t.db.schema, e.span.file, made)
+            known[key] = s
+            out = out + query_problems(p, c, { t with db: { t.db with schema: s } }, into.get(e.id).flat_map(|ty| fields(ty, structs, convs, c)))
+        }
+    }
+    out
+}
+
+fn databases(p: loader.Program) -> List[Database] {
+    p.schemas.flat_map(|t| {
+        let d: sqlread.Dialect = match t.module {
+            "postgres" => Postgres,
+            "mysql" => MySql,
+            _ => Lite,
+        }
+        p.std_modules.filter(|m| m.1 == t.module).map(|m| Database { q: m.0, schema: sqlschema.read(d, t.from, t.files) })
+    })
+}
+
+// Whether `d` is of the program's own: not of the standard library's, nor
+// of a package's, whose tables limen.toml says nothing of.
+fn own(p: loader.Program, d: ast.FnDecl) -> Bool {
+    let m = naming.module_of(d.name)
+    !p.packages.any(|k| k.0 == m) && !(p.files.get(d.body.span.file).map(|f| f.path.starts_with("<std>")) ?? true)
+}
+
+fn tagged(dbs: List[Database], e: ast.Expr) -> Option[Tagged] {
+    if let ECall(f, [a]) = e.desc && let EVar(n) = f.desc && let EMethod(lit, "template$", _, []) = a.desc && let EStr(parts) = lit.desc {
+        return dbs.find(|d| n == d.q + ".tag").map(|db| Tagged { call: e, parts, db })
+    }
+    None
+}
+
+// ---------- tables the program makes ----------
+
+// The tables, by name, that SQL in this string makes or changes, in which
+// file; "" for one whose name is not in it.
+fn tables_made(file: Int, parts: List[ast.StrPart]) -> List[(Int, Str)] {
+    let says = parts.any(|p| match p {
+        SPLit(s) => {
+            let l = s.to_lower()
+            (l.contains("create") || l.contains("alter") || l.contains("rename")) && (l.contains("table") || l.contains("view"))
+        },
+        _ => false,
+    })
+    if !says {
+        return []
+    }
+    // (the three write these alike, but for how they quote)
+    let d: sqlread.Dialect = Lite
+    let toks = sqlread.tokens(d, parts.with_index().map(|p| match p.1 {
+        SPLit(s) => QRaw(s),
+        SPExpr(_) => QQuery(p.0),
+    }))
+    let mut out: List[(Int, Str)] = []
+    for (k, t) in toks.with_index() {
+        if t.sort != QWord || t.key != "table" && t.key != "view" { continue }
+        let before = toks.skip((k - 4).max(0)).take(k.min(4)).map(|b| b.key)
+        if !before.contains("create") && !before.contains("alter") { continue }
+        let mut r = sqlread.reader(d, toks)
+        r.pos = k + 1
+        let _ = sqlread.words(mut r, "if not exists") || sqlread.words(mut r, "if exists") || sqlread.words(mut r, "only")
+        match sqlread.dotted(mut r) {
+            Ok(path) => {
+                out.push((file, path.map(|n| n.key).join(".")))
+                // and what it is renamed to
+                if sqlread.words(mut r, "rename to") && let Ok(n) = sqlread.name(mut r) { out.push((file, n.key)) }
+            },
+            Err(_) => out.push((file, "")),
+        }
+    }
+    out
+}
+
+// `s` as the code of `file` can find it: what that file makes is its own
+// affair, and what another one makes is there at least.
+fn with_made(s: sqlschema.Schema, file: Int, made: List[(Int, Str)]) -> sqlschema.Schema {
+    let mut s = s
+    for (f, name) in made {
+        if name == "" {
+            s.loose = true
+        } else if f == file || !s.tables.contains(name) {
+            s.tables[name] = sqlschema.Table { name, cols: None, view: None, named: [], fills: true }
+        }
+    }
+    s
+}
+
+// ---------- one query ----------
+
+fn query_problems(p: loader.Program, c: typecheck.Checked, t: Tagged, fields: Option[List[sqlcheck.Field]]) -> List[diag.Diag] {
+    let s = t.db.schema
+    let mut pieces: List[sqlread.Piece] = []
+    let mut params: List[sqlcheck.Param] = []
+    let mut values: List[ast.Expr] = []
+    let mut spliced = false
+    let mut raw = ""
+    for part in t.parts {
+        match part {
+            SPLit(text) => {
+                raw = raw + text
+            },
+            SPExpr(x) => {
+                pieces.push(QRaw(raw))
+                raw = ""
+                let n = values.len()
+                match value(c, t.db.q, x) {
+                    Some(v) => {
+                        params.push(v)
+                        pieces.push(QValue(n))
+                    },
+                    None => {
+                        params.push(sqlcheck.Param { given: GAny, shown: "", option: false })
+                        pieces.push(QQuery(n))
+                        spliced = true
+                    },
+                }
+                values.push(x)
+            },
+        }
+    }
+    pieces.push(QRaw(raw))
+    let toks = sqlread.tokens(s.dialect, pieces)
+    let at = |k: Int| place(p, t, pieces, values, toks[k.min(toks.len() - 1)])
+    let mut out: List[diag.Diag] = []
+    for (k, tok) in toks.with_index() {
+        if let QInside(_) = tok.sort && tok.key != "splice" {
+            out.push(diag.error("E0172", at(k), if tok.key == "comment" { "a value in a comment of a query is no parameter of it, and the database refuses the one too many" } else { "a value inside quotes is no parameter: the database reads the text around it as it is" }).note(if tok.key == "comment" { "leave it out" } else { "without the quotes the value is a parameter, which needs none; text around it is joined to it in the program, as in `\{\"%\" + word + \"%\"}`" }))
+        }
+    }
+    let mut r = sqlread.reader(s.dialect, toks)
+    if !out.is_empty() || !sqlread.readable(r) {
+        return out
+    }
+    let st = match sqlread.whole(mut r) {
+        Ok(st) => st,
+        Err(f) => {
+            let tok = toks[f.tok]
+            if let QParam(_) = tok.sort && f.want == "a name" {
+                return [diag.error("E0172", at(f.tok), "the name of a table or a column cannot be a parameter").note("write the name in the query, or quote it into the text: `{t.db.q}.ident(name)`")]
+            }
+            if spliced {
+                return []
+            }
+            return [diag.warning("W0007", at(f.tok), "this query is not checked against `{s.from}`: {f.want} is expected here").note("if the database takes it as it is, it does more than `limen` can read; `{t.db.q}.raw` is for a query that is not to be checked")]
+        },
+    }
+    let (found, rows) = sqlcheck.check(s, params, st)
+    let read = match fields {
+        Some(fs) if found.is_empty() => sqlcheck.reads(s, rows, fs),
+        _ => [],
+    }
+    for x in found + read {
+        let mut d = diag.error("E0172", at(x.tok), x.text)
+        for n in x.notes {
+            d = d.note(n)
+        }
+        out.push(d)
+    }
+    out
+}
+
+// What the value `x` of a query for the module `q` is; None for a query, whose
+// text goes in its place.
+fn value(c: typecheck.Checked, q: Str, x: ast.Expr) -> Option[sqlcheck.Param] {
+    let t = c.state.type_of(x)
+    let (inner, option) = match c.state.subst.repr(t) {
+        TNamed("Option", [a]) => (c.state.subst.repr(a), true),
+        o => (o, false),
+    }
+    if let TNamed(n, _) = inner && n == q + ".Query" { return None }
+    Some(sqlcheck.Param { given: given(c, inner), shown: c.state.show(t), option })
+}
+
+fn given(c: typecheck.Checked, t: types.Ty) -> sqlcheck.Given {
+    match c.state.subst.repr(t) {
+        TRefined(_, b) | TUnits(b, _) => given(c, b),
+        TInt | TFixed(..) => GWhole,
+        TFloat => GReal,
+        TStr => GText,
+        TBool => GTruth,
+        TBytes => GBlob,
+        _ => GAny,
+    }
+}
+
+// Where in the source `tok` is. A string's text is not as its source is
+// (`\n`, `\{`), so what is looked for is the same word, as many times after
+// the value before it.
+fn place(p: loader.Program, t: Tagged, pieces: List[sqlread.Piece], values: List[ast.Expr], tok: sqlread.Token) -> ast.Span {
+    let all = t.call.span
+    let k = match pieces[tok.piece] {
+        QValue(n) | QQuery(n) => { return values[n].span },
+        // (the pieces are text and values in turn)
+        QRaw(_) => tok.piece / 2,
+    }
+    let QRaw(text) = pieces[tok.piece] else { return all }
+    let Some(file) = p.files.get(all.file) else { return all }
+    if tok.text == "" {
+        return all
+    }
+    let lo = if k == 0 { all.lo } else { values[k - 1].span.hi }
+    let hi = values.get(k).map(|v| v.span.lo) ?? all.hi
+    let source = file.text.slice(lo, hi)
+    // (the quote before a quoted name is not in `tok.text`)
+    let before = count(text.slice(0, tok.at), tok.text)
+    let mut from = if k == 0 { source.index_of("\"") ?? 0 } else { 0 }
+    for _ in 0..<before {
+        from = match source.slice(from, source.len()).index_of(tok.text) {
+            Some(i) => from + i + tok.text.len(),
+            None => { return all },
+        }
+    }
+    match source.slice(from, source.len()).index_of(tok.text) {
+        Some(i) => ast.Span { file: all.file, lo: lo + from + i, hi: lo + from + i + tok.text.len() },
+        None => all,
+    }
+}
+
+// How many times `w` is in `s`, one after the other.
+fn count(s: Str, w: Str) -> Int {
+    s.split(w).len() - 1
+}
+
+// ---------- the struct ----------
+
+// The columns that reading a row into `t` asks for; None when it is no struct
+// (which has its own error), or not known.
+fn fields(t: types.Ty, structs: Map[Str, ast.StructDecl], convs: Map[Str, derive.Conv], c: typecheck.Checked) -> Option[List[sqlcheck.Field]] {
+    let TNamed(n, args) = t else { return None }
+    let sd = structs.get(n)?
+    let env = sd.generics.zip(args)
+    let owner = n.split(".").last() ?? n
+    let mut out: List[sqlcheck.Field] = []
+    for f in sd.fields {
+        let ft = derive.field_ty(env, f.ty).ok()?
+        let (inner, option) = match ft {
+            TNamed("Option", [a]) => (a, true),
+            o => (o, false),
+        }
+        // (a type with `@decode` is read from what that takes)
+        let holds = match inner {
+            TNamed(n, args) if convs.contains(n) => derive.column(derive.rep_at(convs[n], args)),
+            o => derive.column(o),
+        }
+        let Some(holds) = holds else { continue }
+        out.push(sqlcheck.Field { name: owner + "." + f.name, column: ast.field_key(f), holds, option, shown: c.state.show(ft) })
+    }
+    Some(out)
+}

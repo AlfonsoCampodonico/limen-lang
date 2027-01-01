@@ -1,0 +1,37 @@
+use mysql
+use sql
+
+struct Note {
+    id: Int,
+    text: Str,
+    done: Bool,
+}
+
+struct Order {
+    id: Int,
+    total: Str,
+    paid: Bool,
+}
+
+struct Sum {
+    total: Int,
+}
+
+fn notes(db: sql.Db) -> Result[List[Note], IoError] {
+    let _ = db.exec(sql"INSERT INTO found (text) VALUES ({"a"})")?
+    db.all(sql"SELECT * FROM notes WHERE id IN (SELECT rowid FROM found WHERE found MATCH {"a"}) AND done = {false}")
+}
+
+fn orders(db: mysql.Db) -> Result[List[Order], IoError] {
+    db.all(mysql"SELECT * FROM orders WHERE paid = {true}")
+}
+
+fn sum(db: mysql.Db) -> Result[Option[Sum], IoError] {
+    db.one(mysql"SELECT sum(total) AS total FROM orders")
+}
+
+fn wrong(db: sql.Db) -> Result[Int, IoError] {
+    db.exec(sql"INSERT OR IGNORE INTO notes (test) VALUES ({"a"})")
+}
+
+fn main(root: Root) {}

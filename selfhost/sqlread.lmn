@@ -1,0 +1,1586 @@
+// SQL text into tokens, and a query into a tree: as much of the SQL of
+// SQLite, Postgres and MySQL as checking a query against a schema needs
+// (selfhost/sqlcheck.lmn). What it cannot read is a `Fail` at a token, which is
+// not to say the database could not: the caller says the query was not
+// checked.
+//
+// A tagged string's text has values in it. Here it is a list of `Piece`s, the
+// text between values and the values, and each value is one token.
+
+pub enum Dialect {
+    Lite,
+    Postgres,
+    MySql,
+}
+
+pub enum Piece {
+    QRaw(Str),
+    // a parameter, the nth value of the string
+    QValue(Int),
+    // the nth value is a query, whose text goes in its place
+    QQuery(Int),
+}
+
+pub enum Sort {
+    // a keyword or a name without quotes
+    QWord,
+    // a name in quotes
+    QName,
+    QNumber,
+    // a string, without its quotes
+    QText,
+    QSymbol,
+    QParam(Int),
+    QSplice(Int),
+    // a value written inside a string, a quoted name or a comment
+    QInside(Int),
+    QEnd,
+}
+
+pub struct Token {
+    pub sort: Sort,
+    pub text: Str,
+    // `text` as the database compares it: a name folded, a keyword in lower
+    // case
+    pub key: Str,
+    // the piece it is in, and where it starts there
+    pub piece: Int,
+    pub at: Int,
+}
+
+// ---------- tokens ----------
+
+fn letter(c: Int) -> Bool {
+    c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c >= 128
+}
+
+fn digit(c: Int) -> Bool {
+    c >= 48 && c <= 57
+}
+
+fn space(c: Int) -> Bool {
+    c == 32 || c >= 9 && c <= 13
+}
+
+// The symbols of more than one character, the longest first.
+fn symbols() -> List[Str] {
+    ["!~~*", "<=>", "->>", "#>>", "!~*", "!~~", "~~*", "<>", "<=", ">=", "!=", "||", "::", "->", "#>", "@>", "<@", "?|", "?&", "&&", "==", "~*", "!~", "~~", "<<", ">>", "=>", ":=", "@@", "@?", "#-"]
+}
+
+// Postgres makes an operator of every one of these characters that comes, so
+// that extensions can have theirs (`<->`, `<=>`).
+fn of_operator(c: Int) -> Bool {
+    "+-*/<>=~!@#%^&|`?".bytes().contains(c)
+}
+
+// The operator at `i` of Postgres's: it ends before a comment, and with a sign
+// only when it has a character that is in no arithmetic.
+fn operator(b: Bytes, i: Int) -> Int {
+    let mut j = i
+    while j < b.len() && of_operator(b[j]) && !(j > i && j + 1 < b.len() && (b[j] == 45 && b[j + 1] == 45 || b[j] == 47 && b[j + 1] == 42)) {
+        j = j + 1
+    }
+    let odd = (i..<j).any(|k| "~!@#%^&|`?".bytes().contains(b[k]))
+    while j > i + 1 && !odd && (b[j - 1] == 45 || b[j - 1] == 43) {
+        j = j - 1
+    }
+    j
+}
+
+// A name as the database compares it. Postgres lowers one without quotes and
+// keeps one in quotes; the others don't tell capitals apart.
+pub fn folded(d: Dialect, name: Str, quoted: Bool) -> Str {
+    match d {
+        Postgres if quoted => name,
+        _ => name.to_lower(),
+    }
+}
+
+// The tokens of `pieces`, with an `End` after them.
+pub fn tokens(d: Dialect, pieces: List[Piece]) -> List[Token] {
+    let mut out: List[Token] = []
+    // what a string or comment that is still open ends with, "" outside of one
+    let mut open = ""
+    let mut text = ""
+    let mut from = (0, 0)
+    for (k, piece) in pieces.with_index() {
+        let s = match piece {
+            QRaw(s) => s,
+            QValue(n) => {
+                out.push(Token { sort: if open == "" { QParam(n) } else { QInside(n) }, text: "", key: if open == "*/" || open == "\n" { "comment" } else { "" }, piece: k, at: 0 })
+                continue
+            },
+            QQuery(n) => {
+                out.push(Token { sort: if open == "" { QSplice(n) } else { QInside(n) }, text: "", key: "splice", piece: k, at: 0 })
+                continue
+            },
+        }
+        let b = s.to_bytes()
+        let n = b.len()
+        let at = |i: Int| if i < n { b[i] } else { 0 }
+        let mut i = 0
+        while i < n {
+            if open != "" {
+                // to the end of what is open
+                let c = at(i)
+                if open == "'" || open == "\"" || open == "`" || open == "E'" {
+                    let q = if open == "E'" { 39 } else { open.bytes()[0] }
+                    let escapes = open == "E'" || d == MySql && open != "`"
+                    if c == q && at(i + 1) == q {
+                        text = text + s.slice(i, i + 1)
+                        i = i + 2
+                    } else if c == 92 && escapes && i + 1 < n {
+                        text = text + s.slice(i, i + 2)
+                        i = i + 2
+                    } else if c == q {
+                        let named = open == "`" || open == "\"" && d != MySql
+                        out.push(Token { sort: if named { QName } else { QText }, text, key: folded(d, text, true), piece: from.0, at: from.1 })
+                        open = ""
+                        i = i + 1
+                    } else {
+                        let mut j = i + 1
+                        while j < n && b[j] != q && b[j] != 92 {
+                            j = j + 1
+                        }
+                        text = text + s.slice(i, j)
+                        i = j
+                    }
+                } else {
+                    // a comment, `[name]` or a `$$` string
+                    match s.slice(i, n).index_of(open) {
+                        Some(j) => {
+                            if open == "]" || open.starts_with("$") {
+                                let whole = text + s.slice(i, i + j)
+                                out.push(Token { sort: if open == "]" { QName } else { QText }, text: whole, key: folded(d, whole, true), piece: from.0, at: from.1 })
+                            }
+                            i = i + j + open.len()
+                            open = ""
+                        },
+                        None => {
+                            text = text + s.slice(i, n)
+                            i = n
+                        },
+                    }
+                }
+                continue
+            }
+            let c = b[i]
+            from = (k, i)
+            text = ""
+            if space(c) {
+                i = i + 1
+            } else if c == 45 && at(i + 1) == 45 || c == 35 && d == MySql {
+                open = "\n"
+            } else if c == 47 && at(i + 1) == 42 {
+                open = "*/"
+                i = i + 2
+            } else if c == 39 || c == 34 || c == 96 {
+                open = s.slice(i, i + 1)
+                i = i + 1
+            } else if (c == 69 || c == 101) && at(i + 1) == 39 && d == Postgres {
+                open = "E'"
+                i = i + 2
+            } else if c == 91 && d == Lite {
+                open = "]"
+                i = i + 1
+            } else if c == 36 && d == Postgres && dollar(s, i) != "" {
+                open = dollar(s, i)
+                i = i + open.len()
+            } else if letter(c) {
+                let mut j = i + 1
+                while j < n && (letter(b[j]) || digit(b[j]) || b[j] == 36) {
+                    j = j + 1
+                }
+                let w = s.slice(i, j)
+                out.push(Token { sort: QWord, text: w, key: w.to_lower(), piece: k, at: i })
+                i = j
+            } else if digit(c) || c == 46 && digit(at(i + 1)) {
+                let mut j = i + 1
+                while j < n && (digit(b[j]) || letter(b[j]) || b[j] == 46 || (b[j] == 45 || b[j] == 43) && (b[j - 1] == 101 || b[j - 1] == 69) && digit(at(j + 1))) {
+                    j = j + 1
+                }
+                out.push(Token { sort: QNumber, text: s.slice(i, j), key: "", piece: k, at: i })
+                i = j
+            } else if d == Postgres && of_operator(c) {
+                let j = operator(b, i)
+                out.push(Token { sort: QSymbol, text: s.slice(i, j), key: s.slice(i, j), piece: k, at: i })
+                i = j
+            } else {
+                let sym = symbols().find(|y| s.slice(i, (i + y.len()).min(n)) == y) ?? s.slice(i, i + 1)
+                out.push(Token { sort: QSymbol, text: sym, key: sym, piece: k, at: i })
+                i = i + sym.len()
+            }
+        }
+    }
+    out.push(Token { sort: QEnd, text: "", key: "", piece: pieces.len() - 1, at: 0 })
+    out
+}
+
+// `$$` or `$name$` at `i`, "" when there is none.
+fn dollar(s: Str, i: Int) -> Str {
+    let b = s.to_bytes()
+    let mut j = i + 1
+    while j < b.len() && (letter(b[j]) || digit(b[j]) && j > i + 1) {
+        j = j + 1
+    }
+    if j < b.len() && b[j] == 36 { s.slice(i, j + 1) } else { "" }
+}
+
+// ---------- the tree ----------
+
+// A name as written, as it is compared, and its token.
+pub struct Name {
+    pub text: Str,
+    pub key: Str,
+    pub quoted: Bool,
+    pub tok: Int,
+}
+
+pub enum Ex {
+    // `a`, `t.a`, `s.t.a`
+    XCol(List[Name]),
+    XParam(Int, Int),
+    XNumber(Str),
+    XText,
+    XNull,
+    XTruth,
+    XNot(Ex),
+    // `-x`, `+x`
+    XSign(Ex),
+    XBin(Str, Ex, Ex),
+    // `x IS NULL`; true for `IS NOT NULL`
+    XIsNull(Ex, Bool),
+    XIn(Ex, List[Ex]),
+    XInQuery(Ex, Query),
+    XBetween(Ex, Ex, Ex),
+    // the conditions and compared values, the results, and the ELSE
+    XCase(List[Ex], List[Ex], Option[Ex]),
+    XCast(Ex, Str),
+    // the name, the arguments, and whether FILTER or OVER follows
+    XCall(Name, List[Ex], Bool),
+    XSub(Query),
+    XExists(Query),
+    // what this knows nothing of but the expressions in it
+    XOther(List[Ex]),
+    // a query spliced in
+    XSplice,
+}
+
+pub enum Item {
+    // `*` or `t.*`
+    QEvery(Option[Name], Int),
+    QOne(Ex, Option[Name], Int),
+}
+
+pub enum Source {
+    FromTable(List[Name]),
+    FromQuery(Query),
+    // a function that gives rows, or a spliced table
+    FromOther(List[Ex]),
+}
+
+pub struct From {
+    pub source: Source,
+    pub alias: Option[Name],
+    // `AS t (a, b)`
+    pub columns: List[Name],
+    // "" for the first and after a comma, else left, right, full, inner
+    pub join: Str,
+    pub on: Option[Ex],
+    pub using: List[Name],
+    pub natural: Bool,
+    // it can use the tables before it: LATERAL, or a function
+    pub lateral: Bool,
+}
+
+pub struct Core {
+    pub items: List[Item],
+    pub from: List[From],
+    pub filter: Option[Ex],
+    pub groups: List[Ex],
+    pub having: Option[Ex],
+    // the expressions of DISTINCT ON and WINDOW
+    pub others: List[Ex],
+    // the rows of a VALUES
+    pub rows: List[List[Ex]],
+    pub tok: Int,
+}
+
+pub struct Query {
+    pub with: List[With],
+    pub cores: List[Core],
+    pub order: List[Ex],
+    pub limit: List[Ex],
+}
+
+pub struct With {
+    pub name: Name,
+    pub columns: List[Name],
+    pub body: Statement,
+    // SEARCH or CYCLE gives it more columns
+    pub more: Bool,
+}
+
+pub struct Set {
+    pub column: Name,
+    pub value: Ex,
+}
+
+pub struct Insert {
+    pub with: List[With],
+    pub table: List[Name],
+    pub alias: Option[Name],
+    pub columns: List[Name],
+    pub rows: List[List[Ex]],
+    pub query: Option[Query],
+    // MySQL's `INSERT INTO t SET a = 1`
+    pub sets: List[Set],
+    // OR IGNORE, IGNORE
+    pub lax: Bool,
+    pub conflict: List[Name],
+    pub updates: List[Set],
+    pub filter: Option[Ex],
+    pub returning: List[Item],
+    pub returns: Int,
+    pub tok: Int,
+}
+
+pub struct Change {
+    pub with: List[With],
+    // the table changed, then the others
+    pub from: List[From],
+    pub sets: List[Set],
+    pub filter: Option[Ex],
+    pub limit: List[Ex],
+    pub returning: List[Item],
+    pub returns: Int,
+    pub deletes: Bool,
+    pub tok: Int,
+}
+
+pub enum Statement {
+    Selects(Query),
+    Inserts(Insert),
+    Changes(Change),
+}
+
+// Where reading stopped, and what was expected there.
+pub struct Fail {
+    pub tok: Int,
+    pub want: Str,
+}
+
+// ---------- the reader ----------
+
+pub struct Reader {
+    pub toks: List[Token],
+    pub pos: Int,
+    pub dialect: Dialect,
+}
+
+pub fn reader(d: Dialect, toks: List[Token]) -> Reader {
+    Reader { toks, pos: 0, dialect: d }
+}
+
+fn now(r: Reader) -> Token {
+    r.toks[r.pos.min(r.toks.len() - 1)]
+}
+
+fn ahead(r: Reader, k: Int) -> Token {
+    r.toks[(r.pos + k).min(r.toks.len() - 1)]
+}
+
+fn is_word_of(t: Token, w: Str) -> Bool {
+    t.sort == QWord && t.key == w
+}
+
+fn is_sym_of(t: Token, s: Str) -> Bool {
+    t.sort == QSymbol && t.text == s
+}
+
+pub fn word(r: Reader, w: Str) -> Bool {
+    is_word_of(now(r), w)
+}
+
+pub fn sym(r: Reader, s: Str) -> Bool {
+    is_sym_of(now(r), s)
+}
+
+pub fn ended(r: Reader) -> Bool {
+    now(r).sort == QEnd
+}
+
+pub fn skip(mut r: Reader) {
+    r.pos = r.pos + 1
+}
+
+// Past the words `ws`, if they come next.
+pub fn words(mut r: Reader, ws: Str) -> Bool {
+    let all = ws.split(" ")
+    if all.with_index().all(|w| is_word_of(ahead(r, w.0), w.1)) {
+        r.pos = r.pos + all.len()
+        return true
+    }
+    false
+}
+
+pub fn symbol(mut r: Reader, s: Str) -> Bool {
+    if sym(r, s) {
+        r.pos = r.pos + 1
+        return true
+    }
+    false
+}
+
+fn failed[T](r: Reader, want: Str) -> Result[T, Fail] {
+    Err(Fail { tok: r.pos.min(r.toks.len() - 1), want })
+}
+
+pub fn expect(mut r: Reader, s: Str) -> Result[(), Fail] {
+    if symbol(mut r, s) { Ok(()) } else { failed(r, "`{s}`") }
+}
+
+fn expect_word(mut r: Reader, w: Str) -> Result[(), Fail] {
+    if words(mut r, w) { Ok(()) } else { failed(r, w.to_upper()) }
+}
+
+// The words that end an expression or a table, so are no alias without AS,
+// and no column either.
+fn reserved(w: Str) -> Bool {
+    ["select", "from", "where", "group", "having", "order", "limit", "offset", "fetch", "union", "intersect", "except", "on", "using", "join", "inner", "left", "right", "full", "cross", "natural", "outer", "set", "values", "returning", "and", "or", "not", "in", "is", "like", "ilike", "between", "case", "when", "then", "else", "end", "as", "by", "asc", "desc", "nulls", "for", "window", "with", "into", "insert", "update", "delete", "create", "distinct", "similar", "collate", "glob", "regexp", "rlike", "match", "escape", "isnull", "notnull", "straight_join", "lock", "filter", "over", "div", "mod", "xor", "indexed", "tablesample", "lateral", "only", "force", "use", "ignore"].contains(w)
+}
+
+// Words that are a name in one place and not in another: `filter`, `match`
+// and the like can be columns where no expression has come yet.
+fn never_name(w: Str) -> Bool {
+    ["select", "from", "where", "group", "having", "order", "limit", "union", "intersect", "except", "on", "using", "join", "set", "values", "returning", "and", "or", "not", "in", "is", "between", "case", "when", "then", "else", "as", "into", "distinct", "create"].contains(w)
+}
+
+// A table's or column's name.
+pub fn name(mut r: Reader) -> Result[Name, Fail] {
+    let t = now(r)
+    let quoted = t.sort == QName
+    if quoted || t.sort == QWord && !never_name(t.key) {
+        r.pos = r.pos + 1
+        return Ok(Name { text: t.text, key: folded(r.dialect, t.text, quoted), quoted, tok: r.pos - 1 })
+    }
+    failed(r, "a name")
+}
+
+// `a.b.c`
+pub fn dotted(mut r: Reader) -> Result[List[Name], Fail] {
+    let mut out = [name(mut r)?]
+    while sym(r, ".") && !is_sym_of(ahead(r, 1), "*") {
+        skip(mut r)
+        // after a dot any word is a name
+        let t = now(r)
+        if t.sort != QWord && t.sort != QName {
+            return failed(r, "a name")
+        }
+        let quoted = t.sort == QName
+        out.push(Name { text: t.text, key: folded(r.dialect, t.text, quoted), quoted, tok: r.pos })
+        skip(mut r)
+    }
+    Ok(out)
+}
+
+// `(a, b)`
+pub fn names(mut r: Reader) -> Result[List[Name], Fail] {
+    expect(mut r, "(")?
+    let mut out = [name(mut r)?]
+    while symbol(mut r, ",") {
+        out.push(name(mut r)?)
+    }
+    expect(mut r, ")")?
+    Ok(out)
+}
+
+// `AS name`, or a name alone.
+fn alias(mut r: Reader) -> Result[Option[Name], Fail] {
+    if words(mut r, "as") {
+        let t = now(r)
+        // (any word can follow AS, and a string in SQLite and MySQL)
+        if t.sort == QWord || t.sort == QName || t.sort == QText && r.dialect != Postgres {
+            skip(mut r)
+            let quoted = t.sort != QWord
+            return Ok(Some(Name { text: t.text, key: folded(r.dialect, t.text, quoted), quoted, tok: r.pos - 1 }))
+        }
+        return failed(r, "a name")
+    }
+    let t = now(r)
+    if t.sort == QName || t.sort == QWord && !reserved(t.key) {
+        return Ok(Some(name(mut r)?))
+    }
+    Ok(None)
+}
+
+// ---------- expressions ----------
+
+pub fn expr(mut r: Reader) -> Result[Ex, Fail] {
+    let mut a = all_of(mut r)?
+    while word(r, "or") || word(r, "xor") {
+        skip(mut r)
+        a = XBin("or", a, all_of(mut r)?)
+    }
+    if r.dialect == MySql && symbol(mut r, ":=") {
+        return Ok(XOther([a, expr(mut r)?]))
+    }
+    Ok(a)
+}
+
+fn all_of(mut r: Reader) -> Result[Ex, Fail] {
+    let mut a = negated(mut r)?
+    while words(mut r, "and") || r.dialect == MySql && symbol(mut r, "&&") {
+        a = XBin("and", a, negated(mut r)?)
+    }
+    Ok(a)
+}
+
+fn negated(mut r: Reader) -> Result[Ex, Fail] {
+    if words(mut r, "not") {
+        return Ok(XNot(negated(mut r)?))
+    }
+    compared(mut r)
+}
+
+fn compared(mut r: Reader) -> Result[Ex, Fail] {
+    let mut a = joined(mut r)?
+    while true {
+        let t = now(r)
+        if t.sort == QSymbol && ["=", "==", "<>", "!=", "<", ">", "<=", ">=", "<=>"].contains(t.text) {
+            skip(mut r)
+            a = XBin(t.text, a, joined(mut r)?)
+            continue
+        }
+        if words(mut r, "is") {
+            let no = words(mut r, "not")
+            if words(mut r, "null") {
+                a = XIsNull(a, no)
+            } else if words(mut r, "distinct from") {
+                a = XBin("is", a, joined(mut r)?)
+            } else if words(mut r, "true") || words(mut r, "false") || words(mut r, "unknown") {
+                a = XBin("is", a, XTruth)
+            } else if r.dialect == Postgres && (words(mut r, "json") || words(mut r, "document") || words(mut r, "normalized")) {
+                let _ = words(mut r, "value") || words(mut r, "scalar") || words(mut r, "object") || words(mut r, "array")
+                let _ = words(mut r, "with unique keys") || words(mut r, "without unique keys")
+                a = XBin("is", a, XOther([]))
+            } else {
+                a = XBin("is", a, joined(mut r)?)
+            }
+            continue
+        }
+        if words(mut r, "isnull") {
+            a = XIsNull(a, false)
+            continue
+        }
+        if words(mut r, "notnull") {
+            a = XIsNull(a, true)
+            continue
+        }
+        let turned = word(r, "not") && ["in", "between", "like", "ilike", "similar", "glob", "regexp", "rlike", "match", "null"].contains(ahead(r, 1).key)
+        if turned {
+            skip(mut r)
+            if words(mut r, "null") {
+                a = XIsNull(a, true)
+                continue
+            }
+        }
+        if words(mut r, "in") {
+            if !sym(r, "(") {
+                // `x IN {list}` and SQLite's `x IN table`
+                let _ = primary(mut r)?
+                a = XBin("is", a, XOther([]))
+                continue
+            }
+            skip(mut r)
+            let at = r.pos
+            let q = if starts_query(r) { Some(query(mut r)) } else { None }
+            if let Some(Ok(q)) = q && symbol(mut r, ")") {
+                a = XInQuery(a, q)
+            } else if let Some(q) = q && !sym({ r with pos: at }, "(") {
+                q?
+                return failed(r, "`)`")
+            } else {
+                // (`IN ((SELECT 1), 2)` is a list)
+                r.pos = at
+                let xs = if sym(r, ")") { [] } else { exprs(mut r)? }
+                expect(mut r, ")")?
+                a = XIn(a, xs)
+            }
+        } else if words(mut r, "between") {
+            let _ = words(mut r, "symmetric")
+            let lo = joined(mut r)?
+            expect_word(mut r, "and")?
+            a = XBetween(a, lo, joined(mut r)?)
+        } else if words(mut r, "like") || words(mut r, "ilike") || words(mut r, "glob") || words(mut r, "regexp") || words(mut r, "rlike") || words(mut r, "similar to") {
+            a = XBin("like", a, joined(mut r)?)
+            if words(mut r, "escape") {
+                let _ = joined(mut r)?
+            }
+        } else if words(mut r, "match") || words(mut r, "overlaps") || words(mut r, "member of") || words(mut r, "sounds like") {
+            a = XBin("is", a, XOther([joined(mut r)?]))
+        } else {
+            return Ok(a)
+        }
+    }
+    Ok(a)
+}
+
+// The operators between comparisons and sums: `||`, `->`, `@>`, `&`, ...
+fn joined(mut r: Reader) -> Result[Ex, Fail] {
+    let mut a = sum(mut r)?
+    while true {
+        let t = now(r)
+        if r.dialect == Postgres && word(r, "operator") && is_sym_of(ahead(r, 1), "(") {
+            skip(mut r)
+            skip_group(mut r)?
+            a = XOther([a, sum(mut r)?])
+        } else if t.sort == QSymbol && (r.dialect == Postgres && own_operator(t.text) || ["||", "->", "->>", "#>", "#>>", "@>", "<@", "?", "?|", "?&", "&&", "@@", "@?", "#-", "&", "|", "#", "<<", ">>", "~", "~*", "!~", "!~*", "~~", "~~*", "!~~", "!~~*"].contains(t.text)) {
+            skip(mut r)
+            a = XBin(t.text, a, sum(mut r)?)
+        } else {
+            return Ok(a)
+        }
+    }
+    Ok(a)
+}
+
+// An operator that is neither arithmetic nor a comparison.
+fn own_operator(s: Str) -> Bool {
+    s.bytes().all(of_operator) && !["+", "-", "*", "/", "%", "^", "=", "<>", "!=", "<", ">", "<=", ">=", "=>"].contains(s)
+}
+
+fn sum(mut r: Reader) -> Result[Ex, Fail] {
+    let mut a = product(mut r)?
+    while sym(r, "+") || sym(r, "-") {
+        let op = now(r).text
+        skip(mut r)
+        a = XBin(op, a, product(mut r)?)
+    }
+    Ok(a)
+}
+
+fn product(mut r: Reader) -> Result[Ex, Fail] {
+    let mut a = signed(mut r)?
+    while sym(r, "*") || sym(r, "/") || sym(r, "%") || sym(r, "^") || r.dialect == MySql && (word(r, "div") || word(r, "mod")) {
+        let op = now(r).key
+        skip(mut r)
+        a = XBin(op, a, signed(mut r)?)
+    }
+    Ok(a)
+}
+
+fn signed(mut r: Reader) -> Result[Ex, Fail] {
+    if symbol(mut r, "-") || symbol(mut r, "+") {
+        return Ok(XSign(signed(mut r)?))
+    }
+    let odd = now(r).sort == QSymbol && r.dialect == Postgres && own_operator(now(r).text)
+    if odd { skip(mut r) }
+    if odd || symbol(mut r, "~") || symbol(mut r, "!") || words(mut r, "binary") {
+        return Ok(XOther([signed(mut r)?]))
+    }
+    let mut a = primary(mut r)?
+    while true {
+        if symbol(mut r, "::") {
+            a = XCast(a, type_name(mut r)?)
+        } else if sym(r, ".") && is_sym_of(ahead(r, 1), "*") {
+            // `(x).*`: as many columns as its type has
+            skip(mut r)
+            skip(mut r)
+            a = XSplice
+        } else if sym(r, ".") {
+            skip(mut r)
+            let _ = name(mut r)?
+            a = XOther([a])
+        } else if sym(r, "[") {
+            skip(mut r)
+            let mut of = [a]
+            while !sym(r, "]") {
+                if !symbol(mut r, ":") {
+                    of.push(expr(mut r)?)
+                }
+            }
+            skip(mut r)
+            a = XOther(of)
+        } else if words(mut r, "collate") {
+            let _ = dotted(mut r)?
+        } else if words(mut r, "at time zone") {
+            a = XOther([a, signed(mut r)?])
+        } else {
+            return Ok(a)
+        }
+    }
+    Ok(a)
+}
+
+pub fn exprs(mut r: Reader) -> Result[List[Ex], Fail] {
+    let mut out = [expr(mut r)?]
+    while symbol(mut r, ",") {
+        out.push(expr(mut r)?)
+    }
+    Ok(out)
+}
+
+// A type: `varchar(20)`, `double precision`, `timestamp with time zone`,
+// `numeric(10, 2)`, `int[]`, `app.mood`. In lower case, without what is in
+// parentheses; an array ends in `[]`.
+pub fn type_name(mut r: Reader) -> Result[Str, Fail] {
+    let t = now(r)
+    if t.sort != QWord && t.sort != QName {
+        return failed(r, "a type")
+    }
+    skip(mut r)
+    let mut out = folded(r.dialect, t.text, t.sort == QName)
+    while symbol(mut r, ".") {
+        out = now(r).key
+        skip(mut r)
+    }
+    let more = ["precision", "varying", "unsigned", "signed", "zerofill", "large", "object", "character", "char", "int", "integer"]
+    while true {
+        let w = now(r)
+        if words(mut r, "character set") || words(mut r, "charset") {
+            skip(mut r)
+        } else if w.sort == QWord && more.contains(w.key) {
+            out = out + " " + w.key
+            skip(mut r)
+        } else if words(mut r, "with time zone") || words(mut r, "without time zone") || words(mut r, "with local time zone") {
+            // (the same kind of value)
+        } else if sym(r, "(") {
+            skip_group(mut r)?
+        } else if sym(r, "[") {
+            while !sym(r, "]") {
+                if ended(r) { return failed(r, "`]`") }
+                skip(mut r)
+            }
+            skip(mut r)
+            out = out + "[]"
+        } else if words(mut r, "array") {
+            out = out + "[]"
+        } else {
+            return Ok(out)
+        }
+    }
+    Ok(out)
+}
+
+// Past a `( ... )`.
+pub fn skip_group(mut r: Reader) -> Result[(), Fail] {
+    let mut depth = 0
+    while true {
+        if ended(r) { return failed(r, "`)`") }
+        if sym(r, "(") { depth = depth + 1 }
+        if sym(r, ")") { depth = depth - 1 }
+        skip(mut r)
+        if depth == 0 { return Ok(()) }
+    }
+    Ok(())
+}
+
+fn starts_query(r: Reader) -> Bool {
+    let mut k = 0
+    while is_sym_of(ahead(r, k), "(") {
+        k = k + 1
+    }
+    let t = ahead(r, k)
+    t.sort == QWord && ["select", "with", "values"].contains(t.key)
+}
+
+fn primary(mut r: Reader) -> Result[Ex, Fail] {
+    let t = now(r)
+    match t.sort {
+        QParam(n) => {
+            skip(mut r)
+            Ok(XParam(n, r.pos - 1))
+        },
+        QSplice(_) => {
+            skip(mut r)
+            Ok(XSplice)
+        },
+        QNumber => {
+            skip(mut r)
+            Ok(XNumber(t.text))
+        },
+        QText => {
+            // (two beside each other are one)
+            while now(r).sort == QText {
+                skip(mut r)
+            }
+            Ok(XText)
+        },
+        QSymbol => {
+            if t.text == "(" {
+                skip(mut r)
+                let at = r.pos
+                if starts_query(r) {
+                    let q = query(mut r)
+                    if let Ok(q) = q && symbol(mut r, ")") { return Ok(XSub(q)) }
+                    // `((SELECT 1) + 1)` is no query
+                    if !sym({ r with pos: at }, "(") {
+                        q?
+                        return failed(r, "`)`")
+                    }
+                    r.pos = at
+                }
+                let xs = exprs(mut r)?
+                expect(mut r, ")")?
+                return Ok(if xs.len() == 1 { xs[0] } else { XOther(xs) })
+            }
+            // `?`, `?1`, `:name`, `@name`, `$1`: a parameter no value is for
+            if t.text == ":" || t.text == "@" || t.text == "$" || t.text == "@@" {
+                skip(mut r)
+                skip(mut r)
+                return Ok(XOther([]))
+            }
+            failed(r, "an expression")
+        },
+        QWord => keyword(mut r, t),
+        QName => column(mut r),
+        QEnd | QInside(_) => failed(r, "an expression"),
+    }
+}
+
+// A name, or a call of one.
+fn column(mut r: Reader) -> Result[Ex, Fail] {
+    let path = dotted(mut r)?
+    if sym(r, "(") {
+        return call(mut r, path[path.len() - 1])
+    }
+    Ok(XCol(path))
+}
+
+fn keyword(mut r: Reader, t: Token) -> Result[Ex, Fail] {
+    let next = ahead(r, 1)
+    if is_sym_of(next, ".") {
+        return column(mut r)
+    }
+    match t.key {
+        "null" => {
+            skip(mut r)
+            return Ok(XNull)
+        },
+        "true" | "false" => {
+            skip(mut r)
+            return Ok(XTruth)
+        },
+        "default" => {
+            skip(mut r)
+            return Ok(XOther([]))
+        },
+        "current_timestamp" | "current_date" | "current_time" | "localtimestamp" | "localtime" | "current_user" | "session_user" => {
+            skip(mut r)
+            if sym(r, "(") { skip_group(mut r)? }
+            return Ok(XCall(Name { text: t.text, key: t.key, quoted: false, tok: r.pos - 1 }, [], false))
+        },
+        "case" => {
+            skip(mut r)
+            let mut tests: List[Ex] = []
+            let mut results: List[Ex] = []
+            let base = if word(r, "when") { None } else { Some(expr(mut r)?) }
+            while words(mut r, "when") {
+                let c = expr(mut r)?
+                tests.push(match base {
+                    Some(b) => XBin("=", b, c),
+                    None => c,
+                })
+                expect_word(mut r, "then")?
+                results.push(expr(mut r)?)
+            }
+            let other = if words(mut r, "else") { Some(expr(mut r)?) } else { None }
+            expect_word(mut r, "end")?
+            return Ok(XCase(tests, results, other))
+        },
+        "exists" if is_sym_of(next, "(") => {
+            skip(mut r)
+            skip(mut r)
+            let q = query(mut r)?
+            expect(mut r, ")")?
+            return Ok(XExists(q))
+        },
+        "cast" | "try_cast" if is_sym_of(next, "(") => {
+            skip(mut r)
+            skip(mut r)
+            let e = expr(mut r)?
+            expect_word(mut r, "as")?
+            let ty = type_name(mut r)?
+            expect(mut r, ")")?
+            return Ok(XCast(e, ty))
+        },
+        "convert" if r.dialect == MySql && is_sym_of(next, "(") => {
+            // `CONVERT(x, type)` and `CONVERT(x USING charset)`
+            skip(mut r)
+            skip(mut r)
+            let e = expr(mut r)?
+            if words(mut r, "using") {
+                skip(mut r)
+                expect(mut r, ")")?
+                return Ok(XCast(e, "text"))
+            }
+            expect(mut r, ",")?
+            let ty = type_name(mut r)?
+            expect(mut r, ")")?
+            return Ok(XCast(e, ty))
+        },
+        "array" if is_sym_of(next, "[") => {
+            skip(mut r)
+            skip(mut r)
+            let xs = if sym(r, "]") { [] } else { exprs(mut r)? }
+            expect(mut r, "]")?
+            return Ok(XOther(xs))
+        },
+        "interval" if r.dialect == MySql && next.sort != QEnd => {
+            // `INTERVAL a + 1 DAY`; `INTERVAL(a, b)` is a function
+            let at = r.pos
+            skip(mut r)
+            if let Ok(x) = expr(mut r) && now(r).sort == QWord && !reserved(now(r).key) {
+                skip(mut r)
+                return Ok(XOther([x]))
+            }
+            r.pos = at
+        },
+        "interval" if !is_sym_of(next, "(") && next.sort != QSymbol && next.sort != QEnd => {
+            // `INTERVAL '1 day'`, `INTERVAL 3 DAY`
+            skip(mut r)
+            let x = signed(mut r)?
+            let u = now(r)
+            if u.sort == QWord && !reserved(u.key) {
+                skip(mut r)
+                // `DAY TO SECOND(3)`
+                if words(mut r, "to") { skip(mut r) }
+                if sym(r, "(") { skip_group(mut r)? }
+            }
+            return Ok(XOther([x]))
+        },
+        _ => {},
+    }
+    // `date '2020-01-01'`
+    if next.sort == QText && !reserved(t.key) {
+        skip(mut r)
+        skip(mut r)
+        return Ok(XCast(XText, t.key))
+    }
+    if t.key == "select" || t.key == "with" {
+        return failed(r, "an expression")
+    }
+    // (`left(x, 2)`, `values(x)`, `mod(a, b)`, ... are calls)
+    if is_sym_of(next, "(") && !["and", "or", "not", "in", "from", "where", "on", "as", "by", "using", "then", "when", "else", "select"].contains(t.key) {
+        skip(mut r)
+        return call(mut r, Name { text: t.text, key: t.key, quoted: false, tok: r.pos - 1 })
+    }
+    column(mut r)
+}
+
+// A call's arguments and what can follow them, at the `(`.
+fn call(mut r: Reader, f: Name) -> Result[Ex, Fail] {
+    expect(mut r, "(")?
+    let mut args: List[Ex] = []
+    let apart = ["extract", "substring", "trim", "position", "overlay", "group_concat", "timestampdiff", "timestampadd", "get_format"].contains(f.key)
+    if f.key == "extract" || f.key == "timestampdiff" || f.key == "timestampadd" {
+        // the unit
+        skip(mut r)
+        let _ = symbol(mut r, ",")
+    }
+    let _ = words(mut r, "distinct") || words(mut r, "all") || words(mut r, "variadic")
+    if f.key == "any" || f.key == "all" || f.key == "some" || f.key == "array" {
+        if starts_query(r) {
+            let q = query(mut r)?
+            expect(mut r, ")")?
+            return Ok(XOther([XExists(q)]))
+        }
+    }
+    // the arguments have words of the function's own, as
+    // `json_object(a VALUE b)` and `xmltable(x PASSING y COLUMNS ...)`, and
+    // are not read
+    let mut odd = false
+    while !sym(r, ")") {
+        if symbol(mut r, "*") || symbol(mut r, ",") || words(mut r, "variadic") {
+            continue
+        }
+        if words(mut r, "order by") {
+            args = args + ordering(mut r)?
+            continue
+        }
+        if apart && (words(mut r, "from") || words(mut r, "for") || words(mut r, "in") || words(mut r, "both") || words(mut r, "leading") || words(mut r, "trailing") || words(mut r, "separator") || words(mut r, "placing") || words(mut r, "using")) {
+            continue
+        }
+        if words(mut r, "respect nulls") || words(mut r, "ignore nulls") {
+            continue
+        }
+        // `name => x`
+        if now(r).sort == QWord && (is_sym_of(ahead(r, 1), "=>") || is_sym_of(ahead(r, 1), ":=")) {
+            skip(mut r)
+            skip(mut r)
+        }
+        args.push(if starts_query(r) && !sym(r, "(") {
+            let q = query(mut r)?
+            XSub(q)
+        } else if apart {
+            // (not past the IN of `position(a in b)`)
+            joined(mut r)?
+        } else { expr(mut r)? })
+        if !sym(r, ")") && !sym(r, ",") && !apart && !word(r, "order") && !word(r, "respect") && !word(r, "ignore") {
+            if now(r).sort != QWord && now(r).sort != QName && !sym(r, ":") { return failed(r, "`)`") }
+            odd = true
+            while !sym(r, ")") {
+                if ended(r) { return failed(r, "`)`") }
+                if sym(r, "(") { skip_group(mut r)? } else { skip(mut r) }
+            }
+        }
+    }
+    skip(mut r)
+    let mut late = false
+    if words(mut r, "within group") {
+        expect(mut r, "(")?
+        expect_word(mut r, "order by")?
+        args = args + ordering(mut r)?
+        expect(mut r, ")")?
+        late = true
+    }
+    if word(r, "filter") && is_sym_of(ahead(r, 1), "(") {
+        skip(mut r)
+        skip(mut r)
+        expect_word(mut r, "where")?
+        args.push(expr(mut r)?)
+        expect(mut r, ")")?
+        late = true
+    }
+    let _ = words(mut r, "respect nulls") || words(mut r, "ignore nulls")
+    if words(mut r, "over") {
+        late = true
+        if sym(r, "(") {
+            args = args + window(mut r)?
+        } else {
+            let _ = name(mut r)?
+        }
+    }
+    Ok(if odd { XOther([]) } else { XCall(f, args, late) })
+}
+
+// `(PARTITION BY a ORDER BY b ROWS ...)`
+fn window(mut r: Reader) -> Result[List[Ex], Fail] {
+    expect(mut r, "(")?
+    let mut out: List[Ex] = []
+    while !sym(r, ")") {
+        if words(mut r, "partition by") {
+            out = out + exprs(mut r)?
+        } else if words(mut r, "order by") {
+            out = out + ordering(mut r)?
+        } else if ended(r) {
+            return failed(r, "`)`")
+        } else {
+            // the window it starts from, or its frame
+            skip(mut r)
+        }
+    }
+    skip(mut r)
+    Ok(out)
+}
+
+fn ordering(mut r: Reader) -> Result[List[Ex], Fail] {
+    let mut out: List[Ex] = []
+    while true {
+        out.push(expr(mut r)?)
+        let _ = words(mut r, "asc") || words(mut r, "desc")
+        let _ = words(mut r, "nulls first") || words(mut r, "nulls last")
+        if !symbol(mut r, ",") { return Ok(out) }
+    }
+    Ok(out)
+}
+
+// ---------- queries ----------
+
+pub fn query(mut r: Reader) -> Result[Query, Fail] {
+    let with = withs(mut r)?
+    let mut q = Query { with, cores: [], order: [], limit: [] }
+    while true {
+        if symbol(mut r, "(") {
+            let inner = query(mut r)?
+            expect(mut r, ")")?
+            q.with = q.with + inner.with
+            q.cores = q.cores + inner.cores
+            q.limit = q.limit + inner.limit
+        } else {
+            q.cores.push(core(mut r)?)
+        }
+        if words(mut r, "union") || words(mut r, "intersect") || words(mut r, "except") {
+            let _ = words(mut r, "all") || words(mut r, "distinct")
+            continue
+        }
+        break
+    }
+    if words(mut r, "order by") {
+        q.order = ordering(mut r)?
+    }
+    q.limit = q.limit + limits(mut r)?
+    // FOR UPDATE and the like
+    while words(mut r, "for") || words(mut r, "lock in") {
+        while now(r).sort == QWord || now(r).sort == QName || sym(r, ",") || sym(r, ".") {
+            skip(mut r)
+        }
+    }
+    Ok(q)
+}
+
+fn limits(mut r: Reader) -> Result[List[Ex], Fail] {
+    let mut out: List[Ex] = []
+    while true {
+        if words(mut r, "limit") {
+            if !words(mut r, "all") {
+                out = out + exprs(mut r)?
+            }
+        } else if words(mut r, "offset") {
+            out.push(joined(mut r)?)
+            let _ = words(mut r, "rows") || words(mut r, "row")
+        } else if words(mut r, "fetch first") || words(mut r, "fetch next") {
+            if !word(r, "row") && !word(r, "rows") {
+                out.push(joined(mut r)?)
+            }
+            let _ = words(mut r, "rows") || words(mut r, "row")
+            let _ = words(mut r, "only") || words(mut r, "with ties")
+        } else {
+            return Ok(out)
+        }
+    }
+    Ok(out)
+}
+
+fn withs(mut r: Reader) -> Result[List[With], Fail] {
+    let mut out: List[With] = []
+    if !words(mut r, "with") {
+        return Ok(out)
+    }
+    let _ = words(mut r, "recursive")
+    while true {
+        let n = name(mut r)?
+        let columns = if sym(r, "(") { names(mut r)? } else { [] }
+        expect_word(mut r, "as")?
+        let _ = words(mut r, "materialized") || words(mut r, "not materialized")
+        expect(mut r, "(")?
+        let body = statement(mut r)?
+        expect(mut r, ")")?
+        let more = word(r, "search") || word(r, "cycle")
+        if more {
+            while !sym(r, ",") && !ended(r) && !["select", "insert", "update", "delete", "values"].contains(now(r).key) {
+                skip(mut r)
+                // (the columns it goes by)
+                while symbol(mut r, ",") { skip(mut r) }
+            }
+        }
+        out.push(With { name: n, columns, body, more })
+        if !symbol(mut r, ",") { return Ok(out) }
+    }
+    Ok(out)
+}
+
+fn core(mut r: Reader) -> Result[Core, Fail] {
+    let mut c = Core { items: [], from: [], filter: None, groups: [], having: None, others: [], rows: [], tok: r.pos }
+    if words(mut r, "values") {
+        while true {
+            let _ = words(mut r, "row")
+            expect(mut r, "(")?
+            c.rows.push(exprs(mut r)?)
+            expect(mut r, ")")?
+            if !symbol(mut r, ",") { return Ok(c) }
+        }
+    }
+    expect_word(mut r, "select")?
+    while words(mut r, "all") || words(mut r, "distinctrow") || words(mut r, "straight_join") || words(mut r, "sql_calc_found_rows") || words(mut r, "high_priority") || words(mut r, "sql_no_cache") || words(mut r, "sql_small_result") || words(mut r, "sql_big_result") || words(mut r, "sql_buffer_result") {}
+    if words(mut r, "distinct") && words(mut r, "on") {
+        expect(mut r, "(")?
+        c.others = exprs(mut r)?
+        expect(mut r, ")")?
+    }
+    if !word(r, "from") {
+        c.items = items(mut r)?
+    }
+    if words(mut r, "from") {
+        c.from = tables(mut r)?
+    }
+    if words(mut r, "where") {
+        c.filter = Some(expr(mut r)?)
+    }
+    if words(mut r, "group by") {
+        let _ = words(mut r, "all") || words(mut r, "distinct")
+        c.groups = grouping(mut r)?
+        let _ = words(mut r, "with rollup")
+    }
+    if words(mut r, "having") {
+        c.having = Some(expr(mut r)?)
+    }
+    if words(mut r, "window") {
+        while true {
+            let _ = name(mut r)?
+            expect_word(mut r, "as")?
+            c.others = c.others + window(mut r)?
+            if !symbol(mut r, ",") { break }
+        }
+    }
+    Ok(c)
+}
+
+// `a, b`, with `()` and `GROUPING SETS ((a), ())`
+fn grouping(mut r: Reader) -> Result[List[Ex], Fail] {
+    let mut out: List[Ex] = []
+    while true {
+        if words(mut r, "grouping sets") {
+            expect(mut r, "(")?
+            out = out + grouping(mut r)?
+            expect(mut r, ")")?
+        } else if sym(r, "(") && is_sym_of(ahead(r, 1), ")") {
+            skip(mut r)
+            skip(mut r)
+        } else {
+            out.push(expr(mut r)?)
+        }
+        if !symbol(mut r, ",") { return Ok(out) }
+    }
+    Ok(out)
+}
+
+pub fn items(mut r: Reader) -> Result[List[Item], Fail] {
+    let mut out: List[Item] = []
+    while true {
+        let at = r.pos
+        if symbol(mut r, "*") {
+            out.push(QEvery(None, at))
+        } else if (now(r).sort == QWord || now(r).sort == QName) && is_sym_of(ahead(r, 1), ".") && is_sym_of(ahead(r, 2), "*") {
+            let n = name(mut r)?
+            skip(mut r)
+            skip(mut r)
+            out.push(QEvery(Some(n), at))
+        } else {
+            let e = expr(mut r)?
+            out.push(QOne(e, alias(mut r)?, at))
+        }
+        if !symbol(mut r, ",") { return Ok(out) }
+    }
+    Ok(out)
+}
+
+fn tables(mut r: Reader) -> Result[List[From], Fail] {
+    let mut out = table(mut r, "")?
+    while true {
+        let natural = words(mut r, "natural")
+        if !natural && symbol(mut r, ",") {
+            out = out + table(mut r, "")?
+            continue
+        }
+        let kind = if words(mut r, "left outer") || words(mut r, "left") {
+            "left"
+        } else if words(mut r, "right outer") || words(mut r, "right") {
+            "right"
+        } else if words(mut r, "full outer") || words(mut r, "full") {
+            "full"
+        } else if words(mut r, "inner") || words(mut r, "cross") || word(r, "join") || word(r, "straight_join") {
+            "inner"
+        } else if natural {
+            return failed(r, "JOIN")
+        } else {
+            return Ok(out)
+        }
+        if !words(mut r, "straight_join") {
+            expect_word(mut r, "join")?
+        }
+        let mut more = table(mut r, kind)?
+        let last = more.len() - 1
+        // (`a JOIN b JOIN c ON ... ON ...` has two)
+        while word(r, "on") || word(r, "using") {
+            if words(mut r, "using") {
+                more[last].using = more[last].using + names(mut r)?
+                if words(mut r, "as") {
+                    let _ = name(mut r)?
+                }
+                continue
+            }
+            skip(mut r)
+            let e = expr(mut r)?
+            more[last].on = Some(match more[last].on {
+                Some(before) => XBin("and", before, e),
+                None => e,
+            })
+        }
+        more[last].natural = natural
+        out = out + more
+    }
+    Ok(out)
+}
+
+// One table, or the tables of a join in parentheses.
+fn table(mut r: Reader, join: Str) -> Result[List[From], Fail] {
+    let lateral = words(mut r, "lateral")
+    let _ = words(mut r, "only")
+    let mut f = From { source: FromOther([]), alias: None, columns: [], join, on: None, using: [], natural: false, lateral }
+    if let QSplice(_) = now(r).sort {
+        skip(mut r)
+    } else if sym(r, "(") {
+        skip(mut r)
+        let at = r.pos
+        let q = if starts_query(r) { Some(query(mut r)) } else { None }
+        if let Some(Ok(q)) = q && symbol(mut r, ")") {
+            f.source = FromQuery(q)
+        } else {
+            if let Some(q) = q && !sym({ r with pos: at }, "(") {
+                q?
+                return failed(r, "`)`")
+            }
+            // `((SELECT ...) a JOIN b)` is no query
+            r.pos = at
+            let mut inner = tables(mut r)?
+            expect(mut r, ")")?
+            // (a name for all of it)
+            if let Some(a) = alias(mut r)? {
+                f.alias = Some(a)
+                if sym(r, "(") { skip_group(mut r)? }
+                return Ok([f])
+            }
+            // (what is outer for all of them is so for each)
+            for k in 0..<inner.len() {
+                if join == "left" || join == "full" {
+                    inner[k].join = if k == 0 { join } else { "left" }
+                }
+            }
+            return Ok(inner)
+        }
+    } else if words(mut r, "rows from") {
+        skip_group(mut r)?
+    } else {
+        let path = dotted(mut r)?
+        if sym(r, "(") {
+            let e = call(mut r, path[path.len() - 1])?
+            let _ = words(mut r, "with ordinality")
+            f.source = FromOther([e])
+            f.lateral = true
+            f.alias = Some(path[path.len() - 1])
+        } else {
+            f.source = FromTable(path)
+            let _ = symbol(mut r, "*")
+        }
+    }
+    if let Some(a) = alias(mut r)? {
+        f.alias = Some(a)
+        if sym(r, "(") {
+            skip(mut r)
+            while !sym(r, ")") {
+                f.columns.push(name(mut r)?)
+                // (a function's columns have types)
+                if !sym(r, ",") && !sym(r, ")") {
+                    let _ = type_name(mut r)?
+                }
+                let _ = symbol(mut r, ",")
+            }
+            skip(mut r)
+        }
+    }
+    // the indexes it is to use, or a sample
+    if words(mut r, "indexed by") {
+        let _ = name(mut r)?
+    }
+    let _ = words(mut r, "not indexed")
+    while (word(r, "use") || word(r, "force") || word(r, "ignore")) && ["index", "key"].contains(ahead(r, 1).key) {
+        while !sym(r, "(") && !ended(r) { skip(mut r) }
+        skip_group(mut r)?
+    }
+    if words(mut r, "tablesample") {
+        skip(mut r)
+        skip_group(mut r)?
+        if words(mut r, "repeatable") { skip_group(mut r)? }
+    }
+    Ok([f])
+}
+
+// ---------- statements ----------
+
+fn sets(mut r: Reader) -> Result[List[Set], Fail] {
+    let mut out: List[Set] = []
+    while true {
+        if sym(r, "(") {
+            // `(a, b) = (1, 2)`, or of a query
+            let ns = names(mut r)?
+            expect(mut r, "=")?
+            let _ = words(mut r, "row")
+            let value = expr(mut r)?
+            for (k, n) in ns.with_index() {
+                out.push(Set { column: n, value: match value {
+                    XOther(xs) if xs.len() == ns.len() => xs[k],
+                    _ if k == 0 => XOther([value]),
+                    _ => XOther([]),
+                } })
+            }
+        } else {
+            let path = dotted(mut r)?
+            let n = path[path.len() - 1]
+            if sym(r, "[") {
+                // an element of an array
+                while !sym(r, "=") && !ended(r) { skip(mut r) }
+                expect(mut r, "=")?
+                out.push(Set { column: n, value: XOther([expr(mut r)?]) })
+            } else {
+                if !symbol(mut r, ":=") { expect(mut r, "=")? }
+                out.push(Set { column: n, value: expr(mut r)? })
+            }
+        }
+        if !symbol(mut r, ",") { return Ok(out) }
+    }
+    Ok(out)
+}
+
+// Whether a statement this reads starts here.
+pub fn readable(r: Reader) -> Bool {
+    let mut k = 0
+    while is_sym_of(ahead(r, k), "(") {
+        k = k + 1
+    }
+    let t = ahead(r, k)
+    t.sort == QWord && ["select", "with", "values", "insert", "replace", "update", "delete"].contains(t.key)
+}
+
+// A whole statement, to the end or the `;` after it.
+pub fn whole(mut r: Reader) -> Result[Statement, Fail] {
+    let s = statement(mut r)?
+    let _ = symbol(mut r, ";")
+    if !ended(r) {
+        return failed(r, "the end of the query")
+    }
+    Ok(s)
+}
+
+pub fn statement(mut r: Reader) -> Result[Statement, Fail] {
+    let from = r.pos
+    let with = withs(mut r)?
+    if word(r, "insert") || word(r, "replace") {
+        return Ok(Inserts(insert(mut r, with)?))
+    }
+    if word(r, "update") || word(r, "delete") {
+        return Ok(Changes(change(mut r, with)?))
+    }
+    if !word(r, "select") && !word(r, "values") && !sym(r, "(") {
+        return failed(r, "SELECT, INSERT, UPDATE or DELETE")
+    }
+    r.pos = from
+    Ok(Selects(query(mut r)?))
+}
+
+fn insert(mut r: Reader, with: List[With]) -> Result[Insert, Fail] {
+    let mut i = Insert { with, table: [], alias: None, columns: [], rows: [], query: None, sets: [], lax: false, conflict: [], updates: [], filter: None, returning: [], returns: -1, tok: r.pos }
+    skip(mut r)
+    if words(mut r, "or") {
+        i.lax = word(r, "ignore")
+        skip(mut r)
+    }
+    i.lax = i.lax || words(mut r, "ignore")
+    if r.dialect == MySql {
+        let _ = words(mut r, "into")
+    } else { expect_word(mut r, "into")? }
+    i.table = dotted(mut r)?
+    if words(mut r, "as") {
+        i.alias = Some(name(mut r)?)
+    }
+    if sym(r, "(") && !starts_query(r) {
+        if is_sym_of(ahead(r, 1), ")") {
+            skip(mut r)
+            skip(mut r)
+        } else {
+            i.columns = names(mut r)?
+        }
+    }
+    if words(mut r, "overriding") {
+        skip(mut r)
+        expect_word(mut r, "value")?
+    }
+    if words(mut r, "default values") {
+        i.rows = [[]]
+    } else if words(mut r, "values") || r.dialect == MySql && words(mut r, "value") {
+        while true {
+            let _ = words(mut r, "row")
+            expect(mut r, "(")?
+            i.rows.push(if sym(r, ")") { [] } else { exprs(mut r)? })
+            expect(mut r, ")")?
+            if !symbol(mut r, ",") { break }
+        }
+    } else if words(mut r, "set") {
+        i.sets = sets(mut r)?
+    } else {
+        if !starts_query(r) { return failed(r, "VALUES or SELECT") }
+        i.query = Some(query(mut r)?)
+    }
+    // (MySQL's name for the row that was to go in)
+    if r.dialect == MySql && words(mut r, "as") {
+        i.alias = Some(name(mut r)?)
+        if sym(r, "(") {
+            let _ = names(mut r)?
+        }
+    }
+    while words(mut r, "on conflict") {
+        if sym(r, "(") {
+            // columns, or expressions of them
+            let at = r.pos
+            match names(mut r) {
+                Ok(ns) => {
+                    i.conflict = ns
+                },
+                Err(_) => {
+                    r.pos = at
+                    skip_group(mut r)?
+                },
+            }
+            if words(mut r, "where") {
+                let _ = expr(mut r)?
+            }
+        } else if words(mut r, "on constraint") {
+            let _ = name(mut r)?
+        }
+        expect_word(mut r, "do")?
+        if !words(mut r, "nothing") {
+            expect_word(mut r, "update")?
+            expect_word(mut r, "set")?
+            i.updates = i.updates + sets(mut r)?
+            if words(mut r, "where") { i.filter = Some(expr(mut r)?) }
+        }
+    }
+    if words(mut r, "on duplicate key update") {
+        i.updates = sets(mut r)?
+    }
+    if word(r, "returning") {
+        i.returns = r.pos
+        skip(mut r)
+        i.returning = items(mut r)?
+    }
+    Ok(i)
+}
+
+fn change(mut r: Reader, with: List[With]) -> Result[Change, Fail] {
+    let deletes = word(r, "delete")
+    let mut c = Change { with, from: [], sets: [], filter: None, limit: [], returning: [], returns: -1, deletes, tok: r.pos }
+    skip(mut r)
+    if words(mut r, "or") { skip(mut r) }
+    while words(mut r, "low_priority") || words(mut r, "quick") || words(mut r, "ignore") {}
+    if deletes {
+        if !word(r, "from") {
+            // MySQL's `DELETE a, b FROM a JOIN b`
+            while !word(r, "from") && !ended(r) { skip(mut r) }
+        }
+        expect_word(mut r, "from")?
+        c.from = tables(mut r)?
+        if words(mut r, "using") { c.from = c.from + tables(mut r)? }
+    } else {
+        c.from = tables(mut r)?
+        expect_word(mut r, "set")?
+        c.sets = sets(mut r)?
+        if words(mut r, "from") { c.from = c.from + tables(mut r)? }
+    }
+    if words(mut r, "where") {
+        if words(mut r, "current of") {
+            let _ = name(mut r)?
+        } else {
+            c.filter = Some(expr(mut r)?)
+        }
+    }
+    let order = if words(mut r, "order by") { ordering(mut r)? } else { [] }
+    c.limit = limits(mut r)?
+    if !order.is_empty() { c.filter = Some(XOther((c.filter.map(|f| [f]) ?? []) + order)) }
+    if word(r, "returning") {
+        c.returns = r.pos
+        skip(mut r)
+        c.returning = items(mut r)?
+    }
+    Ok(c)
+}

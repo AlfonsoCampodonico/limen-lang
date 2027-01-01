@@ -1,0 +1,44 @@
+{
+ "kind": "steps",
+ "steps": [
+  {"name": "nothing is checked until limen.toml says so", "run": ["limen", "check", "wrong.lmn"], "exit": 0},
+  {"write": {"limen.toml": "[package]\nname = \"app\"\n\n[sql]\npostgres = \"migrations\"\n"}},
+  {"name": "what is right", "run": ["limen", "check", "--json", "right.lmn"], "codes": []},
+  {"name": "what is wrong", "run": ["limen", "check", "--json", "wrong.lmn"],
+   "codes": ["E0172", "E0172", "E0172", "E0172", "E0172", "E0172", "E0172", "E0172", "E0172", "E0172", "W0007"],
+   "diags_say": [
+    "`users` has no column `emial`; did you mean `email`?",
+    "`users` has id, email, nick, balance, admin",
+    "there is no table `post`; did you mean `posts`?",
+    "this value can be `None`, but `title` is NOT NULL",
+    "this value is a `Str`, but `id` is `bigserial`",
+    "this INSERT leaves out `user_id`, which is NOT NULL with no default",
+    "a value inside quotes is no parameter",
+    "the name of a table or a column cannot be a parameter",
+    "the column `nick` can be NULL, but `User.nick` is not an `Option`",
+    "`User.balance` is a `Float`, but the column `balance` is `numeric`",
+    "the query gives no column `name` for `User.name`",
+    "this query is not checked against `migrations`: an expression is expected here"
+   ]},
+  {"name": "the place in a query of several lines", "run": ["sh", "-c", "limen check wrong.lmn 2>&1 | grep -A4 emial | sed -n '2,5p'"],
+   "stdout": "  --> wrong.lmn:14:15\n    |\n 14 |         WHERE emial = {word}\")\n    |               ^^^^^\n"},
+  {"name": "SQLite and MySQL", "run": ["limen", "check", "--json", "lite/main.lmn"],
+   "codes": ["E0172", "E0172", "E0172"],
+   "diags_say": [
+    "`Sum.total` is an `Int`, but the column `total` is a decimal",
+    "`CAST(total AS SIGNED) AS total`",
+    "`notes` has no column `test`; did you mean `text`?"
+   ]},
+  {"run": ["limen", "build", "--dev", "right.lmn", "-o", "right"], "exit": 0},
+  {"run": ["sh", "-c", "sed 's/SELECT \\* FROM users/SELECT * FROM user/' store.lmn > s && mv s store.lmn"], "exit": 0},
+  {"name": "a development build after an edit", "run": ["limen", "build", "--dev", "right.lmn", "-o", "right"], "exit": 1, "stderr_has": ["there is no table `user`"]},
+  {"run": ["sh", "-c", "sed 's/SELECT \\* FROM user/SELECT * FROM users/' store.lmn > s && mv s store.lmn"], "exit": 0},
+  {"run": ["limen", "build", "--dev", "right.lmn", "-o", "right"], "exit": 0},
+  {"write": {"migrations/0003_gone.sql": "ALTER TABLE users DROP COLUMN admin;\n"}},
+  {"name": "a development build after a migration", "run": ["limen", "build", "--dev", "right.lmn", "-o", "right"], "exit": 1, "stderr_has": ["has no column `admin`"]},
+  {"write": {"limen.toml": "[sql]\npostgres = \"nowhere\"\n"}},
+  {"name": "no such directory", "run": ["limen", "check", "--json", "right.lmn"], "codes": ["E0321"], "diags_say": ["[sql]: cannot find `nowhere`"]},
+  {"write": {"limen.toml": "[sql]\noracle = \"migrations\"\n"}},
+  {"name": "no such database", "run": ["limen", "check", "--json", "right.lmn"], "codes": ["E0321"], "diags_say": ["[sql] takes `sqlite`, `postgres` and `mysql`"]}
+ ]
+}
