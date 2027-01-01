@@ -98,10 +98,11 @@ pub fn compiler(self: Setting) -> List[Str] {
 }
 
 // What every link ends with. The C libraries Zig builds for a target have
-// debug information, which only a development build keeps.
-fn link_end(self: Setting, dev: Bool) -> List[Str] {
+// debug information, which only a development build keeps; or one whose
+// functions' names are needed (`names`), since Zig drops both or neither.
+fn link_end(self: Setting, dev: Bool, names: Bool = false) -> List[Str] {
     match self.target {
-        Some(t) => (if t.root == "" { [] } else { ["-L" + t.root + "/lib"] }) + ["-lm"] + t.libs + (if t.chosen && t.os == "linux" && !dev { ["-Wl,-S"] } else { [] }),
+        Some(t) => (if t.root == "" { [] } else { ["-L" + t.root + "/lib"] }) + ["-lm"] + t.libs + (if t.chosen && t.os == "linux" && !dev && !names { ["-Wl,-S"] } else { [] }),
         None => ["-lm"],
     }
 }
@@ -112,7 +113,7 @@ fn link_end(self: Setting, dev: Bool) -> List[Str] {
 fn link_end(self: Builder) -> List[Str] {
     let n = self.setting
     let as_needed = n.target.is_none() && ["", "cc", "gcc", "clang"].contains(n.var("CC")) && self.fs.exists(n.in_fs("/proc/self"))
-    (if as_needed { ["-Wl,--as-needed"] } else { [] }) + n.link_end(self.dev)
+    (if as_needed { ["-Wl,--as-needed"] } else { [] }) + n.link_end(self.dev, self.inspects)
 }
 
 // A linker faster than the usual one of binutils, for a development build
@@ -406,7 +407,7 @@ fn object(self: Builder, name: Str, text: Str, ext: Str, flags: List[Str]) -> Re
 // build (`--dev`, faster to compile), no FMA contraction
 // (float results must not depend on the C compiler), wrapping integers.
 pub fn command(self: Setting, dev: Bool, cflags: List[Str], libs: List[Str], c_file: Str, exe: Str) -> List[Str] {
-    self.compiler() + (if dev { ["-O0", "-g"] } else { ["-O3"] }) + cflags + ["-fwrapv", "-ffp-contract=off", "-fno-math-errno", "-fstack-clash-protection", "-fexceptions", "-w", "-o", exe, c_file] + libs + self.link_end(dev)
+    self.compiler() + (if dev { ["-O0", "-g"] } else { ["-O3"] }) + cflags + ["-fwrapv", "-ffp-contract=off", "-fno-math-errno", "-fstack-clash-protection", "-fexceptions", "-w", "-o", exe, c_file] + libs + self.link_end(dev, cflags.contains("-DLIMEN_INSPECT"))
 }
 
 // ---------- the build cache ----------
