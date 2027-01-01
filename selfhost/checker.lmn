@@ -2882,7 +2882,8 @@ fn builtin_method(mut st: env.State, cx: env.Cx, t: types.Ty, name: Str, file: I
         Some((_, f)) => f == cx.methods_file,
         None => false,
     }
-    if own.is_none() && cx.fns.contains(suffix) && in_methods_file {
+    // (a call from that file itself too: its own methods are the built-in ones)
+    if (own.is_none() || file == cx.methods_file) && cx.fns.contains(suffix) && in_methods_file {
         st.used[suffix] = true
         return Some(suffix)
     }
@@ -3456,6 +3457,9 @@ fn check_method_value(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, re
         None => builtin_method(mut st, cx, rt, name, nsp.file),
     }
     if let Some(key) = key {
+        if st.no_wait > 0 && key == "List::par_map" {
+            update_waits(mut st, nsp, "`par_map` waits for its tasks")
+        }
         // a method this file added to a built-in type: rewritten to a
         // plain call of `Str::name` (or `mod.Str::name`), receiver
         // first; a refined type's own method too, since lowering sees

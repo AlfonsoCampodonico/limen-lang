@@ -38,6 +38,7 @@ use loader
 use lower
 use own
 use parser
+use prelude
 use pure
 use release
 use rename
@@ -695,7 +696,7 @@ fn execute(mut st: State, s: Setup, k: Int, b: ast.Block) -> Bool {
         },
     }
     let tys = kept_types(f, c, made.keeps.len())
-    let (prog, ro, _) = lower.lower_unit(lower.declare(c.prelude, c.items, c.cx, c.state, true, false), false, None, Some([entry_name()]))
+    let (prog, ro, _) = lower.lower_unit(lower.declare(prelude.without_tasks(c.prelude), c.items, c.cx, c.state, true, false), false, None, Some([entry_name()]))
     let prog = own.program(pure.cse(prog, false), false)
     let mut se = st.session ?? eval.session(ro, s.io, s.hosts)
     let regions = made.regions

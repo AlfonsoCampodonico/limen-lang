@@ -126,6 +126,37 @@ fn flat_map[T, U](self: List[T], f: fn(T) -> List[U]) -> List[U] {
     out
 }
 
+// `map`, run by tasks on every core. Each task takes a run of neighbors, of
+// one item when there are 256 or fewer, so that what a task costs is small
+// beside what `f` does; on a long list a run is short enough that items that
+// take long do not leave the other cores waiting. The first `if` is what
+// runs where there are no tasks (`without_tasks` in selfhost/prelude.lmn).
+fn par_map[T, U](self: List[T], f: fn(T) -> U) -> List[U] {
+    if self.len() < 2 {
+        return self.map(f)
+    }
+    let n = self.len()
+    let runs = n.min(256)
+    let parts = group g {
+        let mut k = 0
+        while k < runs {
+            let lo = k * n / runs
+            let hi = (k + 1) * n / runs
+            g.go(|| {
+                let mut out = []
+                let mut i = lo
+                while i < hi {
+                    out.push(f(self[i]))
+                    i = i + 1
+                }
+                out
+            })
+            k = k + 1
+        }
+    }
+    parts.flat_map(|p| p)
+}
+
 fn take_while[T](self: List[T], pred: fn(T) -> Bool) -> List[T] {
     let mut out = []
     for x in self {

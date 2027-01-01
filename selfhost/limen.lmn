@@ -2940,7 +2940,7 @@ fn eval_cmd(cx: Ctx, root: Root, file: Str, args: List[Str]) -> Int {
         cx.err.print("error: no `main` function")
         return 1
     }
-    let (prog, ro) = lower.lower_program(c.prelude, c.items, c.cx, c.state, false, true, false)
+    let (prog, ro) = lower.lower_program(prelude.without_tasks(c.prelude), c.items, c.cx, c.state, false, true, false)
     // no tasks: the playground runs this in WebAssembly, which has none
     let prog = own.program(pure.cse(prog, false), false, pieces: false)
     if let Some(m) = eval.refusal(prog, f.files) {

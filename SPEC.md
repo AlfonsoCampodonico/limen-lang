@@ -1801,6 +1801,20 @@ let results = group g {
 - If every task is waiting and nothing can wake one (no socket and no timer can), the program panics with `all tasks are blocked (deadlock)` instead of hanging.
 - A panic in a task ends only that task. The group still waits for the others, then passes the first panic on (section 15).
 
+### par_map
+
+```
+let sums = files.par_map(|f| checksum(f))
+```
+
+`xs.par_map(f)` is `xs.map(f)` run by tasks on every core: a list of `f(x)` for each item, in the order of `xs`. It is a `group` written for you, so the rules above hold: `f` shares data by value, it may wait, what it prints comes out in the order of the items, and a panic in `f` goes on from `par_map` once every task has finished, the first one in the order of the items when there are several. To stop at a deadline, write the group yourself.
+
+- Each item has a task of its own in a list of up to 256. A longer list is cut into 256 runs of neighbors, one task each, whose items are done one after another: at most 256 calls of `f` are under way at once.
+- It pays when `f` takes a few microseconds or more. For less work than that, `map` is often faster, as starting and ending the tasks costs more than they save.
+- `f` runs on a task's stack (8 MB), not on `main`'s, and a list of one item or none is mapped where it is.
+- It waits, so a closure given to `Shared.update` may not call it (E0312), and a function that calls it is not pure (section 9).
+- In `limen eval` and the REPL, which have no tasks, and on a WebAssembly program's or a microcontroller's one thread, it gives the same list without being faster.
+
 ### Output order
 
 What a group's tasks print does not depend on how they are scheduled: the group's output reads as if its body ran first and then each task, one after another, in the order they were started.
@@ -2202,6 +2216,7 @@ A read or a `put_` that does not fit inside the bytes panics with `4 bytes at of
 | `reverse()`, `take(n)`, `skip(n)` | `List[T]`; `take` and `skip` clamp out-of-range counts |
 | `sort()` | `List[T]`, stable, in the order of `<`; `T` must be ordered (section 5) |
 | `map(f)`, `filter(p)` | `List[U]`, `List[T]` |
+| `par_map(f)` | `List[U]`, what `map(f)` gives, worked out by tasks on every core (section 10, `par_map`) |
 | `fold(init, f)` | `U`, with `f: fn(U, T) -> U` |
 | `join(sep)` | `Str`; `List[Str]` only (for other items, `xs.map(\|x\| "{x}").join(sep)`) |
 | `sum()` | `Int`; `List[Int]` only |
