@@ -1,0 +1,16 @@
+enum E {
+    A,
+    B(Int),
+    C,
+}
+
+fn f(e: E) -> Int {
+    match e {
+        A => 1,
+    }
+}
+
+fn main(root: Root) {
+    let Some(n) = [1].first()
+    root.stdout.print("{f(A)} {n}")
+}

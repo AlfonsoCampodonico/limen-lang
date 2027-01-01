@@ -200,6 +200,48 @@
         "E0163",
         "W0008"
       ]
+    },
+    {
+      "name": "the missing arms and the else a fix adds are todos",
+      "fix": "arms.lmn",
+      "codes_after": [
+        "W0008",
+        "W0008",
+        "W0008"
+      ]
+    },
+    {
+      "run": [
+        "cat",
+        "arms.lmn"
+      ],
+      "stdout_has": [
+        "        B(_) => todo(),\n        C => todo(),\n",
+        "let Some(n) = [1].first() else { todo() }\n"
+      ]
+    },
+    {
+      "run": [
+        "limen",
+        "run",
+        "arms.lmn"
+      ],
+      "exit": 0,
+      "stdout": "1 1\n"
+    },
+    {
+      "name": "but not where todo is the program's own",
+      "fix": "arms_own.lmn",
+      "codes_after": []
+    },
+    {
+      "run": [
+        "cat",
+        "arms_own.lmn"
+      ],
+      "stdout_has": [
+        "        None => panic(\"unhandled\"),\n"
+      ]
     }
   ]
 }

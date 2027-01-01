@@ -5536,6 +5536,14 @@ fn check_arm(mut st: env.State, cx: env.Cx, fx: env.Fx, form: MatchForm, arm: as
     }
 }
 
+// What a fix writes where code is still to be written: a `todo()`, so that
+// W0008 says what is left; a `panic` in a file with a `todo` of its own,
+// which that would call.
+fn gap(cx: env.Cx, fx: env.Fx, file: Int) -> Str {
+    let src = cx.text_of(file)
+    if fx.is_local("todo") || src.contains("fn todo(") || src.contains("fn todo[") { "panic(\"unhandled\")" } else { "todo()" }
+}
+
 fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, s: ast.Expr, arms: List[ast.Arm], want: Option[types.Ty]) -> types.Ty {
     let sp = e.span
     let form = match_form(arms)
@@ -5653,7 +5661,7 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, s: ast.Ex
         if is_if {
             d = d.note("the `else` here is the `if`'s; the `let` needs one of its own after it")
         }
-        st.report(d.fix("add an `else`", { sp with lo: sp.hi }, " else \{ panic(\"unhandled\") }"))
+        st.report(d.fix("add an `else`", { sp with lo: sp.hi }, " else \{ {gap(cx, fx, sp.file)} }"))
         return result
     }
     // the new arms go on their own lines just above the closing brace
@@ -5664,7 +5672,8 @@ fn check_match(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, s: ast.Ex
     let own_line = indent.trim() == ""
     let at = if own_line { line_start } else { close }
     let arm_indent = (if own_line { indent } else { "" }) + "    "
-    let text = (if own_line { "" } else { "\n" }) + missing.map(|m| "{arm_indent}{m} => panic(\"unhandled\"),\n").join("")
+    let body = gap(cx, fx, sp.file)
+    let text = (if own_line { "" } else { "\n" }) + missing.map(|m| "{arm_indent}{m} => {body},\n").join("")
     let listed = missing.map(|m| "`" + m + "`").join(", ")
     let mut seen: Map[Str, Bool] = map()
     let gains = exhaust.gains_inside(cx, st.subst, file, scrutinee, mut seen)

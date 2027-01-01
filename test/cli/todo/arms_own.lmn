@@ -1,0 +1,11 @@
+// the fix does not call a `todo` of the program's own
+fn todo() -> Int {
+    1
+}
+
+fn main(root: Root) {
+    let n = match [todo()].first() {
+        Some(n) => n,
+    }
+    root.stdout.print("{n}")
+}
