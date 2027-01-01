@@ -14,6 +14,7 @@ use env
 use exports
 use ffi
 use loader
+use naming
 use par
 use phases
 use platforms
@@ -43,6 +44,8 @@ pub struct Checked {
     // the items every program gets (selfhost/prelude.lmn), rewritten: the
     // backend compiles those the program uses
     pub prelude: List[ast.Item],
+    // for `How.declared`
+    pub declared: Declared,
 }
 
 // What `limen caps` reports of a function: the capabilities its
@@ -291,6 +294,8 @@ pub struct How {
     // the program was right already and has derive.lmn's conversions now,
     // which do not see units
     pub written: Bool,
+    // with `written`, the declarations as they were without those
+    pub declared: Option[Declared],
     // what `written`'s first check found in the files that are as they were
     pub kept: Map[Int, env.State],
     // for some modules of a whole program (loader.load_part): the enums of
@@ -305,7 +310,7 @@ pub struct How {
 }
 
 pub fn everything() -> How {
-    How { tm: None, tasks: false, only: None, skip: map(), used: [], written: false, kept: map(), owners: None, copies: false }
+    How { tm: None, tasks: false, only: None, skip: map(), used: [], written: false, declared: None, kept: map(), owners: None, copies: false }
 }
 
 // Checks the loaded program `p`. `methods` is the text of
@@ -319,97 +324,13 @@ pub fn check(p: loader.Program, methods: Str, how: How) -> Checked {
     let prelude_file = files.len()
     let methods_file = prelude_file + 1
     let files = files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }]
-    let (pre, next_id) = prelude.items(prelude_file, methods, methods_file, p.next_id)
-    let pre = if items.any(is_named_builtin) { rewrite_with(builtin_calls(pre), pre) } else { pre }
-    // a method is for its type's platforms, unless it says (SPEC 4, Platforms)
-    let items = platforms.inherit(items)
-    let mut uses: Map[Int, List[Str]] = map()
-    for (file, mods) in p.uses {
-        uses[file] = mods
+    let d = match how.declared {
+        Some(d) if how.written => declared_more(d, items, p.next_id),
+        _ => declared(p, methods, how, files),
     }
-    let mut cx = env.empty_cx(files, prelude_file, methods_file, p.forwarders, p.packages.map(|x| x.0), uses)
-    let builtin_items = pre.filter(|i| item_file(i) == methods_file)
-    for tn in ["Int", "Float", "Bool", "Str", "Bytes", "List", "Map", "Option", "Result", "IoError", "Iter"] {
-        cx.builtin_names[tn] = prelude.method_names(builtin_items, tn)
-    }
-    // W0003: the items written `@deprecated("msg")`; an alias is expanded
-    // when modules load, which reports its uses
-    for i in items {
-        match i {
-            IFn(d) => deprecate(mut cx, d.name, d.deprecated),
-            IStruct(s) => {
-                deprecate(mut cx, s.name, s.deprecated)
-                platformed(mut cx, s.name, s.plat)
-                for f in s.fields {
-                    deprecate(mut cx, s.name + "." + f.name, f.deprecated)
-                }
-            },
-            IEnum(e) => {
-                deprecate(mut cx, e.name, e.deprecated)
-                platformed(mut cx, e.name, e.plat)
-                for v in e.variants {
-                    deprecate(mut cx, e.name + "." + v.name, v.deprecated)
-                    platformed(mut cx, e.name + "." + v.name, e.plat)
-                }
-            },
-            IIface(f) => {
-                deprecate(mut cx, f.name, f.deprecated)
-                platformed(mut cx, f.name, f.plat)
-            },
-            IType(_) | IUnit(_) => {},
-        }
-    }
-    makers(mut cx, items)
-    let mut st = env.start(next_id)
-    st.subst.loose = how.written
-    // refined types, `type Port = Int where 1..=65535`; the functions
-    // written for one that is not one are not checked: its declaration's
-    // error says what is wrong
-    declare_units(mut cx, mut st, items)
-    refined_types(mut cx, mut st, pre + items)
-    let loaded = items
-    // the whole program once: made inside the filter, it was made again
-    // for every item (9 s of a 200-module program's check). Most programs
-    // have no such functions, and their items need no other list.
-    let everything = pre + loaded
-    let filtered = loaded.any(|i| for_refined(i))
-    let items = if filtered { loaded.filter(|i| keeps_refined_fn(cx, everything, i)) } else { loaded }
-    let extents = items.flat_map(|i| match i {
-        IFn(d) => [(d.span.file, d.span.lo, d.span.hi.max(d.body.span.hi))],
-        _ => [],
-    })
-    let mut ds = Decls { deferred: [], reported: [], extents }
-    let all = if filtered { pre + items } else { everything }
-    for b in builtins.bounds() {
-        cx.ifaces[b] = []
-    }
-    register_types(mut cx, mut st, all)
-    type_bounds(mut cx, mut st, mut ds, all)
-    iface_methods(mut cx, mut st, mut ds, all)
-    fields_and_variants(mut cx, mut st, mut ds, all)
-    for (v, enums) in owners ?? [] {
-        cx.owners[v] = enums
-    }
-    no_self_containing(cx, mut st, all)
-    check_devices(cx, mut st, all)
-    let grows = check_growing(cx, mut st, all)
-    authority(cx, mut st, all)
-    derives(cx, mut st, all, items, grows)
-    let sigs = signatures(mut cx, mut st, mut ds, all)
-    // the bounds of the types written in declarations
-    for (bs, ps) in ds.deferred {
-        st.bounds = bs
-        st.pending = ps
-        check_pending(cx, mut st, mut ds)
-    }
-    unique_tests(mut st, sigs)
-    test_params(mut st, sigs)
-    for f in sigs {
-        if f.decl.name == "main" {
-            check_main(mut st, f.decl, f.sig)
-        }
-    }
-    exports.check(cx, mut st, items)
+    let (pre, loaded, cx, sigs) = (d.pre, d.loaded, d.cx, d.sigs)
+    let mut st = d.st
+    let mut ds = d.ds
     let t0 = phases.mark(tm, name + ": declarations", t0)
     // the bodies; the built-in methods written in Limen only when called,
     // with those they call
@@ -558,9 +479,157 @@ pub fn check(p: loader.Program, methods: Str, how: How) -> Checked {
         None if !skip.is_empty() && skip.contains(item_file(i)) && !always_checked(i) => i,
         _ => rewritten_item(rw, i),
     }
-    let done = Checked { items: par.map(loaded, rewrite, how.tasks), diags: in_order(cx, st.diags), state: st, parts, infos, lent, cx, prelude: pre.map(|i| rewritten_item(rw, i)) }
+    let done = Checked { items: par.map(loaded, rewrite, how.tasks), diags: in_order(cx, st.diags), state: st, parts, infos, lent, cx, prelude: pre.map(|i| rewritten_item(rw, i)), declared: d }
     let _ = phases.mark(tm, name + ": summary", t0)
     done
+}
+
+// The declarations of a program, checked, for its bodies.
+pub struct Declared {
+    // the prelude's items, and the program's
+    pre: List[ast.Item],
+    loaded: List[ast.Item],
+    cx: env.Cx,
+    st: env.State,
+    ds: Decls,
+    sigs: List[Fn],
+}
+
+fn declared(p: loader.Program, methods: Str, how: How, files: List[diag.Source]) -> Declared {
+    let items = p.items
+    let (prelude_file, methods_file) = (files.len() - 2, files.len() - 1)
+    let (pre, next_id) = prelude.items(prelude_file, methods, methods_file, p.next_id)
+    let pre = if items.any(is_named_builtin) { rewrite_with(builtin_calls(pre), pre) } else { pre }
+    // a method is for its type's platforms, unless it says (SPEC 4, Platforms)
+    let items = platforms.inherit(items)
+    let mut uses: Map[Int, List[Str]] = map()
+    for (file, mods) in p.uses {
+        uses[file] = mods
+    }
+    let mut cx = env.empty_cx(files, prelude_file, methods_file, p.forwarders, p.packages.map(|x| x.0), uses)
+    let builtin_items = pre.filter(|i| item_file(i) == methods_file)
+    for tn in ["Int", "Float", "Bool", "Str", "Bytes", "List", "Map", "Option", "Result", "IoError", "Iter"] {
+        cx.builtin_names[tn] = prelude.method_names(builtin_items, tn)
+    }
+    // W0003: the items written `@deprecated("msg")`; an alias is expanded
+    // when modules load, which reports its uses
+    for i in items {
+        match i {
+            IFn(d) => deprecate(mut cx, d.name, d.deprecated),
+            IStruct(s) => {
+                deprecate(mut cx, s.name, s.deprecated)
+                platformed(mut cx, s.name, s.plat)
+                for f in s.fields {
+                    deprecate(mut cx, s.name + "." + f.name, f.deprecated)
+                }
+            },
+            IEnum(e) => {
+                deprecate(mut cx, e.name, e.deprecated)
+                platformed(mut cx, e.name, e.plat)
+                for v in e.variants {
+                    deprecate(mut cx, e.name + "." + v.name, v.deprecated)
+                    platformed(mut cx, e.name + "." + v.name, e.plat)
+                }
+            },
+            IIface(f) => {
+                deprecate(mut cx, f.name, f.deprecated)
+                platformed(mut cx, f.name, f.plat)
+            },
+            IType(_) | IUnit(_) => {},
+        }
+    }
+    makers(mut cx, items)
+    let mut st = env.start(next_id)
+    st.subst.loose = how.written
+    // refined types, `type Port = Int where 1..=65535`; the functions
+    // written for one that is not one are not checked: its declaration's
+    // error says what is wrong
+    declare_units(mut cx, mut st, items)
+    refined_types(mut cx, mut st, pre + items)
+    let loaded = items
+    // the whole program once: made inside the filter, it was made again
+    // for every item (9 s of a 200-module program's check). Most programs
+    // have no such functions, and their items need no other list.
+    let everything = pre + loaded
+    let filtered = loaded.any(|i| for_refined(i))
+    let items = if filtered { loaded.filter(|i| keeps_refined_fn(cx, everything, i)) } else { loaded }
+    let mut ds = Decls { deferred: [], reported: [], extents: extents(items) }
+    let all = if filtered { pre + items } else { everything }
+    for b in builtins.bounds() {
+        cx.ifaces[b] = []
+    }
+    register_types(mut cx, mut st, all)
+    type_bounds(mut cx, mut st, mut ds, all)
+    iface_methods(mut cx, mut st, mut ds, all)
+    fields_and_variants(mut cx, mut st, mut ds, all)
+    for (v, enums) in how.owners ?? [] {
+        cx.owners[v] = enums
+    }
+    no_self_containing(cx, mut st, all)
+    check_devices(cx, mut st, all)
+    let grows = check_growing(cx, mut st, all)
+    authority(cx, mut st, all)
+    derives(cx, mut st, all, items, grows)
+    let sigs = signatures(mut cx, mut st, mut ds, all)
+    by_suffixes(mut cx)
+    // the bounds of the types written in declarations
+    check_deferred(cx, mut st, mut ds)
+    unique_tests(mut st, sigs)
+    test_params(mut st, sigs)
+    for f in sigs {
+        if f.decl.name == "main" {
+            check_main(mut st, f.decl, f.sig)
+        }
+    }
+    exports.check(cx, mut st, items)
+    Declared { pre, loaded, cx, st, ds, sigs }
+}
+
+// `d` for the same program with the conversions derive.lmn wrote: functions
+// more, and other bodies. Their expressions' ids end before `next_id`.
+fn declared_more(d: Declared, items: List[ast.Item], next_id: Int) -> Declared {
+    let loaded = platforms.inherit(items)
+    let mut cx = d.cx
+    let mut st = d.st
+    st.subst.loose = true
+    st.next_id = next_id
+    let mut now: Map[Str, List[ast.FnDecl]] = map()
+    let mut more: List[ast.Item] = []
+    for i in loaded {
+        if let IFn(f) = i {
+            if f.test.is_none() && !cx.fns.contains(f.name) {
+                more.push(i)
+            } else {
+                now[f.name] = (now.get(f.name) ?? []) + [f]
+            }
+        }
+    }
+    let sigs = d.sigs.map(|f| match now.get(f.decl.name) {
+        Some([x]) => { f with decl: x },
+        Some(xs) => { f with decl: xs.find(|x| x.span.file == f.decl.span.file && x.span.lo == f.decl.span.lo) ?? f.decl },
+        None => f,
+    })
+    let mut ds = Decls { deferred: [], reported: d.ds.reported, extents: extents(loaded) }
+    let sigs = sigs + signatures(mut cx, mut st, mut ds, more)
+    check_deferred(cx, mut st, mut ds)
+    Declared { pre: d.pre, loaded, cx, st, ds, sigs }
+}
+
+// Each function's extent, for `Decls`.
+fn extents(items: List[ast.Item]) -> List[(Int, Int, Int)] {
+    items.flat_map(|i| match i {
+        IFn(d) => [(d.span.file, d.span.lo, d.span.hi.max(d.body.span.hi))],
+        _ => [],
+    })
+}
+
+// The bounds of the types written in declarations.
+fn check_deferred(cx: env.Cx, mut st: env.State, mut ds: Decls) {
+    for (bs, ps) in ds.deferred {
+        st.bounds = bs
+        st.pending = ps
+        check_pending(cx, mut st, mut ds)
+    }
 }
 
 // `fs` by file, the files in the order they first come.
@@ -988,10 +1057,24 @@ fn package_of(packages: List[(Str, Str)], name: Str) -> Str {
 }
 
 // Whether a type holding a capability is given to a type parameter that has
-// a bound, by any of the bodies checked.
-pub fn lends(c: Checked) -> Bool {
+// a bound, by any of the bodies checked, where a dependency may end up with it
+// (lent_caps). `std`: the modules of the standard library, whose functions pass
+// it to no dependency, unless a method of the type given does, for which the
+// type has to have type parameters.
+pub fn lends(c: Checked, std: Map[Str, Bool]) -> Bool {
     let st = c.state
-    st.generic_uses.any(|u| u.3.any(|x| !st.authority_of([x.1]).is_empty() && !bounds_on(c.cx, st, u.2, x.0).is_empty()))
+    st.generic_uses.any(|u| {
+        let own = !std.contains(naming.module_of(u.2))
+        u.3.any(|x| !st.authority_of([x.1]).is_empty() && (own || is_made_of(st, x.1)) && !bounds_on(c.cx, st, u.2, x.0).is_empty())
+    })
+}
+
+// Whether `t` is a struct or an enum with type arguments.
+fn is_made_of(st: env.State, t: types.Ty) -> Bool {
+    match st.subst.repr(t) {
+        TNamed(_, args) => !args.is_empty(),
+        _ => false,
+    }
 }
 
 // Whether a closure in one of the files `in_files` takes a capability.
@@ -2474,6 +2557,11 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
         sigs.push(Fn { decl: d, sig: s })
     }
     st.plat = ast.plat_any()
+    sigs
+}
+
+// Fill in `cx.by_suffix`.
+fn by_suffixes(mut cx: env.Cx) {
     for k in cx.fns.keys() {
         if let Some(i) = k.index_of("::") {
             let ty = k.slice(0, i)
@@ -2485,7 +2573,6 @@ fn signatures(mut cx: env.Cx, mut st: env.State, mut ds: Decls, items: List[ast.
             cx.by_suffix[key] = (cx.by_suffix.get(key) ?? []) + [k]
         }
     }
-    sigs
 }
 
 // E0110: `self` is only the first parameter of a method on a struct or
@@ -2589,6 +2676,11 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
                     _ => false,
                 }
                 match t {
+                    // its tasks run on virtual time, over and over
+                    TCap("Fs" | "Clock" | "Net") if d.orders && !virtual && !seen.contains(t) => {
+                        seen.push(t)
+                        st.report(diag.error("E0306", p.span, "a test `for all orders` cannot take the real `{st.show(t)}`").note("its body runs again for each order, so what it uses has to start afresh each time; write `{p.name}: virtual {st.show(t)}`"))
+                    },
                     // on a network of its own a test runs on virtual time
                     TCap("Clock") if !virtual && !seen.contains(t) && ast.on_virtual_time(d) => {
                         seen.push(t)
@@ -2624,6 +2716,9 @@ fn test_params(mut st: env.State, sigs: List[Fn]) {
                     },
                 }
             }
+        }
+        if d.orders && ast.takes_device(d) {
+            st.report(diag.error("E0306", d.span, "a test `for all orders` cannot take a device").note("the order its registers are read and written in is not one it knows how to change; put a fake behind an interface"))
         }
         // a bench measures real time
         if d.bench && !d.virtual.is_empty() {
@@ -2807,6 +2902,7 @@ fn check_fn(cx: env.Cx, mut st: env.State, mut ds: Decls, d: ast.FnDecl, s: env.
     st.compared = []
     st.stored = []
     st.eq_types = []
+    st.holes = []
     st.uses_here = []
     st.cur_fn = d.name
     st.plat = ast.plat_of(d.plat)
@@ -2958,6 +3054,7 @@ fn out_of_fn(mut st: env.State) {
 // of the maps it made, and the bounds of the generic functions and types
 // it used.
 fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
+    unfinished(mut st)
     for (sp, k) in st.map_keys {
         if let Some(t) = checker.unkeyable(st, cx, k) {
             let shown = st.show(st.subst.repr(k))
@@ -3100,6 +3197,32 @@ fn check_pending(cx: env.Cx, mut st: env.State, mut ds: Decls) {
                 st.report(diag.error("E0207", p.span, "the type `{p.param}` stands for is not known here, and `{st.show_bound(p.bound)}` is required of it; add a type annotation"))
             }
         }
+    }
+}
+
+// W0008: each `todo()` of the function just checked, with the type of what
+// goes there and the names at hand to make it from.
+fn unfinished(mut st: env.State) {
+    let holes = st.holes
+    st.holes = []
+    for h in holes {
+        // a body checked more than once (an interface's default method, for
+        // each type that takes it) is warned of once
+        if st.diags.any(|d| d.code == "W0008" && d.span == h.span) {
+            continue
+        }
+        let d = match st.subst.repr(h.ty) {
+            // nothing is made of it: a statement, or the end of a body without a value
+            TVar(_) | TUnit | TErr => diag.warning("W0008", h.span, "this is not written yet"),
+            t => diag.warning("W0008", h.span, "this is not written yet: a value of type `{st.show(t)}` goes here"),
+        }
+        // the nearest ones, when there are many
+        let most = 8
+        let near = h.names.skip(h.names.len() - most).map(|n| match st.subst.repr(n.1) {
+            TVar(_) | TErr => "`{n.0}`",
+            t => "`{n.0}: {st.show(t)}`",
+        }).join(", ")
+        st.report(if near == "" { d } else { d.note("in scope: {near}{if h.names.len() > most { ", and {h.names.len() - most} more" } else { "" }}") })
     }
 }
 

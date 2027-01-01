@@ -1,0 +1,263 @@
+// The tests `limen test` need not run again: those whose result can't have
+// changed since they passed.
+//
+// A test passes again when two things hold. Nothing but the program decides
+// what it does: its process says so itself when it ends (`limen: alone`,
+// limen_rt.c), and it does not when the test used the real clock, files, the
+// network, tasks on several threads and the like. And no code it can reach
+// is other than it was: its declaration, all that its names lead to, bodies
+// included (selfhost/links.lmn finds both), the files those embed, the
+// limen.toml files; and the compiler and how the tests are run, each with a
+// record of its own (`place`).
+//
+// What can be reached without its name counts too: a method is led to by the
+// type it is on, and every test leads to what links.lmn calls loose and to the
+// `@encode` and `@decode` functions. A test that leads to a foreign function is
+// never kept, since the C library is none of the program's.
+//
+// What is known of a program's tests is a file of the build cache,
+//
+//     $LIMEN_CACHE (or the default cache)
+//       tests/<digest of the compiler, the directories and the main file>
+//
+// with what the program was made of, so that when all of it is as it was the
+// tests are known without loading the program (`Record.asked`). Like a stamp
+// (selfhost/stamp.lmn) a record is never an error, and LIMEN_STAMP=off and
+// LIMEN_CACHE=off leave it out.
+use ast
+use diag
+use hash
+use identity
+use lexer
+use links
+use loader
+use native
+use par
+use parser
+use paths
+use rename
+use stamp
+
+fn magic() -> Str {
+    "limen tests 1"
+}
+
+// A program as a build loaded it.
+pub struct From {
+    pub files: List[diag.Source],
+    pub placed: List[loader.Placed],
+    // what the load asked of the disk, with the answers (stamp.asked)
+    pub asked: List[Str],
+}
+
+pub struct Record {
+    // the program's files and what its load asked
+    pub asked: List[Str],
+    // its tests as the command lists them, and the warnings, where it was
+    // the command on the whole project that loaded it
+    pub listed: List[Str],
+    pub warned: Option[List[Str]],
+    // the tests that passed and were alone, with the digest each had
+    pub passed: Map[Str, Str],
+    // what each file declares, by its id
+    pub declared: Map[Str, links.Declared],
+}
+
+pub fn none() -> Record {
+    Record { asked: [], listed: [], warned: None, passed: map(), declared: map() }
+}
+
+// Where the record of the tests of `file` is, when they are run `how`; None
+// where there is to be none.
+pub fn place(n: native.Setting, fs: Fs, how: List[Str], file: Str) -> Option[Str] {
+    if n.var("LIMEN_STAMP") == "off" {
+        return None
+    }
+    let dir = n.reached_cache(fs)?
+    let key = [magic(), identity.digest(), n.place.root, n.place.absolute(n.place.cwd), file] + how
+    Some(paths.concat(dir, "tests/" + hash.md5_hex(key.join("\0").to_bytes())))
+}
+
+pub fn read(n: native.Setting, fs: Fs, at: Str) -> Option[Record] {
+    let text = fs.read(n.in_fs(at)).ok()?
+    let [m, asked, listed, warned, passed, declared] = stamp.unpack(text)? else {
+        return None
+    }
+    if m != magic() {
+        return None
+    }
+    let mut r = { none() with asked: stamp.unpack(asked)?, listed: stamp.unpack(listed)?, warned: if warned == "-" { None } else { Some(stamp.unpack(warned)?) } }
+    for p in stamp.unpack(passed)? {
+        let [name, digest] = stamp.unpack(p)? else {
+            return None
+        }
+        r.passed[name] = digest
+    }
+    for d in stamp.unpack(declared)? {
+        let [id, words] = stamp.unpack(d)? else {
+            return None
+        }
+        r.declared[id] = links.of_words(words.split("\t"))?
+    }
+    let _ = fs.touch(n.in_fs(at))
+    Some(r)
+}
+
+pub fn write(n: native.Setting, fs: Fs, at: Str, r: Record) {
+    let dir = paths.dirname(at)
+    if !n.make_dirs(fs, n.in_fs(dir)) {
+        return
+    }
+    let warned = match r.warned {
+        Some(w) => stamp.pack(w),
+        None => "-",
+    }
+    let text = stamp.pack([magic(), stamp.pack(r.asked), stamp.pack(r.listed), warned, stamp.pack(r.passed.entries().map(|e| stamp.pack([e.0, e.1]))), stamp.pack(r.declared.entries().map(|e| stamp.pack([e.0, links.words(e.1)])))])
+    // in one step; a name with a dot is no record
+    let tmp = at + ".tmp" + links.text_id(text).slice(0, 8)
+    if fs.write(n.in_fs(tmp), text).is_ok() && fs.rename(n.in_fs(tmp), n.in_fs(at)).is_ok() {
+        n.prune_tests(fs, dir)
+    } else {
+        let _ = fs.remove(n.in_fs(tmp))
+    }
+}
+
+// The regions a test leads to though nothing it names does, and those no test
+// that is kept may lead to, are marked by a name of theirs.
+fn for_all() -> Str {
+    "+all"
+}
+
+fn foreign() -> Str {
+    "+foreign"
+}
+
+// What the file `k` declares, tests and bodies and all; None when it does
+// not parse, which a program that was built always does.
+fn declares(f: diag.Source, k: Int, uses: List[Str]) -> Option[links.Declared] {
+    let (parsed, _) = parser.parse_file(f.text, k, 1).ok()?
+    let mut items: List[links.Named] = []
+    for i in parsed.items {
+        if let IFn(d) = i && d.test.is_some() {
+            continue
+        }
+        let lo = rename.item_span(i).lo
+        let variants = match i {
+            IEnum(e) => e.variants.map(|v| v.name),
+            _ => [],
+        }
+        let name = match i {
+            IUnit(_) => "",
+            _ => rename.item_name(i),
+        }
+        items.push(links.Named { lo, name, variants })
+        let mark = match i {
+            IFn(d) if d.foreign.is_some() => foreign(),
+            IFn(d) if d.convert.is_some() => for_all(),
+            _ => "",
+        }
+        if mark != "" {
+            items.push(links.Named { lo, name: mark, variants: [] })
+        }
+    }
+    let d = links.scan(f.text, links.Spots { items, bodies: [], foreign: [], generic: [], tests: true }, uses, f.path.starts_with("<std>"), [])
+    Some(if k == 0 { { d with regions: d.regions + examples(f.text, d, uses) } } else { d })
+}
+
+// The examples in the comments of a file (loader.examples), as one region.
+fn examples(text: Str, d: links.Declared, uses: List[Str]) -> List[links.Region] {
+    let mut inside = false
+    let mut code: List[Str] = []
+    for l in text.split("\n") {
+        let l = l.trim()
+        if !l.starts_with("//") {
+            inside = false
+            continue
+        }
+        let l = l.slice(2, l.len())
+        if l.trim().starts_with("```") {
+            inside = !inside
+        } else if inside {
+            code.push(l)
+        }
+    }
+    if code.is_empty() {
+        return []
+    }
+    let mut own: Map[Str, Bool] = map()
+    for r in d.regions {
+        for x in r.names {
+            own[x] = true
+        }
+    }
+    let code = code.join("\n")
+    // (without what they name nothing is known of them, and they run)
+    match links.said(code, uses, own) {
+        Some(says) => [links.Region { names: [links.of_test("example")], variants: [], on: "", digest: links.text_id(code), lined: "", says }],
+        None => [],
+    }
+}
+
+// Whether the standard library's file at `path` calls a C library that does
+// not say so as it runs (w_from_outside): the system's windows.
+fn calls_c(path: Str) -> Bool {
+    path == "<std>/ui.lmn"
+}
+
+// For each of `tests` (by name) of the program, a digest of all that decides
+// what it does; none for one that has to run. `known` is what
+// an earlier run had of the files, and `declared` gets what is known now.
+pub fn digests(p: From, tests: List[Str], known: Map[Str, links.Declared], mut declared: Map[Str, links.Declared]) -> Map[Str, Str] {
+    let mut out: Map[Str, Str] = map()
+    let ids = p.files.map(|f| if f.path.starts_with("<std>") { "std " + f.path } else { links.text_id(f.path + "\0" + f.text) })
+    let all = p.placed.filter(|x| x.file < p.files.len())
+    let found = par.tasks(all, |x| match known.get(ids[x.file]) {
+        // (a file is scanned for the names it uses other modules by, which are in it)
+        Some(d) => Some(d),
+        None => declares(p.files[x.file], x.file, x.uses.map(|u| u.0)),
+    })
+    let mut files: List[links.File] = []
+    for (x, d) in all.zip(found) {
+        let Some(d) = d else {
+            return out
+        }
+        declared[ids[x.file]] = d
+        files.push(links.File { file: x.file, name: x.name, std: p.files[x.file].path.starts_with("<std>"), uses: x.uses, declared: d })
+    }
+    let g = links.graph(files, false)
+    let common = files.flat_map(|f| g.regions(f.file, for_all()))
+    let mut banned: Map[Int, Bool] = map()
+    for f in files {
+        if f.std && calls_c(p.files[f.file].path) {
+            banned[f.file] = true
+        }
+    }
+    // the embedded files of each file, and the other files that were read
+    let mut embedded: Map[Str, List[Str]] = map()
+    let mut around = [g.odd]
+    for q in p.asked {
+        match stamp.unpack(q) ?? [] {
+            ["embed", file, ..] => {
+                embedded[file] = (embedded.get(file) ?? []) + [q]
+            },
+            ["file", ..] => around.push(q),
+            _ => {},
+        }
+    }
+    let regions = files.find(|f| f.file == 0).map(|f| f.declared.regions.flat_map(|r| r.names).filter(|n| n.starts_with("test:"))) ?? []
+    for t in tests {
+        // a table's tests have the row after the name, an example what it is of
+        let name = links.of_test(t)
+        let from = regions.filter(|n| name.starts_with(n)).distinct().flat_map(|n| g.regions(0, n))
+        if from.is_empty() {
+            continue
+        }
+        let reached = g.closure(0, from + common)
+        if reached.any(|r| banned.contains(r.0) || r.1.contains(foreign())) {
+            continue
+        }
+        let in_files = reached.map(|r| r.0).distinct().sort()
+        out[t] = links.text_id((around + reached.map(|r| r.1).sort() + in_files.flat_map(|k| embedded.get(p.files[k].path) ?? [])).join("\0"))
+    }
+    out
+}

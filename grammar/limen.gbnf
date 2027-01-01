@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat stag ("pub" sp1)? struct | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`, or a new one:
 # `type Port = Int where 1..=65535`, `type UserId = distinct Int`
@@ -49,7 +49,7 @@ imethod  ::= "fn" sp1 ident sp "(" ws ("mut" sp1)? "self" (isep mparam)* (ws ","
 # a parameter that may be `mut`, in an interface method or a foreign function
 # (after `...` too, which the checker refuses, E0330)
 mparam   ::= ("mut" sp1)? param
-test     ::= "test" sp1 plainstr sp tparams? ("for" sp1 (ident sp1 | upat sp) "in" sp1 "[" ws args ws "]" sp | forall)? block
+test     ::= "test" sp1 plainstr sp tparams? ("for" sp1 (ident sp1 | upat sp) "in" sp1 "[" ws args ws "]" sp | forall | "for" sp1 "all" sp1 "orders" sp)? block
 # a property test: `for all (xs: List[Int])`, inputs the runner makes up; a fuzz test may say what it starts from
 forall   ::= "for" sp1 "all" sp "(" ws param (isep param)* (ws ",")? ws ")" sp
 fuzz     ::= "fuzz" sp1 plainstr sp tparams? forall ("from" sp "[" ws (args ws)? "]" sp)? block
@@ -128,7 +128,8 @@ value    ::= "@value(" ws int (ws ",")? ws ")"
 # `@const`, without arguments, before one that takes nothing;
 # `@derive(...)` before a struct or an enum, with the names of what
 # the compiler writes for it, each at most once (which a grammar does not
-# count); `@tag(...)` after a field's type, with plain one-line strings. On a field or a variant they go before its name or after its type
+# count); `@tag(...)` before a struct or after a field's type, with plain
+# one-line strings. On a field or a variant they go before its name or after its type
 # or payload, on that line. Each at most once, in any order.
 # `@os(...)` and `@arch(...)` before an item (not a `use`) or a declaration
 # in a `foreign` block, on the lines above it, with the systems or the
@@ -174,6 +175,8 @@ tafd     ::= taf tad? | tad taf?
 takfd    ::= tak tafd? | taf takd? | tad takf?
 vafd     ::= vaf ad? | ad vaf?
 conv     ::= "@encode" | "@decode"
+# a struct's `@tag`, with the others that go before one, in any order
+stag     ::= tag asep (der asep (dep asep)? | dep asep (der asep)?)? | der asep (tag asep (dep asep)? | dep asep tag asep) | dep asep (tag asep (der asep)? | der asep tag asep)
 der      ::= "@derive(" ws dname (isep dname)* (ws ",")? ws ")"
 dname    ::= "eq" | "ord" | "hash" | "show" | "default" | "shape"
 asep     ::= sp1 | sp "\n" ws
@@ -256,9 +259,15 @@ group     ::= "group" sp1 ident (sp1 "interleaved")? (sp1 "until" sp1 expr)? sp 
 pattern ::= palt (ws "|" ws palt)* (sp1 "as" sp1 asname)?
 # the name `as` gives: any name but `_`
 asname  ::= [A-Za-z] [A-Za-z0-9_]* | "_" [A-Za-z0-9_]+
-palt    ::= "-"? int | plainstr | ident ("." ident ("." ident)?)? (sp "(" ws pitems ws ")")? | spat | "(" ws pitems? ws ")" | "[" ws pitems? ws "]"
+palt    ::= "-"? int | plainstr | ident ("." ident ("." ident)?)? (sp "(" ws pitems ws ")")? | spat | "(" ws pitems? ws ")" | "[" ws pitems? ws "]" | bpat
 pitems  ::= pitem (isep pitem)* (ws ",")?
 pitem   ::= pattern | ".." (sp ident)?
+# a byte pattern: `bytes[0x82, len: u8, body: bytes(len - 4), ..rest]`
+bpat    ::= "bytes[" ws (bitem (isep bitem)* (ws ",")?)? ws "]"
+bitem   ::= pattern (sp ":" ws bform)? | ".." (sp ident)?
+bform   ::= [ui] "8" | [ui] ("16" | "32" | "64") ("_be" | "_le") | "u24" ("_be" | "_le") | "bytes(" ws bsize ws ")" | (ident ".")? upper ("(" ident ")")?
+bsize   ::= bterm (sp [-+*] ws bterm)*
+bterm   ::= int | ident | "(" ws bsize ws ")"
 # a struct pattern: `Point { x, y: 0, .. }`, with `..` last
 spat    ::= (ident ".")? upper sp "{" ws (fpat (isep fpat)* (isep "..")? (ws ",")? | ".." (ws ",")?)? ws "}"
 fpat    ::= ident (sp ":" ws pattern)?

@@ -3399,6 +3399,7 @@ fn follow(mut self: Mc, v: ir.Var, path: List[Hop]) {
 // Whether the backend tests pattern `p` on a value of type `t` itself.
 pub fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
     match p.desc {
+        PBytes(_) => panic("a byte pattern becomes reads in lowering"),
         PWild | PBind(_) | PRest(_) => true,
         PInt(_) => match t {
             TInt | TFixed(..) => true,
@@ -3474,6 +3475,7 @@ pub fn pat_ok(mut self: Mc, t: types.Ty, p: ast.Pat) -> Bool {
 // does.
 fn pat(mut self: Mc, v: ir.Var, path: List[Hop], t: types.Ty, p: ast.Pat, mut fails: List[Int]) {
     match p.desc {
+        PBytes(_) => panic("a byte pattern becomes reads in lowering"),
         PWild | PBind(_) | PRest(_) | PTuple([]) => {},
         PInt(n) => {
             self.follow(v, path)
@@ -4212,6 +4214,7 @@ pub fn planned(mut self: Mc, r: ir.Rhs, t: types.Ty) -> Option[Plan] {
             let e = self.elem(el)
             plan("w_shared_write", [look(s), PutAt(own(x), el), PutSym(e), PutWhere(sp)], false)
         },
+        Prim("atomic_point", _, [on, AInt(op)], sp) => plan("w_ord_at", [look(on), PutNum(op), PutWhere(sp)], false),
         Prim("shared_update", TShared(el), [s, f], sp) => {
             let e = self.elem(el)
             let k = self.glue_sym(el, 13)

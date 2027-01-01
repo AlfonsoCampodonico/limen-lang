@@ -1,0 +1,9 @@
+use sql
+
+pub fn n() -> Int {
+    1
+}
+
+pub fn add(db: sql.Db) -> Result[Int, IoError] {
+    db.exec(sql"INSERT INTO notes (text) VALUES ({"a"})")
+}

@@ -1,0 +1,75 @@
+use nats
+
+// The server is stopped and started over and over, while messages are published
+// by number, each with an id, and handled.
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let nc = nats.connect(root.net, root.rand, clock, "nats://127.0.0.1:{root.args()[0]}", report: Some(|l| root.stderr.print("# {l}")))?
+    let js = nc.jetstream()
+    let _ = js.delete_stream("R")
+    let _ = js.delete_bucket("r")
+    let _ = js.stream("R", ["r.>"])?
+    let c = js.consumer("R", "c", ack_wait: 2s)?
+    let kv = js.bucket("r")?
+    let plain = nc.subscribe("plain")?
+    let n = 6000
+    let stop: Chan[()] = channel(0)
+    let halt: Chan[()] = channel(0)
+    let seen: Shared[Map[Int, Int]] = shared(map())
+    let ended: Shared[List[Str]] = shared([])
+    let _ = group g interleaved {
+        g.go(|| {
+            for i in 0..<n {
+                let mut tries = 0
+                while tries < 50 {
+                    if js.publish("r.a", "{i}", id: "m{i}").is_ok() { break }
+                    clock.sleep(100ms)
+                    tries = tries + 1
+                }
+                if i % 20 == 0 {
+                    let _ = kv.put("k", "{i}")
+                }
+                clock.sleep(1ms)
+            }
+            while kv.put("k", "end").is_err() { clock.sleep(100ms) }
+            let t = clock.now_ms()
+            while seen.get().len() < n && clock.now_ms() - t < 20s { clock.sleep(50ms) }
+            out.print("handled {seen.get().len()} of {n}")
+            stop.close()
+            while nc.publish("plain", "end").is_err() { clock.sleep(100ms) }
+        })
+        g.go(|| {
+            let r = c.run(stop, |d| {
+                let _ = seen.update(|s| {
+                    let mut m = s
+                    let k = d.data.parse_int() ?? -1
+                    m[k] = (m.get(k) ?? 0) + 1
+                    m
+                })
+                Ok(())
+            })
+            ended.update(|l| l + ["run {r}"]);
+        })
+        g.go(|| {
+            let w = kv.watch() ?? panic("watch")
+            let mut last = ""
+            while let Ok(Some(e)) = w.next() {
+                last = e.value
+                if last == "end" { break }
+            }
+            ended.update(|l| l + ["watch {last}"])
+            w.stop()
+        })
+        g.go(|| {
+            while let Ok(Some(m)) = plain.next() {
+                if m.data == "end" {
+                    ended.update(|l| l + ["plain"])
+                    break
+                }
+            }
+        })
+    }
+    out.print("{ended.get().sort()}")
+    Ok(())
+}

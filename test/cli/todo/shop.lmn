@@ -1,0 +1,69 @@
+struct Order {
+    id: Int,
+    prices: List[Int],
+}
+
+enum Size {
+    Small,
+    Large,
+}
+
+fn total(o: Order) -> Int {
+    todo("add up the prices")
+}
+
+fn charge(order: Order, clock: Clock) -> Result[Str, IoError] {
+    let sum = total(order)
+    if sum > 100 {
+        return todo()
+    }
+    let receipt: Map[Str, Int] = todo("look it up")
+    Ok("{receipt.len()}")
+}
+
+fn first[T](xs: List[T]) -> Option[T] {
+    let Some(_first) = xs.get(0) else { todo("none at all") }
+    todo()
+}
+
+fn size(s: Size) -> Str {
+    match s {
+        Small => "small",
+        Large => todo(),
+    }
+}
+
+fn many(a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int, i: Int, j: Int) -> Bool {
+    a + b + c + d + e + f + g + h + i + j > 0 && todo()
+}
+
+interface Named {
+    fn name(self) -> Str
+    fn title(self) -> Str {
+        todo("a title of " + self.name())
+    }
+}
+
+fn name(self: Order) -> Str {
+    "order {self.id}"
+}
+
+fn name(self: Size) -> Str {
+    size(self)
+}
+
+fn shown[T: Named](x: T) -> Str {
+    x.title()
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    out.print(size(Small))
+    let o = Order { id: 7, prices: [1, 2] }
+    out.print("{catch(|| total(o))}")
+    out.print("{catch(|| size(Large))}")
+    out.print("{catch(|| shown(o))} {catch(|| shown(Large))}")
+    out.print("{catch(|| first([1]))} {catch(|| many(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))}")
+    todo("send the bill")
+    out.print("{charge(o, root.clock)}")
+}

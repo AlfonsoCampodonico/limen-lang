@@ -1,0 +1,15 @@
+@tag("crd.short=ap", "other")
+@derive(eq, show)
+struct App {
+    name: Str @tag("x"),
+}
+
+@tag(
+    "one",
+    "two",
+)
+struct Two {}
+
+fn main(root: Root) {
+    root.stdout.print("{App { name: "a" }}")
+}

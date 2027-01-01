@@ -1,0 +1,51 @@
+// A task cancelled in a `select` frees what an arm would have sent, also when
+// the arm's guard had turned it off and the value is in use elsewhere.
+use time
+
+struct Load {
+    name: Str,
+    answer: fn(Int) -> (),
+}
+
+fn ask(queue: Chan[Load], name: Str) -> Int {
+    let a: Chan[Int] = channel(1)
+    let load = Load { name, answer: |n| a.send(n) }
+    let mut sent = false
+    let mut got = 0
+    while got == 0 {
+        select {
+            queue.send(load) if !sent => { sent = true },
+            n = a.recv() if sent => { got = n ?? 0 },
+        }
+    }
+    got
+}
+
+fn none_on(queue: Chan[Load], load: Load, on: Bool) -> Int {
+    queue.send(load)
+    select {
+        queue.send(load) if on => 1,
+    }
+}
+
+fn main(root: Root) {
+    let clock = root.clock
+    let queue: Chan[Load] = channel(1000)
+    let cut = atomic(0)
+    group g {
+        for t in 0..<20 {
+            g.go(|| {
+                for i in 0..<5 {
+                    if time.within(clock, 2ms, || Ok(ask(queue, "load {t} {i}"))).is_err() {
+                        let _ = cut.add(1)
+                    }
+                }
+            })
+        }
+    }
+    root.stdout.print("{cut.get()} cancelled")
+    for i in 0..<3 {
+        let r = catch(|| none_on(queue, Load { name: "off {i}", answer: |_| () }, i < 0))
+        root.stdout.print(if r.is_err() { "no arm is on" } else { "sent" })
+    }
+}

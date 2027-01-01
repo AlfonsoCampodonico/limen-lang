@@ -1,0 +1,31 @@
+use util
+use words
+
+test "twice" {
+    assert_eq(util.twice(2), 4)
+}
+
+test "half" {
+    assert_eq(util.half(4), 2)
+}
+
+test "the words" {
+    assert(words.count() > 1)
+}
+
+test "virtual files" (fs: virtual Fs) {
+    assert(fs.write("a", "{util.half(8)}").is_ok())
+    assert_eq(fs.read("a") ?? "", "4")
+}
+
+test "real files" (fs: Fs) {
+    assert(fs.write("a", "b").is_ok())
+}
+
+test "the clock" (clock: Clock) {
+    assert(clock.now_ms() > 0ms)
+}
+
+fn main(root: Root) {
+    root.stdout.print("{util.twice(words.count())}")
+}

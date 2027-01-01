@@ -1,0 +1,9 @@
+// A `bits` type of another module in a byte pattern.
+use net
+
+fn main(root: Root) {
+    match bytes([7, 0, 0, 2, 5, 6]) {
+        bytes[net.Head { kind: 7, len }: net.Head(u32_be), body: bytes(len)] => root.stdout.print("{len} {body} {net.hidden(body)}"),
+        _ => root.stdout.print("no"),
+    }
+}

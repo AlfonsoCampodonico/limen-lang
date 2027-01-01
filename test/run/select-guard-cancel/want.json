@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "select-guard-cancel.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "100 cancelled\nno arm is on\nno arm is on\nno arm is on\n",
+  "stderr": "",
+  "exit": 0
+}

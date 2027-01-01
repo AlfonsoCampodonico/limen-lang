@@ -832,12 +832,53 @@ W_RT void w_cov_start(const char *const *files, const int32_t *at, unsigned char
   w_cov_files = files; w_cov_at = at; w_cov_hit = hit; w_cov_n = n;
   atexit(w_cov_report);
 }
+/* What limen_orders.h is told while it runs a test in every order. */
+#ifndef LIMEN_ONE
+static bool w_ord_on;
+#define W_ORD(call) do { if (__builtin_expect(w_ord_on, 0)) { call; } } while (0)
+enum { W_ON_LISTEN, W_ON_FIND, W_ON_CONNECT, W_ON_READ, W_ON_WRITE, W_ON_SHUT, W_ON_LEFT, W_ON_LEFT_FULL };
+__attribute__((noreturn)) static void w_ord_fatal(const char *msg, const char *where);
+static void w_ord_ready(WFiber *f);
+static WFiber *w_ord_next(void);
+static void w_ord_resumed(void);
+static void w_ord_point(WFiber *f, bool aside);
+static void w_ord_timer(WTimer *t);
+static void w_ord_untimer(WTimer *t);
+static void w_ord_claim(WSel *tok, int won);
+static uint64_t w_ord_wait(void);
+static uint64_t w_ord_rand(void);
+static bool w_ord_text(const char *s, size_t n);
+static void w_ord_made(const void *p);
+static void w_ord_group(WGroup *g, bool until);
+static void w_ord_stop(WGroup *g);
+static void w_ord_spawn(WTask *t);
+static void w_ord_started(WTask *t, WFiber *f);
+static void w_ord_end(WGroup *g);
+static void w_ord_join_point(WGroup *g, bool waited);
+static void w_ord_chan(WChan *c, bool send, bool looks);
+static void w_ord_left(WChan *c, bool send);
+static void w_ord_cell(WChan *c, int64_t at, WFiber *from);
+static void w_ord_from(WFiber *f);
+static void w_ord_closed(WChan *c, bool closes);
+static uint64_t w_ord_new_id(void);
+#else
+#define W_ORD(call) do { } while (0)
+#endif
+static inline int w_tok_claim(WSel *tok, int idx) {
+  int zero = 0;
+  int won = __atomic_compare_exchange_n(&tok->done, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  W_ORD(w_ord_claim(tok, won));
+  if (!won) return 0;
+  __atomic_store_n(&tok->fired, idx, __ATOMIC_RELEASE);
+  return 1;
+}
 /* Errors no boundary can handle: report and exit, after the output tasks
    still hold. */
 __attribute__((noreturn)) W_RT void w_fatal_c(const char *msg, const char *where) {
 #ifdef LIMEN_BOARD
   if (w_in_handler()) w_handler_panic(msg, where);
 #endif
+  W_ORD(w_ord_fatal(msg, where));
   w_out_release_all();
   fflush(stdout);
   fprintf(stderr, "panic: %s\n  --> %s\n", msg, where);
@@ -899,7 +940,7 @@ __attribute__((noreturn)) W_RT void w_cancel_unwind(void) {
    a task changes threads only where it waits. Takes `where`. */
 static __thread char *w_last_where;
 W_TLS_FN void w_caught_at(char *where) { free(w_last_where); w_last_where = where; }
-W_TLS_FN WStr *w_panic_where(void) { return Str_from(w_last_where ? w_last_where : "", w_last_where ? (int64_t)strlen(w_last_where) : 0); }
+W_TLS_FN WStr *w_panic_where(void) { w_from_outside(); return Str_from(w_last_where ? w_last_where : "", w_last_where ? (int64_t)strlen(w_last_where) : 0); }
 __attribute__((noreturn)) W_RT void w_unreachable(void) { w_panic_c("internal: unreachable", "?"); }
 
 /* len bytes, with room for cap (at least len) */
@@ -3197,8 +3238,26 @@ W_RT void w_init(int argc, char **argv) {
 }
 W_RT WCap *w_root(void) { return cap_new(CAP_ROOT); }
 static void w_vfs_start(void);
+/* A test that is skipped while nothing it is made of changes (`limen test`,
+   selfhost/unchanged.lmn) has to come out the same every time it runs. `PROGRAM
+   alone N` runs test N and then says `limen: alone` on stderr if it passed
+   and had nothing but itself to go by: what could make another run of it
+   come out otherwise says so here (w_from_outside) as it is used. That is a
+   capability that is neither in memory nor seeded, tasks on more threads
+   than one, the system's random numbers and time zones, OpenSSL, SQLite,
+   and what the process itself uses. */
+static int w_alone, w_outside;
+W_RT void w_from_outside(void) { __atomic_store_n(&w_outside, 1, __ATOMIC_RELAXED); }
+W_RT int w_alone_arg(int argc, char **argv) { return w_alone = argc > 1 && strcmp(argv[1], "alone") == 0; }
+W_RT void w_alone_say(void) {
+  if (w_alone && !__atomic_load_n(&w_outside, __ATOMIC_RELAXED)) fputs("limen: alone\n", stderr);
+}
+static bool w_field_alone(const char *f) {
+  return strncmp(f, "virtual ", 8) == 0 || strcmp(f, "faults") == 0 || (strcmp(f, "rand") == 0 && g_rand_seeded) || (strcmp(f, "clock") == 0 && w_virtual);
+}
 W_RT WCap *Cap_root_field(WCap *root, const char *f) {
   (void)root;
+  if (w_alone && !w_field_alone(f)) w_from_outside();
 #ifndef LIMEN_ONE
   if (__builtin_expect(w_without != 0, 0)) w_lim_field(f);
 #endif
@@ -3276,15 +3335,18 @@ W_RT WCap *Cap_root_field(WCap *root, const char *f) {
   static WCap clock = { .kind = CAP_CLOCK, .fd = -1 };
   return &clock;
 }
-W_RT uint64_t w_rand_next(void) { return lc_mix64(__atomic_add_fetch(&g_rand_state, LC_GOLDEN, __ATOMIC_RELAXED)); }
+W_RT uint64_t w_rand_next(void) { W_ORD(return w_ord_rand()); return lc_mix64(__atomic_add_fetch(&g_rand_state, LC_GOLDEN, __ATOMIC_RELAXED)); }
 /* `n` bytes from the operating system's secure generator. */
 W_RT void w_os_random(unsigned char *p, int64_t n, const char *where) {
+  W_ORD(for (int64_t i = 0; i < n; i++) p[i] = (unsigned char)(w_ord_rand() >> 32); return);
+  w_from_outside();
   if (lc_os_random(p, (size_t)n) != 0) w_panic_c("rand: cannot read the system's secure random generator", where);
 }
 __thread unsigned char w_rand_buf[W_RAND_BUF];
 __thread int w_rand_left;
 W_TLS_FN uint64_t w_rand_u64(const char *where) {
   if (g_rand_seeded) return w_rand_next();
+  W_ORD(return w_ord_rand());
   if (w_rand_left < 8) { w_os_random(w_rand_buf, W_RAND_BUF, where); w_rand_left = W_RAND_BUF; }
   uint64_t z;
   memcpy(&z, w_rand_buf + (W_RAND_BUF - w_rand_left), 8);
@@ -3707,6 +3769,10 @@ typedef struct WVNode {
   struct WVNode **kids; int nkids, ckids;   /* a directory's entries, by name */
 } WVNode;
 static bool w_vfs_on;
+#ifndef LIMEN_ONE
+static void w_ord_files(WCap *fs, const char *op, WStr *rel, WStr *to);
+static void w_ord_faults(void);
+#endif
 static WVNode w_vfs_root = { .dir = true };
 /* a test's tasks may run on several threads, unless it is on virtual time */
 static pthread_mutex_t w_vfs_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -3740,6 +3806,7 @@ static bool w_vf_on(WCap *fs, const char *path, WStr *rel) {   /* is `rel` of fs
    *r is the error it returns. `to` is a second path, or NULL. */
 static bool w_vfs_fault(WCap *fs, const char *op, WStr *rel, WStr *to, WIo *r) {
   const char *say = NULL;
+  W_ORD(w_ord_files(fs, op, rel, to));
   pthread_mutex_lock(&w_vfs_mu);
   if (++w_vf_count == w_vf_at) say = w_vf_at_say;
   for (int i = 0; i < w_nvf && !say; i++)
@@ -3750,12 +3817,14 @@ static bool w_vfs_fault(WCap *fs, const char *op, WStr *rel, WStr *to, WIo *r) {
   return say != NULL;
 }
 W_RT void Cap_faults_disk_space(int64_t bytes, const char *where) {
+  W_ORD(w_ord_faults());
   if (bytes < 0) w_panic_c("faults.disk_space: a disk cannot have less than 0 bytes free", where);
   pthread_mutex_lock(&w_vfs_mu);
   w_vfs_space = bytes;
   pthread_mutex_unlock(&w_vfs_mu);
 }
 W_RT void Cap_faults_fs(WStr *op, WStr *path, WStr *message, const char *where) {
+  W_ORD(w_ord_faults());
   static const char *ops[] = { "*", "read", "read_at", "write", "append", "list", "remove", "make_dir", "rename", "copy", "touch", "set_executable", "read_link", "info", "exists", "is_dir" };
   bool known = false;
   for (size_t i = 0; i < sizeof ops / sizeof *ops; i++) known = known || strcmp(ops[i], op->data) == 0;
@@ -3772,6 +3841,7 @@ W_RT void Cap_faults_fs(WStr *op, WStr *path, WStr *message, const char *where) 
   pthread_mutex_unlock(&w_vfs_mu);
 }
 W_RT void Cap_faults_fs_at(int64_t n, WStr *message, const char *where) {
+  W_ORD(w_ord_faults());
   if (n < 1) w_panic_c("faults.fs_at: the next operation is number 1", where);
   pthread_mutex_lock(&w_vfs_mu);
   free(w_vf_at_say);
@@ -3780,6 +3850,7 @@ W_RT void Cap_faults_fs_at(int64_t n, WStr *message, const char *where) {
   pthread_mutex_unlock(&w_vfs_mu);
 }
 W_RT int64_t Cap_faults_fs_count(void) {
+  W_ORD(w_ord_faults());
   pthread_mutex_lock(&w_vfs_mu);
   int64_t n = w_vf_count;
   pthread_mutex_unlock(&w_vfs_mu);
@@ -3793,6 +3864,20 @@ static void w_vfs_clear(void) {
   w_vfs_space = INT64_MAX;
   pthread_mutex_unlock(&w_vfs_mu);
 }
+#ifndef LIMEN_ONE
+static void w_vfs_forget(WVNode *d) {
+  for (int i = 0; i < d->nkids; i++) { w_vfs_forget(d->kids[i]); free(d->kids[i]->name); free(d->kids[i]); }
+  free(d->kids); free(d->data);
+}
+/* No files, as when the test began. */
+static void w_vfs_reset(void) {
+  w_vfs_clear();
+  w_vf_count = 0;
+  w_vfs_forget(&w_vfs_root);
+  w_vfs_root = (WVNode){ .dir = true };
+  w_vfs_on = false;
+}
+#endif
 /* The entry `name` of d; without one, NULL and in *at where it would go. */
 static WVNode *w_vfs_kid(WVNode *d, const char *name, int *at) {
   int lo = 0, hi = d->nkids;
@@ -4855,6 +4940,7 @@ static int w_zone_rule_ok(const char *s, size_t n) {
   return 1;
 }
 W_RT WStr *Cap_zone_name(void) {
+  w_from_outside();
   char name[PATH_MAX];
   w_zone_local(name, sizeof name);
   size_t n = strlen(name);
@@ -4866,6 +4952,7 @@ W_RT WStr *Cap_zone_name(void) {
    else /etc/localtime, and no bytes at all when the system has neither (it
    then runs on UTC, as the C library has it). */
 W_RT WIo Cap_zone_data(WStr *name) {
+  w_from_outside();
   char local[PATH_MAX];
   char m[700];
   const char *nm = name->data;
@@ -5609,6 +5696,7 @@ static inline int w_worth_sharing(WWorker *w) { return w->task_ns * (int64_t)w_r
 W_RT void w_ready(WFiber *f) {
   WWorker *w = w_self();
   f->next = NULL;
+  W_ORD(w_ord_ready(f); return);
   if (w && !w_virtual) {
     WFiber *old = __atomic_exchange_n(&w->runnext, f, __ATOMIC_ACQ_REL);
     if (old) w_rq_put(w, old);
@@ -5684,7 +5772,9 @@ W_RT WFiber *w_find_work(WWorker *w, int look) {
   WFiber *f;
   /* now and then what comes after the ring goes first, each in turn, so
      that none of it is starved by a ring that never empties; where fibers
-     take long, sockets and timers are looked at before each of them */
+     take long, sockets and timers are looked at before each of them. Those
+     that stepped aside then go before every other one only: they may be
+     waiting for what is in the ring, and step aside again until it ran */
   if (++w->tick % W_GLOBAL_EVERY == 0 || w->task_ns > W_SHARE_NS) {
     uint32_t turn = w->tick % W_GLOBAL_EVERY ? 1 : w->tick / W_GLOBAL_EVERY;
     w_uring_tick(w);
@@ -5692,7 +5782,7 @@ W_RT WFiber *w_find_work(WWorker *w, int look) {
       switch ((turn + i) % 3) {
       case 0: f = w_global_some(w); break;
       case 1: f = w_poll_net(w); break;
-      default: f = w_yielded_pop(w, false);
+      default: f = w->tick % W_GLOBAL_EVERY == 0 || w->tick % 2 ? w_yielded_pop(w, false) : NULL;
       }
       if (f) return f;
     }
@@ -5768,7 +5858,7 @@ W_RT void w_sched_loop(WWorker *w, int is_main) {
   int counted = !is_main;   /* this worker is in w_nspinning: it was woken, or started (w_pool_grow), to look for work */
   for (;;) {
     if (is_main && __atomic_load_n(&w_main_done, __ATOMIC_ACQUIRE)) return;
-    WFiber *f = w_find_work(w, counted);
+    WFiber *f = __builtin_expect(w_ord_on, 0) ? w_ord_next() : w_find_work(w, counted);
     int looked = 0;
     if (!f) { f = w_spin(w, is_main, counted, &looked); counted = 0; }
     if (!f) f = w_sleep(w, is_main, looked, &counted);
@@ -5953,7 +6043,7 @@ static long w_pool_size(void) {
   return n;
 }
 /* From the first task on, there may be more workers (w_pool_grow). */
-W_RT void w_pool_start(void) { __atomic_store_n(&w_pool_most, w_pool_size() - 1, __ATOMIC_RELEASE); }
+W_RT void w_pool_start(void) { if (!w_virtual) w_from_outside(); __atomic_store_n(&w_pool_most, w_pool_size() - 1, __ATOMIC_RELEASE); }
 W_RT void w_park(void (*after)(void *), void *arg) {
   WWorker *w = w_self();
   WFiber *f = w->current;
@@ -5961,6 +6051,7 @@ W_RT void w_park(void (*after)(void *), void *arg) {
   if (f->in_cb) w_fatal_c(W_CB_WAIT, f->in_cb);
   w->after = after; w->after_arg = arg;
   w_switch(f, &w->sched, 0);
+  W_ORD(w_ord_resumed());
 }
 
 /* Waiting protocol. The fiber calls w_prepare_park(), registers itself
@@ -6007,6 +6098,7 @@ static void w_yield_after(void *p) {
 static void w_step_aside(bool stays) {
   WWorker *w = w_self();
   if (!w || !w->current || w->current->in_cb || w->current->in_update) return;
+  W_ORD(w_ord_point(w->current, true); return);
   w->current->stays = stays;
   w_park(w_yield_after, w->current);
 }
@@ -6109,6 +6201,9 @@ W_RT int w_wait_begin(WSel *tok) {
   w_flock(f);
   if (w_fiber_stopped(f)) { w_funlock(f); return 0; }
   w_prepare_park();
+#ifndef LIMEN_ONE
+  tok->ord = __builtin_expect(w_ord_on, 0) ? w_ord_wait() : 0;
+#endif
   f->wait = tok;
   w_funlock(f);
   return 1;
@@ -6130,6 +6225,7 @@ W_RT void w_interrupt_fiber(WFiber *f, int task) {
   if (task) __atomic_store_n(&f->cancelled, 1, __ATOMIC_RELEASE);
   if (f->wait) {
     int zero = 0;
+    W_ORD(w_ord_claim(f->wait, !f->wait->done));
     if (__atomic_compare_exchange_n(&f->wait->done, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
       __atomic_store_n(&f->wait->fired, W_CANCEL, __ATOMIC_RELEASE);
       wake = 1;
@@ -6336,6 +6432,7 @@ W_RT void w_tm_add(WTimer *t) {
   w_mon_start();
   WWorker *w = w_virtual ? NULL : w_self();
   if (w) h = &w->tm;
+  W_ORD(w_ord_timer(t));
 #endif
   pthread_mutex_lock(&h->mu);
   w_tm_insert(h, t);
@@ -6376,6 +6473,7 @@ W_RT int w_tm_advance(void) {
 W_RT void w_tm_remove(WTimer *t) {
   WTimers *h = __atomic_load_n(&t->in, __ATOMIC_RELAXED);   /* a timer that rings may be put back into the same one */
   if (!h) return;
+  W_ORD(w_ord_untimer(t));
   pthread_mutex_lock(&h->mu);
   w_tm_unlink(h, t);
   pthread_mutex_unlock(&h->mu);
@@ -6428,6 +6526,7 @@ W_RT int w_out_through(WOut *o) { WGroup *g = o->g; return !g->ordered || (g->bo
    fwrite's locking and bookkeeping, done twice for the newline. */
 static void w_stdout_put(const char *p, size_t n, bool nl) {
 #ifndef LIMEN_ONE
+  W_ORD(if (w_ord_text(p, n) && w_ord_text("\n", nl)) return);
   if (n <= 256) {
     flockfile(stdout);
     for (size_t i = 0; i < n; i++) putc_unlocked(p[i], stdout);
@@ -6455,6 +6554,7 @@ W_RT void w_out_put(WOut *o, const char *p, size_t n) {
     o->len += n; w_held += n;
     return;
   }
+  W_ORD(if (w_ord_text(p, n)) return);
   fwrite(p, 1, n, stdout);
 }
 W_RT void w_out_release(WOut *o) {
@@ -6522,6 +6622,7 @@ W_RT void Cap_eprint(WStr *s, bool nl) {
 #ifndef LIMEN_ONE
   w_lim_use(W_LIM_OUTPUT, s->len + nl);
 #endif
+  W_ORD(if (w_ord_text(s->data, (size_t)s->len) && w_ord_text("\n", nl)) return);
   w_out_lock();
   fflush(stdout);
   fwrite(s->data, 1, (size_t)s->len, stderr);
@@ -6558,6 +6659,7 @@ W_RT WGroup *w_group_new(int ordered) {
   pthread_mutex_init(&g->mu, NULL);
   g->tasks = (WTask **)w_raw(sizeof(WTask *) * (size_t)g->cap);
   g->parent = w_cur_out();
+  W_ORD(w_ord_group(g, false));
   if (ordered) {
     w_out_lock();
     g->ordered = 1; g->live = 1;
@@ -6571,6 +6673,7 @@ W_RT WGroup *w_group_new(int ordered) {
 /* A group with a deadline ms milliseconds from now. */
 W_RT WGroup *w_group_new_until(int64_t ms, int ordered) {
   WGroup *g = w_group_new(ordered);
+  W_ORD(w_ord_group(g, true));
   if (ms <= 0) { g->cancelled = 1; g->stopping = 1; __atomic_fetch_add(&w_stopping, 1, __ATOMIC_RELAXED); return g; }
   g->deadline.at = w_deadline_ms(ms); g->deadline.fire = w_group_deadline; g->deadline.arg = g;
   w_tm_add(&g->deadline);
@@ -6581,6 +6684,7 @@ W_RT WGroup *w_group_new_until(int64_t ms, int ordered) {
    before it starts, as a deadline of 0 ms does. */
 W_RT WGroup *w_group_new_until_recv(WChan *c, int ordered) {
   WGroup *g = w_group_new(ordered);
+  W_ORD(w_ord_group(g, true); g->utok.ord = w_ord_new_id(); w_ord_chan(c, false, true));
   WSelOp op;
   memset(&op, 0, sizeof op);
   op.c = c; op.on = 1; op.val = w_raw(c->esz);
@@ -6608,6 +6712,7 @@ static void w_group_unwatch(WGroup *g) {
   WChan *c = g->until;
   if (!c) return;
   int zero = 0;
+  W_ORD(w_ord_chan(c, false, true));
   w_ch_lock(c);
   int ours = __atomic_compare_exchange_n(&g->utok.done, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
   if (ours) w_chq_remove(&c->rq, &c->rq_t, &g->uw);
@@ -6629,6 +6734,7 @@ static void w_task_let_go(WTask *t) {
 }
 /* Cancel every task still running, and every task started from now on. */
 W_RT void w_group_cancel(WGroup *g) {
+  W_ORD(w_ord_stop(g));
   w_mu_lock(&g->mu);
   __atomic_store_n(&g->cancelled, 1, __ATOMIC_SEQ_CST);
   if (!g->stopping) { g->stopping = 1; __atomic_fetch_add(&w_stopping, 1, __ATOMIC_RELAXED); }
@@ -6749,6 +6855,7 @@ W_RT void w_task_entry(void *p) {
      body's end (w_group_wait) comes second sees the other and releases what
      can go. */
   bool keep = t->keep;
+  W_ORD(w_ord_end(g));
   __atomic_store_n(&t->out.done, 1, __ATOMIC_SEQ_CST);
   w_count_task(0);
 #ifndef LIMEN_ONE
@@ -6793,6 +6900,7 @@ static WFiber *w_task_start(WFiber *p) {
   WFiber *f = w_fiber_new(w_task_entry, t, w_task_stack);
   f->out = t->linked ? &t->out : t->g->parent;
   __atomic_store_n(&t->f, f, __ATOMIC_SEQ_CST);
+  W_ORD(w_ord_started(t, f));
   if (__atomic_load_n(&t->g->cancelled, __ATOMIC_SEQ_CST)) __atomic_store_n(&f->cancelled, 1, __ATOMIC_RELEASE);
   return f;
 }
@@ -6874,6 +6982,7 @@ static void w_spawn_task(WGroup *g, WClo *fn, void (*run)(WTask *), size_t slot,
   g->ahead--;
   pthread_mutex_unlock(&g->mu);
   while (dead) { WTask *n = dead->below; w_free(dead); dead = n; }
+  W_ORD(w_ord_spawn(t));
   w_ready((WFiber *)t);
   /* A body starting many tasks without waiting would otherwise start them
      all before any runs, holding them all at once (with one thread, a
@@ -6967,14 +7076,17 @@ W_RT void w_group_wait(WGroup *g, int cancellable) {
   w_mu_lock(&g->mu);
   int64_t ahead = g->ahead;
   g->ahead = 0;
+  bool waited = false;
   if (__atomic_sub_fetch(&g->pending, ahead, __ATOMIC_ACQ_REL) > 0) {
     WSel tok;
     if (cancellable) {
       if (!w_wait_begin(&tok)) { pthread_mutex_unlock(&g->mu); w_cancel_unwind(); }
     } else {
-      tok.done = 0; tok.fired = -1;
+      tok.done = 0; tok.fired = -1; tok.ord = 0;
       w_prepare_park();
     }
+    waited = true;
+    W_ORD(w_ord_join_point(NULL, false));
     g->waiter = w_current(); g->wtok = &tok;
     pthread_mutex_unlock(&g->mu);
     w_park_now();
@@ -6990,6 +7102,8 @@ W_RT void w_group_wait(WGroup *g, int cancellable) {
       }
     }
   } else pthread_mutex_unlock(&g->mu);
+  (void)waited;
+  W_ORD(w_ord_join_point(g, waited));
   if (g->deadline.fire) w_tm_remove(&g->deadline);
   w_group_unwatch(g);
   /* every task has stopped and nothing can cancel it any more: the
@@ -7041,6 +7155,7 @@ W_RT WChan *w_chan_new(int64_t cap, size_t esz, void (*edrop)(void *), void (*es
   c->buf = (char *)w_raw(w_bytes(cap, c->esz));
   c->edrop = edrop; c->eshare = eshare;
   pthread_mutex_init(&c->mu, NULL);
+  W_ORD(w_ord_made(c));
   return c;
 }
 W_RT WChan *w_chan_make(int64_t cap, const WElem *e, const char *where) { return w_chan_new(cap, (size_t)e->size, e->drop, e->share, where); }
@@ -7066,6 +7181,7 @@ W_RT WChWait *w_chq_pop_live(WChWait **h, WChWait **t) {
   while ((w = w_chq_pop(h, t))) {
     if (!w->sel) return w;
     int zero = 0;
+    W_ORD(w_ord_claim(w->sel, !w->sel->done));
     if (__atomic_compare_exchange_n(&w->sel->done, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
       w->sel->fired = w->idx;
       return w;
@@ -7103,6 +7219,7 @@ W_RT void w_ch_wake(WChWait *w) {
 
 W_RT void w_chan_send(WChan *c, void *v, const char *where) {
   if (c->eshare) c->eshare(v);
+  W_ORD(w_ord_chan(c, true, false));
   w_ch_lock(c);
   if (c->closed) { w_ch_unlock(c); if (c->edrop) c->edrop(v); w_panic_c("send on a closed channel", where); }
   WChWait *r = w_chq_pop_live(&c->rq, &c->rq_t);
@@ -7113,6 +7230,7 @@ W_RT void w_chan_send(WChan *c, void *v, const char *where) {
     return;
   }
   if (c->len < c->cap) {
+    W_ORD(w_ord_cell(c, (c->head + c->len) % c->cap, NULL));
     memcpy(c->buf + ((c->head + c->len) % c->cap) * c->esz, v, c->esz);
     c->len++;
     w_ch_unlock(c);
@@ -7120,12 +7238,13 @@ W_RT void w_chan_send(WChan *c, void *v, const char *where) {
   }
   WSel tok;
   WChWait me = { w_current(), v, 0, NULL, &tok, 0 };
-  if (!w_wait_begin(&tok)) { w_ch_unlock(c); if (c->edrop) c->edrop(v); w_cancel_unwind(); }
+  if (!w_wait_begin(&tok)) { W_ORD(w_ord_left(c, true)); w_ch_unlock(c); if (c->edrop) c->edrop(v); w_cancel_unwind(); }
   w_chq_push(&c->sq, &c->sq_t, &me);
   w_ch_unlock(c);
   w_park_now();
   w_wait_end();
   if (w_tok_fired(&tok) == W_CANCEL) {
+    W_ORD(w_ord_left(c, true));
     w_ch_lock(c);
     w_chq_remove(&c->sq, &c->sq_t, &me);
     w_ch_unlock(c);
@@ -7136,12 +7255,15 @@ W_RT void w_chan_send(WChan *c, void *v, const char *where) {
 }
 
 W_RT bool w_chan_recv(WChan *c, void *out) {
+  W_ORD(w_ord_chan(c, false, false));
   w_ch_lock(c);
   if (c->len > 0) {
+    W_ORD(w_ord_cell(c, c->head, NULL));
     memcpy(out, c->buf + c->head * c->esz, c->esz);
     c->head = (c->head + 1) % c->cap; c->len--;
     WChWait *s = w_chq_pop_live(&c->sq, &c->sq_t);
     if (s) {                                     /* a sender was waiting for room */
+      W_ORD(w_ord_cell(c, (c->head + c->len) % c->cap, s->f));
       memcpy(c->buf + ((c->head + c->len) % c->cap) * c->esz, s->val, c->esz);
       c->len++; s->ok = 1;
       w_ch_unlock(c);
@@ -7153,20 +7275,22 @@ W_RT bool w_chan_recv(WChan *c, void *out) {
   }
   WChWait *s = w_chq_pop_live(&c->sq, &c->sq_t);
   if (s) {                                       /* unbuffered: take it from a waiting sender */
+    W_ORD(w_ord_from(s->f));
     memcpy(out, s->val, c->esz); s->ok = 1;
     w_ch_unlock(c);
     w_wake(s->f);
     return true;
   }
-  if (c->closed) { w_ch_unlock(c); return false; }
+  if (c->closed) { W_ORD(w_ord_closed(c, false)); w_ch_unlock(c); return false; }
   WSel tok;
   WChWait me = { w_current(), out, 0, NULL, &tok, 0 };
-  if (!w_wait_begin(&tok)) { w_ch_unlock(c); w_cancel_unwind(); }
+  if (!w_wait_begin(&tok)) { W_ORD(w_ord_left(c, false)); w_ch_unlock(c); w_cancel_unwind(); }
   w_chq_push(&c->rq, &c->rq_t, &me);
   w_ch_unlock(c);
   w_park_now();
   w_wait_end();
   if (w_tok_fired(&tok) == W_CANCEL) {
+    W_ORD(w_ord_left(c, false));
     w_ch_lock(c);
     w_chq_remove(&c->rq, &c->rq_t, &me);
     w_ch_unlock(c);
@@ -7192,6 +7316,7 @@ W_RT void w_chan_close(WChan *c, const char *where) {
 }
 /* Close c from any thread. Returns 0 if it was closed already. */
 W_RT int w_chan_shut(WChan *c) {
+  W_ORD(w_ord_chan(c, true, false); w_ord_closed(c, true));
   w_ch_lock(c);
   if (c->closed) { w_ch_unlock(c); return 0; }
   c->closed = 1;
@@ -7385,6 +7510,7 @@ static int w_chan_offer(WChan *c, void *v) {
     return 1;
   }
   if (c->len < c->cap) {
+    W_ORD(w_ord_cell(c, (c->head + c->len) % c->cap, NULL));
     memcpy(c->buf + ((c->head + c->len) % c->cap) * c->esz, v, c->esz);
     c->len++;
     w_ch_unlock(c);
@@ -7465,11 +7591,13 @@ W_RT void w_stop_release(void) {
 W_RT int w_sel_try(WSelOp *op, WChWait **wake) {
   if (op->send == W_SEL_AFTER) return op->ms <= 0;
   WChan *c = op->c;
+  W_ORD(w_ord_chan(c, op->send, true));
   if (op->send) {
     if (c->closed) return -1;
     WChWait *r = w_chq_pop_live(&c->rq, &c->rq_t);
     if (r) { memcpy(r->val, op->val, c->esz); r->ok = 1; *wake = r; op->ok = 1; return 1; }
     if (c->len < c->cap) {
+      W_ORD(w_ord_cell(c, (c->head + c->len) % c->cap, NULL));
       memcpy(c->buf + ((c->head + c->len) % c->cap) * c->esz, op->val, c->esz);
       c->len++; op->ok = 1;
       return 1;
@@ -7477,10 +7605,12 @@ W_RT int w_sel_try(WSelOp *op, WChWait **wake) {
     return 0;
   }
   if (c->len > 0) {
+    W_ORD(w_ord_cell(c, c->head, NULL));
     memcpy(op->val, c->buf + c->head * c->esz, c->esz);
     c->head = (c->head + 1) % c->cap; c->len--;
     WChWait *s = w_chq_pop_live(&c->sq, &c->sq_t);
     if (s) {
+      W_ORD(w_ord_cell(c, (c->head + c->len) % c->cap, s->f));
       memcpy(c->buf + ((c->head + c->len) % c->cap) * c->esz, s->val, c->esz);
       c->len++; s->ok = 1; *wake = s;
     }
@@ -7489,6 +7619,7 @@ W_RT int w_sel_try(WSelOp *op, WChWait **wake) {
   }
   WChWait *s = w_chq_pop_live(&c->sq, &c->sq_t);
   if (s) {                                       /* unbuffered: take it from a waiting sender */
+    W_ORD(w_ord_from(s->f));
     memcpy(op->val, s->val, c->esz); s->ok = 1; *wake = s; op->ok = 1;
     return 1;
   }
@@ -7511,14 +7642,15 @@ W_RT int w_sel_lock(WSelOp *ops, int n, WChan **cs) {
 }
 W_RT void w_sel_unlock(WChan **cs, int k) { for (int i = k - 1; i >= 0; i--) w_ch_unlock(cs[i]); }
 
-/* A select that is cancelled sends nothing: its values are released. */
+/* A select that is cancelled sends nothing: its values are released, also
+   those of arms that their guard turned off. */
 W_RT void w_sel_drop_sends(WSelOp *ops, int n) {
-  for (int i = 0; i < n; i++) if (ops[i].on && ops[i].send == W_SEL_SEND && ops[i].c->edrop) ops[i].c->edrop(ops[i].val);
+  for (int i = 0; i < n; i++) if (ops[i].send == W_SEL_SEND && ops[i].c->edrop) ops[i].c->edrop(ops[i].val);
 }
 W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where) {
   int any = 0;
   for (int i = 0; i < n; i++) if (ops[i].on) any = 1;
-  if (!any && !has_default) w_panic_c("every arm of this `select` is turned off by its guard", where);
+  if (!any && !has_default) { w_sel_drop_sends(ops, n); w_panic_c("every arm of this `select` is turned off by its guard", where); }
   int64_t start = 0;
   for (int i = 0; i < n; i++) {
     if (ops[i].on && ops[i].send == W_SEL_SEND && ops[i].c->eshare) ops[i].c->eshare(ops[i].val);
@@ -7582,6 +7714,7 @@ W_RT int w_select(WSelOp *ops, int n, int has_default, const char *where) {
   k = w_sel_lock(ops, n, cs);
   for (int i = 0; i < n; i++) {
     if (!ops[i].on || ops[i].send == W_SEL_AFTER) continue;
+    W_ORD(w_ord_left(ops[i].c, ops[i].send));
     if (ops[i].send) w_chq_remove(&ops[i].c->sq, &ops[i].c->sq_t, &ws[i]);
     else w_chq_remove(&ops[i].c->rq, &ops[i].c->rq_t, &ws[i]);
   }
@@ -7694,10 +7827,17 @@ typedef struct {
   int64_t end_at;            /* when the other end's close arrives */
   bool reset;                /* cut by `faults.reset` */
   char *host; int port;      /* a listener's address, or the one connected to */
+  uint64_t ord;              /* its name in every order (limen_orders.h) */
+  uint64_t other;            /* the other end's, also once that is gone */
+  int made;                  /* the step that connected it */
+  int came; bool more;       /* the step that sent the first byte unread, and whether others sent after it */
   int *back; int nback, cback;   /* and the connections it has not accepted */
   WFdState st;
 } WMemEnd;
 bool w_mem_net;
+static void w_ord_net(int what, WMemEnd *e);
+static int w_ord_step(void);
+static void w_ord_writes(const char *b, size_t n);
 static WMemEnd **w_mem;
 static int w_nmem;
 static char **w_mem_names;   /* every name listened on so far: the ones that resolve */
@@ -7714,6 +7854,7 @@ static int w_mem_new(int kind) {
   memset(w_mem[i], 0, sizeof(WMemEnd));
   w_mem[i]->kind = kind; w_mem[i]->peer = -1;
   w_mem[i]->st.registered = 1;   /* nothing for the poller to watch */
+  W_ORD(w_mem[i]->ord = w_ord_new_id());
   return W_MEM_FD + i;
 }
 /* An address of this machine, however it is written */
@@ -7743,6 +7884,7 @@ static bool w_mem_known(const char *h) {
 /* A listener on host and *port (0: a free one, put in *port), or -1 with errno. */
 static int w_mem_listen(const char *host, int *port) {
   int fd;
+  W_ORD(w_ord_net(W_ON_LISTEN, NULL));
   if (*port == 0) { while (w_mem_at(host, w_mem_port, &fd)) w_mem_port++; *port = w_mem_port++; }
   if (w_mem_at(host, *port, &fd)) { errno = EADDRINUSE; return -1; }
   if (!w_mem_known(host)) {
@@ -7796,6 +7938,7 @@ static void w_nf_addr(const char *what, WStr *addr, char *host, size_t hn, int *
   w_panic_c(m, where);
 }
 static void w_nf_add(int kind, const char *what, WStr *addr, int64_t ms, const char *where) {
+  W_ORD(w_ord_faults());
   char h[256]; int port;
   w_nf_addr(what, addr, h, sizeof h, &port, where);
   WNFault *f = w_nf_find(h, port, kind);
@@ -7813,10 +7956,12 @@ W_RT void Cap_faults_delay(WStr *addr, int64_t ms, const char *where) {
   w_nf_add(W_NF_DELAY, "delay", addr, ms, where);
 }
 W_RT void Cap_faults_pieces(int64_t n, const char *where) {
+  W_ORD(w_ord_faults());
   if (n < 1) w_panic_c("faults.pieces: a read gives at least 1 byte", where);
   w_mem_pieces = n;
 }
 W_RT void Cap_faults_reset(WStr *addr, const char *where) {
+  W_ORD(w_ord_faults());
   char h[256]; int port;
   w_nf_addr("reset", addr, h, sizeof h, &port, where);
   for (int i = 0; i < w_nmem; i++) {
@@ -7828,6 +7973,7 @@ W_RT void Cap_faults_reset(WStr *addr, const char *where) {
   }
 }
 W_RT void Cap_faults_clear(void) {
+  W_ORD(w_ord_faults());
   w_vfs_clear();
   for (int i = 0; i < w_nnf; i++) free(w_nf[i].host);
   free(w_nf);
@@ -7847,6 +7993,7 @@ static void w_mem_free(int fd);
    cancelled while the other side kept silent. */
 static int w_mem_connect(const char *host, int port, char *err, size_t en, int *kind) {
   int lf;
+  W_ORD(w_ord_net(W_ON_FIND, NULL));
   if (w_nnf && w_nf_find(host, port, W_NF_SILENT)) {
     int wait = w_mem_new(1);   /* nothing answers: it waits until the fault is cleared */
     w_mem_end(wait)->host = w_strdup(host); w_mem_end(wait)->port = port;
@@ -7861,17 +8008,20 @@ static int w_mem_connect(const char *host, int port, char *err, size_t en, int *
     if (w_mem_known(host)) { snprintf(err, en, "%s", strerror(ECONNREFUSED)); *kind = W_IO_REFUSED; } else snprintf(err, en, "cannot resolve %s", host);
     return -1;
   }
+  W_ORD(w_ord_net(W_ON_CONNECT, l));
   int a = w_mem_new(1), b = w_mem_new(1);
   w_mem_end(a)->peer = b; w_mem_end(b)->peer = a;
   w_mem_end(a)->host = w_strdup(host); w_mem_end(b)->host = w_strdup(host);
   w_mem_end(a)->port = w_mem_end(b)->port = port;
   if (l->nback == l->cback) { l->cback = l->cback ? l->cback * 2 : 8; l->back = (int *)w_realloc(l->back, sizeof(int) * (size_t)l->cback); }
   l->back[l->nback++] = b;
+  W_ORD(w_mem_end(b)->made = w_ord_step(); w_mem_end(a)->other = w_mem_end(b)->ord; w_mem_end(b)->other = w_mem_end(a)->ord);
   w_fd_event(lf, 1, 0);
   return a;
 }
 static int w_mem_accept(int fd) {
   WMemEnd *l = w_mem_end(fd);
+  W_ORD(w_ord_net(W_ON_READ, l));
   if (l->shut) { errno = EINVAL; return -1; }
   if (l->nback == 0) { errno = EAGAIN; return -1; }
   int c = l->back[0];
@@ -7880,6 +8030,7 @@ static int w_mem_accept(int fd) {
 }
 static ssize_t w_mem_read(int fd, char *b, size_t n) {
   WMemEnd *e = w_mem_end(fd);
+  W_ORD(w_ord_net(W_ON_READ, e));
   if (e->shut) return 0;
   if (e->reset) { errno = ECONNRESET; return -1; }
   if (e->n == 0) {
@@ -7896,6 +8047,7 @@ static ssize_t w_mem_read(int fd, char *b, size_t n) {
 }
 static ssize_t w_mem_write(int fd, const char *b, size_t n) {
   WMemEnd *e = w_mem_end(fd);
+  W_ORD(w_ord_net(W_ON_WRITE, e); w_ord_writes(b, n));
   if (e->reset) { errno = ECONNRESET; return -1; }
   if (!e->shut && e->peer < 0 && w_mem_arrive(e)) return (ssize_t)n;   /* gone, but it cannot know yet */
   if (e->shut || e->peer < 0) { errno = EPIPE; return -1; }
@@ -7923,6 +8075,7 @@ static ssize_t w_mem_write(int fd, const char *b, size_t n) {
 static void w_mem_shut(int fd) {
   WMemEnd *e = w_mem_end(fd);
   if (e->shut) return;
+  W_ORD(w_ord_net(W_ON_SHUT, e));
   e->shut = true;
   if (e->peer >= 0) {
     int p = e->peer;
@@ -7937,6 +8090,17 @@ static void w_mem_free(int fd) {
   WMemEnd *e = w_mem_end(fd);
   free(e->buf); free(e->host); free(e->back); free(e->way);
   memset(e, 0, sizeof *e);
+}
+
+/* No connections and no names, as when the test began. */
+static void w_mem_reset(void) {
+  for (int i = 0; i < w_nmem; i++) { free(w_mem[i]->buf); free(w_mem[i]->host); free(w_mem[i]->back); free(w_mem[i]->way); free(w_mem[i]); }
+  for (int i = 0; i < w_nmem_names; i++) free(w_mem_names[i]);
+  for (int i = 0; i < w_nnf; i++) free(w_nf[i].host);
+  free(w_mem); free(w_mem_names); free(w_nf);
+  w_mem = NULL; w_mem_names = NULL; w_nf = NULL;
+  w_nmem = w_nmem_names = w_nnf = 0;
+  w_mem_port = 49152; w_mem_pieces = 0;
 }
 
 /* ---------- answers sent in batches (with LIMEN_URING=1) ----------
@@ -8128,9 +8292,10 @@ static void w_fd_claim(int fd, int readable, int writable, int ended, WFiber **w
   if (!st) return;
   w_fd_lock(st);
   if (ended) __atomic_store_n(&st->ended, 1, __ATOMIC_RELEASE);
-  /* a waiter whose token was claimed by its cancellation removes itself */
-  if (readable) { if (st->r) { if (w_tok_claim(st->rt, 0)) *wr = st->r; st->r = NULL; st->rt = NULL; } else st->rready = 1; }
-  if (writable) { if (st->w) { if (w_tok_claim(st->wt, 0)) *ww = st->w; st->w = NULL; st->wt = NULL; } else st->wready = 1; }
+  /* a waiter whose token was claimed by its cancellation or its time does not
+     read: what came is for who waits next, as the poller tells of it once */
+  if (readable) { if (st->r && w_tok_claim(st->rt, 0)) *wr = st->r; else st->rready = 1; st->r = NULL; st->rt = NULL; }
+  if (writable) { if (st->w && w_tok_claim(st->wt, 0)) *ww = st->w; else st->wready = 1; st->w = NULL; st->wt = NULL; }
   w_fd_unlock(st);
 }
 W_RT void w_fd_event(int fd, int readable, int writable) {
@@ -8409,10 +8574,10 @@ W_RT int w_wait_fd_until(int fd, int write, int64_t at) {
   WSel **tslot = write ? &st->wt : &st->rt;
   if (*ready) { *ready = 0; w_fd_unlock(st); return 0; }
   if (*slot) { w_fd_unlock(st); return -1; }
-  if (at && w_mono_ns() >= at) { w_fd_unlock(st); return arrives ? 0 : -4; }
+  if (at && w_mono_ns() >= at) { W_ORD(if (!outside) w_ord_net(write ? W_ON_LEFT_FULL : W_ON_LEFT, w_mem_end(fd))); w_fd_unlock(st); return arrives ? 0 : -4; }
   WSel tok;
   WTimer t;
-  if (!w_wait_begin(&tok)) { w_fd_unlock(st); return -2; }
+  if (!w_wait_begin(&tok)) { W_ORD(if (!outside) w_ord_net(write ? W_ON_LEFT_FULL : W_ON_LEFT, w_mem_end(fd))); w_fd_unlock(st); return -2; }
   int64_t *waits = outside ? &w_workers[st->home - 1]->fd_waits : NULL;
   if (waits) __atomic_fetch_add(waits, 1, __ATOMIC_ACQ_REL);
   *slot = w_current(); *tslot = &tok;
@@ -8444,6 +8609,7 @@ W_RT int w_wait_fd_until(int fd, int write, int64_t at) {
     w_fd_lock(st);
     if (*tslot == &tok) { *slot = NULL; *tslot = NULL; }
     w_fd_unlock(st);
+    W_ORD(if (!outside) w_ord_net(write ? W_ON_LEFT_FULL : W_ON_LEFT, w_mem_end(fd)));
     return fired != 1 ? -2 : arrives ? 0 : -4;
   }
   return 0;
@@ -9438,6 +9604,7 @@ static WIo w_net_with_client(WCap *n, VTlsClient *v) {
 W_RT WIo Cap_net_trusting(WCap *n, WStr *pem) {
   if (w_revoked(n)) return io_err(1, "net: revoked");
   char err[300];
+  w_from_outside();
   VTlsClient *v = vtls_trusting((VTlsClient *)n->client, pem->data, (size_t)pem->len, err, sizeof err);
   if (!v) return io_err(2, err);
   return w_net_with_client(n, v);
@@ -9447,6 +9614,7 @@ W_RT WIo Cap_net_trusting(WCap *n, WStr *pem) {
 W_RT WIo Cap_net_presenting(WCap *n, WStr *cert, WStr *key) {
   if (w_revoked(n)) return io_err(1, "net: revoked");
   char err[300];
+  w_from_outside();
   VTlsClient *v = vtls_presenting((VTlsClient *)n->client, cert->data, (size_t)cert->len, key->data, (size_t)key->len, err, sizeof err);
   if (!v) return io_err(2, err);
   return w_net_with_client(n, v);
@@ -9460,6 +9628,7 @@ W_RT WIo Cap_net_offering(WCap *n, L_Str *protos) {
   char *w = w_alpn_wire(protos, &wn, &why);
   if (why) return io_err(2, why);
   char err[300];
+  w_from_outside();
   VTlsClient *v = vtls_offering((VTlsClient *)n->client, (const unsigned char *)w, (size_t)wn, err, sizeof err);
   free(w);
   if (!v) return io_err(2, err);
@@ -9574,6 +9743,7 @@ static void w_crypto_run(WBlock *h) {
   h->res = s;
 }
 W_RT WStr *w_crypto(int64_t op, WStr *a, WStr *b, WStr *c, WStr *d) {
+  w_from_outside();
   if (op != 12) {
     WCryptoJob j = { .a = a, .b = b, .c = c, .d = d, .op = (int)op };
     w_crypto_run(&j.h);
@@ -9759,6 +9929,7 @@ W_RT WIo Cap_listen_on_tls(WCap *l, WStr *addr, WStr *cert, WStr *key) {
   WIo r = Cap_listen_on(l, addr);
   if (r.kind != 0) return r;
   char err[300];
+  w_from_outside();
   SSL_CTX *ctx = vtls_server_ctx(cert->data, (size_t)cert->len, key->data, (size_t)key->len, (const unsigned char *)l->alpn, (size_t)l->nalpn, err, sizeof err);
   WCap *c = (WCap *)r.ptr;
   if (ctx && !vtls_now_add(ctx)) { SSL_CTX_free(ctx); ctx = NULL; snprintf(err, sizeof err, "tls: out of memory"); }
@@ -9773,6 +9944,7 @@ W_RT WIo Cap_listener_replace(WCap *l, WStr *cert, WStr *key) {
   if (!l->tls) return io_err(2, "tls: the listener does not speak TLS");
   /* the protocols it offers stay as they were */
   VTlsAlpn *a = vtls_alpn_index < 0 ? NULL : (VTlsAlpn *)SSL_CTX_get_ex_data((SSL_CTX *)l->tls, vtls_alpn_index);
+  w_from_outside();
   SSL_CTX *ctx = vtls_server_ctx(cert->data, (size_t)cert->len, key->data, (size_t)key->len, a ? a->data : NULL, a ? a->len : 0, err, sizeof err);
   if (!ctx) return io_err(2, err);
   vtls_now_set((SSL_CTX *)l->tls, ctx);
@@ -9791,6 +9963,7 @@ W_RT WIo Cap_listener_replace_all(WCap *l, L_Str *all) {
   SSL_CTX *first = NULL;
   for (int64_t i = 0; i < all->len; i++) {
     WStr *t = all->data[i];
+    w_from_outside();
     SSL_CTX *c = vtls_server_ctx(t->data, (size_t)t->len, t->data, (size_t)t->len, a ? a->data : NULL, a ? a->len : 0, err, sizeof err);
     if (!c) {
       if (first) SSL_CTX_free(first);
@@ -10258,7 +10431,7 @@ W_RT void w_block_wait(WBlock *b) {
   WFiber *f = w_current();
   /* in a callback from C the task cannot park (C's frames are on its
      stack): the call runs here, as C is already blocking this thread */
-  if (f->in_cb) { b->run(b); return; }
+  if (f->in_cb || w_ord_on) { b->run(b); return; }
   int cancellable = !f->unwinding;
   b->f = f;
   pthread_mutex_lock(&w_bl_mu);
@@ -10699,6 +10872,7 @@ static int64_t w_open_fds(void) {
 }
 extern int w_nworkers;
 W_RT WStr *w_runtime_stats(void) {
+  w_from_outside();
   int64_t v[10] = { 0 };
   w_tasks_counted(&v[0], &v[1]);
   v[2] = w_live();
@@ -11010,6 +11184,7 @@ W_RT WAtomic *w_atomic_new(int64_t v) {
   WAtomic *a = (WAtomic *)w_alloc_k(sizeof(WAtomic), WK_PLAIN);
   a->rc = 1;
   __atomic_store_n(&a->v, v, __ATOMIC_SEQ_CST);
+  W_ORD(w_ord_made(a));
   return a;
 }
 W_RT void Atomic_show(WBuf *b, WAtomic *a, bool top) { (void)a; (void)top; buf_puts(b, "<atomic>"); }
@@ -11066,6 +11241,7 @@ W_RT WShared *w_shared_new(size_t esz, void (*edrop)(void *), void (*eshare)(voi
   s->rc = 1; s->edrop = edrop; s->eshare = eshare;
   w_lock_init(&s->lk);
   w_set_kids(s, w_shared_kids);
+  W_ORD(w_ord_made(s));
   return s;
 }
 /* through w_release, as a `dyn` value is */
@@ -11516,6 +11692,7 @@ W_RT WHandleEntry *w_handle_find(int64_t id) {
 }
 W_RT void w_handle_remove(WHandleEntry *e) { *e = w_handles[--w_nhandles]; }
 W_RT int64_t w_handle_new(int64_t ptr) {
+  w_from_outside();   /* SQLite */
   pthread_mutex_lock(&w_handles_mu);
   int64_t id;
   do id = w_handle_random(); while (id == 0 || w_handle_find(id));
@@ -12511,9 +12688,12 @@ static void w_prog_call(void) {
 static void w_prog_take_caps(void) {
   for (int i = 0; i < W_PROGRAM_FIELDS && w_prog_fn->fields[i]; i++) w_prog_caps[i] = Cap_root_field(NULL, w_prog_fn->fields[i]);
 }
+static int64_t w_prog_orders = -1, w_prog_orders_ns;   /* `orders`: how many, for how long */
+static void w_prog_once(void) { w_prog_take_caps(); w_prog_call(); }
 static void w_prog_test(void *a) {
   (void)a;
-  if (w_prog_fn) { w_prog_take_caps(); w_prog_call(); }
+  if (w_prog_fn && w_prog_orders >= 0) w_orders(w_prog_once, w_prog_orders, w_prog_orders_ns);
+  else if (w_prog_fn) w_prog_once();
   w_main_finished();
 }
 /* Go's scaling: run once, then grow the count toward the time budget, at
@@ -12548,8 +12728,11 @@ static void w_prog_bench(void *a) {
   w_main_finished();
 }
 /* The test binary: `PROGRAM N` runs test N, `PROGRAM bench N NS ITERS` runs
-   benchmark N, ITERS times, or (ITERS = 0) as many as fit in NS. */
+   benchmark N, ITERS times, or (ITERS = 0) as many as fit in NS, and
+   `PROGRAM orders N RUNS NS` runs test N in every order of its tasks, RUNS
+   at most, or (RUNS = 0) as many as fit in NS, or the usual number. */
 static int w_prog_tests(int argc, char **argv) {
+  if (w_alone_arg(argc, argv)) { argc--; argv++; }
   if (argc < 2) return 2;
   int skip = 1;
   bool bench = strcmp(argv[1], "bench") == 0;
@@ -12565,13 +12748,20 @@ static int w_prog_tests(int argc, char **argv) {
     i = atoi(argv[2]);
     w_fuzz_start(argv[3], argv[4], atoll(argv[5]), atoll(argv[6]), argv[7]);
     skip = 7;
+  } else if (strcmp(argv[1], "orders") == 0) {
+    if (argc < 5) return 2;
+    i = atoi(argv[2]);
+    w_prog_orders = atoll(argv[3]);
+    w_prog_orders_ns = atoll(argv[4]);
+    skip = 4;
   } else i = atoi(argv[1]);
   if (i >= 0 && i < n) w_prog_fn = &w_prog->fns[bench ? w_prog->ntests + i : i];
   /* virtual time starts before any thread does */
-  if (!bench && w_prog_fn && w_prog_fn->virt) w_virtual_start();
+  if (!bench && w_prog_fn && (w_prog_fn->virt || w_prog_orders >= 0)) w_virtual_start();
   w_init(argc - skip, argv + skip);   /* `--grant fs=DIR` for one that takes Fs */
   w_run(bench ? w_prog_bench : w_prog_test, NULL);
   fflush(stdout);
+  w_alone_say();
   w_leakcheck();
   return 0;
 }

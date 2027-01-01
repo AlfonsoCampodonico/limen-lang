@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "bytes-pattern.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "255 -1 258 513 -2 -257\n66051 197121 4278190081 16777471 -2 -2\n18446744073709551615 18446744073709551615 -1 -1\nnone\nempty\nping\n5 bytes\nget /a\n3 bytes\nlong\n33 bytes\na seven\none byte, 8\nbig\nlittle, then 9\nminus two, 2\n5 bytes\nthree\nends in ff\nbytes([]) before the end, 5\nbytes([9, 9]) before the end, 5\nsyn of kind 5\nversion 4, 9\nversion 4, 288\nHead { size: 52, version: 1 } Flags { fin: true, syn: false, kind: 7 }\nnone\n",
+  "stderr": ""
+}

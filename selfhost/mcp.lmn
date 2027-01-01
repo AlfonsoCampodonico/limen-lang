@@ -344,14 +344,15 @@ fn tools(sv: Server) -> List[J] {
         ),
         tool(
             "limen_test",
-            "Run the `test \"name\" \{ ... }` blocks in a Limen program and report each result. A test that declares `(fs: Fs)` gets a fresh, empty temporary directory. A table test `test \"add\" for (a, b, want) in [(1, 2, 3)] \{ ... }` runs once per case, named by the case. With bench, also runs the `bench \"name\" \{ ... }` blocks natively and reports ns/op and allocs/op. A fuzz test `fuzz \"name\" for all (s: Str) from [\"a\"] \{ ... }` runs as a property test; with fuzz, it then runs on changed inputs, looking for one that fails.",
+            "Run the `test \"name\" \{ ... }` blocks in a Limen program and report each result. A test that declares `(fs: Fs)` gets a fresh, empty temporary directory. A table test `test \"add\" for (a, b, want) in [(1, 2, 3)] \{ ... }` runs once per case, named by the case. With bench, also runs the `bench \"name\" \{ ... }` blocks natively and reports ns/op and allocs/op. A fuzz test `fuzz \"name\" for all (s: Str) from [\"a\"] \{ ... }` runs as a property test; with fuzz, it then runs on changed inputs, looking for one that fails. `test \"name\" for all orders \{ ... }` runs in every order of its tasks that can make a difference and reports the steps of one that fails, a race or a deadlock.",
             [
                 source,
                 ("native", prop("boolean", "Ignored: tests always run as native code now")),
                 ("run", prop("string", "Only tests and benches whose name contains this text")),
                 ("bench", prop("boolean", "Also run the benchmarks, natively, for 200ms each (default false)")),
                 ("fuzz", prop("boolean", "Also fuzz each fuzz test, for 2s each; not with bench (default false)")),
-                ("json", prop("boolean", "Report as JSON: \{tests: [\{name, ok, message?, where?, seconds}], benches: [\{name, ok, iterations, ns_per_op, allocs_per_op}], passed, failed, seconds}")),
+                ("orders", prop("boolean", "Also try the orders of each test's tasks, as in a test `for all orders` (default false)")),
+                ("json", prop("boolean", "Report as JSON: \{tests: [\{name, ok, unchanged?, message?, where?, orders?, all_orders?, order?, seconds}], benches: [\{name, ok, iterations, ns_per_op, allocs_per_op}], passed, failed, seconds}")),
                 timeout,
             ],
             ["source"],
@@ -620,10 +621,11 @@ fn run_tool(sv: Server, name: Str, args: J, src: Str) -> J {
         }
         let bench = if is_true(member("bench", args)) { ["--bench-time", "200ms"] } else { [] }
         let fuzz = if is_true(member("fuzz", args)) { ["--fuzz-time", "2s"] } else { [] }
+        let orders = if is_true(member("orders", args)) { ["--orders"] } else { [] }
         let json = if is_true(member("json", args)) { ["--json"] } else { [] }
         // (a test's process enters a sandbox of its own inside the compiler's,
         // which macOS has no way to)
-        ["test"] + (if sv.mac { ["--no-sandbox"] } else { [] }) + flags({ sv with limits: sv.limits.filter(|l| !l.starts_with("without=")) }) + run + bench + fuzz + json
+        ["test"] + (if sv.mac { ["--no-sandbox"] } else { [] }) + flags({ sv with limits: sv.limits.filter(|l| !l.starts_with("without=")) }) + run + bench + fuzz + orders + json
     }
     let run = name == "limen_run"
     let asked = if run { strings(member("grants", args)) } else { [] }

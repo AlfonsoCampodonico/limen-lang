@@ -1,0 +1,55 @@
+// Random bytes through a pattern and through the same checks by hand.
+struct Found {
+    kind: Int,
+    a: Int,
+    b: Int,
+    body: Bytes,
+    rest: Bytes,
+}
+
+fn by_pattern(x: Bytes) -> Found {
+    match x {
+        bytes[1, a: u16_le, body: bytes(a - 2), b: u24_be, ..rest] => Found { kind: 1, a: a.to_int(), b: b.to_int(), body, rest },
+        bytes[a: u8, n: i8, ..rest, body: bytes(n * 2), 0 | 3: u8] if a > 1 => Found { kind: 2, a: a.to_int(), b: n.to_int(), body, rest },
+        bytes[body: bytes(3), a: i16_be, b] => Found { kind: 3, a: a.to_int(), b: b.to_int(), body, rest: bytes([]) },
+        _ => Found { kind: 0, a: 0, b: 0, body: bytes([]), rest: bytes([]) },
+    }
+}
+
+fn by_hand(x: Bytes) -> Found {
+    let len = x.len()
+    if len >= 3 && x[0] == 1 {
+        let a = x[1] + 256 * x[2]
+        if a >= 2 && 3 + a - 2 + 3 <= len {
+            let at = 1 + a
+            return Found { kind: 1, a, b: x[at] * 65536 + x[at + 1] * 256 + x[at + 2], body: x.slice(3, at), rest: x.slice(at + 3, len) }
+        }
+    }
+    if len >= 3 && x[0] > 1 && (x[len - 1] == 0 || x[len - 1] == 3) {
+        let n = if x[1] > 127 { x[1] - 256 } else { x[1] }
+        let at = len - 1 - 2 * n
+        if n >= 0 && at >= 2 {
+            return Found { kind: 2, a: x[0], b: n, body: x.slice(at, len - 1), rest: x.slice(2, at) }
+        }
+    }
+    if len == 6 {
+        let a = x[3] * 256 + x[4]
+        return Found { kind: 3, a: if a > 32767 { a - 65536 } else { a }, b: x[5], body: x.slice(0, 3), rest: bytes([]) }
+    }
+    Found { kind: 0, a: 0, b: 0, body: bytes([]), rest: bytes([]) }
+}
+
+fn main(root: Root) {
+    let mut kinds = [0, 0, 0, 0]
+    for _ in 0..<20000 {
+        let x = bytes((0..<root.rand.int(0, 14)).map(|i| if i > 2 || root.rand.int(0, 9) == 0 { root.rand.int(0, 255) } else { root.rand.int(0, 5) }))
+        let x = if x.len() > 3 && root.rand.int(0, 1) == 0 { x + bytes([0]) } else { x }
+        let (p, h) = (by_pattern(x), by_hand(x))
+        if p != h {
+            root.stdout.print("{x}: {p}, by hand {h}")
+            return
+        }
+        kinds[p.kind] = kinds[p.kind] + 1
+    }
+    root.stdout.print("the same, and each kind was there: {kinds.all(|n| n > 100)}")
+}

@@ -4,6 +4,7 @@
 use api
 use build
 use http
+use http2
 use json
 use list
 use table
@@ -24,11 +25,12 @@ pub struct Server {
 pub struct Service {
     pub name: Str,
     pub servers: List[Server],
+    two: Bool,               // they speak HTTP/2
     turn: fn() -> Int,
 }
 
-pub fn service(name: Str, servers: List[Server]) -> Service {
-    Service { name, servers, turn: counter() }
+pub fn service(name: Str, servers: List[Server], two: Bool) -> Service {
+    Service { name, servers, two, turn: counter() }
 }
 
 fn counter() -> fn() -> Int {
@@ -36,8 +38,11 @@ fn counter() -> fn() -> Int {
     || n.add(1)
 }
 
-pub fn server(net: Net, addr: Str, clock: Clock) -> Result[Server, IoError] {
-    let up = http.upstream(net, "http://{addr}", idle: 256)?
+// `net` trusts what `way` says it must.
+pub fn server(net: Net, addr: Str, way: build.Way, clock: Clock) -> Result[Server, IoError] {
+    let place = "{if way.tls.is_some() { "https" } else { "http" }}://{addr}"
+    let name = way.tls?.name ?? ""
+    let up = if way.two { http2.upstream(net, clock, place, name: name)? } else { http.upstream(net, place, idle: 256, name: name)? }
     let until = atomic(0)
     Ok(Server {
         up,
@@ -246,6 +251,42 @@ fn plain(status: Int, text: Str) -> http.Response {
     http.text(status, text + "\n")
 }
 
+fn is_two(r: http.Request) -> Bool {
+    r.version == "HTTP/2"
+}
+
+// Whether it is a gRPC call. Those of gRPC-Web are not, which is another
+// protocol.
+fn is_call(r: http.Request) -> Bool {
+    if !is_two(r) { return false }
+    let t = r.header("Content-Type") ?? ""
+    t == "application/grpc" || t.starts_with("application/grpc+") || t.starts_with("application/grpc;")
+}
+
+// Sends an answer of the gateway's own. One to a gRPC call says what is wrong
+// in gRPC's terms, in which every answer of HTTP is a 200.
+fn say(mut c: http.Call, x: http.Response) -> Result[(), IoError] {
+    if !is_call(c.request) { return c.respond(x) }
+    let code = match x.status {
+        400 | 500 => 13,
+        401 => 16,
+        403 => 7,
+        404 => 12,
+        429 => 8,
+        502 | 503 => 14,
+        504 => 4,
+        _ => 2,
+    }
+    let about = x.headers.filter(|h| !is_name(h.name, "Content-Type") && !of_connection(h.name))
+    c.send_head(200, [line("content-type", "application/grpc"), line("grpc-status", "{code}"), line("grpc-message", message(x.body.trim()))] + about)?
+    c.finish()
+}
+
+// As `grpc-message` has it: what is not plain ASCII is written as a URL would.
+fn message(s: Str) -> Str {
+    if s.bytes().any(|b| b < 32 || b > 126 || b == 37) { url.encode(s) } else { s }
+}
+
 fn also(r: http.Response, name: Str, value: Str) -> http.Response {
     { r with headers: r.headers + [line(name, value)] }
 }
@@ -256,12 +297,12 @@ pub fn answer(p: Proxy, port: Int, tls: Bool, mut c: http.Call) -> Result[(), Io
     let r = c.request
     let path = match table.read_path(r.path) {
         Ok(x) => x,
-        Err(why) => { return c.respond(plain(400, why)) },
+        Err(why) => { return say(mut c, plain(400, why)) },
     }
     let host = r.header("Host") ?? ""
     let ask = table.Ask { host: host_name(host), method: r.method, path, headers: r.headers }
     let t = (p.table)()
-    let found = t.find(port, ask) ?? { return c.respond(plain(404, "no route for this")) }
+    let found = t.find(port, ask) ?? { return say(mut c, plain(404, "no route for this")) }
     let plan = found.rule
     let mut seen = Seen { status: 0 }
     let result = run(p, plan, found.path, path, host, port, tls, start, mut c, mut seen)
@@ -295,7 +336,7 @@ fn run(p: Proxy, plan: Plan, matched: table.PathTest, path: table.Path, host: St
         seen.status = x.status
         let mut x = x
         for h in crossing { x = also(x, h.name, h.value) }
-        c.respond(x)
+        say(mut c, x)
     }
     if plan.wrong != "" {
         (p.log)("{plan.route}: {plan.wrong}")
@@ -375,16 +416,22 @@ fn run(p: Proxy, plan: Plan, matched: table.PathTest, path: table.Path, host: St
     if let Some(name) = rewrite?.hostname { put(mut headers, "Host", name) }
     forwarded(mut headers, c.client, tls, host)
 
-    let upgrade = if is_upgrade(c.request) { c.request.header("Upgrade") } else { None }
+    // HTTP/2 has no upgrades, to a WebSocket or else
+    let upgrade = if !to.two && is_upgrade(c.request) { c.request.header("Upgrade") } else { None }
     if let Some(what) = upgrade {
         headers.push(line("Connection", "Upgrade"))
         headers.push(line("Upgrade", what))
     }
 
-    // a body that is here already can be sent again, so it is read now
+    let call = is_call(c.request)
+    if to.two && (call || (table.header(c.request.headers, "te") ?? "").to_lower().contains("trailers")) { headers.push(line("te", "trailers")) }
+
+    // A body that is here already can be sent again, so it is read now. Over
+    // HTTP/2 a client may wait for an answer before it sends any, as a gRPC
+    // client does that listens first.
     let mut whole = c.body.ended()
     let mut first = ""
-    if !whole {
+    if !whole && (!is_two(c.request) || c.body.arrived() || (!call && c.body.length().is_some())) {
         first = c.body.read() ?? { return refuse(mut c, mut seen, plain(400, "the body could not be read")) }
         whole = c.body.ended()
     }
@@ -393,7 +440,33 @@ fn run(p: Proxy, plan: Plan, matched: table.PathTest, path: table.Path, host: St
             if now() { (p.mirror)(s, Copy { method: c.request.method, path: target, headers, body: first }) }
         }
     }
-    let job = Job { plan, to, method: c.request.method, target, headers, first, whole, had_body: whole && first != "" || !whole, length: c.body.length(), end: plan.request_ms.map(|t| start + t) }
+    let job = Job { plan, to, method: c.request.method, target, headers, first, whole, had_body: whole && first != "" || !whole, length: c.body.length(), end: plan.request_ms.map(|t| start + t), call }
+    let back = Back { filters: own.response + plan.changes.response, crossing, end: job.end }
+    if !is_two(c.request) { return exchange(p, job, back, refuse, None, mut c, mut seen) }
+
+    // The client can take its request back, or go away, at any time, and the
+    // server then need not go on.
+    let gone: Chan[()] = channel(2)
+    let mut result = Err(Closed("the client is gone"))
+    let _ = group g until gone.recv() {
+        if whole {
+            let watched = c
+            g.go(|| {
+                watched.wait_gone()
+                gone.send(())
+            })
+        }
+        result = exchange(p, job, back, refuse, Some(gone), mut c, mut seen)
+        gone.send(())
+    }
+    if result.is_err() && seen.status == 0 { seen.status = 499 }
+    result
+}
+
+// Sends the request to a server and its answer back. A client of HTTP/2 that
+// takes its request back while its body comes is told of in `gone`.
+fn exchange(p: Proxy, job: Job, back: Back, refuse: fn(mut http.Call, mut Seen, http.Response) -> Result[(), IoError], gone: Option[Chan[()]], mut c: http.Call, mut seen: Seen) -> Result[(), IoError] {
+    let (plan, to) = (job.plan, job.to)
     let mut x = match reach(p, job) {
         Ok(x) => x,
         Err(TimedOut(why)) => {
@@ -406,28 +479,29 @@ fn run(p: Proxy, plan: Plan, matched: table.PathTest, path: table.Path, host: St
         },
     }
     defer x.end()
-    let back = Back { filters: own.response + plan.changes.response, crossing, end: job.end }
-    if whole {
+    if job.whole {
         return pass_back(p, back, mut c, mut x, mut seen)
     }
 
     // the rest of the body goes out while the answer comes back
-    let body = c.body
+    let mine = c
     let sending = x
     let done: Chan[()] = channel(0)
     let sent: Chan[()] = channel(0)
     let mut result = Ok(())
     let read = group g until done.recv() {
         g.go(|| {
-            defer sent.close()
-            let mut b = body
-            let mut out = sending
-            let mut piece = first
-            while piece != "" {
-                if out.send(piece).is_err() { return b }
-                piece = b.read() ?? { return b }
+            let b = {
+                defer sent.close()
+                let (b, lost) = send_rest(p, job, mine.body, sending, gone.is_some())
+                if let (Some(tell), true) = (gone, lost) { tell.send(()) }
+                b
             }
-            let _ = out.finish()
+            // the answer may go on for long after
+            if let Some(tell) = gone {
+                mine.wait_gone()
+                tell.send(())
+            }
             b
         })
         result = pass_back(p, back, mut c, mut x, mut seen)
@@ -435,11 +509,12 @@ fn run(p: Proxy, plan: Plan, matched: table.PathTest, path: table.Path, host: St
         // has left, so it gets a moment to end by itself. Cut off, it leaves the
         // body half read, and the connection cannot be used again. One that
         // still sends then has an answer that did not wait for the request.
-        select {
-            sent.recv() => (),
+        let ends = select {
+            sent.recv() => gone.is_none(),
             // with no answer there is nothing to wait for
-            p.clock.after(if result.is_ok() { 1s } else { 0s }) => done.close(),
+            p.clock.after(if result.is_ok() { 1s } else { 0s }) => false,
         }
+        if !ends { done.close() }
     }
     if let Some(b) = read[0] { c.body = b }
     match result {
@@ -468,6 +543,35 @@ struct Job {
     had_body: Bool,
     length: Option[Int],   // of a body that is not whole yet
     end: Option[Int[ms]],
+    call: Bool,            // of gRPC
+}
+
+// Sends the body that is still coming, until its end or until either side
+// takes no part any more: whether that was the client.
+fn send_rest(p: Proxy, j: Job, body: http.Body, x: http.Exchange, two: Bool) -> (http.Body, Bool) {
+    let mut b = body
+    let mut out = x
+    let mut piece = j.first
+    if piece != "" && out.send(piece).is_err() { return (b, false) }
+    // a gRPC client may have nothing to say for hours
+    let patience: Int[ms] = if j.call { 24h } else { 5min }
+    let mut since = p.clock.now_ms()
+    while true {
+        match b.read() {
+            Ok("") => {
+                let _ = out.finish(b.trailers())
+                return (b, false)
+            },
+            Ok(s) => {
+                if out.send(s).is_err() { return (b, false) }
+                since = p.clock.now_ms()
+            },
+            // over HTTP/2 it can go on after a wait
+            Err(TimedOut(_)) if two && p.clock.now_ms() - since < patience => (),
+            Err(_) => { return (b, true) },
+        }
+    }
+    (b, true)
 }
 
 fn is_late(e: IoError) -> Bool {
@@ -490,7 +594,7 @@ fn reach(p: Proxy, j: Job) -> Result[http.Exchange, IoError] {
     let safe = ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"].contains(j.method)
     while true {
         let now = p.clock.now_ms()
-        let mut by = now + (j.plan.backend_ms ?? if j.end.is_some() { 24h } else { 60s })
+        let mut by = now + (j.plan.backend_ms ?? if j.end.is_some() || j.call { 24h } else { 60s })
         if let Some(t) = j.end { by = by.min(t) }
         let k = next(j.to, last)
         last = k
@@ -539,6 +643,11 @@ fn reach(p: Proxy, j: Job) -> Result[http.Exchange, IoError] {
             }
         } else {
             x.head()
+        }
+        if let Err(e) = got && others > 0 && http2.unprocessed(e) {
+            x.end()
+            others = others - 1
+            continue
         }
         let good = match got {
             Ok(r) => again <= 0 || !(retry?.codes ?? []).contains(r.status),
@@ -609,7 +718,7 @@ fn pass_back(p: Proxy, b: Back, mut c: http.Call, mut x: http.Exchange, mut seen
     while true {
         let piece = x.read()?
         if piece == "" {
-            return c.finish()
+            return c.finish(x.trailers())
         }
         c.send(piece)?
         if !x.arrived() { c.flush()? }

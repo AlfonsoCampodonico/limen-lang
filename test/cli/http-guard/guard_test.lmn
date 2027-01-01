@@ -1,0 +1,378 @@
+// `http.guard`: a client that asks failing servers again, limits how long it
+// waits, and leaves a server alone that keeps failing. On a network in
+// memory, where waiting costs nothing.
+use http
+use idempotency
+
+fn at() -> Str {
+    "http://api.internal/pay?card=42"
+}
+
+// A server whose answers the test chooses, and how often it was asked.
+struct Server {
+    // the answer to request number `n`, the first being 1, after any wait
+    answers: fn(fn(Int) -> http.Response),
+    asked: fn() -> Int,
+}
+
+// Runs `f` beside a server.
+fn beside(listen: Listen, f: fn(Server)) {
+    let asked = atomic(0)
+    let how: Shared[fn(Int) -> http.Response] = shared(|_| http.text(200, "ok"))
+    let l = listen.on("api.internal:80") ?? panic("cannot listen")
+    let stop: Chan[()] = channel(1)
+    let _ = group g until stop.recv() {
+        g.go(|| {
+            let _ = http.accept_forever(l, |c| http.serve_conn(c, |_| {
+                let n = asked.add(1)
+                how.get()(n)
+            }))
+        })
+        f(Server { answers: |h| how.set(h), asked: || asked.get() })
+        stop.close()
+    }
+}
+
+fn said(r: Result[http.Response, IoError]) -> Str {
+    match r {
+        Ok(a) => "{a.status} {a.body}",
+        Err(TimedOut(m)) => "timed out: {m}",
+        Err(Refused(m)) => "refused: {m}",
+        Err(e) => e.message(),
+    }
+}
+
+fn status(n: Int) -> http.Response {
+    http.text(n, "{n}")
+}
+
+fn key() -> http.Header {
+    http.Header { name: "Idempotency-Key", value: "k1" }
+}
+
+// A client whose server is never left alone.
+fn retrying(net: Net, clock: Clock) -> http.Client {
+    http.client(net).guarded({ http.guard(clock) with fails: 0 })
+}
+
+test "a server that recovers is asked again" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        let c = retrying(net, clock)
+        for bad in [429, 502, 503, 504] {
+            let before = (s.asked)()
+            (s.answers)(|n| status(if n - before < 3 { bad } else { 200 }))
+            assert_eq(said(c.get(at())), "200 200")
+            assert_eq((s.asked)() - before, 3)
+        }
+    })
+}
+
+test "the last answer is the result" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        (s.answers)(|n| http.text(503, "try {n}"))
+        let start = clock.now_ms()
+        assert_eq(said(retrying(net, clock).get(at())), "503 try 3")
+        // 50 to 100 ms, then 100 to 200 ms
+        let took = clock.now_ms() - start
+        assert(took >= 150ms && took <= 300ms)
+    })
+}
+
+test "other answers are not asked for again" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        let c = retrying(net, clock)
+        for (i, n) in [200, 303, 404, 500, 501].with_index() {
+            (s.answers)(|_| status(n))
+            assert_eq(said(c.get(at())), "{n} {n}")
+            assert_eq((s.asked)(), i + 1)
+        }
+    })
+}
+
+test "a POST goes out once, unless it has a key" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        (s.answers)(|_| status(503))
+        let c = retrying(net, clock)
+        for method in ["POST", "PATCH"] {
+            let before = (s.asked)()
+            assert_eq(said(c.request(method, at(), [], "x")), "503 503")
+            assert_eq((s.asked)() - before, 1)
+            assert_eq(said(c.request(method, at(), [key()], "x")), "503 503")
+            assert_eq((s.asked)() - before, 4)
+        }
+        let before = (s.asked)()
+        let _ = c.request("PUT", at(), [], "x")
+        assert_eq((s.asked)() - before, 3)
+    })
+}
+
+test "a POST that hung is not sent twice" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        (s.answers)(|_| {
+            clock.sleep(1h)
+            status(200)
+        })
+        let c = retrying(net, clock)
+        let start = clock.now_ms()
+        assert_eq(said(c.post(at(), "text/plain", "x")), "timed out: timed out after 10000 ms")
+        assert_eq(clock.now_ms() - start, 10s)
+        assert_eq((s.asked)(), 1)
+    })
+}
+
+test "a POST that hung on a kept connection is not sent twice" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        let c = retrying(net, clock)
+        assert(c.get(at()).is_ok())
+        (s.answers)(|_| {
+            clock.sleep(1h)
+            status(200)
+        })
+        assert(c.post(at(), "text/plain", "x").is_err())
+        assert_eq((s.asked)(), 2)
+    })
+}
+
+test "a POST with a key is carried out once, however often it is sent" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("api.internal:80") ?? panic("cannot listen")
+    let keys = idempotency.new(idempotency.in_memory(), clock, |_| Ok(Some("")), wait: 1s)
+    let sent = atomic(0)
+    let paid = atomic(0)
+    let stop: Chan[()] = channel(1)
+    let _ = group g until stop.recv() {
+        g.go(|| {
+            let _ = http.accept_forever(l, |c| http.serve_conn(c, |r| {
+                let _ = sent.add(1)
+                keys.answer(r, |_| (), |_| {
+                    clock.sleep(8s)
+                    http.text(201, "paid {paid.add(1)}")
+                })
+            }))
+        })
+        // the first try is given up, and the next ones are told to wait
+        let c = http.client(net).guarded({ http.guard(clock) with try_ms: 4s, tries: 10 })
+        assert_eq(said(c.request("POST", at(), [key()], "x")), "201 paid 1")
+        assert(sent.get() > 2)
+        assert_eq(paid.get(), 1)
+        stop.close()
+    }
+}
+
+test "a POST that never left is sent again" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) {
+    beside(listen, |s| {
+        faults.refuse("api.internal:80")
+        let c = http.client(net).guarded({ http.guard(clock) with report: |_| faults.clear() })
+        assert_eq(said(c.post(at(), "text/plain", "x")), "200 ok")
+        assert_eq((s.asked)(), 1)
+    })
+}
+
+test "a slow try gives way to the next" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        (s.answers)(|n| {
+            clock.sleep(if n == 1 { 1h } else { 1s })
+            status(200)
+        })
+        let start = clock.now_ms()
+        assert_eq(said(retrying(net, clock).get(at())), "200 200")
+        let took = clock.now_ms() - start
+        assert(took >= 11s && took <= 11_100ms)
+    })
+}
+
+test "all of it ends in time" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) {
+    beside(listen, |s| {
+        faults.silent("api.internal:80")
+        let g = { http.guard(clock) with try_ms: 2s, all_ms: 5s, tries: 100, fails: 0 }
+        let start = clock.now_ms()
+        assert(said(http.client(net).guarded(g).get(at())).starts_with("timed out: "))
+        assert_eq(clock.now_ms() - start, 5s)
+        // with no limit for a try, the one for all holds
+        assert(said(http.client(net).guarded({ g with try_ms: 0ms }).get(at())).starts_with("timed out: "))
+        assert_eq(clock.now_ms() - start, 10s)
+        assert_eq((s.asked)(), 0)
+    })
+}
+
+test "Retry-After is followed when there is time" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        let c = retrying(net, clock)
+        // the clock starts at 2026-01-01T00:00:00Z
+        for (i, (after, wait)) in [("7", 7s), ("Thu, 01 Jan 2026 00:00:20 GMT", 13s), ("soon", 0s), ("-3", 0s)].with_index() {
+            (s.answers)(|n| if n % 2 == 1 { http.respond(429, [http.Header { name: "Retry-After", value: after }], "") } else { status(200) })
+            let start = clock.now_ms()
+            assert_eq(said(c.get(at())), "200 200")
+            let took = clock.now_ms() - start
+            if wait > 0ms { assert_eq(took, wait.to(ms)) } else { assert(took >= 50ms && took <= 100ms) }
+            assert_eq((s.asked)(), 2 * i + 2)
+        }
+        for after in ["60", "99999999999999999999999"] {
+            (s.answers)(|_| http.respond(503, [http.Header { name: "Retry-After", value: after }], "later"))
+            let start = clock.now_ms()
+            assert_eq(said(c.get(at())), "503 later")
+            assert_eq(clock.now_ms() - start, 0ms)
+        }
+    })
+}
+
+test "the waits double up to the longest, and differ" (net: virtual Net, clock: virtual Clock) {
+    let waits: Shared[List[Int[ms]]] = shared([])
+    let g = { http.guard(clock) with tries: 9, wait_ms: 100ms, max_wait_ms: 1s, all_ms: 0ms, fails: 0 }
+    for _ in 0..<20 {
+        let noted = { g with report: |line| {
+            let words = line.split(" ")
+            let ms = words[words.len() - 2].parse_int() ?? panic(line)
+            let _ = waits.update(|all| all + [ms * 1ms])
+        } }
+        let _ = http.client(net).guarded(noted).get(at())
+    }
+    let all = waits.get()
+    assert_eq(all.len(), 160)
+    for (i, most) in [100ms, 200ms, 400ms, 800ms, 1s, 1s, 1s, 1s].with_index() {
+        let these = (0..<20).map(|k| all[k * 8 + i])
+        assert(these.all(|w| w >= most / 2 && w <= most))
+        assert(these.distinct().len() > 5)
+    }
+}
+
+test "a server that keeps failing is left alone, then tried by one" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        (s.answers)(|_| status(500))
+        let c = http.client(net).guarded(http.guard(clock))
+        for _ in 0..<10 {
+            assert_eq(said(c.get(at())), "500 500")
+        }
+        assert_eq(said(c.get(at())), "refused: http: api.internal:80 was not asked: too many of its last answers failed, and it is left alone for 10000 ms more")
+        // a copy of the client knows too
+        let copy = c
+        assert(copy.get(at()).is_err())
+        assert_eq((s.asked)(), 10)
+        // one is let through, and fails: another ten seconds
+        clock.sleep(10s)
+        assert_eq(said(c.get(at())), "500 500")
+        assert(c.get(at()).is_err())
+        assert_eq((s.asked)(), 11)
+        // one is let through while the others are turned away, and goes well
+        clock.sleep(10s)
+        (s.answers)(|_| {
+            clock.sleep(1s)
+            status(200)
+        })
+        let got = group g {
+            for _ in 0..<5 {
+                g.go(|| c.get(at()).is_ok())
+            }
+        }
+        assert_eq(got.filter(|ok| ok).len(), 1)
+        assert_eq((s.asked)(), 12)
+        // and it starts with a clean slate
+        (s.answers)(|_| status(500))
+        for _ in 0..<9 {
+            assert_eq(said(c.get(at())), "500 500")
+        }
+        (s.answers)(|_| status(200))
+        assert_eq(said(c.get(at())), "200 200")
+    })
+}
+
+test "half of the last tries is enough, and fewer are not" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        let c = http.client(net).guarded(http.guard(clock))
+        // 9 of any 20 fail
+        (s.answers)(|n| status(if n % 20 < 9 { 500 } else { 200 }))
+        for _ in 0..<200 {
+            assert(c.get(at()).is_ok())
+        }
+        (s.answers)(|n| status(if n % 2 == 0 { 500 } else { 200 }))
+        let mut n = 0
+        while c.get(at()).is_ok() {
+            n = n + 1
+            assert(n < 40)
+        }
+    })
+}
+
+test "servers are told apart" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |_| {
+        let c = http.client(net).guarded({ http.guard(clock) with tries: 1, fails: 3, of: 3 })
+        for _ in 0..<3 {
+            assert_eq(said(c.get("http://gone.internal/")), "cannot resolve gone.internal")
+        }
+        assert(said(c.get("http://gone.internal/")).starts_with("refused: http: gone.internal:80 was not asked"))
+        assert_eq(said(c.get(at())), "200 ok")
+    })
+}
+
+test "only so many servers are remembered" (net: virtual Net, clock: virtual Clock) {
+    let c = http.client(net).guarded({ http.guard(clock) with tries: 1, fails: 1, open_ms: 1h })
+    for i in 0..<1100 {
+        let _ = c.get("http://gone{i}.internal/")
+        clock.sleep(1ms)
+    }
+    let left_alone = |i: Int| said(c.get("http://gone{i}.internal/")).starts_with("refused")
+    assert(left_alone(1099))
+    assert(left_alone(1099 - 1023))
+    assert(!left_alone(0))
+}
+
+test "a request stops when its server is left alone" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        (s.answers)(|_| status(503))
+        let c = http.client(net).guarded({ http.guard(clock) with tries: 50, fails: 4, of: 4 })
+        assert_eq(said(c.get(at())), "503 503")
+        assert_eq((s.asked)(), 4)
+    })
+}
+
+test "one let through that is given up keeps nobody out for good" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        (s.answers)(|_| status(500))
+        let c = http.client(net).guarded({ http.guard(clock) with tries: 1, fails: 1, of: 1 })
+        let _ = c.get(at())
+        clock.sleep(10s)
+        (s.answers)(|_| {
+            clock.sleep(5s)
+            status(200)
+        })
+        let _ = group g until clock.after(1s) {
+            g.go(|| c.get(at()).is_ok())
+        }
+        assert(c.get(at()).is_err())
+        clock.sleep(9s)
+        assert_eq(said(c.get(at())), "200 200")
+        assert_eq(said(c.get(at())), "200 200")
+    })
+}
+
+test "what the program may not reach is not tried again" (net: virtual Net, clock: virtual Clock) {
+    let lines = atomic(0)
+    let c = http.client(net.only("other.internal")).guarded({ http.guard(clock) with fails: 1, report: |_| {
+        let _ = lines.add(1)
+    } })
+    for _ in 0..<3 {
+        match c.get(at()) {
+            Err(Denied(_)) => (),
+            r => panic(said(r)),
+        }
+    }
+    assert_eq(lines.get(), 0)
+}
+
+test "what is reported names no path" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    beside(listen, |s| {
+        let lines: Shared[List[Str]] = shared([])
+        let c = http.client(net).guarded({ http.guard(clock) with tries: 2, wait_ms: 0ms, fails: 2, of: 2, report: |line| {
+            let _ = lines.update(|all| all + [line])
+        } })
+        (s.answers)(|n| status(if n < 3 { 503 } else { 200 }))
+        let _ = c.get(at())
+        clock.sleep(10s)
+        let _ = c.get(at())
+        assert_eq(lines.get(), [
+            "http: GET to api.internal:80: 503; again in 0 ms",
+            "http: api.internal:80 is left alone for 10000 ms: too many of its last answers failed",
+            "http: api.internal:80 is asked again, by one request",
+            "http: api.internal:80 answers again",
+        ])
+    })
+}

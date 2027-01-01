@@ -694,6 +694,7 @@ for name, caps, why in [("http", ["net", "listen", "clock", "fs"], "server time 
                         ("idempotency", ["clock"], "how long answers are kept"),
                         ("api", ["clock"], "idempotency's keys"),
                         ("redis", ["net"], ""),
+                        ("nats", ["net", "clock", "rand"], ""),
                         ("kube", ["net", "listen", "fs", "env", "exec", "clock", "rand"], "the service account and the API server's address, a kubeconfig's exec plugin, the wait before a watch is tried again, and kube.fake's server in tests"),
                         ("http2", ["net", "listen", "clock"], "the server, deadlines"),
                         ("quic", ["net", "listen", "clock", "rand"], "timers, keys and ids"),
@@ -706,8 +707,8 @@ for name, caps, why in [("http", ["net", "listen", "clock", "fs"], "server time 
                         ("ui", ["ui", "foreign=limen_ui"], "windows, their backends")]:
     got = deps.get(name, {}).get("caps", [])
     ok("std-manifest-" + name, got == caps, "%s: %s, want %s (%s)" % (name, got, caps, why))
-ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "jwt", "vmnet", "grpc"], repr(manifest.get("trust")))
-with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "mysql", "redis", "stream", "websocket", "crypto", "password", "session", "schedule", "jwt", "idempotency", "api", "kube", "http2", "quic", "http3", "grpc", "metrics", "trace", "otlp", "ui", "supervisor", "mmio"}
+ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "prop", "arena", "ui", "quic", "http3", "supervisor", "actor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "nats", "jwt", "vmnet", "grpc", "kafka"], repr(manifest.get("trust")))
+with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "mysql", "redis", "nats", "kafka", "stream", "websocket", "crypto", "password", "session", "schedule", "jwt", "idempotency", "api", "kube", "http2", "quic", "http3", "grpc", "metrics", "trace", "otlp", "ui", "supervisor", "actor", "mmio"}
 ok("std-manifest-pure", all(n in with_caps or not d.get("caps") for n, d in deps.items()), "the others are pure")
 # the real standard library checks against it, with no limen.toml of the program's
 put("std/main.lmn", "use http\nuse json\n\nfn main(root: Root) {\n    root.stdout.print(http.reason(200))\n}\n")

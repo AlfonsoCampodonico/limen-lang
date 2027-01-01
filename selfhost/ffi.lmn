@@ -270,6 +270,7 @@ fn runtime_fns() -> List[(Str, List[CTy], CTy)] {
         // `limen eval`
         ("limen_hash_blocks", [Int, Bytes, Bytes, Int, Int], Bytes),
         ("limen_crc32", [Int, Bytes], Int),
+        ("limen_crc32c", [Int, Bytes], Int),
         ("limen_float_digits", [Float], Int),
         ("limen_float_exponent", [Float], Int),
         ("limen_json_8", [Bytes, Int, Int, Int, Int], Int),

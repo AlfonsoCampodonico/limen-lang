@@ -1,0 +1,32 @@
+none: Err(NotFound("nats: stream not found (10059)")) 10059
+made T ["js.>"] 0
+kept 1000000
+changed ["js.>", "more.>"] 2000000 60000000000
+Ok(nats.Ack { stream: "T", seq: 1, duplicate: false })
+Ok(nats.Ack { stream: "T", seq: 1, duplicate: true })
+Err(Failed("nats: wrong last sequence: 1 (10071)"))
+Ok(nats.Ack { stream: "T", seq: 2, duplicate: false })
+Err(Refused("nats: no stream takes `nowhere.a`, or JetStream is not there"))
+last js.a two 2 near true; first [("A", "b: c"), ("Nats-Msg-Id", "x1")]
+Err(NotFound("nats: no message found (10037)"))
+5 ["js.a","js.b"]
+got js.a one seq 1 try 1 pending 1 Some("b: c")
+got js.a two seq 2 try 1 pending 0 None
+again two try 2
+progress 0 0
+nothing Ok([]) true
+Ok(2)
+bulk Ok(200000)
+run Ok(()) 200000 true left 0
+Ok(()) ["err 1", "err 2", "ok 1", "panic 1", "panic 2", "slow 1"] 0
+[Err(NotFound("nats: the consumer `w` of the stream `W` was deleted")), Ok(())]
+Ok(None) Ok(1) Ok(2) Err(AlreadyExists("nats: the key `a` exists (10071)")) Err(AlreadyExists("nats: the key `a` was changed meanwhile (10071)")) Ok(3) Ok(4)
+Some(("a", "3", 3)) Ok(["a", "b.c"]) Ok(["b.c"]) ["1", "2", "3"]
+Ok(None) Ok(["b.c"]) Ok(6) [("1", false), ("2", false), ("3", false), ("", true), ("4", false)]
+[("", true)] Err(Failed("nats: `a b` is not a key: one is words of letters, digits and `-_/=` with dots between them")) Ok(None) Err(Failed("nats: `no.t` is not the name of a bucket: one has letters, digits, `-` and `_`"))
+Some(("b.c", "x", false))
+Some(("a", "", true))
+change z 9
+Err(TimedOut("nats: no change of `cfg` in 100 ms"))
+Err(NotFound("nats: stream not found (10059)")) Err(NotFound("nats: there is no bucket `cfg`, or JetStream is not there"))
+Err(Closed("nats: the client was closed"))

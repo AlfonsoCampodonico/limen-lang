@@ -1,0 +1,1141 @@
+// `limen compat`: what the users of a package would notice if it went out as
+// it is now, against its last version. Two sides are loaded and checked as a
+// program that uses the package is (registry.examine), the older one's files
+// from its git tag, and what other modules can use of each is compared with
+// the types the checker gave it.
+//
+// The rules are the table in SPEC.md section 18, "What breaks the code that
+// uses a package". A change breaks code that uses the thing as anyone would,
+// or it only may, in a use the message names. Where it cannot tell that the
+// two go together, it says that it breaks.
+use ast
+use checker
+use diag
+use env
+use gitdeps
+use package
+use paths
+use registry
+use tables
+use types
+use versions
+
+// What changed, and where: a line of a file of the package, as it is now or,
+// for something that is gone, as it was. The file is "" when no one line
+// says it.
+pub struct Change {
+    pub what: Str,
+    pub file: Str,
+    pub line: Int,
+    pub gone: Bool,
+}
+
+pub struct Report {
+    pub breaks: List[Change],
+    pub may: List[Change],
+    // the names of what is new, and of what is deprecated now
+    pub added: List[Str],
+    pub deprecated: List[Str],
+}
+
+// ---------- one version of a package ----------
+
+// A package as a program that uses it sees it.
+struct Side {
+    name: Str,
+    // its directory, as its files' paths start
+    dir: Str,
+    cx: env.Cx,
+    st: env.State,
+    files: List[diag.Source],
+    // the items other modules can name, by the name a program has for them,
+    // `fetch.get`, in the order they are written
+    shown: Map[Str, ast.Item],
+    // that name of each type, by the compiler's
+    names: Map[Str, Str],
+    // every type and function of the package, by the compiler's name for it
+    types: Map[Str, ast.Item],
+    fns: Map[Str, ast.FnDecl],
+    // the methods of each type, by the compiler's name for it
+    methods: Map[Str, List[ast.FnDecl]],
+    // the modules others can use: `fetch`, `fetch/s3`
+    modules: List[Str],
+    // what it and the packages it brings take, by package
+    caps: List[(Str, List[Str])],
+    deps: List[package.Dep],
+    // limen.toml's `limen`, "" without one
+    limen: Str,
+}
+
+fn side(cx: registry.Ctx, dir: Str, name: Str) -> Result[Side, Str] {
+    let main = paths.concat(dir, name + ".lmn")
+    let deps = ((registry.manifest(cx, main)?).map(|m| m.deps) ?? []).filter(|d| d.name != name)
+    let x = registry.examine(cx, [registry.at_dir(name, dir)] + deps, name)?
+    let toml = cx.fs.read(cx.place.locate(paths.concat(dir, "limen.toml"))) ?? ""
+    let listed = package.parse_package(name, 0, paths.concat(dir, "limen.toml"), toml).ok().map(|p| p.modules) ?? []
+    let mut module_of: Map[Str, Str] = map()
+    module_of[main] = name
+    for m in listed {
+        module_of[paths.concat(dir, m + ".lmn")] = name + "/" + m
+    }
+    let mut shown: Map[Str, ast.Item] = map()
+    let mut names: Map[Str, Str] = map()
+    let mut all: Map[Str, ast.Item] = map()
+    let mut fns: Map[Str, ast.FnDecl] = map()
+    let mut methods: Map[Str, List[ast.FnDecl]] = map()
+    for i in x.items {
+        let (full, span, public) = match i {
+            IFn(d) => (d.name, d.span, d.public),
+            IStruct(d) => (d.name, d.span, d.public),
+            IEnum(d) => (d.name, d.span, d.public),
+            IIface(d) => (d.name, d.span, d.public),
+            IType(d) => (d.name, d.span, d.public),
+            IUnit(d) => (d.name, d.span, d.public),
+        }
+        let path = diag.path_of(x.files, span.file)
+        if !path.starts_with(dir + "/") {
+            continue
+        }
+        if let IFn(d) = i {
+            fns[full] = d
+            if full.contains("$") || d.test.is_some() {
+                continue
+            }
+            if let Some(k) = full.index_of("::") {
+                let t = full.slice(0, k)
+                methods[t] = (methods.get(t) ?? []) + [d]
+                continue
+            }
+        } else {
+            all[full] = i
+        }
+        if let Some(m) = module_of.get(path) && public {
+            let public_name = m + "." + env.short(full)
+            shown[public_name] = i
+            if let Some(t) = type_name(i) {
+                names[t] = public_name
+            }
+        }
+    }
+    let mut caps: List[(Str, List[Str])] = []
+    for p in ([name] + x.packages.map(|p| p.1)).distinct() {
+        caps.push((p, registry.caps_used(x.modules_of(p), x.infos)?))
+    }
+    let limen = (tables.read(0, toml) ?? []).filter(|t| t.name == "package").flat_map(|t| t.keys).flat_map(|k| match k.value {
+        VStr(v) if k.name == "limen" => [v],
+        _ => [],
+    }).first() ?? ""
+    Ok(Side { name, dir, cx: x.cx, st: x.st, files: x.files, shown, names, types: all, fns, methods, modules: [name] + listed.map(|m| name + "/" + m), caps, deps, limen })
+}
+
+// The name people know the type `n` by: the one a program writes, or for one
+// it cannot name the compiler's.
+fn known(self: Side, n: Str) -> Str {
+    self.names.get(n) ?? n
+}
+
+// The compiler's name for the type that `i` declares; None for the rest and
+// for an alias, which declares none.
+fn type_name(i: ast.Item) -> Option[Str] {
+    match i {
+        IStruct(d) => Some(d.name),
+        IEnum(d) => Some(d.name),
+        IIface(d) => Some(d.name),
+        IType(d) if d.refine.is_some() => Some(d.name),
+        _ => None,
+    }
+}
+
+fn at(self: Side, span: ast.Span, gone: Bool, what: Str) -> Change {
+    let path = diag.path_of(self.files, span.file)
+    let file = if path.starts_with(self.dir + "/") { path.slice(self.dir.len() + 1, path.len()) } else { "" }
+    Change { what, file, line: if file == "" { 0 } else { diag.line_col(self.files, span.file, span.lo).0 }, gone }
+}
+
+// ---------- comparing two ----------
+
+// The two sides, and what is known so far.
+struct Both {
+    old: Side,
+    new: Side,
+    // the types that have another name now, by their old one: moved to
+    // another module, and still exported from where they were
+    moved: Map[Str, Str],
+    // the types to compare, old and new, and those that were
+    todo: List[(Str, Str)],
+    seen: Map[Str, Bool],
+    report: Report,
+}
+
+fn breaks(mut self: Both, c: Change) {
+    self.report.breaks.push(c)
+}
+
+fn may(mut self: Both, c: Change) {
+    self.report.may.push(c)
+}
+
+// What the type `n` of the old side is called on the new one.
+fn now(self: Both, n: Str) -> Str {
+    self.moved.get(n) ?? n
+}
+
+// The old type `t` as the new side writes it, its type parameters replaced
+// as `params` says. Each type of the package in it is one that code which
+// uses the package can get hold of, so it is compared too.
+fn carry(mut self: Both, t: types.Ty, params: List[(Str, types.Ty)]) -> types.Ty {
+    let t = self.old.st.subst.repr(t)
+    match t {
+        TParam(p) => params.find(|x| x.0 == p).map(|x| x.1) ?? t,
+        TRefined(n, b) => {
+            self.reach(n)
+            TRefined(self.now(n), b)
+        },
+        TDistinct(n, b) => {
+            self.reach(n)
+            TDistinct(self.now(n), b)
+        },
+        TUnits(b, us) => TUnits(b, us.map(|u| (self.now(u.0), u.1))),
+        TList(a) => TList(self.carry(a, params)),
+        TGroup(a) => TGroup(self.carry(a, params)),
+        TChan(a) => TChan(self.carry(a, params)),
+        TShared(a) => TShared(self.carry(a, params)),
+        TMut(a) => TMut(self.carry(a, params)),
+        TArray(a, n) => TArray(self.carry(a, params), self.carry(n, params)),
+        TSimd(a, n) => TSimd(self.carry(a, params), self.carry(n, params)),
+        TMap(k, v) => TMap(self.carry(k, params), self.carry(v, params)),
+        TFn(ps, r) => TFn(self.carry_all(ps, params), self.carry(r, params)),
+        TNamed(n, args) => {
+            self.reach(n)
+            TNamed(self.now(n), self.carry_all(args, params))
+        },
+        TDyn(n, args) => {
+            self.reach(n)
+            TDyn(self.now(n), self.carry_all(args, params))
+        },
+        TInt | TFloat | TFloat32 | TBool | TStr | TBytes | TFixed(_, _) | TUnit | TCap(_) | TLen(_) | TAtomic | TVar(_) | TErr => t,
+    }
+}
+
+fn carry_all(mut self: Both, ts: List[types.Ty], params: List[(Str, types.Ty)]) -> List[types.Ty] {
+    let mut out: List[types.Ty] = []
+    for t in ts {
+        out.push(self.carry(t, params))
+    }
+    out
+}
+
+fn reach(mut self: Both, n: Str) {
+    if !self.seen.contains(n) && self.old.types.contains(n) && self.new.types.contains(self.now(n)) {
+        self.seen[n] = true
+        self.todo.push((n, self.now(n)))
+    }
+}
+
+// Whether the type `want` of the new side, whose type parameters are `gens`,
+// can be `t`; `got` has what each of them stands for. A function that takes
+// any `T` now does for the callers of one that took an `Int`.
+fn fits(st: env.State, want: types.Ty, t: types.Ty, gens: List[Str], mut got: Map[Str, types.Ty]) -> Bool {
+    let (w, t) = (st.subst.repr(want), st.subst.repr(t))
+    if let TParam(p) = w && gens.contains(p) {
+        if let Some(had) = got.get(p) {
+            return had == t
+        }
+        got[p] = t
+        return true
+    }
+    let same = match (w, t) {
+        (TNamed(a, _), TNamed(b, _)) | (TDyn(a, _), TDyn(b, _)) => a == b,
+        (TList(_), TList(_)) | (TGroup(_), TGroup(_)) | (TChan(_), TChan(_)) | (TShared(_), TShared(_)) | (TMut(_), TMut(_)) | (TArray(..), TArray(..)) | (TSimd(..), TSimd(..)) | (TMap(..), TMap(..)) | (TFn(..), TFn(..)) => true,
+        _ => {
+            return w == t
+        },
+    }
+    let (ws, ts) = (st.subst.children(w), st.subst.children(t))
+    if !same || ws.len() != ts.len() {
+        return false
+    }
+    for (a, b) in ws.zip(ts) {
+        if !fits(st, a, b, gens, mut got) {
+            return false
+        }
+    }
+    true
+}
+
+// Whether a value of type `t` can be given where `want` is asked for, though
+// they are not the same: a refined value goes where its base does, and an
+// error where a set that has it does.
+fn widens(st: env.State, want: types.Ty, t: types.Ty) -> Bool {
+    match (st.subst.repr(want), st.subst.repr(t)) {
+        (w, TRefined(_, b)) => w == b,
+        (TNamed("Option", [w]), TNamed("Option", [TRefined(_, b)])) => w == b,
+        (TNamed(w, ws), TNamed(n, ts)) if ast.is_errors_name(w) => if ast.is_errors_name(n) { ts.all(|t| ws.contains(t)) } else { ws.contains(TNamed(n, ts)) },
+        (TNamed(w, ws), TStr) if ast.is_errors_name(w) => ws.contains(TStr),
+        _ => false,
+    }
+}
+
+// The type parameters of two declarations, the old ones' as the new ones'.
+fn renamed(old: List[Str], new: List[Str]) -> List[(Str, types.Ty)] {
+    old.zip(new).map(|p| (p.0, TParam(p.1)))
+}
+
+// Everything `old` let code do that `new` does not.
+fn compare(old: Side, new: Side) -> Report {
+    let mut b = Both { old, new, moved: map(), todo: [], seen: map(), report: Report { breaks: [], may: [], added: [], deprecated: [] } }
+    for (name, i) in old.shown.entries() {
+        if let (Some(a), Some(c)) = (old.leads_to(i), new.shown.get(name).flat_map(|j| new.leads_to(j))) && a != c && old.types.contains(a) {
+            b.moved[a] = c
+        }
+    }
+    let lost = old.modules.filter(|m| !new.modules.contains(m))
+    for m in lost {
+        b.breaks(Change { what: "module `{m}` is gone: limen.toml does not let others use it", file: "limen.toml", line: 1, gone: false })
+    }
+    for (name, i) in old.shown.entries() {
+        if lost.any(|m| name.starts_with(m + ".")) {
+            continue
+        }
+        match new.shown.get(name) {
+            Some(j) => b.item(name, i, j),
+            None => {
+                let span = span_of(i)
+                // one that is there and not exported is found by its own name
+                let full = full_name(i)
+                let hidden = if let Some(d) = new.fns.get(full) { Some(d.span) } else { new.types.get(full).map(span_of) }
+                match hidden {
+                    Some(sp) => b.breaks(new.at(sp, false, "`{name}` is no longer `pub`")),
+                    None => b.breaks(old.at(span, true, "`{name}` is gone")),
+                }
+            },
+        }
+    }
+    let mut k = 0
+    while k < b.todo.len() {
+        let (from, to) = b.todo[k]
+        k = k + 1
+        b.compare_type(from, to)
+    }
+    for (name, i) in new.shown.entries() {
+        if !old.shown.contains(name) {
+            b.report.added.push(name)
+        } else if let Some(j) = old.shown.get(name) && deprecated(i) && !deprecated(j) {
+            b.report.deprecated.push(name)
+        }
+    }
+    b.around()
+    b.report
+}
+
+fn full_name(i: ast.Item) -> Str {
+    span_and_name(i).1
+}
+
+fn span_of(i: ast.Item) -> ast.Span {
+    span_and_name(i).0
+}
+
+fn span_and_name(i: ast.Item) -> (ast.Span, Str) {
+    match i {
+        IFn(d) => (d.span, d.name),
+        IStruct(d) => (d.span, d.name),
+        IEnum(d) => (d.span, d.name),
+        IIface(d) => (d.span, d.name),
+        IType(d) => (d.span, d.name),
+        IUnit(d) => (d.span, d.name),
+    }
+}
+
+fn deprecated(i: ast.Item) -> Bool {
+    match i {
+        IFn(d) => d.deprecated.is_some(),
+        IStruct(d) => d.deprecated.is_some(),
+        IEnum(d) => d.deprecated.is_some(),
+        IIface(d) => d.deprecated.is_some(),
+        IType(d) => d.deprecated.is_some(),
+        IUnit(_) => false,
+    }
+}
+
+// The type that `i` declares or, for an alias that only gives a type another
+// name, that one: `pub type Ctx = web.Ctx`.
+fn leads_to(self: Side, i: ast.Item) -> Option[Str] {
+    match i {
+        IType(d) if d.refine.is_none() => match d.body.desc {
+            TyName(n, args) if args.map(|a| a.desc) == d.generics.map(|g| TyName(g, [])) && (self.types.contains(n) || n.contains(".")) => Some(n),
+            _ => None,
+        },
+        _ => type_name(i),
+    }
+}
+
+fn kind(i: ast.Item) -> Str {
+    match i {
+        IFn(_) => "a function",
+        IStruct(d) if d.bits.is_some() => "a `bits` type",
+        IStruct(d) if d.device.is_some() => "a device",
+        IStruct(_) => "a struct",
+        IEnum(_) => "an enum",
+        IIface(_) => "an interface",
+        IType(d) if distinct(d) => "a distinct type",
+        IType(d) if d.refine.is_some() => "a refined type",
+        IType(_) => "another name for a type",
+        IUnit(_) => "a unit",
+    }
+}
+
+// Two items that programs write `name`.
+fn item(mut self: Both, name: Str, i: ast.Item, j: ast.Item) {
+    if let (IFn(a), IFn(c)) = (i, j) {
+        self.function(name, a, c)
+        return
+    }
+    if let (Some(a), Some(c)) = (self.old.leads_to(i), self.new.leads_to(j)) {
+        // the other name does for a type, and not to build a value with or to
+        // take one apart
+        if type_name(i).is_some() && type_name(j).is_none() {
+            let what = |uses: Str| self.new.at(span_of(j), false, "`{name}` is another name for `{c}` now, which cannot be written {uses}")
+            match i {
+                IStruct(d) if !closed(d) => self.may(what("in a pattern")),
+                IStruct(_) => self.breaks(what("to build one or in a pattern")),
+                IEnum(_) => self.breaks(what("before a variant, as in `{name}.X`")),
+                IType(_) => self.breaks(what("as `{name}.from`")),
+                _ => {},
+            }
+        }
+        if self.old.types.contains(a) {
+            self.reach(a)
+        } else if a != c {
+            self.breaks(self.new.at(span_of(j), false, "`{name}` is `{c}` now, was `{a}`"))
+        }
+        return
+    }
+    match (i, j) {
+        (IType(a), IType(c)) if kind(i) == kind(j) => {
+            if a.generics.len() != c.generics.len() {
+                self.breaks(self.new.at(c.span, false, arity(name, a.generics, c.generics)))
+                return
+            }
+            let mut before = self.old.st
+            let was = before.resolve(self.old.cx, a.generics.map(|g| (g, TParam(g))), a.body)
+            let mut st = self.new.st
+            let is = st.resolve(self.new.cx, c.generics.map(|g| (g, TParam(g))), c.body)
+            let want = self.carry(was, renamed(a.generics, c.generics))
+            if is != want {
+                self.breaks(self.new.at(c.span, false, "`{name}` is {self.show(is)} now, was {self.was(was)}"))
+            }
+        },
+        (IUnit(a), IUnit(c)) => {
+            let size = |s: Side, n: Str| s.cx.units.get(n).map(|u| (u.root, u.scale))
+            if size(self.old, a.name) != size(self.new, c.name) {
+                self.may(self.new.at(c.span, false, "the unit `{name}` is another amount now"))
+            }
+        },
+        _ => self.breaks(self.new.at(span_of(j), false, "`{name}` is {kind(j)} now, was {kind(i)}")),
+    }
+}
+
+fn arity(name: Str, old: List[Str], new: List[Str]) -> Str {
+    let many = |n: Int| if n == 1 { "1 type argument" } else { "{n} type arguments" }
+    "`{name}` takes {many(new.len())} now, was {old.len()}"
+}
+
+// A type of the new side and of the old one, as messages show them.
+fn show(self: Both, t: types.Ty) -> Str {
+    "`{self.new.st.show(t)}`"
+}
+
+fn was(self: Both, t: types.Ty) -> Str {
+    "`{self.old.st.show(t)}`"
+}
+
+// ---------- functions ----------
+
+// A function or method that programs write `name`.
+fn function(mut self: Both, name: Str, a: ast.FnDecl, c: ast.FnDecl) {
+    self.platforms(name, a.name, c.name, c.span)
+    let (Some(sa), Some(sc)) = (self.old.cx.fns.get(a.name), self.new.cx.fns.get(c.name)) else {
+        return
+    }
+    let new = self.new
+    let here = |what: Str| new.at(c.span, false, what)
+    let had = a.params.map(|p| p.name)
+    let has = c.params.map(|p| p.name)
+    let less = had.filter(|p| !has.contains(p))
+    let more = has.filter(|p| !had.contains(p))
+    let mut got: Map[Str, types.Ty] = map()
+    // one that only has another name: calls may write it
+    let same_place = match (less, more) {
+        ([x], [y]) if had.len() == has.len() && place(had, x) == place(has, y) => place(had, x),
+        _ => None,
+    }
+    if let Some(k) = same_place {
+        let t = self.carry(sa.params[k], [])
+        if fits(new.st, sc.params[k], t, c.generics, mut got) {
+            self.breaks(here("`{name}` has its parameter `{less[0]}` named `{more[0]}` now, and calls may say `{less[0]}: ...`"))
+        } else {
+            self.breaks(here("`{name}` takes `{more[0]}: {new.st.show(sc.params[k])}` now, in the place of `{less[0]}: {self.old.st.show(sa.params[k])}`"))
+        }
+    } else {
+        for p in less {
+            self.breaks(here("`{name}` no longer takes `{p}`"))
+        }
+        for p in more {
+            let k = place(has, p) ?? 0
+            let new_one = "`{name}` takes a new parameter, `{p}: {new.st.show(sc.params[k])}`"
+            if c.params[k].default.is_none() {
+                self.breaks(here(new_one + ", which has no default"))
+            } else if has.skip(k).any(|q| had.contains(q)) {
+                self.breaks(here(new_one + ", before others it had"))
+            } else if sa.params.last().map(is_fn) ?? false {
+                self.may(here(new_one + ", after the function that a call can write last without its name"))
+            } else if less.is_empty() {
+                self.may(here(new_one + ", which changes its type where it is used as a value"))
+            }
+        }
+        if has.filter(|p| had.contains(p)) != had.filter(|p| has.contains(p)) {
+            self.breaks(here("`{name}` takes its parameters in another order"))
+        }
+    }
+    for (k, p) in a.params.with_index() {
+        let Some(n) = place(has, p.name) else {
+            continue
+        }
+        let (q, want) = (c.params[n], sc.params[n])
+        let t = self.carry(sa.params[k], [])
+        if !fits(new.st, want, t, c.generics, mut got) && !widens(new.st, want, t) {
+            self.breaks(here("`{name}` takes {self.show(want)} as `{p.name}` now, was {self.was(sa.params[k])}"))
+        }
+        if p.mutable != q.mutable {
+            self.breaks(here(if p.name == "self" {
+                if q.mutable { "`{name}` changes the value it is called on now (`mut self`)" } else { "`{name}` no longer changes the value it is called on, it was `mut self`" }
+            } else if q.mutable { "`{name}` takes `{p.name}` as `mut` now" } else { "`{name}` no longer takes `{p.name}` as `mut`" }))
+        }
+        if p.default.is_some() && q.default.is_none() {
+            self.breaks(here("`{name}` has no default for `{p.name}` any more"))
+        }
+    }
+    let ret = self.carry(sa.ret, [])
+    if !fits(new.st, sc.ret, ret, c.generics, mut got) {
+        let what = "`{name}` returns {self.show(sc.ret)} now, was {self.was(sa.ret)}"
+        if widens(new.st, ret, sc.ret) && !is_errors(ret) { self.may(here(what + ", which a `let mut` of it notices")) } else { self.breaks(here(what)) }
+    }
+    self.bounds(name, a, c, got)
+    if new.fns.contains(c.name + "$requires") && !self.old.fns.contains(a.name + "$requires") {
+        self.may(here("`{name}` has a `requires` now: a call that does not meet it panics"))
+    }
+}
+
+fn place(names: List[Str], n: Str) -> Option[Int] {
+    names.with_index().find(|x| x.1 == n).map(|x| x.0)
+}
+
+fn is_fn(t: types.Ty) -> Bool {
+    match t {
+        TFn(..) => true,
+        _ => false,
+    }
+}
+
+fn is_errors(t: types.Ty) -> Bool {
+    match t {
+        TNamed(n, _) => ast.is_errors_name(n),
+        _ => false,
+    }
+}
+
+// What the new function asks of its type parameters, which stand for `got`
+// in a call that the old one took.
+fn bounds(mut self: Both, name: Str, a: ast.FnDecl, c: ast.FnDecl, got: Map[Str, types.Ty]) {
+    let (old, new) = (self.old, self.new)
+    let had = old.cx.fn_cur_bounds.get(a.name) ?? []
+    let mut got = got
+    for b in new.cx.fn_bounds.get(c.name) ?? [] {
+        let Some(t) = got.get(b.param) else {
+            continue
+        }
+        for x in b.bounds {
+            let needs = "`{name}` needs `{b.param}: {bound_text(new.st, x)}` now"
+            if let TParam(p) = t {
+                if !self.promised(x, had.filter(|h| h.param == p).flat_map(|h| h.bounds), [], c.generics, mut got) {
+                    self.breaks(new.at(c.span, false, needs))
+                }
+                continue
+            }
+            let lacks = match x.iface {
+                "Ordered" => checker.unordered(new.st, new.cx, t).is_some(),
+                "Key" => checker.unkeyable(new.st, new.cx, t).is_some(),
+                _ => {
+                    self.may(new.at(c.span, false, "`{name}` takes any `{b.param}: {bound_text(new.st, x)}` now, was {self.was(t)}: see that it is one"))
+                    false
+                },
+            }
+            if lacks {
+                self.breaks(new.at(c.span, false, needs + ", which {self.was(t)} is not"))
+            }
+        }
+    }
+}
+
+// Whether a type parameter with the old bounds `had` has the new one `x`.
+fn promised(mut self: Both, x: env.Bound, had: List[env.Bound], params: List[(Str, types.Ty)], gens: List[Str], mut got: Map[Str, types.Ty]) -> Bool {
+    for h in had {
+        if x.iface == "Ordered" && h.iface == "Key" {
+            return true
+        }
+        if self.now(h.iface) == x.iface {
+            let args = self.carry_all(h.args, params)
+            return fits(self.new.st, TDyn(x.iface, x.args), TDyn(x.iface, args), gens, mut got)
+        }
+    }
+    false
+}
+
+fn bound_text(st: env.State, b: env.Bound) -> Str {
+    if b.args.is_empty() { b.iface } else { "{b.iface}[{b.args.map(|a| st.show(a)).join(", ")}]" }
+}
+
+// What is for fewer platforms than it was.
+fn platforms(mut self: Both, name: Str, old: Str, new: Str, span: ast.Span) {
+    let any = [ast.plat_any()]
+    let had = self.old.cx.plats.get(old) ?? any
+    let has = self.new.cx.plats.get(new) ?? any
+    if !had.all(|h| has.any(|n| ast.plat_within(h, n))) {
+        self.breaks(self.new.at(span, false, "`{name}` is for fewer platforms now"))
+    }
+}
+
+// ---------- types ----------
+
+fn compare_type(mut self: Both, from: Str, to: Str) {
+    let (Some(i), Some(j)) = (self.old.types.get(from), self.new.types.get(to)) else {
+        return
+    }
+    let name = self.old.known(from)
+    self.platforms(name, from, to, span_of(j))
+    match (i, j) {
+        (IStruct(a), IStruct(c)) if kind(i) == kind(j) => self.struct_type(name, a, c),
+        (IEnum(a), IEnum(c)) => self.enum_type(name, a, c),
+        (IIface(a), IIface(c)) => self.interface_type(name, a, c),
+        (IType(a), IType(c)) if a.refine.is_some() && c.refine.is_some() && distinct(a) == distinct(c) => self.refined(name, a, c),
+        _ => {
+            self.breaks(self.new.at(span_of(j), false, "`{name}` is {kind(j)} now, was {kind(i)}"))
+            return
+        },
+    }
+    self.methods(name, from, to)
+}
+
+fn methods(mut self: Both, name: Str, from: Str, to: Str) {
+    let has = self.new.methods.get(to) ?? []
+    let had = (self.old.methods.get(from) ?? []).filter(|d| d.public)
+    for a in had {
+        let shown = "{name}.{method_of(a)}"
+        match has.find(|c| method_of(c) == method_of(a)) {
+            Some(c) if c.public => {
+                self.function(shown, a, c)
+                if c.deprecated.is_some() && a.deprecated.is_none() {
+                    self.report.deprecated.push(shown)
+                }
+            },
+            Some(c) => self.breaks(self.new.at(c.span, false, "`{shown}` is no longer `pub`")),
+            None => self.breaks(self.old.at(a.span, true, "`{shown}` is gone")),
+        }
+    }
+    if self.new.names.contains(to) {
+        for c in has.filter(|c| c.public && !had.any(|a| method_of(a) == method_of(c))) {
+            self.report.added.push("{name}.{method_of(c)}")
+        }
+    }
+}
+
+// `get` of `fetch.Client::get`.
+fn method_of(d: ast.FnDecl) -> Str {
+    match d.name.last_index_of("::") {
+        Some(k) => d.name.slice(k + 2, d.name.len()),
+        None => d.name,
+    }
+}
+
+// Whether other modules can build the struct with a literal: no field is
+// private, and no `..` keeps room for more.
+fn closed(d: ast.StructDecl) -> Bool {
+    d.grows.is_none() && d.fields.all(|f| open(d, f))
+}
+
+// Whether other modules can name field `f`: a `bits` type, a device and a C
+// struct show all of them.
+fn open(d: ast.StructDecl, f: ast.Field) -> Bool {
+    f.public || d.bits.is_some() || d.device.is_some()
+}
+
+fn struct_type(mut self: Both, name: Str, a: ast.StructDecl, c: ast.StructDecl) {
+    let (old, new) = (self.old, self.new)
+    let here = |what: Str| new.at(c.span, false, what)
+    if a.generics.len() != c.generics.len() {
+        self.breaks(here(arity(name, a.generics, c.generics)))
+        return
+    }
+    let params = renamed(a.generics, c.generics)
+    let was = old.cx.sfields.get(a.name) ?? []
+    let is = new.cx.sfields.get(c.name) ?? []
+    let type_in = |fs: List[(Str, types.Ty)], f: Str| fs.find(|x| x.0 == f).map(|x| x.1) ?? TErr
+    for f in a.fields.filter(|f| open(a, f)) {
+        let shown = "{name}.{f.name}"
+        let Some(g) = c.fields.find(|g| g.name == f.name) else {
+            self.breaks(old.at(f.span, true, "`{shown}` is gone"))
+            continue
+        }
+        if !open(c, g) {
+            self.breaks(new.at(g.span, false, "`{shown}` is no longer `pub`"))
+            continue
+        }
+        let (t, u) = (type_in(was, f.name), type_in(is, f.name))
+        if self.carry(t, params) != u {
+            self.breaks(new.at(g.span, false, "`{shown}` is {self.show(u)} now, was {self.was(t)}"))
+        }
+        if ast.field_key(f) != ast.field_key(g) || f.num.map(|n| n.0) != g.num.map(|n| n.0) || f.kind != g.kind {
+            self.may(new.at(g.span, false, "`{shown}` has another key or number now, so what was written with the old one reads differently"))
+        }
+        if g.deprecated.is_some() && f.deprecated.is_none() {
+            self.report.deprecated.push(shown)
+        }
+    }
+    let fresh = c.fields.filter(|g| !a.fields.any(|f| f.name == g.name))
+    if closed(a) {
+        for g in fresh {
+            self.breaks(new.at(g.span, false, "`{name}` has a new field, `{g.name}`, which code that builds or takes apart a `{name}` does not have"))
+        }
+        if c.grows.is_some() && !a.grows.is_some() {
+            self.breaks(here("`{name}` ends with `..` now, so other modules cannot build one"))
+        }
+    } else {
+        for g in fresh.filter(|g| open(c, g)) {
+            self.report.added.push("{name}.{g.name}")
+        }
+        let private = |d: ast.StructDecl| d.fields.any(|f| !open(d, f))
+        if private(c) && !private(a) && !new.converts(c.name) {
+            self.breaks(here("`{name}` has a private field now, so other modules cannot convert it to JSON and the like: give it `@encode` and `@decode`"))
+        }
+    }
+    for w in ["default", "shape"] {
+        if ast.derived(a.derive).any(|d| d.0 == w) && !ast.derived(c.derive).any(|d| d.0 == w) {
+            self.breaks(here("`{name}` no longer derives `{w}`"))
+        }
+    }
+    if let (Some(x), Some(y)) = (a.bits, c.bits) {
+        let at = |d: ast.StructDecl| d.fields.filter(|f| a.fields.any(|g| g.name == f.name)).map(|f| (f.name, ast.bits_of(d, f.name).map(|r| (r.lo, r.hi)))).sort()
+        if x.width != y.width {
+            self.breaks(here("`{name}` is a number of {y.width} bits now, was {x.width}"))
+        } else if at(a) != at(c) {
+            self.may(here("`{name}` has its fields at other bits, so a number made by the last version reads differently"))
+        }
+    }
+    let order = |d: ast.StructDecl, e: ast.StructDecl| d.fields.map(|f| f.name).filter(|n| e.fields.any(|f| f.name == n))
+    if a.bits.is_none() && a.device.is_none() && order(a, c) != order(c, a) {
+        self.may(here("`{name}` has its fields in another order, which `<`, `sort()` and printing follow"))
+    }
+    self.type_bounds(name, a.name, c.name, c.span)
+    self.abilities(name, a.name, c.name, a.generics.len(), c.span)
+}
+
+fn enum_type(mut self: Both, name: Str, a: ast.EnumDecl, c: ast.EnumDecl) {
+    let (old, new) = (self.old, self.new)
+    let here = |what: Str| new.at(c.span, false, what)
+    if a.generics.len() != c.generics.len() {
+        self.breaks(here(arity(name, a.generics, c.generics)))
+        return
+    }
+    let params = renamed(a.generics, c.generics)
+    let holds = |cx: env.Cx, e: Str, v: Str| (cx.variants.get(e) ?? []).find(|x| x.0 == v).map(|x| x.1) ?? []
+    for v in a.variants {
+        let shown = "{name}.{v.name}"
+        let Some(w) = c.variants.find(|w| w.name == v.name) else {
+            self.breaks(old.at(v.span, true, "`{shown}` is gone"))
+            continue
+        }
+        let (t, u) = (holds(old.cx, a.name, v.name), holds(new.cx, c.name, v.name))
+        if self.carry_all(t, params) != u {
+            let text = |st: env.State, ts: List[types.Ty]| if ts.is_empty() { "nothing" } else { ts.map(|t| "`{st.show(t)}`").join(", ") }
+            self.breaks(new.at(w.span, false, "`{shown}` holds {text(new.st, u)} now, was {text(old.st, t)}"))
+        }
+        if v.num.map(|n| n.0) != w.num.map(|n| n.0) || v.value.map(|n| n.0) != w.value.map(|n| n.0) {
+            self.may(new.at(w.span, false, "`{shown}` has another number now, so what was written with the old one reads differently"))
+        }
+        if w.deprecated.is_some() && v.deprecated.is_none() {
+            self.report.deprecated.push(shown)
+        }
+    }
+    for w in c.variants.filter(|w| !a.variants.any(|v| v.name == w.name)) {
+        if a.grows.is_some() {
+            self.report.added.push("{name}.{w.name}")
+        } else {
+            self.breaks(new.at(w.span, false, "`{name}` has a new variant, `{w.name}`, which a `match` on it does not have"))
+        }
+    }
+    if c.grows.is_some() && a.grows.is_none() {
+        self.breaks(here("`{name}` ends with `..` now, so a `match` on it needs an arm for the others"))
+    }
+    for w in ["default", "shape"] {
+        if ast.derived(a.derive).any(|d| d.0 == w) && !ast.derived(c.derive).any(|d| d.0 == w) {
+            self.breaks(here("`{name}` no longer derives `{w}`"))
+        }
+    }
+    let order = |d: ast.EnumDecl, e: ast.EnumDecl| d.variants.map(|v| v.name).filter(|n| e.variants.any(|v| v.name == n))
+    if order(a, c) != order(c, a) {
+        self.may(here("`{name}` has its variants in another order, which `<`, `sort()` and `default()` follow"))
+    }
+    self.type_bounds(name, a.name, c.name, c.span)
+    self.abilities(name, a.name, c.name, a.generics.len(), c.span)
+}
+
+// Whether the module of type `n` converts it itself, both ways.
+fn converts(self: Side, n: Str) -> Bool {
+    let has = |which: Str| self.fns.values().any(|d| d.convert.map(|c| c.0) == Some(which) && (self.cx.fns.get(d.name).map(|s| [s.ret] + s.params) ?? []).any(|t| self.st.subst.exists(t, |u| match u {
+        TNamed(m, _) => m == n,
+        _ => false,
+    })))
+    has("encode") && has("decode")
+}
+
+// What the type asks of its type arguments.
+fn type_bounds(mut self: Both, name: Str, from: Str, to: Str, span: ast.Span) {
+    let (gens, had) = self.old.cx.type_bounds.get(from) ?? ([], [])
+    let (params, has) = self.new.cx.type_bounds.get(to) ?? ([], [])
+    for b in has {
+        let old = place(params, b.param).flat_map(|k| gens.get(k))
+        for x in b.bounds {
+            let mut got: Map[Str, types.Ty] = map()
+            if !self.promised(x, had.filter(|h| Some(h.param) == old).flat_map(|h| h.bounds), renamed(gens, params), [], mut got) {
+                self.breaks(self.new.at(span, false, "`{name}` needs `{b.param}: {bound_text(self.new.st, x)}` now"))
+            }
+        }
+    }
+}
+
+// What every type can do unless something in it cannot: be compared, put in
+// order, and be a map's key; and the capabilities it holds.
+fn abilities(mut self: Both, name: Str, from: Str, to: Str, n: Int, span: ast.Span) {
+    let args: List[types.Ty] = (0..<n).map(|_| TInt)
+    let (t, u) = (TNamed(from, args), TNamed(to, args))
+    let (old, new) = (self.old, self.new)
+    let equal = |s: Side, t: types.Ty| s.st.subst.refused(env.equality(), t).is_none() && s.st.subst.caps_in(t, []).is_empty()
+    if equal(old, t) && !equal(new, u) {
+        self.breaks(new.at(span, false, "`{name}` has no `==` any more, for what it holds now"))
+    } else if checker.unordered(old.st, old.cx, t).is_none() && checker.unordered(new.st, new.cx, u).is_some() {
+        self.breaks(new.at(span, false, "`{name}` has no order any more (`<`, `sort()`), for what it holds now"))
+    } else if checker.unkeyable(old.st, old.cx, t).is_none() && checker.unkeyable(new.st, new.cx, u).is_some() {
+        self.breaks(new.at(span, false, "`{name}` cannot be a map's key any more, for what it holds now"))
+    }
+    let had = old.st.subst.caps_in(t, [])
+    for cap in new.st.subst.caps_in(u, []).filter(|x| !had.contains(x)) {
+        self.breaks(new.at(span, false, "`{name}` holds `{cap}` now"))
+    }
+}
+
+fn interface_type(mut self: Both, name: Str, a: ast.IfaceDecl, c: ast.IfaceDecl) {
+    let (old, new) = (self.old, self.new)
+    if a.generics.len() != c.generics.len() {
+        self.breaks(new.at(c.span, false, arity(name, a.generics, c.generics)))
+        return
+    }
+    let params = renamed(a.generics, c.generics)
+    let default = |s: Side, n: Str, m: Str| s.fns.contains("{n}${m}")
+    let had = old.cx.ifaces.get(a.name) ?? []
+    let has = new.cx.ifaces.get(c.name) ?? []
+    let span = |ms: List[ast.Method], m: Str, or: ast.Span| ms.find(|x| x.name == m).map(|x| x.span) ?? or
+    for m in had {
+        let shown = "{name}.{m.name}"
+        let Some(k) = has.find(|k| k.name == m.name) else {
+            self.breaks(old.at(span(a.methods, m.name, a.span), true, "`{shown}` is gone"))
+            continue
+        }
+        let sp = span(c.methods, m.name, c.span)
+        let (was, is) = (TFn(m.params, m.ret), TFn(k.params, k.ret))
+        let (key, now) = ("{a.name}::{m.name}", "{c.name}::{m.name}")
+        if self.carry(was, params) != is || old.cx.param_muts.get(key) != new.cx.param_muts.get(now) || a.mut_self.contains(m.name) != c.mut_self.contains(m.name) {
+            self.breaks(new.at(sp, false, "`{shown}` is another signature now, so the types that had it do not satisfy `{name}`"))
+        } else if old.cx.param_names.get(key) != new.cx.param_names.get(now) {
+            self.breaks(new.at(sp, false, "`{shown}` names its parameters differently, and calls may say their names"))
+        }
+        if default(old, a.name, m.name) && !default(new, c.name, m.name) {
+            self.breaks(new.at(sp, false, "`{shown}` has no default any more, so a type without its own does not satisfy `{name}`"))
+        }
+    }
+    for k in has.filter(|k| !had.any(|m| m.name == k.name)) {
+        let sp = span(c.methods, k.name, c.span)
+        if default(new, c.name, k.name) {
+            self.may(new.at(sp, false, "`{name}` has a new method with a default, `{k.name}`: a type with a `{k.name}` of its own must have this one's signature"))
+        } else {
+            self.breaks(new.at(sp, false, "`{name}` has a new method, `{k.name}`, which the types that satisfied it do not have"))
+        }
+    }
+}
+
+// `type UserId = distinct Int`, which its base does not go for
+fn distinct(a: ast.AliasDecl) -> Bool {
+    a.refine.map(|r| r.distinct) ?? false
+}
+
+fn refined(mut self: Both, name: Str, a: ast.AliasDecl, c: ast.AliasDecl) {
+    let (Some((was, x)), Some((is, y))) = (self.old.cx.refined.get(a.name), self.new.cx.refined.get(c.name)) else {
+        return
+    }
+    let here = self.new.at(c.span, false, "")
+    if was != is {
+        self.breaks({ here with what: "`{name}` is made of {self.show(is)} now, was {self.was(was)}" })
+        return
+    }
+    if x.distinct && x.limited() != y.limited() {
+        let now = if y.limited() { "a `Result`, for its `where`" } else { "the value itself, and no `Result`" }
+        self.breaks({ here with what: "`{name}.from` gives {now} now" })
+        return
+    }
+    // an end left open takes everything there
+    let low = |old: Option[Int], new: Option[Int]| match (old, new) {
+        (_, None) => true,
+        (None, _) => false,
+        (Some(o), Some(n)) => n <= o,
+    }
+    let high = |old: Option[Int], new: Option[Int]| match (old, new) {
+        (_, None) => true,
+        (None, _) => false,
+        (Some(o), Some(n)) => n >= o,
+    }
+    let pattern = |r: ast.Refine| r.pattern.map(|p| p.0)
+    if !low(x.lo, y.lo) || !high(x.hi, y.hi) {
+        self.breaks({ here with what: "`{name}` takes a narrower range now" })
+    }
+    if pattern(y).is_some() && pattern(x) != pattern(y) {
+        self.breaks({ here with what: "`{name}` must match another pattern now" })
+    }
+}
+
+// ---------- around the code ----------
+
+// What the program that uses the package has to have for it.
+fn around(mut self: Both) {
+    let (old, new) = (self.old, self.new)
+    let toml = Change { what: "", file: "limen.toml", line: 0, gone: false }
+    for (p, takes) in new.caps {
+        let had = old.caps.find(|x| x.0 == p).map(|x| x.1) ?? []
+        let more = takes.filter(|t| !had.contains(t) && t != "foreign")
+        let who = if p == new.name { "the package" } else { "`{p}`, which it brings," }
+        if !more.is_empty() {
+            self.breaks({ toml with file: "", what: "{who} takes {more.join(", ")} now: a program does not build until its limen.toml says so" })
+        }
+        if takes.contains("foreign") && !had.contains("foreign") {
+            self.breaks({ toml with file: "", what: "{who} calls C now: a program does not build until its limen.toml trusts it" })
+        }
+    }
+    for d in new.deps {
+        let Some(was) = old.deps.find(|o| o.name == d.name) else {
+            continue
+        }
+        let (v, w) = (package.version_text(was), package.version_text(d))
+        if v != w && !versions.compatible(v, w) && !versions.compatible(w, v) {
+            self.may({ toml with what: "it asks for `{d.name}` {w}, was {v}: a program that uses `{d.name}` too has to move with it" })
+        }
+    }
+    if new.limen != "" && newer(old.limen, new.limen) {
+        self.may({ toml with what: "it needs Limen {new.limen} or later{if old.limen == "" { "" } else { ", was " + old.limen }}" })
+    }
+}
+
+fn newer(was: Str, is: Str) -> Bool {
+    was == "" || versions.compare_tags(was, is) < 0
+}
+
+// ---------- limen compat ----------
+
+pub struct Opts {
+    pub dir: Str,
+    // the version to compare with, and the one this is going to be
+    pub from: Option[Str],
+    pub to: Option[Str],
+    pub json: Bool,
+}
+
+// The command: status 1 when it breaks programs that would get it as a
+// compatible version, 2 when the two cannot be compared.
+pub fn run(cx: registry.Ctx, o: Opts) -> Int {
+    match report(cx, o) {
+        Ok(r) => {
+            cx.out.write(if o.json { r.to_json() } else { r.to_text() })
+            if r.fine() { 0 } else { 1 }
+        },
+        Err(m) => {
+            cx.err.print("limen: compat: " + m)
+            2
+        },
+    }
+}
+
+// What `limen index entry` says on stderr of the version it has written the
+// entry of, when programs get it by themselves and it breaks them.
+pub fn warn(cx: registry.Ctx, dir: Str) {
+    match report(cx, Opts { dir, from: None, to: None, json: false }) {
+        Ok(r) if !r.fine() => {
+            cx.err.print("limen: warning: {r.name} {r.to ?? ""} breaks programs that use {r.from ?? ""}, and `limen update` takes them to it without asking:")
+            cx.err.write(r.report.breaks.map(|c| r.line(c)).join(""))
+            cx.err.print("limen: make this version {next(r.from ?? "")} or later, or keep what these programs use")
+        },
+        Ok(_) => {},
+        Err(m) => cx.err.print("limen: not compared with the version before it: " + m),
+    }
+}
+
+// A package against its last version; `from` is None when it has none.
+struct Compared {
+    name: Str,
+    from: Option[Str],
+    to: Option[Str],
+    // `from` did not have the package
+    fresh: Bool,
+    report: Report,
+}
+
+fn report(cx: registry.Ctx, o: Opts) -> Result[Compared, Str] {
+    let pkg = registry.here(cx, o.dir)?
+    let tags = |args: List[Str]| (pkg.git(cx, ["tag"] + args) ?? "").split("\n").filter(|t| versions.parse(t).is_some())
+    let one = |v: Str| |t: Str| t == v || t == "v" + v
+    // the version the files are, when they are one
+    let clean = (pkg.git(cx, ["status", "--porcelain", "--", "."]) ?? "x") == ""
+    let here = if clean { latest(tags(["--points-at", "HEAD"])) } else { None }
+    let from = match o.from {
+        Some(v) => match tags([]).find(one(v)) {
+            Some(t) => Some(t),
+            None => {
+                return Err("there is no version {v} of `{pkg.name}`: a version is a tag such as v1.2.0")
+            },
+        },
+        None => {
+            let before = tags(["--merged", "HEAD"]).filter(|t| !versions.prerelease(t) && (here.map(|h| versions.compare_tags(t, h) < 0) ?? true))
+            latest(before)
+        },
+    }
+    let to = match here {
+        Some(h) if o.to.is_none() && (from.map(|f| versions.compare_tags(f, h) < 0) ?? true) => here,
+        _ => o.to,
+    }
+    let nothing = Report { breaks: [], may: [], added: [], deprecated: [] }
+    let Some(from) = from else {
+        if pkg.git(cx, ["rev-parse", "--is-shallow-repository"]) == Ok("true") {
+            return Err("this clone has no version of `{pkg.name}` to compare with, and it is a shallow one, which leaves them out: fetch the rest with `git fetch --unshallow --tags`")
+        }
+        return Ok(Compared { name: pkg.name, from: None, to, fresh: true, report: nothing })
+    }
+    if let Some(t) = to {
+        if versions.parse(t).is_none() {
+            return Err("`{t}` is not a version, such as v1.2.0")
+        }
+        if versions.compare_tags(from, t) >= 0 {
+            return Err("{t} is not later than {from}")
+        }
+    }
+    let tmp = paths.concat(cx.tmp, "limen-compat-{cx.git.rand.int(0, 1 << 30)}-{cx.git.rand.int(0, 1 << 30)}")
+    let was = before(cx, pkg, from, tmp)
+    gitdeps.remove_all(cx.fs, cx.place.locate(tmp))
+    let Some(was) = was? else {
+        return Ok(Compared { name: pkg.name, from: Some(from), to, fresh: true, report: nothing })
+    }
+    let is = side(cx, pkg.dir, pkg.name)?
+    Ok(Compared { name: pkg.name, from: Some(from), to, fresh: false, report: compare(was, is) })
+}
+
+// The package at tag `tag`, whose files go in `tmp`; None when it was not
+// there yet. The repository is only read.
+fn before(cx: registry.Ctx, pkg: registry.Here, tag: Str, tmp: Str) -> Result[Option[Side], Str] {
+    cx.git.git(["clone", "--quiet", "--shared", "--no-checkout", "--", pkg.top, tmp])?
+    // where git says it is: on macOS /tmp is a link
+    let tmp = cx.git.git(["-C", tmp, "rev-parse", "--show-toplevel"])?
+    let commit = pkg.git(cx, ["rev-parse", "refs/tags/" + tag + "^\{commit}"])?
+    let main = if pkg.part == "" { pkg.name + ".lmn" } else { "{pkg.part}/{pkg.name}.lmn" }
+    if cx.git.git(["-C", tmp, "cat-file", "-e", "{commit}:{main}"]).is_err() {
+        return Ok(None)
+    }
+    cx.git.git(["-C", tmp, "checkout", "--quiet", commit, "--", if pkg.part == "" { "." } else { pkg.part }])?
+    let dir = if pkg.part == "" { tmp } else { paths.concat(tmp, pkg.part) }
+    side(cx, dir, pkg.name).map(|s| Some(s)).map_error(|m| "{tag}: {m.replace(tmp + "/", "")}")
+}
+
+fn latest(tags: List[Str]) -> Option[Str] {
+    tags.fold(None, |best, t| match best {
+        Some(b) if versions.compare_tags(t, b) <= 0 => best,
+        _ => Some(t),
+    })
+}
+
+// The first version that is not compatible with `tag`.
+fn next(tag: Str) -> Str {
+    let v = if tag.starts_with("v") { "v" } else { "" }
+    match versions.parse(tag) {
+        Some(x) if x.major > 0 => "{v}{x.major + 1}.0.0",
+        Some(x) => "{v}0.{x.minor + 1}.0",
+        None => tag,
+    }
+}
+
+// Whether it keeps what its version number says.
+fn fine(self: Compared) -> Bool {
+    self.report.breaks.is_empty() || match (self.from, self.to) {
+        (Some(f), Some(t)) => !versions.compatible(f, t),
+        _ => false,
+    }
+}
+
+fn line(self: Compared, c: Change) -> Str {
+    let place = if c.file == "" { "" } else if c.line == 0 { "  ({c.file})" } else { "  ({c.file}:{c.line}{if c.gone { " in " + (self.from ?? "") } else { "" }})" }
+    "  - {c.what}{place}\n"
+}
+
+fn some(names: List[Str]) -> Str {
+    let shown = names.take(12).map(|n| "`{n}`").join(", ")
+    if names.len() > 12 { "{shown} and {names.len() - 12} more" } else { shown }
+}
+
+fn to_text(self: Compared) -> Str {
+    let Some(from) = self.from else {
+        return match self.to {
+            Some(t) => "`{self.name}` {t} is its first version.\n",
+            None => "`{self.name}` has no version yet: a version is a tag such as v1.0.0.\n",
+        }
+    }
+    if self.fresh {
+        return "`{self.name}` is new since {from}.\n"
+    }
+    let r = self.report
+    let mut out = ""
+    if !r.breaks.is_empty() {
+        out = out + "These changes to `{self.name}` since {from} break programs that use it:\n" + r.breaks.map(|c| self.line(c)).join("")
+    }
+    if !r.may.is_empty() {
+        out = out + "{if out == "" { "These changes to `{self.name}` since {from}" } else { "These" }} break only some uses:\n" + r.may.map(|c| self.line(c)).join("")
+    }
+    if !r.added.is_empty() {
+        out = out + "New: {some(r.added)}\n"
+    }
+    if !r.deprecated.is_empty() {
+        out = out + "Deprecated now: {some(r.deprecated)}\n"
+    }
+    if out != "" {
+        out = out + "\n"
+    }
+    let to = self.to ?? "The next version"
+    out + if r.breaks.is_empty() {
+        "Nothing that programs use of `{self.name}` {from} is broken.\n"
+    } else if self.fine() {
+        "{to} says so: it is not compatible with {from}.\n"
+    } else {
+        "{to} has to be {next(from)} or later: `limen update` takes programs to a version compatible with {from} without asking.\n"
+    }
+}
+
+fn to_json(self: Compared) -> Str {
+    let opt = |s: Option[Str]| s.map(diag.jstr) ?? "null"
+    let one = |c: Change| "\{\"what\":{diag.jstr(c.what)},\"file\":{if c.file == "" { "null" } else { diag.jstr(c.file) }},\"line\":{if c.line == 0 { "null" } else { "{c.line}" }},\"gone\":{c.gone}}"
+    let names = |xs: List[Str]| "[" + xs.map(diag.jstr).join(",") + "]"
+    let r = self.report
+    "\{\"package\":{diag.jstr(self.name)},\"from\":{opt(self.from)},\"to\":{opt(self.to)},\"new_package\":{self.fresh},\"ok\":{self.fine()},\"breaks\":[{r.breaks.map(one).join(",")}],\"some_uses\":[{r.may.map(one).join(",")}],\"added\":{names(r.added)},\"deprecated\":{names(r.deprecated)},\"next_breaking\":{opt(self.from.map(next))}}\n"
+}

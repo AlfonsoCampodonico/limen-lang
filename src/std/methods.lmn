@@ -126,6 +126,37 @@ fn flat_map[T, U](self: List[T], f: fn(T) -> List[U]) -> List[U] {
     out
 }
 
+// `map`, run by tasks on every core. Each task takes a run of neighbors, of
+// one item when there are 256 or fewer, so that what a task costs is small
+// beside what `f` does; on a long list a run is short enough that items that
+// take long do not leave the other cores waiting. The first `if` is what
+// runs where there are no tasks (`without_tasks` in selfhost/prelude.lmn).
+fn par_map[T, U](self: List[T], f: fn(T) -> U) -> List[U] {
+    if self.len() < 2 {
+        return self.map(f)
+    }
+    let n = self.len()
+    let runs = n.min(256)
+    let parts = group g {
+        let mut k = 0
+        while k < runs {
+            let lo = k * n / runs
+            let hi = (k + 1) * n / runs
+            g.go(|| {
+                let mut out = []
+                let mut i = lo
+                while i < hi {
+                    out.push(f(self[i]))
+                    i = i + 1
+                }
+                out
+            })
+            k = k + 1
+        }
+    }
+    parts.flat_map(|p| p)
+}
+
 fn take_while[T](self: List[T], pred: fn(T) -> Bool) -> List[T] {
     let mut out = []
     for x in self {
@@ -492,6 +523,288 @@ fn zip[T, U](self: Iter[T], other: Iter[U]) -> Iter[(T, U)] {
             },
         }
     }
+}
+
+// The values after the first `n`, which are read when the first one is
+// asked for.
+fn skip[T](self: Iter[T], n: Int) -> Iter[T] {
+    let mut left = n
+    for x in self {
+        if left > 0 {
+            left = left - 1
+        } else {
+            yield x
+        }
+    }
+}
+
+// The values before the first one for which `pred` fails; that one is read
+// too, and nothing after it.
+fn take_while[T](self: Iter[T], pred: fn(T) -> Bool) -> Iter[T] {
+    for x in self {
+        if !pred(x) {
+            return
+        }
+        yield x
+    }
+}
+
+// The first value for which `pred` fails and every one after it.
+fn skip_while[T](self: Iter[T], pred: fn(T) -> Bool) -> Iter[T] {
+    let mut skipping = true
+    for x in self {
+        if skipping && pred(x) {
+            continue
+        }
+        skipping = false
+        yield x
+    }
+}
+
+// The values of each `f(x)`, one after the other. `f` runs on a value only
+// once those of the one before have been read.
+fn flat_map[T, U](self: Iter[T], f: fn(T) -> Iter[U]) -> Iter[U] {
+    for x in self {
+        for y in f(x) {
+            yield y
+        }
+    }
+}
+
+fn with_index[T](self: Iter[T]) -> Iter[(Int, T)] {
+    let mut i = 0
+    for x in self {
+        yield (i, x)
+        i = i + 1
+    }
+}
+
+// It holds every different value it has read.
+fn distinct[T: Key](self: Iter[T]) -> Iter[T] {
+    let mut seen: Map[T, Bool] = map()
+    for x in self {
+        if !seen.contains(x) {
+            seen[x] = true
+            yield x
+        }
+    }
+}
+
+fn distinct_by[T, K: Key](self: Iter[T], key: fn(T) -> K) -> Iter[T] {
+    let mut seen: Map[K, Bool] = map()
+    for x in self {
+        let k = key(x)
+        if !seen.contains(k) {
+            seen[k] = true
+            yield x
+        }
+    }
+}
+
+// Lists of `n` values, the last one shorter. It reads `n` at a time.
+fn chunks[T](self: Iter[T], n: Int) -> Iter[List[T]] {
+    if n < 1 {
+        return
+    }
+    let mut cur: List[T] = []
+    for x in self {
+        cur.push(x)
+        if cur.len() == n {
+            yield cur
+            cur = []
+        }
+    }
+    if !cur.is_empty() {
+        yield cur
+    }
+}
+
+// Every run of `n` neighbors.
+fn windows[T](self: Iter[T], n: Int) -> Iter[List[T]] {
+    if n < 1 {
+        return
+    }
+    let mut cur: List[T] = []
+    for x in self {
+        if cur.len() == n {
+            cur = cur.skip(1)
+        }
+        cur.push(x)
+        if cur.len() == n {
+            yield cur
+        }
+    }
+}
+
+// Runs of neighbors with equal keys. A run is over once a value with
+// another key, or the end, has been read.
+fn chunk_by[T, K](self: Iter[T], key: fn(T) -> K) -> Iter[List[T]] {
+    let mut cur: List[T] = []
+    let mut ck: Option[K] = None
+    for x in self {
+        let k = Some(key(x))
+        if !cur.is_empty() && k != ck {
+            yield cur
+            cur = []
+        }
+        cur.push(x)
+        ck = k
+    }
+    if !cur.is_empty() {
+        yield cur
+    }
+}
+
+// ---------- Iter: read to an answer ----------
+// These read the values themselves, one at a time and without a list of
+// them; `first`, `any`, `all` and `find` stop at the one that decides.
+
+fn first[T](self: Iter[T]) -> Option[T] {
+    for x in self {
+        return Some(x)
+    }
+    None
+}
+
+fn fold[T, U](self: Iter[T], init: U, f: fn(U, T) -> U) -> U {
+    let mut acc = init
+    for x in self {
+        acc = f(acc, x)
+    }
+    acc
+}
+
+fn any[T](self: Iter[T], pred: fn(T) -> Bool) -> Bool {
+    for x in self {
+        if pred(x) {
+            return true
+        }
+    }
+    false
+}
+
+fn all[T](self: Iter[T], pred: fn(T) -> Bool) -> Bool {
+    for x in self {
+        if !pred(x) {
+            return false
+        }
+    }
+    true
+}
+
+fn count[T](self: Iter[T], pred: fn(T) -> Bool) -> Int {
+    let mut n = 0
+    for x in self {
+        if pred(x) {
+            n = n + 1
+        }
+    }
+    n
+}
+
+fn find[T](self: Iter[T], pred: fn(T) -> Bool) -> Option[T] {
+    for x in self {
+        if pred(x) {
+            return Some(x)
+        }
+    }
+    None
+}
+
+fn sum(self: Iter[Int]) -> Int {
+    let mut s = 0
+    for x in self {
+        s = s + x
+    }
+    s
+}
+
+fn sum_by[T](self: Iter[T], f: fn(T) -> Int) -> Int {
+    let mut s = 0
+    for x in self {
+        s = s + f(x)
+    }
+    s
+}
+
+fn min[T: Ordered](self: Iter[T]) -> Option[T] {
+    let mut rest = self
+    let mut best = rest.next()?
+    for x in rest {
+        if x < best {
+            best = x
+        }
+    }
+    Some(best)
+}
+
+fn max[T: Ordered](self: Iter[T]) -> Option[T] {
+    let mut rest = self
+    let mut best = rest.next()?
+    for x in rest {
+        if x > best {
+            best = x
+        }
+    }
+    Some(best)
+}
+
+fn min_by[T, K: Ordered](self: Iter[T], key: fn(T) -> K) -> Option[T] {
+    let mut rest = self
+    let mut best = rest.next()?
+    let mut bk = key(best)
+    for x in rest {
+        let k = key(x)
+        if k < bk {
+            best = x
+            bk = k
+        }
+    }
+    Some(best)
+}
+
+fn max_by[T, K: Ordered](self: Iter[T], key: fn(T) -> K) -> Option[T] {
+    let mut rest = self
+    let mut best = rest.next()?
+    let mut bk = key(best)
+    for x in rest {
+        let k = key(x)
+        if k > bk {
+            best = x
+            bk = k
+        }
+    }
+    Some(best)
+}
+
+fn group_by[T, K: Key](self: Iter[T], key: fn(T) -> K) -> Map[K, List[T]] {
+    let mut m: Map[K, List[T]] = map()
+    for x in self {
+        let k = key(x)
+        if m.contains(k) {
+            m[k].push(x)
+        } else {
+            m[k] = [x]
+        }
+    }
+    m
+}
+
+fn count_by[T, K: Key](self: Iter[T], key: fn(T) -> K) -> Map[K, Int] {
+    let mut m: Map[K, Int] = map()
+    for x in self {
+        let k = key(x)
+        m[k] = m.get(k) ?? 0 + 1
+    }
+    m
+}
+
+fn tally[T: Key](self: Iter[T]) -> Map[T, Int] {
+    let mut m: Map[T, Int] = map()
+    for x in self {
+        m[x] = m.get(x) ?? 0 + 1
+    }
+    m
 }
 
 // Every value that is left, in a list.

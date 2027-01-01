@@ -1,0 +1,49 @@
+bits Two: UInt16 {
+    a: UInt16 at 0..=15,
+}
+
+bits One: UInt8 {
+    a: UInt8 at 0..=7,
+}
+
+struct Plain {
+    a: Int,
+}
+
+enum E {
+    A,
+}
+
+fn f(b: Bytes, s: Str, list: List[Int], x: Float) {
+    match b {
+        bytes[300] => {},
+        bytes[70000: u16_be] => {},
+        bytes[0x1000000: u24_be] => {},
+        bytes["text": u8] => {},
+        bytes[a: Two] => {},
+        bytes[a: Two(u32_be)] => {},
+        bytes[a: One(i8)] => {},
+        bytes[a: Plain] => {},
+        bytes[a: E] => {},
+        bytes[a: Nowhere] => {},
+        bytes[a: bytes(n), n: u8] => {},
+        bytes[a: bytes(s)] => {},
+        bytes[a: bytes(x)] => {},
+        bytes[.., n: u8, a: bytes(n)] => {},
+        bytes[n: u8, a: bytes(n * 1000000000)] => {},
+        bytes[1] | bytes[n] => {},
+        bytes[..] => {},
+        bytes[2] => {},
+    }
+    match list {
+        bytes[1] => {},
+        _ => {},
+    }
+    match b {
+        bytes[] => {},
+        bytes[_, ..] => {},
+    }
+}
+
+fn main(root: Root) {
+}

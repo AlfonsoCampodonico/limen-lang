@@ -1,0 +1,5 @@
+// A built-in method that calls another (`partition_point`), which nothing
+// else here does: the compiler stopped with "method on ?".
+fn main(root: Root) {
+    root.stdout.print("{[1, 2, 3].binary_search(2)}")
+}

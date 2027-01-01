@@ -38,6 +38,7 @@ use loader
 use lower
 use own
 use parser
+use prelude
 use pure
 use release
 use rename
@@ -466,6 +467,7 @@ fn names_in(p: ast.Pat) -> List[Str] {
         PVariant(_, _, ps) | PTuple(ps) | PList(ps) => ps.flat_map(names_in),
         PStruct(_, _, fs, _) => fs.flat_map(|f| names_in(f.pat)),
         PAs(q, n, _) => names_in(q) + [n],
+        PBytes(items) => items.flat_map(|i| names_in(i.pat)),
         POr(ps) => names_in(ps[0]),
         _ => [],
     }
@@ -694,7 +696,7 @@ fn execute(mut st: State, s: Setup, k: Int, b: ast.Block) -> Bool {
         },
     }
     let tys = kept_types(f, c, made.keeps.len())
-    let (prog, ro, _) = lower.lower_unit(lower.declare(c.prelude, c.items, c.cx, c.state, true, false), false, None, Some([entry_name()]))
+    let (prog, ro, _) = lower.lower_unit(lower.declare(prelude.without_tasks(c.prelude), c.items, c.cx, c.state, true, false), false, None, Some([entry_name()]))
     let prog = own.program(pure.cse(prog, false), false)
     let mut se = st.session ?? eval.session(ro, s.io, s.hosts)
     let regions = made.regions

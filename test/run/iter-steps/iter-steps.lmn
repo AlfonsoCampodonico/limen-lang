@@ -1,0 +1,71 @@
+// The lazy steps over an `Iter`, and the methods that read one to an
+// answer: what they give, and how far they read.
+
+// 0, 1, 2, ... without end.
+fn naturals() -> Iter[Int] {
+    let mut i = 0
+    while true {
+        yield i
+        i = i + 1
+    }
+}
+
+// The values of `xs`, each one said as it is read.
+fn read(out: Stdout, xs: List[Int]) -> Iter[Int] {
+    for x in xs {
+        out.print("  read {x}")
+        yield x
+    }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let n = naturals()
+    let none: List[Int] = []
+    let empty = none.iter()
+
+    // steps over a sequence without end
+    out.print("{n.skip(3).take(3).to_list()} {n.skip(-1).take(2).to_list()}")
+    out.print("{n.take_while(|x| x < 4).to_list()} {n.skip_while(|x| x % 5 < 4).take(3).to_list()}")
+    out.print("{n.flat_map(|x| n.take(x)).take(7).to_list()}")
+    out.print("{["a", "b"].iter().with_index().to_list()}")
+    out.print("{n.map(|x| x % 3).distinct().take(3).to_list()} {n.distinct_by(|x| x / 4).take(3).to_list()}")
+    out.print("{n.chunks(2).take(2).to_list()} {n.windows(3).take(2).to_list()}")
+    out.print("{n.chunk_by(|x| x / 3).skip(1).take(2).to_list()}")
+
+    // at the end, and with nothing to read
+    out.print("{n.take(2).skip(5).to_list()} {n.take(5).chunks(2).to_list()} {n.take(5).chunks(0).to_list()}")
+    out.print("{n.take(4).windows(4).to_list()} {n.take(4).windows(5).to_list()} {n.take(4).windows(0).to_list()} {n.take(2).windows(1).to_list()}")
+    out.print("{[1, 1, 2, 1].iter().chunk_by(|x| x).to_list()} {empty.chunk_by(|x| x).to_list()} {empty.chunks(2).to_list()}")
+    out.print("{empty.skip(1).to_list()} {empty.flat_map(|x| n.take(x)).to_list()} {empty.first()} {empty.min()} {empty.max_by(|x| x)}")
+
+    // answers
+    out.print("{n.skip(4).first()} {n.any(|x| x > 9)} {n.all(|x| x < 9)} {n.find(|x| x * x > 50)}")
+    let words = ["pear", "fig", "apple", "kiwi", "fig"].iter()
+    out.print("{words.fold("", |s, w| s + w.slice(0, 1))} {words.count(|w| w.len() == 4)} {words.sum_by(|w| w.len())} {n.take(5).sum()}")
+    out.print("{words.min()} {words.max()} {words.min_by(|w| w.len())} {words.max_by(|w| w.len())}")
+    out.print("{words.group_by(|w| w.len())}")
+    out.print("{words.count_by(|w| w.len())} {words.tally()}")
+
+    // how far each one reads
+    let xs = [1, 2, 3, 4, 5, 6]
+    out.print("skip, first: {read(out, xs).skip(1).first()}")
+    out.print("take_while: {read(out, xs).take_while(|x| x < 2).to_list()}")
+    out.print("chunks: {read(out, xs).chunks(2).first()}")
+    out.print("windows: {read(out, xs).windows(2).take(2).to_list()}")
+    out.print("chunk_by: {read(out, xs).chunk_by(|x| x / 2).first()}")
+    out.print("find: {read(out, xs).find(|x| x == 2)}")
+    let steps = read(out, xs).skip_while(|x| x < 3).with_index().distinct().flat_map(|p| [p.1, p.0].iter())
+    out.print("nothing read yet")
+    for x in steps {
+        out.print("got {x}")
+        if x == 0 {
+            break
+        }
+    }
+
+    // a method reads a copy, so the Iter is where it was
+    let mut it = naturals()
+    let skipped = it.skip(2)
+    out.print("{it.next()} {it.first()} {it.next()} {skipped.first()}")
+}

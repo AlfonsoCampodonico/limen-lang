@@ -1,0 +1,6 @@
+fn main() {
+    let a: Int = todo(1)
+    let b: Int = todo("a", "b")
+    let c: Int = todo("a") + "b"
+    let d: Int = todo
+}

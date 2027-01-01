@@ -1,0 +1,301 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "the first time all run",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "6 tests, 0 failed ("
+      ],
+      "stdout_lacks": [
+        "unchanged"
+      ]
+    },
+    {
+      "name": "then only what the outside decides",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "ok    twice (unchanged)\n",
+        "ok    half (unchanged)\n",
+        "ok    the words (unchanged)\n",
+        "ok    virtual files (unchanged)\n",
+        "6 tests, 0 failed, 4 unchanged ("
+      ],
+      "stdout_lacks": [
+        "real files (unchanged)",
+        "the clock (unchanged)"
+      ]
+    },
+    {
+      "name": "as JSON",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn",
+        "--json"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "\"name\":\"twice\",\"ok\":true,\"unchanged\":true,\"seconds\":0.0"
+      ]
+    },
+    {
+      "name": "all of them when asked",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn",
+        "--all"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "6 tests, 0 failed ("
+      ],
+      "stdout_lacks": [
+        "unchanged"
+      ]
+    },
+    {
+      "name": "other inputs are another record",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn",
+        "--seed",
+        "5"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "6 tests, 0 failed ("
+      ],
+      "stdout_lacks": [
+        "unchanged"
+      ]
+    },
+    {
+      "name": "no records without stamps",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": "off"
+      },
+      "exit": 0,
+      "stdout_has": [
+        "6 tests, 0 failed ("
+      ],
+      "stdout_lacks": [
+        "unchanged"
+      ]
+    },
+    {
+      "write": {
+        "util.lmn": "pub fn twice(n: Int) -> Int {\n    n + n\n}\n\npub fn half(n: Int) -> Int {\n    n / 2\n}\n"
+      }
+    },
+    {
+      "name": "who calls a changed function",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "ok    half (unchanged)\n",
+        "ok    the words (unchanged)\n",
+        "ok    virtual files (unchanged)\n",
+        "3 unchanged ("
+      ],
+      "stdout_lacks": [
+        "twice (unchanged)"
+      ]
+    },
+    {
+      "write": {
+        "util.lmn": "pub fn twice(n: Int) -> Int {\n    n * 3\n}\n\npub fn half(n: Int) -> Int {\n    n / 2\n}\n"
+      }
+    },
+    {
+      "name": "a test that fails",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 1,
+      "stdout_has": [
+        "FAIL  twice",
+        "ok    half (unchanged)\n",
+        "ok    the words (unchanged)\n",
+        "ok    virtual files (unchanged)\n"
+      ]
+    },
+    {
+      "name": "fails again",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 1,
+      "stdout_has": [
+        "FAIL  twice",
+        "ok    half (unchanged)\n",
+        "ok    the words (unchanged)\n",
+        "ok    virtual files (unchanged)\n"
+      ]
+    },
+    {
+      "write": {
+        "util.lmn": "// a comment moves everything\npub fn twice(n: Int) -> Int {\n    n * 2\n}\n\npub fn half(n: Int) -> Int {\n    n / 2\n}\n"
+      }
+    },
+    {
+      "name": "back as it was",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "ok    half (unchanged)\n",
+        "ok    the words (unchanged)\n",
+        "ok    virtual files (unchanged)\n",
+        "6 tests, 0 failed, 3 unchanged ("
+      ]
+    },
+    {
+      "write": {
+        "words.txt": "one\n"
+      }
+    },
+    {
+      "name": "an embedded file",
+      "run": [
+        "limen",
+        "test",
+        "main.lmn"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 1,
+      "stdout_has": [
+        "FAIL  the words",
+        "ok    twice (unchanged)\n",
+        "ok    half (unchanged)\n",
+        "ok    virtual files (unchanged)\n"
+      ]
+    },
+    {
+      "write": {
+        "words.txt": "one\ntwo\nthree\n"
+      }
+    },
+    {
+      "name": "the whole project, which has the same record",
+      "run": [
+        "limen",
+        "test"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "ok    main.lmn: twice (unchanged)\n",
+        "ok    main.lmn: the words (",
+        "6 tests in 1 file, 0 failed, 3 unchanged ("
+      ],
+      "stdout_lacks": [
+        "the words (unchanged)"
+      ]
+    },
+    {
+      "name": "the whole project again",
+      "run": [
+        "limen",
+        "test"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "ok    main.lmn: twice (unchanged)\n",
+        "6 tests in 1 file, 0 failed, 4 unchanged ("
+      ]
+    },
+    {
+      "name": "one by its name",
+      "run": [
+        "limen",
+        "test",
+        "--run",
+        "half"
+      ],
+      "env": {
+        "LIMEN_CACHE": "@CASE@/own-cache",
+        "LIMEN_STAMP": ""
+      },
+      "exit": 0,
+      "stdout_has": [
+        "1 test in 1 file, 0 failed, 1 unchanged ("
+      ]
+    }
+  ]
+}

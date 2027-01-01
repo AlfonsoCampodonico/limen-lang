@@ -297,6 +297,22 @@ fn pat(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], p: ast.Pat) -> List[(S
             }
             env
         },
+        PBytes(items) => {
+            let mut env = env
+            for i in items {
+                match i.form {
+                    Some(ast.Form { desc: FormBits(n, _), span }) => type_ref(ix, mut acc, n, span),
+                    Some(ast.Form { desc: FormBytes(s), .. }) => {
+                        for (n, sp) in ast.size_names(s) {
+                            if let Some(v) = lookup(env, n) { use_of(ix, mut acc, v, n, sp) }
+                        }
+                    },
+                    _ => {},
+                }
+                env = pat(ix, mut acc, env, i.pat)
+            }
+            env
+        },
         PAs(q, n, nsp) => {
             let env = pat(ix, mut acc, env, q)
             def_of(ix, mut acc, local(nsp), n, nsp)

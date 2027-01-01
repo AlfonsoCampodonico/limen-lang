@@ -1,0 +1,29 @@
+use nats
+
+// The server that the program is connected to is stopped: it goes on with
+// another that the cluster told it of.
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let nc = nats.connect(root.net, root.rand, clock, "nats://127.0.0.1:{root.args()[0]}", report: Some(|l| root.stderr.print("# {l}")))?
+    let s = nc.subscribe("x")?
+    nc.flush()?
+    let _ = group g interleaved {
+        g.go(|| {
+            for i in 0..<30 {
+                clock.sleep(100ms)
+                let _ = nc.publish("x", "{i}")
+            }
+            let _ = nc.publish("x", "end")
+        })
+        g.go(|| {
+            while let Ok(Some(m)) = s.next() {
+                if m.data == "end" {
+                    out.print("the end came")
+                    break
+                }
+            }
+        })
+    }
+    Ok(())
+}

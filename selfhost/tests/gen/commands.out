@@ -1,5 +1,5 @@
 $ limen gen 
-limen: gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON), a C library's HEADER.h or a microcontroller's CHIP.svd
+limen: gen needs a SCHEMA (a CustomResourceDefinition or an OpenAPI description, in YAML or JSON), a C library's HEADER.h, a microcontroller's CHIP.svd, or a FILE.lmn with the types of a custom resource
 
 limen: a small language where I/O needs a capability
 
@@ -14,7 +14,7 @@ $ limen gen missing.yaml
 limen: missing.yaml: No such file or directory
 exit 2
 $ limen gen crontab.yaml pets.json
-limen: gen takes one SCHEMA, HEADER.h or CHIP.svd
+limen: gen takes one SCHEMA, HEADER.h or CHIP.svd, or files of Limen
 
 limen: a small language where I/O needs a capability
 

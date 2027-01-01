@@ -1,0 +1,54 @@
+// `par_map` gives what `map` gives, in the same order, whatever the length:
+// around the 256 runs a list is cut in, and past them.
+struct Row {
+    id: Int,
+    name: Str,
+}
+
+fn steps(n: Int) -> Int {
+    let mut x = n
+    let mut c = 0
+    while x > 1 {
+        x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }
+        c = c + 1
+    }
+    c
+}
+
+fn half(n: Int) -> Result[Int, Str] {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("{n} is odd") }
+}
+
+// in generic code, and one inside another
+fn twice[T, U](xs: List[T], f: fn(T) -> U) -> List[List[U]] {
+    xs.par_map(|x| [x, x].par_map(f))
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    for n in [0, 1, 2, 3, 255, 256, 257, 511, 1000, 10_007] {
+        let xs = (0..<n).map(|i| i + 1)
+        assert_eq(xs.par_map(steps), xs.map(steps))
+        assert_eq(xs.par_map(|x| "n{x}"), xs.map(|x| "n{x}"))
+    }
+    let none: List[Int] = []
+    out.print("{none.par_map(steps)} {[27].par_map(steps)} {[1, 2, 3, 27].par_map(steps)}")
+    let by = 10
+    let rows = [1, 2, 3].par_map(|i| Row { id: i * by, name: "row {i}" })
+    out.print("{rows}")
+    out.print("{rows.par_map(|r| r.name).join(", ")}")
+    out.print("{[2, 3, 4].par_map(half)}")
+    out.print("{twice([1, 2], |x| x * 1.5.to_int())}")
+    // what `f` prints comes out in the list's order
+    let said = (0..<300).par_map(|i| {
+        if i % 100 == 0 {
+            out.print("at {i}")
+        }
+    })
+    out.print("{said.len()}")
+    // the list is not changed, and can be after
+    let mut xs = ["a", "b"]
+    let ys = xs.par_map(|x| x + x)
+    xs.push("c")
+    out.print("{xs} {ys}")
+}

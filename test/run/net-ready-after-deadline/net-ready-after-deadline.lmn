@@ -1,0 +1,37 @@
+// A wait for data that ends at the moment the data comes must not hide it
+// from the next wait.
+fn main(root: Root) {
+    let clock = root.clock
+    let l = root.listen.on("127.0.0.1:0") ?? panic("listen")
+    let rounds = 4000
+    let bad = shared(0)
+    // one that hides it is found after 50 to 5,000 rounds
+    let _ = group g interleaved {
+        g.go(|| {
+            let c = l.accept() ?? panic("accept")
+            while true {
+                let s = c.read() ?? ""
+                if s == "" { break }
+                // at about the time the other side gives up
+                let t = clock.now_ns() + (s.len() % 7 * 30000 + 850000).with_unit(ns)
+                while clock.now_ns() < t {}
+                let _ = c.write(s)
+            }
+        })
+        g.go(|| {
+            let c = root.net.connect("127.0.0.1:{l.port()}") ?? panic("connect")
+            for i in 0..<rounds {
+                let _ = c.write("x")
+                let mut r = c.read_within(clock, 1ms)
+                let a = clock.now_ms()
+                if r.is_err() { r = c.read_within(clock, 1s) }
+                if clock.now_ms() - a > 900ms {
+                    bad.update(|n| n + 1)
+                    break
+                }
+            }
+            c.close()
+        })
+    }
+    root.stdout.print("lost {bad.get()}")
+}

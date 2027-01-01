@@ -1,0 +1,4 @@
+fn main(root: Root) {
+    let rest = [1, 2].iter().reduced().to_list()
+    root.stdout.print("{rest}")
+}

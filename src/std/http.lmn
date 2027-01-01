@@ -39,7 +39,7 @@ pub struct Header {
 pub struct Request {
     pub method: Str,
     pub path: Str,
-    pub version: Str,   // "HTTP/1.1" or "HTTP/1.0"
+    pub version: Str,   // "HTTP/1.1" or "HTTP/1.0", or "HTTP/2" from `http2`
     pub headers: List[Header],
     pub body: Str,
     pub client: Str,    // who asks, as `ip:port` or `[ipv6]:port`; "" when not known
@@ -1835,6 +1835,7 @@ pub struct Client {
     // an idle connection to a server, and one put back
     take: fn(Str) -> Option[Conn],
     give: fn(Str, Conn),
+    watch: Option[Watch],
 }
 
 // How many idle connections a client keeps.
@@ -1874,6 +1875,7 @@ pub fn client(net: Net, through: Option[Proxy] = None) -> Client {
             None
         },
         give,
+        watch: None,
     }
 }
 
@@ -1884,16 +1886,32 @@ pub fn client(net: Net, through: Option[Proxy] = None) -> Client {
 pub fn request(self: Client, method: Str, url: Str, headers: List[Header] = [], body: Str = "") -> Result[Response, IoError] {
     let (u, text) = written(method, url, encodings(headers), body, true)?
     let server = if u.tls { "https://" + u.addr } else { u.addr }
+    let r = match self.watch {
+        None => self.ask(u, server, method, text, atomic(0))?,
+        Some(w) => {
+            let twice = !["POST", "PATCH"].contains(method) || find_header(headers, "Idempotency-Key").is_some()
+            w.ask(server, method, twice, |sent| self.ask(u, server, method, text, sent))?
+        },
+    }
+    decoded(r)
+}
+
+// Sends the request `text` and reads the response. `sent` is 1 once some of
+// it may have left.
+fn ask(self: Client, u: Target, server: Str, method: Str, text: Str, sent: Atomic) -> Result[Response, IoError] {
     if let Some(c) = (self.take)(server) {
+        sent.set(1)
         match self.exchange(c, server, method, text, true)? {
-            Some(r) => { return decoded(r) },
+            Some(r) => { return Ok(r) },
             None => if ["POST", "PATCH"].contains(method) {
                 return Err(cut("connection closed before the response"))
             },
         }
     }
-    match self.exchange(dial(self.net, u, self.through)?, server, method, text, false)? {
-        Some(r) => decoded(r),
+    let c = dial(self.net, u, self.through)?
+    sent.set(1)
+    match self.exchange(c, server, method, text, false)? {
+        Some(r) => Ok(r),
         None => Err(cut("connection closed before the response")),
     }
 }
@@ -1975,6 +1993,272 @@ pub fn post(net: Net, url: Str, content_type: Str, body: Str) -> Result[Response
     request(net, "POST", url, [Header { name: "Content-Type", value: content_type }], body)
 }
 
+// ---------- servers that fail or are slow ----------
+
+// What a client does about servers that fail or are slow: how long it waits,
+// when it asks again, and when it stops asking for a while. `guard` makes one
+// with the defaults, and `with` changes them:
+//
+//   let c = http.client(root.net).guarded(http.guard(root.clock))
+//   let c = http.client(root.net).guarded({ http.guard(root.clock) with tries: 5 })
+pub struct Guard {
+    clock: Clock,
+    pub try_ms: Int[ms],        // one try, from connecting to the end of the answer; 0 for no limit
+    pub all_ms: Int[ms],        // all the tries of a request and the waits between them; 0 for no limit
+    pub tries: Int,             // how many times a request is sent at most; 1 never sends it again
+    pub wait_ms: Int[ms],       // the longest wait before the second try, doubled for each one after it
+    pub max_wait_ms: Int[ms],   // the longest those waits become
+    pub fails: Int,             // a server is left alone once this many of its last `of` tries failed; 0 for never
+    pub of: Int,                // 62 at most
+    pub open_ms: Int[ms],       // how long it is left alone before one request tries it
+    // told of each request that is sent again and each server that is left
+    // alone or asked again, in one line, which names no path or query
+    pub report: fn(Str),
+}
+
+// The defaults: 10 s for a try and 30 s for all of them, 3 tries with waits
+// from 100 ms up to 5 s, and a server of whose last 20 tries 10 failed left
+// alone for 10 s.
+pub fn guard(clock: Clock) -> Guard {
+    Guard { clock, try_ms: 10s, all_ms: 30s, tries: 3, wait_ms: 100ms, max_wait_ms: 5s, fails: 10, of: 20, open_ms: 10s, report: |_| () }
+}
+
+// This client, kept from servers that fail or are slow by `g`. What it knows
+// of each server is shared by its copies, so make one for the program and not
+// one for each request.
+//
+// A try that gets no answer, or 429, 502, 503 or 504, is made again after a
+// wait, or after what the answer's Retry-After says when that is longer. A
+// POST or a PATCH is not, since the server may have acted on it, unless none
+// of it was sent or it has an Idempotency-Key header (to a server that knows
+// what it means: see `idempotency`). When there are no more
+// tries, or no time for one, the last answer or error is the result.
+//
+// A server whose tries keep failing (no answer, or a 5xx) is left alone for
+// `open_ms`: requests to it are `Err(Refused(..))` at once. Then one is let
+// through, and if that goes well, all are.
+pub fn guarded(self: Client, g: Guard) -> Client {
+    if g.tries < 1 || g.try_ms < 0ms || g.all_ms < 0ms || g.wait_ms < 0ms || g.max_wait_ms < 0ms {
+        panic("http.guarded: `tries` is 1 or more, and no time is less than 0")
+    }
+    if g.fails < 0 || g.fails > 0 && (g.of < g.fails || g.of > 62 || g.open_ms <= 0ms) {
+        panic("http.guarded: `fails` is from 0 to `of`, which is at most 62, and `open_ms` is more than 0")
+    }
+    let servers: Shared[Map[Str, Health]] = shared(map())
+    let count = atomic(0)
+    { self with watch: Some(Watch { g, known: || servers.get(), change: |f| servers.update(f), next: || count.add(1) }) }
+}
+
+// A guard at work.
+struct Watch {
+    g: Guard,
+    // the servers with a failure among their last tries, and a change to them,
+    // which is one step for all tasks and gives them as they are after it
+    known: fn() -> Map[Str, Health],
+    change: fn(fn(Map[Str, Health]) -> Map[Str, Health]) -> Map[Str, Health],
+    // 1, 2, 3 and so on
+    next: fn() -> Int,
+}
+
+struct Health {
+    last: Int,         // the last tries, a bit for each, 1 for one that failed
+    at: Int[ms],       // when the last one failed
+    // While it is left alone: until when, and the request let through since
+    // then to see how it is. That one has until `until` as well, so one that
+    // is given up and never heard of again keeps nobody out for long.
+    until: Option[Int[ms]],
+    trying: Int,
+}
+
+// How many servers a watch remembers.
+fn max_watched() -> Int {
+    1024
+}
+
+// The answer of `ask`, which is called for each try, with an Atomic that it
+// sets to 1 before it sends anything. `twice` is whether the server may be
+// sent the request twice.
+fn ask(self: Watch, server: Str, method: Str, twice: Bool, ask: fn(Atomic) -> Result[Response, IoError]) -> Result[Response, IoError] {
+    let g = self.g
+    let start = g.clock.now_ms()
+    let mut last: Option[Result[Response, IoError]] = None
+    let mut n = 0
+    while true {
+        let pass = match self.enter(server) {
+            Ok(p) => p,
+            Err(e) => { return last ?? Err(e) },
+        }
+        let sent = atomic(0)
+        let left = g.all_ms - (g.clock.now_ms() - start)
+        let limit = if g.all_ms == 0ms { g.try_ms } else if g.try_ms == 0ms { left } else { left.min(g.try_ms) }
+        let r = if g.all_ms == 0ms && g.try_ms == 0ms { ask(sent) } else { time.within(g.clock, limit, || ask(sent)) }
+        let (failed, again) = match r {
+            // the program may not reach it: no try of the server
+            Err(Denied(_)) => { return r },
+            Err(_) => (true, twice || sent.get() == 0),
+            // a 409 that says when is the answer while the same request, sent
+            // before, is still carried out (`idempotency`)
+            Ok(a) => (a.status >= 500, twice && ([429, 502, 503, 504].contains(a.status) || a.status == 409 && a.header("Retry-After").is_some())),
+        }
+        let alone = self.leave(server, pass, failed)
+        n = n + 1
+        if !again || alone || n >= g.tries {
+            return r
+        }
+        let wait = self.pause(n).max(asked_wait(r, g.clock))
+        if g.all_ms > 0ms && g.clock.now_ms() - start + wait >= g.all_ms {
+            return r
+        }
+        let why = match r {
+            Ok(a) => "{a.status}",
+            Err(e) => e.message(),
+        }
+        (g.report)("http: {method} to {server}: {why}; again in {wait} ms")
+        g.clock.sleep(wait)
+        last = Some(r)
+    }
+    Err(cut("no answer"))
+}
+
+// The wait after try number `n` (1 for the first): anywhere from half of
+// what it has come to, to all of it, so that programs which failed together
+// do not all come back at once.
+fn pause(self: Watch, n: Int) -> Int[ms] {
+    let g = self.g
+    let mut most = g.wait_ms.min(g.max_wait_ms).value()
+    for _ in 1..<n {
+        // a doubling that went past the longest wait ends there
+        if most >= g.max_wait_ms.value() - most {
+            most = g.max_wait_ms.value()
+            break
+        }
+        most = most * 2
+    }
+    // the clock's nanoseconds, mixed: nothing here has to be hard to guess
+    let mut x = (g.clock.now_ns().value() +% (self.next)() *% 1099511628211) *% -7046029288634856825
+    x = (x ^ x.shift_right_unsigned(32)) *% -7046029288634856825
+    let half = most / 2
+    (half + x.shift_right_unsigned(20) % (most - half + 1)).with_unit(ms)
+}
+
+// How long the answer asks to be left alone: the seconds or the date of its
+// Retry-After.
+fn asked_wait(r: Result[Response, IoError], clock: Clock) -> Int[ms] {
+    let Ok(a) = r else { return 0ms }
+    let said = (a.header("Retry-After") ?? "").trim()
+    // a number of seconds too large to read is as long as a day
+    if said != "" && said.bytes().all(|b| b >= 48 && b <= 57) {
+        return (said.parse_int() ?? 86400).min(86400) * 1000ms
+    }
+    match parse_date(said) {
+        Some(at) => (at * 1000ms - clock.now_ms()).max(0ms).min(1d),
+        None => 0ms,
+    }
+}
+
+// Whether `server` may be asked: what to tell `leave` afterwards, or an error
+// while it is left alone.
+fn enter(self: Watch, server: Str) -> Result[Int, IoError] {
+    let Some(h) = (self.known)().get(server) else { return Ok(0) }
+    let Some(until) = h.until else { return Ok(0) }
+    let g = self.g
+    let now = g.clock.now_ms()
+    // a moment further off than that is from before the clock was set back
+    let hold = g.open_ms.max(g.try_ms)
+    let over = |until: Int[ms]| until <= now || until - now > hold
+    if !over(until) {
+        return Err(alone(server, until - now))
+    }
+    let me = (self.next)()
+    let after = (self.change)(|all| match all.get(server) {
+        Some(h) if h.until.map(over) ?? false => {
+            let mut all = all
+            all[server] = { h with until: Some(now + hold), trying: me }
+            all
+        },
+        _ => all,
+    })
+    match after.get(server) {
+        Some(h) if h.trying == me => {
+            (g.report)("http: {server} is asked again, by one request")
+            Ok(me)
+        },
+        Some(Health { until: Some(until), .. }) => Err(alone(server, (until - now).max(0ms))),
+        // another task found it well
+        _ => Ok(0),
+    }
+}
+
+fn alone(server: Str, left: Int[ms]) -> IoError {
+    Refused("http: {server} was not asked: too many of its last answers failed, and it is left alone for {left} ms more")
+}
+
+fn ones(bits: Int) -> Int {
+    let mut n = 0
+    let mut left = bits
+    while left != 0 {
+        left = left & (left - 1)
+        n = n + 1
+    }
+    n
+}
+
+// Takes note of a try that `enter` gave `pass` for. Returns whether the
+// server is left alone now.
+fn leave(self: Watch, server: Str, pass: Int, failed: Bool) -> Bool {
+    let g = self.g
+    // nearly always: nothing is known against it, and nothing is now
+    if g.fails == 0 || !failed && !(self.known)().contains(server) {
+        return false
+    }
+    let now = g.clock.now_ms()
+    let before = (self.known)().get(server)
+    let after = (self.change)(|all| {
+        let mut all = all
+        let h = all.get(server) ?? Health { last: 0, at: now, until: None, trying: 0 }
+        if h.until.is_some() {
+            // only the one let through says how it is now: the others were
+            // sent before
+            if pass == 0 || pass != h.trying {
+                return all
+            }
+            if failed {
+                all[server] = { h with at: now, until: Some(now + g.open_ms), trying: 0 }
+            } else {
+                all.remove(server)
+            }
+            return all
+        }
+        let last = ((h.last << 1) | (if failed { 1 } else { 0 })) & ((1 << g.of) - 1)
+        if last == 0 {
+            all.remove(server)
+        } else if failed && ones(last) >= g.fails {
+            all[server] = Health { last: 0, at: now, until: Some(now + g.open_ms), trying: 0 }
+        } else {
+            all[server] = { h with last, at: if failed { now } else { h.at } }
+        }
+        if all.len() > max_watched() {
+            // the one that has not failed for longest
+            let mut oldest = server
+            for name in all.keys() {
+                if all[name].at < all[oldest].at {
+                    oldest = name
+                }
+            }
+            all.remove(oldest)
+        }
+        all
+    })
+    let is_alone = |h: Option[Health]| h.map(|h| h.until.is_some()) ?? false
+    let closed = is_alone(after.get(server))
+    if closed && failed && (pass != 0 || !is_alone(before)) {
+        (g.report)("http: {server} is left alone for {g.open_ms} ms: too many of its last answers failed")
+    } else if pass != 0 && !closed {
+        (g.report)("http: {server} answers again")
+    }
+    closed
+}
+
 // ---------- one server, streamed ----------
 
 // One server that requests go to, with connections kept open for the next
@@ -2000,6 +2284,42 @@ pub struct Upstream {
     // an idle connection, and one put back
     take: fn() -> Option[Conn],
     give: fn(Conn),
+    other: Option[Carrier],
+}
+
+// Requests to one server over another version of HTTP, for a module that
+// speaks it, as `http2` does: `open` takes what `Upstream.open` does, checked,
+// and `close_idle` closes the connections that no request uses.
+pub struct Carrier {
+    pub open: fn(Str, Str, List[Header], Option[Int], Bool, Option[(Clock, Int[ms])]) -> Result[(Conn, Wire), IoError],
+    pub close_idle: fn(),
+}
+
+// What a request and its answer go through in place of a connection of their
+// own, for a module that speaks another version of HTTP. A server's has
+// `head`, which sends the answer's (and with `true` ends it), and `gone`,
+// which returns once the client wants no answer any more. A client's has
+// `answer`, which waits for the answer's head, and `end`, when it is done
+// with. `read` gives `""` at the end, and `ready` says whether it has something
+// to say without waiting. `finish` takes the trailers.
+pub struct Wire {
+    pub read: fn(Option[(Clock, Int[ms])]) -> Result[Str, IoError],
+    pub ready: fn() -> Bool,
+    pub trailers: fn() -> List[Header],
+    pub send: fn(Str, Option[(Clock, Int[ms])]) -> Result[(), IoError],
+    pub finish: fn(List[Header]) -> Result[(), IoError],
+    pub head: fn(Int, List[Header], Bool) -> Result[(), IoError],
+    pub gone: fn(),
+    pub answer: fn(Option[(Clock, Int[ms])]) -> Result[Response, IoError],
+    pub end: fn(),
+}
+
+// The server of `url`, as `upstream` has it, whose requests go by what `by`
+// gives for it: it is told whether the URL is one for TLS, and the address as
+// `host:port`.
+pub fn upstream_by(net: Net, url: Str, by: fn(Bool, Str) -> Carrier) -> Result[Upstream, IoError] {
+    let up = upstream(net, url, 1)?
+    Ok({ up with other: Some(by(up.tls, up.addr)) })
 }
 
 // The server of `url`, whose path and query are not looked at. At most `idle` connections are kept
@@ -2018,7 +2338,7 @@ pub fn upstream(net: Net, url: Str, idle: Int = 32, name: Str = "", through: Opt
         // enough of them
         _ => c.close(),
     }
-    Ok(Upstream { net, through, tls: u.tls, addr: u.addr, host: u.host, name, take, give })
+    Ok(Upstream { net, through, tls: u.tls, addr: u.addr, host: u.host, name, take, give, other: None })
 }
 
 // A new connection, by `by`.
@@ -2058,6 +2378,7 @@ fn waiting(self: Upstream) -> Option[Conn] {
 // Closes the connections that wait for a request. The ones in use go on, and
 // the Upstream can be used again.
 pub fn close_idle(self: Upstream) {
+    if let Some(o) = self.other { (o.close_idle)() }
     while let Some(c) = (self.take)() {
         c.close()
     }
@@ -2105,6 +2426,13 @@ pub fn open(self: Upstream, method: Str, path: Str, headers: List[Header] = [], 
     if length.is_some() && chunked || (length ?? 0) < 0 {
         return Err(bad("a body has a length, 0 or more, or is chunked"))
     }
+    let whole = !chunked && (length ?? 0) == 0
+    if let Some(o) = self.other {
+        let named = if find_header(headers, "Host").is_none() { [Header { name: "Host", value: self.host }] + headers } else { headers }
+        let (conn, wire) = (o.open)(method, path, named, length, chunked, until)?
+        let body = Body { conn, limits: None, coming: nothing_coming(), size: 0, started: false, ended: false, failed: false, by: until, wire: Some(wire) }
+        return Ok(Exchange { server: self, conn, method, until, text: "", used: false, writing: Writing { head: "", left: length ?? 0, chunked, done: whole }, all_sent: flag(whole), got: None, body, keep: false, over: false })
+    }
     let sized = match length {
         Some(n) => "Content-Length: {n}\r\n",
         None if chunked => "Transfer-Encoding: chunked\r\n",
@@ -2128,8 +2456,7 @@ pub fn open(self: Upstream, method: Str, path: Str, headers: List[Header] = [], 
     let kept = self.waiting()
     let used = kept.is_some()
     let conn = kept ?? self.dial(until)?
-    let whole = !chunked && (length ?? 0) == 0
-    let nothing = Body { conn, limits: None, coming: Coming { rest: "", left: 0, chunked: false, expects: false, to_end: false }, size: 0, started: false, ended: true, failed: false, by: None }
+    let nothing = Body { conn, limits: None, coming: nothing_coming(), size: 0, started: false, ended: true, failed: false, by: None, wire: None }
     let mut x = Exchange { server: self, conn, method, until, text: if whole { out.to_str() } else { "" }, used, writing: Writing { head: "", left: length ?? 0, chunked, done: whole }, all_sent: flag(whole), got: None, body: nothing, keep: false, over: false }
     if !whole {
         // it goes out with the first piece of the body
@@ -2145,6 +2472,10 @@ pub fn open(self: Upstream, method: Str, path: Str, headers: List[Header] = [], 
             Err(e)
         },
     }
+}
+
+fn nothing_coming() -> Coming {
+    Coming { rest: "", left: 0, chunked: false, expects: false, to_end: false }
 }
 
 // False until a call with true, or true from the start.
@@ -2171,12 +2502,24 @@ fn may_repeat(self: Exchange) -> Bool {
 
 // Sends a piece of the request's body.
 pub fn send(mut self: Exchange, data: Str) -> Result[(), IoError] {
+    if let Some(w) = self.body.wire {
+        self.writing.count(data)?
+        return if data == "" { Ok(()) } else { (w.send)(data, self.until) }
+    }
     self.writing.put(self.conn, data, self.until)
 }
 
 // Ends the request's body, which has the length that was given for it.
-pub fn finish(mut self: Exchange) -> Result[(), IoError] {
-    self.writing.end(self.conn, self.until)?
+// HTTP/2 sends `trailers` after it; HTTP/1.1 leaves them out.
+pub fn finish(mut self: Exchange, trailers: List[Header] = []) -> Result[(), IoError] {
+    if let Some(w) = self.body.wire {
+        if !self.writing.done {
+            self.writing.closed()?
+            (w.finish)(trailers)?
+        }
+    } else {
+        self.writing.end(self.conn, self.until)?
+    }
     let _ = (self.all_sent)(true)
     Ok(())
 }
@@ -2187,6 +2530,11 @@ pub fn finish(mut self: Exchange) -> Result[(), IoError] {
 // protocol (`take`).
 pub fn head(mut self: Exchange) -> Result[Response, IoError] {
     if let Some(r) = self.got {
+        return Ok(r)
+    }
+    if let Some(w) = self.body.wire {
+        let r = (w.answer)(self.until)?
+        self.got = Some(r)
         return Ok(r)
     }
     let mut first = read_by(self.conn, self.until)
@@ -2209,7 +2557,7 @@ pub fn head(mut self: Exchange) -> Result[Response, IoError] {
             continue
         }
         let coming = self.framing(r, rest)?
-        self.body = Body { conn: self.conn, limits: None, coming, size: coming.left, started: false, ended: !coming.chunked && !coming.to_end && coming.left == 0, failed: false, by: None }
+        self.body = Body { conn: self.conn, limits: None, coming, size: coming.left, started: false, ended: !coming.chunked && !coming.to_end && coming.left == 0, failed: false, by: None, wire: None }
         self.keep = r.status != 101 && !coming.to_end && text.starts_with("HTTP/1.1") && !has_token(r.headers, "Connection", "close")
         self.got = Some(r)
         return Ok(r)
@@ -2252,11 +2600,18 @@ pub fn read(mut self: Exchange) -> Result[Str, IoError] {
 // a piece that came with it, or the end. A proxy that has to wait sends the
 // head on first (`flush`).
 pub fn arrived(self: Exchange) -> Bool {
-    self.body.ended || self.body.coming.rest != ""
+    self.body.arrived()
+}
+
+// What came after the response's body, once `read` has given its end. Only
+// over HTTP/2.
+pub fn trailers(self: Exchange) -> List[Header] {
+    self.body.trailers()
 }
 
 // The connection after a 101, and what the server has already sent on it.
-// The connection is then the caller's to close.
+// The connection is then the caller's to close. Over HTTP/1.1, as there is no
+// 101 in HTTP/2.
 pub fn take(mut self: Exchange) -> (Conn, Str) {
     self.over = true
     (self.conn, self.body.coming.rest)
@@ -2270,6 +2625,9 @@ pub fn end(mut self: Exchange) {
         return
     }
     self.over = true
+    if let Some(w) = self.body.wire {
+        return (w.end)()
+    }
     let clean = self.keep && self.body.ended && !self.body.failed && self.body.coming.rest == "" && (self.all_sent)(false)
     if clean { (self.server.give)(self.conn) } else { self.conn.close() }
 }
@@ -2283,13 +2641,29 @@ struct Writing {
     done: Bool,
 }
 
+// Counts a piece of the body, which may not be more than is left of it.
+fn count(mut self: Writing, data: Str) -> Result[(), IoError] {
+    if data != "" && (self.done || (!self.chunked && data.len() > self.left)) {
+        return Err(bad("more of a body than its length"))
+    }
+    if !self.chunked { self.left = self.left - data.len() }
+    Ok(())
+}
+
+// No more of the body comes.
+fn closed(mut self: Writing) -> Result[(), IoError] {
+    if !self.chunked && self.left > 0 {
+        return Err(bad("the body is {self.left} bytes short of its length"))
+    }
+    self.done = true
+    Ok(())
+}
+
 fn put(mut self: Writing, c: Conn, data: Str, by: By) -> Result[(), IoError] {
     if data == "" {
         return Ok(())
     }
-    if self.done || (!self.chunked && data.len() > self.left) {
-        return Err(bad("more of a body than its length"))
-    }
+    self.count(data)?
     let head = self.head
     self.head = ""
     if self.chunked {
@@ -2303,7 +2677,6 @@ fn put(mut self: Writing, c: Conn, data: Str, by: By) -> Result[(), IoError] {
         out.push_all("\r\n".to_bytes())
         return write_by(c, out.to_str(), by)
     }
-    self.left = self.left - data.len()
     write_by(c, if head == "" { data } else { head + data }, by)
 }
 
@@ -2311,10 +2684,7 @@ fn end(mut self: Writing, c: Conn, by: By) -> Result[(), IoError] {
     if self.done {
         return Ok(())
     }
-    if !self.chunked && self.left > 0 {
-        return Err(bad("the body is {self.left} bytes short of its length"))
-    }
-    self.done = true
+    self.closed()?
     let rest = self.head + if self.chunked { "0\r\n\r\n" } else { "" }
     self.head = ""
     if rest == "" { Ok(()) } else { write_by(c, rest, by) }
@@ -2595,6 +2965,7 @@ pub struct Body {
     ended: Bool,
     failed: Bool,
     by: By,           // for all of it, when not by `limits`
+    wire: Option[Wire],
 }
 
 // The next piece of the body, as soon as there is one, `""` at its end. An
@@ -2608,7 +2979,12 @@ pub fn read(mut self: Body) -> Result[Str, IoError] {
         return Ok("")
     }
     let r = self.piece()
-    if r.is_err() { self.failed = true }
+    self.failed = match r {
+        Ok(_) => false,
+        // over HTTP/2 nothing is lost by a wait that was too long
+        Err(TimedOut(_)) => self.wire.is_none(),
+        Err(_) => true,
+    }
     r
 }
 
@@ -2617,10 +2993,30 @@ pub fn length(self: Body) -> Option[Int] {
     if self.coming.chunked { None } else { Some(self.size) }
 }
 
+// Whether `read` has something to say without waiting: a piece that has come
+// already, the end, or what went wrong.
+pub fn arrived(self: Body) -> Bool {
+    if self.ended || self.failed {
+        return true
+    }
+    match self.wire {
+        Some(w) => (w.ready)(),
+        None => self.coming.rest != "",
+    }
+}
+
+// What came after the body, once `read` has given its end. Only over HTTP/2.
+pub fn trailers(self: Body) -> List[Header] {
+    match self.wire {
+        Some(w) if self.ended => (w.trailers)(),
+        _ => [],
+    }
+}
+
 // Drops a body that has come whole already.
 fn skip_come(mut self: Body) {
     let b = self.coming
-    if !self.ended && !self.started && !b.chunked && !b.to_end && b.rest.len() >= b.left {
+    if self.wire.is_none() && !self.ended && !self.started && !b.chunked && !b.to_end && b.rest.len() >= b.left {
         self.coming.rest = b.rest.slice(b.left, b.rest.len())
         self.coming.left = 0
         self.ended = true
@@ -2634,6 +3030,11 @@ pub fn ended(self: Body) -> Bool {
 
 fn piece(mut self: Body) -> Result[Str, IoError] {
     let by = if self.limits.is_some() { deadline(self.limits, |s| s.body_ms) } else { self.by }
+    if let Some(w) = self.wire {
+        let data = (w.read)(by)?
+        if data == "" { self.ended = true }
+        return Ok(data)
+    }
     if !self.started { go_ahead(self.conn, self.coming, self.limits)? }
     if self.coming.chunked && self.coming.left == 0 {
         if self.started { self.coming.rest = chunk_end(self.conn, self.coming.rest, by)? }
@@ -2916,7 +3317,7 @@ pub fn serve_conn(c: Conn, handler: fn(Request) -> Response) -> Int {
 // when there is none: the bytes after its body when the connection goes on.
 fn uploaded(c: Conn, r: Request, b: Coming, limits: Option[Server], told: Told, stamp: Stamp) -> Option[Option[Str]] {
     let s = limits?
-    let mut body = Body { conn: c, limits, coming: b, size: b.left, started: false, ended: !b.chunked && b.left == 0, failed: false, by: None }
+    let mut body = Body { conn: c, limits, coming: b, size: b.left, started: false, ended: !b.chunked && b.left == 0, failed: false, by: None, wire: None }
     let mut date = stamp
     let resp = match catch(|| (s.uploads)(r)) {
         Ok(None) => { return None },
@@ -3419,6 +3820,8 @@ pub struct Call {
     taken: Bool,
     begin: fn(),      // something of the response goes out
     date: Str,
+    // over HTTP/2, the head until something goes out with it
+    held: Option[(Int, List[Header])],
 }
 
 // Starts the response. `length` is that of its body when it is known. The
@@ -3434,6 +3837,9 @@ pub fn send_head(mut self: Call, status: Int, headers: List[Header] = [], length
     check_framed(headers)?
     let empty = status < 200 || status == 204 || status == 304
     let chunked = length.is_none() && self.request.version == "HTTP/1.1"
+    if self.body.wire.is_some() {
+        return self.hold_head(status, headers, length)
+    }
     if has_token(headers, "Connection", "close") || (length.is_none() && !chunked && !empty) {
         self.keep = false
     }
@@ -3468,14 +3874,39 @@ pub fn send_head(mut self: Call, status: Int, headers: List[Header] = [], length
     Ok(())
 }
 
+// `send_head` over HTTP/2, which has no place for what is about a connection.
+fn hold_head(mut self: Call, status: Int, headers: List[Header], length: Option[Int]) -> Result[(), IoError] {
+    if status < 200 {
+        return Err(bad("there is no {status} over {self.request.version}"))
+    }
+    let empty = status == 204 || status == 304
+    let mut out = headers.filter(|h| !["connection", "keep-alive", "proxy-connection", "upgrade"].contains(h.name.to_lower()))
+    if let (Some(s), None) = (self.limits, find_header(out, "Date")) {
+        out.push(Header { name: "date", value: date_text(s.clock.now_ms()) })
+    }
+    if let Some(n) = length && (!empty || status == 304) {
+        out.push(Header { name: "content-length", value: n.to_str() })
+    }
+    self.bare = empty || self.request.method == "HEAD"
+    self.started = true
+    self.writing = Writing { head: "", left: length ?? 0, chunked: length.is_none(), done: false }
+    self.held = Some((status, out))
+    Ok(())
+}
+
 // Sends a piece of the response's body, the head with the first one. One for
 // a HEAD request goes nowhere.
 pub fn send(mut self: Call, data: Str) -> Result[(), IoError] {
     if !self.started {
         return Err(bad("the body comes after `send_head`"))
     }
-    if self.bare {
+    if self.bare || data == "" {
         return Ok(())
+    }
+    if let Some(w) = self.body.wire {
+        self.writing.count(data)?
+        self.flush()?
+        return (w.send)(data, None)
     }
     (self.begin)()
     self.writing.put(self.conn, data, deadline(self.limits, |s| s.write_ms))
@@ -3483,6 +3914,11 @@ pub fn send(mut self: Call, data: Str) -> Result[(), IoError] {
 
 // Sends the head when no piece has come to send it with.
 pub fn flush(mut self: Call) -> Result[(), IoError] {
+    if let (Some(w), Some((status, headers))) = (self.body.wire, self.held) {
+        self.held = None
+        (self.begin)()
+        return (w.head)(status, headers, false)
+    }
     let head = self.writing.head
     self.writing.head = ""
     if head == "" {
@@ -3492,10 +3928,24 @@ pub fn flush(mut self: Call) -> Result[(), IoError] {
     write_by(self.conn, head, deadline(self.limits, |s| s.write_ms))
 }
 
-// Ends the response.
-pub fn finish(mut self: Call) -> Result[(), IoError] {
+// Ends the response. HTTP/2 sends `trailers` after it; HTTP/1.1 leaves them
+// out.
+pub fn finish(mut self: Call, trailers: List[Header] = []) -> Result[(), IoError] {
     if !self.started {
         return Err(bad("the body comes after `send_head`"))
+    }
+    if let Some(w) = self.body.wire {
+        if self.writing.done {
+            return Ok(())
+        }
+        if self.bare { self.writing.done = true } else { self.writing.closed()? }
+        if let Some((status, headers)) = self.held && trailers.is_empty() {
+            self.held = None
+            (self.begin)()
+            return (w.head)(status, headers, true)
+        }
+        self.flush()?
+        return (w.finish)(trailers)
     }
     if self.bare || (!self.writing.chunked && self.request.version == "HTTP/1.0" && !self.keep) {
         self.flush()?
@@ -3559,11 +4009,29 @@ pub fn answered(self: Call) -> Bool {
     self.started
 }
 
+// Returns once the client wants no answer any more: over HTTP/2, when it took
+// the request back or its connection ended. It is for a task beside the one
+// that answers, after all of the request's body was read. HTTP/1.1 has no way
+// to say so, and there it waits until it is cancelled.
+pub fn wait_gone(self: Call) {
+    match self.body.wire {
+        Some(w) => (w.gone)(),
+        None => {
+            let never: Chan[()] = channel(0)
+            let _ = never.recv()
+        },
+    }
+}
+
 // The connection, and what the client has already sent after this request,
 // for a protocol that goes on in place of HTTP. A head that was begun with
 // `send_head` goes out first. The server closes the connection once the
-// handler returns.
+// handler returns. An error over HTTP/2, whose connection is not one
+// request's.
 pub fn take(mut self: Call) -> Result[(Conn, Str), IoError] {
+    if self.body.wire.is_some() {
+        return Err(bad("the connection is shared with other requests"))
+    }
     self.flush()?
     self.taken = true
     Ok((self.conn, self.body.coming.rest))
@@ -3585,10 +4053,72 @@ pub fn serve_calls_until(self: Server, l: Listener, stop: Chan[()], handler: fn(
     accept_until(l, stop, self.clock, self.stop_ms, |c, told| self.whole_conn(c, |count| call_loop(c, self, Some(told), handler, count)))
 }
 
-fn call_loop(c: Conn, s: Server, told: Told, handler: fn(mut Call) -> Result[(), IoError], answered: Atomic) -> Int {
+// `serve_calls`, after `text` was read from the connection, and until `told`
+// closes: for a server that looks at what comes first.
+pub fn serve_calls_after(self: Server, c: Conn, text: Str, told: Option[Chan[()]], handler: fn(mut Call) -> Result[(), IoError]) -> Int {
+    self.whole_conn(c, |count| call_loop(c, self, told, handler, count, text))
+}
+
+// Answers a request that came over another version of HTTP with `handler`, as
+// `serve_calls` does. `wire` carries its body, of `length` bytes when that is
+// known, and its answer. A request that this module would have refused is
+// answered with 400. An `Err` when the answer is not whole, for the caller to
+// say so to the client.
+pub fn answer_by(self: Server, c: Conn, r: Request, length: Option[Int], wire: Wire, handler: fn(mut Call) -> Result[(), IoError]) -> Result[(), IoError] {
+    let limits = Some(self)
+    let coming = { nothing_coming() with chunked: length.is_none() }
+    let body = Body { conn: c, limits, coming, size: length ?? 0, started: false, ended: length == Some(0), failed: false, by: None, wire: Some(wire) }
+    let begun = atomic(0)
+    let begin = || begun.set(1)
+    let mut call = Call { request: r, client: r.client, body, conn: c, limits, writing: Writing { head: "", left: 0, chunked: false, done: false }, started: false, bare: false, keep: true, taken: false, begin, date: "", held: None }
+    if let Some(why) = misread(r) {
+        return call.respond(refused(bad(why), limits))
+    }
+    match catch(|| {
+        let mut mine = call
+        let r = handler(mut mine)
+        (mine, r.is_ok())
+    }) {
+        Ok((mine, fine)) => {
+            call = mine
+            if !fine && begun.get() == 0 { call.started = false }
+        },
+        Err(msg) => {
+            report_panic(limits, r.method, r.path, msg)
+            if begun.get() == 1 {
+                return Err(bad("the handler panicked"))
+            }
+        },
+    }
+    if !call.started {
+        return call.respond(error_for(r, 500, "The server ran into an error while answering this request.", "internal error"))
+    }
+    if call.writing.done { Ok(()) } else { Err(bad("the answer was not finished")) }
+}
+
+// What HTTP/1.1 does not allow in a request that came another way, so that it
+// means the same when it goes on over HTTP/1.1.
+fn misread(r: Request) -> Option[Str] {
+    let host = find_header(r.headers, "Host") ?? ""
+    if !is_token(r.method) {
+        return Some("the method is not a token")
+    }
+    if !r.path.bytes().all(|b| b > 32 && b != 127) {
+        return Some("the path holds a space or control character")
+    }
+    if host == "" || !host_ok(host.to_bytes(), 0, host.len()) {
+        return Some("malformed Host")
+    }
+    match check_headers(r.headers) {
+        Err(e) => Some(e.message()),
+        Ok(_) => None,
+    }
+}
+
+fn call_loop(c: Conn, s: Server, told: Told, handler: fn(mut Call) -> Result[(), IoError], answered: Atomic, before: Str = "") -> Int {
     let limits = Some(s)
     let client = c.address()
-    let mut buf = ""
+    let mut buf = before
     let mut stamp = no_stamp()
     let begun = atomic(0)
     let begin = || begun.set(1)
@@ -3611,9 +4141,9 @@ fn call_loop(c: Conn, s: Server, told: Told, handler: fn(mut Call) -> Result[(),
                 return answered.get()
             },
         }
-        let body = Body { conn: c, limits, coming, size: coming.left, started: false, ended: !coming.chunked && coming.left == 0, failed: false, by: None }
+        let body = Body { conn: c, limits, coming, size: coming.left, started: false, ended: !coming.chunked && coming.left == 0, failed: false, by: None, wire: None }
         let keep = keeps_alive(request) && !is_told(told)
-        let mut call = Call { request, client, body, conn: c, limits, writing: Writing { head: "", left: 0, chunked: false, done: false }, started: false, bare: false, keep, taken: false, begin, date: stamp.line(limits) }
+        let mut call = Call { request, client, body, conn: c, limits, writing: Writing { head: "", left: 0, chunked: false, done: false }, started: false, bare: false, keep, taken: false, begin, date: stamp.line(limits), held: None }
         begun.set(0)
         match catch(|| {
             let mut mine = call

@@ -30,6 +30,7 @@ use choose
 use cluster
 use diag
 use disk
+use env
 use gitdeps
 use loader
 use package
@@ -54,6 +55,11 @@ pub struct Examined {
     pub infos: List[typecheck.FnInfo],
     pub packages: List[(Str, Str)],
     pub warnings: List[diag.Diag],
+    // what the checker knows of its declarations and types, and the files
+    // that spans number
+    pub cx: env.Cx,
+    pub st: env.State,
+    pub files: List[diag.Source],
 }
 
 pub fn modules_of(self: Examined, name: Str) -> List[(Str, Str)] {
@@ -461,7 +467,23 @@ pub fn entry(cx: Ctx, dir: Str) -> Int {
     finish(cx, entry_of(cx, dir))
 }
 
-fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
+// A package in a directory of a git repository.
+pub struct Here {
+    pub dir: Str,
+    // the repository's own directory, and the package's in it, "" for its top
+    pub top: Str,
+    pub part: Str,
+    pub name: Str,
+    // [package] description, "" without one
+    pub description: Str,
+}
+
+pub fn git(self: Here, cx: Ctx, args: List[Str]) -> Result[Str, Str] {
+    cx.git.git(["-C", self.dir] + args)
+}
+
+// The package in directory `given`.
+pub fn here(cx: Ctx, given: Str) -> Result[Here, Str] {
     let fs = cx.fs
     let dir = match real_dir(cx, given) {
         Some(d) => d,
@@ -470,7 +492,7 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
         },
     }
     let git = |args: List[Str]| cx.git.git(["-C", dir] + args)
-    let not_repo = "{dir} is not in a git repository; an index entry is a tag of a git repository"
+    let not_repo = "{dir} is not in a git repository; a version of a package is a tag of one"
     let top = match git(["rev-parse", "--show-toplevel"]) {
         Ok(t) => match real_dir(cx, t) {
             Some(d) => d,
@@ -506,6 +528,19 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
     if !fs.exists(cx.place.locate(file)) {
         return Err("there is no {name}.lmn in {dir}: a package is a directory holding NAME.lmn")
     }
+    Ok(Here { dir, top, part, name, description: package_key("description") ?? "" })
+}
+
+// The package `name` in directory `dir`, as a dependency.
+pub fn at_dir(name: Str, dir: Str) -> package.Dep {
+    package.Dep { name, dir, caps: [], span: diag.nowhere(), git: None, listed: true, by: [], needs: [], modules: [] }
+}
+
+fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
+    let pkg = here(cx, given)?
+    let (dir, part, name) = (pkg.dir, pkg.part, pkg.name)
+    let git = |args: List[Str]| pkg.git(cx, args)
+    let file = paths.concat(dir, name + ".lmn")
     if (git(["status", "--porcelain", "--untracked-files=no", "--", "."]) ?? "") != "" {
         return Err("{dir} has uncommitted changes; commit them and tag the commit, so the entry describes what is in the tag")
     }
@@ -521,8 +556,7 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
             return Err("its dependency `{d.name}` is at {d.dir}, outside {if part == "" { "the repository" } else { "the package's directory" }}, where nobody who fetches it with git has it: give it as `git`, with a `tag`")
         }
     }
-    let itself = package.Dep { name, dir, caps: [], span: diag.nowhere(), git: None, listed: true, by: [], needs: [], modules: [] }
-    let x = examine(cx, [itself] + deps.filter(|d| d.name != name), name)?
+    let x = examine(cx, [at_dir(name, dir)] + deps.filter(|d| d.name != name), name)?
     let cs = caps_used(x.modules_of(name), x.infos)?
     let out = cx.out
     out.print("[[package]]")
@@ -536,7 +570,7 @@ fn entry_of(cx: Ctx, given: Str) -> Result[Bool, Str] {
     }
     out.print("tag = {quote(tag)}")
     out.print("commit = {quote(commit)}")
-    out.print("description = {quote(package_key("description") ?? "")}")
+    out.print("description = {quote(pkg.description)}")
     out.print("caps = {list(cs)}")
     cx.err.print("limen: to publish this version, add the entry above to the package index, for example in a pull request to its repository")
     Ok(true)

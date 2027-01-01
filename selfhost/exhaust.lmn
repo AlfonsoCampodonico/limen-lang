@@ -13,6 +13,8 @@ use types
 fn is_wild(p: ast.Pat) -> Bool {
     match p.desc {
         PWild | PBind(_) => true,
+        // `bytes[..]`
+        PBytes([only]) => ast.is_rest(only.pat),
         _ => false,
     }
 }
@@ -52,6 +54,7 @@ pub fn irrefutable(p: ast.Pat) -> Bool {
         PWild | PBind(_) | PRest(_) => true,
         PTuple(ps) => ps.all(irrefutable),
         PList([only]) => ast.is_rest(only),
+        PBytes([only]) => ast.is_rest(only.pat),
         POr(ps) => ps.any(irrefutable),
         PStruct(_, _, fields, _) => fields.all(|f| irrefutable(f.pat)),
         PAs(q, _, _) => irrefutable(q),
@@ -393,7 +396,7 @@ pub fn useful(cx: env.Cx, s: types.Subst, file: Int, unknown: Bool, rows: List[L
         TErr | TVar(_) => unknown,
         // Int, Str, Float and the like: literals never cover the type
         _ => match qh.desc {
-            PInt(_) | PStr(_) | PBool(_) => useful(cx, s, file, unknown, rows.flat_map(|row| match row {
+            PInt(_) | PStr(_) | PBool(_) | PBytes(_) => useful(cx, s, file, unknown, rows.flat_map(|row| match row {
                 [p, ..r] if is_wild(p) || p.desc == qh.desc => [r],
                 _ => [],
             }), qr, rest_tys),

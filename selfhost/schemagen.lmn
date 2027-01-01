@@ -1358,16 +1358,16 @@ fn whole_pattern(s: json.Value) -> Option[Str] {
 
 // Whether every branch of a pattern's outermost `|` starts with `^`, and
 // whether every one ends with `$`.
-struct Anchors {
-    start: Bool,
-    end: Bool,
-    branches: Int,
+pub struct Anchors {
+    pub start: Bool,
+    pub end: Bool,
+    pub branches: Int,
 }
 
 // None for what `regex` reads otherwise than ECMAScript (OpenAPI's patterns)
 // or Go (Kubernetes's) do: `[[:alpha:]]`, a class starting with `]`, and
 // flags inside a group, which `regex` keeps on after it.
-fn anchors(p: Str) -> Option[Anchors] {
+pub fn anchors(p: Str) -> Option[Anchors] {
     let bs = p.bytes()
     let mut a = Anchors { start: true, end: true, branches: 1 }
     let mut multi = false      // `(?m)`: `^` and `$` are a line's

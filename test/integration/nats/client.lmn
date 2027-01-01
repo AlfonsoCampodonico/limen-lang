@@ -1,0 +1,135 @@
+use nats
+use time
+
+// Publishing, queue groups, draining, requests and what is refused.
+fn main(root: Root) -> Result[(), IoError] {
+    let out = root.stdout
+    let clock = root.clock
+    let url = "nats://127.0.0.1:{root.args()[0]}"
+    let nc = nats.connect(root.net, root.rand, clock, url)?
+    let sc = nats.connect(root.net, root.rand, clock, url, echo: false)?
+    // what is refused here
+    for s in ["", "a b", "a..b", ".a", "a.", "a.*", ">", "a\r\nPUB x 0"] { assert(nc.publish(s, "").is_err()) }
+    for s in ["", "a b", "a..b", "a.>.b", "a\n"] { assert(nc.subscribe(s).is_err()) }
+    assert(nc.publish("a", "", headers: [("a b", "c")]).is_err())
+    assert(nc.publish("a", "", headers: [("a", "c\r\nd")]).is_err())
+    out.print("{nc.publish("a", rep("x", 1048577))}")
+    // queue groups and wildcards
+    let q1 = nc.subscribe("q.*", queue: "g")?
+    let q2 = sc.subscribe("q.>", queue: "g")?
+    let all = sc.subscribe("q.>")?
+    nc.flush()?
+    sc.flush()?
+    for i in 0..<1000 { nc.publish("q.{i}", "{i}")? }
+    nc.flush()?
+    let mut n1 = 0
+    let mut n2 = 0
+    let mut na = 0
+    while let Ok(Some(_)) = q1.next_within(200ms) { n1 = n1 + 1 }
+    while let Ok(Some(_)) = q2.next_within(200ms) { n2 = n2 + 1 }
+    while let Ok(Some(m)) = all.next_within(200ms) {
+        assert_eq(m.data, "{na}")
+        na = na + 1
+    }
+    out.print("groups {n1 + n2} {n1 > 300 && n2 > 300} {na}")
+    q1.stop()
+    q2.stop()
+    all.stop()
+    out.print("stopped {q1.next()}")
+    // no echo
+    let e = sc.subscribe("e")?
+    sc.publish("e", "own")?
+    out.print("echo {e.next_within(100ms)}")
+    // big and binary
+    let big = nc.subscribe("big")?
+    let data = rep("\0\r\n\u{e9}x", 170000)
+    nc.publish("big", data)?
+    out.print("big {(big.next()?).map(|m| m.data == data)}")
+    // drain
+    let d = nc.subscribe("d")?
+    for i in 0..<100 { nc.publish("d", "{i}")? }
+    d.drain()?
+    let mut n = 0
+    while let Some(_) = d.next()? { n = n + 1 }
+    out.print("drained {n}")
+    // many askers, a server that fails
+    let stop: Chan[()] = channel(0)
+    let r = group g interleaved {
+        g.go(|| sc.serve("rpc.>", stop, |m| {
+            if m.data == "err" { return Err("it is\r\nwrong") }
+            if m.data == "panic" { panic("oh") }
+            if m.data == "slow" { clock.sleep(500ms) }
+            Ok("re: {m.data}")
+        }, queue: "x"))
+        g.go(|| {
+            clock.sleep(50ms)
+            let ask = |d: Str, w: Int[ms]| nc.request("rpc.a", d, within: w).map(|m| m.data)
+            out.print("{ask("hi", 1s)} {ask("err", 1s)} {ask("panic", 1s)} {ask("slow", 100ms)}")
+            let ok = shared(0)
+            let _ = group h {
+                for t in 0..<200 {
+                    h.go(|| {
+                        for i in 0..<20 {
+                            if nc.request("rpc.b", "{t}.{i}").map(|m| m.data) == Ok("re: {t}.{i}") {
+                                ok.update(|x| x + 1);
+                            }
+                        }
+                    })
+                }
+            }
+            out.print("asked {ok.get()}")
+            // tasks given up in the middle, over and over
+            let good = shared(0)
+            let _ = group h {
+                for t in 0..<20 {
+                    h.go(|| {
+                        for i in 0..<50 {
+                            let _ = time.within(clock, ((t * 7 + i * 3) % 5).with_unit(ms), || {
+                                let r = nc.request("rpc.b", "{i}")
+                                r
+                            })
+                            if nc.request("rpc.b", "{t}.{i}").map(|m| m.data) == Ok("re: {t}.{i}") {
+                                good.update(|x| x + 1);
+                            }
+                        }
+                    })
+                }
+            }
+            out.print("after giving up {good.get()}")
+            stop.close()
+            Ok(())
+        })
+    }
+    out.print("{r}")
+    // slow taker
+    let s = nc.subscribe("s")?
+    let _ = nc.publish_all(gen(524288 + 10))?
+    nc.flush(30s)?
+    let mut n = 0
+    while let Ok(Some(_)) = s.next_within(500ms) { n = n + 1 }
+    out.print("slow {n} {s.next_within(100ms)}")
+    // close while others wait
+    let w = nc.subscribe("never")?
+    let r = group g interleaved {
+        for _ in 0..<3 { g.go(|| "{w.next()}") }
+        g.go(|| {
+            clock.sleep(100ms)
+            nc.close()
+            "{nc.publish("a", "")} {nc.request("a", "").map(|_| ())}"
+        })
+    }
+    out.print("{r}")
+    Ok(())
+}
+
+fn gen(n: Int) -> Iter[Result[(Str, Str), IoError]] {
+    for _ in 0..<n {
+        yield Ok(("s", ""))
+    }
+}
+
+fn rep(s: Str, n: Int) -> Str {
+    let mut b = bytes([])
+    for _ in 0..<n { b.push_all(s.to_bytes()) }
+    b.to_str()
+}

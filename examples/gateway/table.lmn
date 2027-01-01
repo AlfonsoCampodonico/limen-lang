@@ -3,8 +3,9 @@
 //
 // The order is the Gateway API's. Of the listeners on the request's port, the
 // one with the most specific host name takes it. Of that listener's routes,
-// what decides first is the most specific host name, then an exact path, a
-// pattern, the longest prefix, then a method, the most headers, the most query
+// what decides first is the most specific host name, as far as the listener
+// takes it in and then as the route has it, then an exact path, a
+// pattern, the longest prefix, a gRPC method by its name alone, then a method, the most headers, the most query
 // parameters, and between equals the older route, the first name in the
 // alphabet, the first rule.
 use http
@@ -186,6 +187,7 @@ pub enum PathTest {
     Exact(Str),
     Prefix(Str),         // whole segments, without a `/` at its end
     Like(regex.Regex),   // the whole path
+    Method(Str),         // `/service/method`, of any service
 }
 
 pub fn prefix(s: Str) -> PathTest {
@@ -202,6 +204,7 @@ fn takes(t: PathTest, path: Str) -> Bool {
         Exact(p) => p == path,
         Prefix(p) => p == "" || (path.starts_with(p) && (path.len() == p.len() || path.slice(p.len(), p.len() + 1) == "/")),
         Like(r) => r.matches(path),
+        Method(m) => path.len() > m.len() + 2 && path.ends_with("/" + m) && !path.slice(1, path.len() - m.len() - 1).contains("/"),
     }
 }
 
@@ -219,6 +222,7 @@ fn fits(t: ValueTest, value: Option[Str]) -> Bool {
 
 // One way into a rule: a rule with three matches has three entries.
 pub struct Entry[R] {
+    pub named: Str,              // the host name in the route, "" for none
     pub path: PathTest,
     pub method: Str,             // "" for any
     pub headers: List[ValueTest],
@@ -229,15 +233,22 @@ pub struct Entry[R] {
     pub rule: R,
 }
 
-type Rank = (Int, Int, Int, Int, Int, Str, Str, Int)
+type Rank = ((Int, Int), (Int, Int), Int, Int, Int, Str, Str, Int)
 
 fn rank[R](e: Entry[R]) -> Rank {
     let (kind, len) = match e.path {
         Exact(p) => (0, 0),
         Like(_) => (1, 0),
-        Prefix(p) => (2, -p.len()),
+        Prefix(p) if p != "" => (2, -p.len()),
+        Method(_) => (3, 0),
+        Prefix(_) => (4, 0),
     }
-    (kind, len, if e.method == "" { 1 } else { 0 }, -e.headers.len(), -e.query.len(), e.created, e.route, e.order)
+    (closeness(e.named), (kind, len), if e.method == "" { 1 } else { 0 }, -e.headers.len(), -e.query.len(), e.created, e.route, e.order)
+}
+
+// Orders host names from the most specific to none.
+pub fn closeness(name: Str) -> (Int, Int) {
+    (if name == "" { 2 } else if name.starts_with("*.") { 1 } else { 0 }, -name.len())
 }
 
 // What is asked for.
@@ -324,7 +335,7 @@ pub fn find[R](self: Table[R], port: Int, a: Ask) -> Option[Entry[R]] {
 // ---------- tests ----------
 
 fn entry(name: Str, path: PathTest, method: Str = "", headers: List[ValueTest] = [], query: List[ValueTest] = []) -> Entry[Str] {
-    Entry { path, method, headers, query, created: "2026-01-01T00:00:00Z", route: "shop/{name}", order: 0, rule: name }
+    Entry { named: "", path, method, headers, query, created: "2026-01-01T00:00:00Z", route: "shop/{name}", order: 0, rule: name }
 }
 
 fn ask(host: Str, target: Str, method: Str = "GET", headers: List[http.Header] = []) -> Ask {
@@ -407,6 +418,28 @@ test "which entry answers" {
     assert_eq(got("/api/x?a=2&draft=1", "GET", []), "draft")
     assert_eq(got("/item/12", "GET", []), "like")
     assert_eq(got("/item/12a", "GET", []), "root")
+}
+
+test "gRPC methods" {
+    let mut t: Table[Str] = table()
+    for e in [
+        entry("any", prefix("/")),
+        entry("get", Method("Get")),
+        entry("cart", prefix("/shop.Cart")),
+        entry("add", Exact("/shop.Cart/Add")),
+    ] { t.add(80, "", "", e) }
+    let t = t.sorted()
+    let got = |target: Str| t.find(80, ask("a.b", target, "POST"))?.rule ?? "nothing"
+    assert_eq(["/shop.Cart/Add", "/shop.Cart/Get", "/shop.Stock/Get", "/shop.Stock/Put", "/Get", "//Get", "/a/b/Get"].map(got), ["add", "cart", "get", "any", "any", "any", "any"])
+}
+
+test "the host name as the route has it" {
+    let mut t: Table[Str] = table()
+    t.add(80, "a.shop.com", "a.shop.com", { entry("none", Exact("/")) with named: "" })
+    t.add(80, "a.shop.com", "a.shop.com", { entry("wide", Exact("/")) with named: "*.com" })
+    t.add(80, "a.shop.com", "a.shop.com", { entry("close", Exact("/")) with named: "*.shop.com" })
+    t.add(80, "a.shop.com", "a.shop.com", { entry("same", prefix("/")) with named: "a.shop.com" })
+    assert_eq(t.sorted().find(80, ask("a.shop.com", "/"))?.rule, Some("same"))
 }
 
 test "the most specific listener answers alone" {

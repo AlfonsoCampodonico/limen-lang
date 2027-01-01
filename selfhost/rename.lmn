@@ -234,7 +234,7 @@ pub fn is_public(i: ast.Item) -> Bool {
 
 // A function written in loading, by name, before it exists.
 fn stub(name: Str, span: ast.Span, public: Bool) -> ast.Item {
-    IFn(ast.FnDecl { name, span, generics: [], params: [], ret: None, body: ast.Block { stmts: [], tail: None, span }, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
+    IFn(ast.FnDecl { name, span, generics: [], params: [], ret: None, body: ast.Block { stmts: [], tail: None, span }, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
 }
 
 // A module's items by name, methods left out; a later one wins.
@@ -692,7 +692,7 @@ fn expand(mut st: State, cx: Context, seen: List[Str], m: Module, alias: ast.Ali
 }
 
 // `t` with the type parameters in `pairs` replaced by their arguments.
-fn subst(pairs: List[(Str, ast.TyExpr)], t: ast.TyExpr) -> ast.TyExpr {
+pub fn subst(pairs: List[(Str, ast.TyExpr)], t: ast.TyExpr) -> ast.TyExpr {
     match t.desc {
         TyName(g, []) if pairs.any(|p| p.0 == g) => pairs.find(|p| p.0 == g).map(|p| p.1) ?? t,
         TyName(n, args) => { t with desc: TyName(n, args.map(|a| subst(pairs, a))) },
@@ -739,6 +739,7 @@ fn binds(p: ast.Pat, locals: List[Str]) -> List[Str] {
         PVariant(_, _, ps) | PTuple(ps) | PList(ps) | POr(ps) => ps.fold(locals, |acc, x| binds(x, acc)),
         PStruct(_, _, fields, _) => fields.fold(locals, |acc, f| binds(f.pat, acc)),
         PAs(q, n, _) => binds(q, [n] + locals),
+        PBytes(items) => items.fold(locals, |acc, i| binds(i.pat, acc)),
         _ => locals,
     }
 }
@@ -827,6 +828,21 @@ fn pat(mut st: State, cx: Context, locals: List[Str], p: ast.Pat) -> ast.Pat {
         PAs(q, n, nsp) => {
             let q = pat(mut st, cx, locals, q)
             { p with desc: PAs(q, n, nsp) }
+        },
+        PBytes(items) => {
+            let mut out: List[ast.ByteItem] = []
+            for i in items {
+                let q = pat(mut st, cx, locals, i.pat)
+                let form = match i.form {
+                    Some(ast.Form { desc: FormBits(n, layout), span }) => {
+                        let n = struct_name(mut st, cx, locals, n, span)
+                        Some(ast.Form { desc: FormBits(n, layout), span })
+                    },
+                    form => form,
+                }
+                out.push(ast.ByteItem { pat: q, form })
+            }
+            { p with desc: PBytes(out) }
         },
         _ => p,
     }

@@ -1,0 +1,12 @@
+Err(Failed("nats: a message of 1048577 bytes is more than the server takes, 1048576"))
+groups 1000 true 1000
+stopped Ok(None)
+echo Err(TimedOut("nats: no message on `e` in 100 ms"))
+big Some(true)
+drained 100
+Ok("re: hi") Err(Failed("nats: rpc.a: it is  wrong")) Err(Failed("nats: rpc.a: it panicked")) Err(TimedOut("nats: no answer on `rpc.a` in 100 ms"))
+asked 4000
+after giving up 1000
+[Ok(()), Ok(())]
+slow 524288 Err(TimedOut("nats: no message on `s` in 100 ms"))
+["Ok(None)", "Ok(None)", "Ok(None)", "Err(Closed(\"nats: the client was closed\")) Err(Closed(\"nats: the client was closed\"))"]

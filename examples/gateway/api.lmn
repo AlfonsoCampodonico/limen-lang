@@ -294,6 +294,130 @@ pub fn httproutes(namespace: Str = "") -> kube.Collection[HTTPRoute] {
     kube.collection("{api_group()}/v1", "HTTPRoute", "httproutes", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
 }
 
+// ---------- GRPCRoute ----------
+
+pub struct GRPCRoute {
+    pub api_version: Option[Str] @key("apiVersion"),
+    pub kind: Option[Str],
+    pub metadata: Option[k8s.ObjectMeta],
+    pub spec: GRPCRouteSpec,
+    pub status: Option[RouteStatus],
+}
+
+pub struct GRPCRouteSpec {
+    pub parent_refs: Option[List[ParentRef]] @key("parentRefs"),
+    pub hostnames: Option[List[Str]],
+    pub rules: Option[List[GRPCRule]],
+}
+
+pub struct GRPCRule {
+    pub name: Option[Str],
+    pub matches: Option[List[GRPCMatch]],
+    pub filters: Option[List[Filter]],
+    pub backend_refs: Option[List[BackendRef]] @key("backendRefs"),
+}
+
+pub struct GRPCMatch {
+    pub method: Option[GRPCMethod],
+    pub headers: Option[List[ValueMatch]],
+}
+
+pub struct GRPCMethod {
+    pub type: Option[Str],
+    pub service: Option[Str],
+    pub method: Option[Str],
+}
+
+pub fn grpcroutes(namespace: Str = "") -> kube.Collection[GRPCRoute] {
+    kube.collection("{api_group()}/v1", "GRPCRoute", "grpcroutes", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
+// The same route as an HTTPRoute, for a gRPC call is a request for the path
+// `/service/method`. Its `kind` says what it was.
+pub fn as_http(r: GRPCRoute) -> HTTPRoute {
+    let rules = (r.spec.rules ?? []).map(|x| RouteRule {
+        name: x.name,
+        matches: x.matches.map(|ms| ms.map(|m| RouteMatch { path: m.method.map(path_of_method), headers: m.headers, query_params: None, method: None })),
+        filters: x.filters,
+        backend_refs: x.backend_refs,
+        timeouts: None,
+        retry: None,
+    })
+    HTTPRoute { api_version: r.api_version, kind: Some("GRPCRoute"), metadata: r.metadata, spec: HTTPRouteSpec { parent_refs: r.spec.parent_refs, hostnames: r.spec.hostnames, rules: Some(rules) }, status: r.status }
+}
+
+// A method of any service has a match of its own, `GRPCMethod`.
+fn path_of_method(m: GRPCMethod) -> PathMatch {
+    let (service, method) = (m.service ?? "", m.method ?? "")
+    let (type, value) = match m.type ?? "Exact" {
+        "Exact" => if method == "" {
+            ("PathPrefix", "/{service}")
+        } else if service == "" {
+            ("GRPCMethod", method)
+        } else {
+            ("Exact", "/{service}/{method}")
+        },
+        "RegularExpression" => {
+            let part = |s: Str| if s == "" { "[^/]+" } else { "(?:{s})" }
+            ("RegularExpression", "/{part(service)}/{part(method)}")
+        },
+        t => (t, ""),
+    }
+    PathMatch { type: Some(type), value: Some(value) }
+}
+
+// "HTTPRoute" or "GRPCRoute".
+pub fn kind_of(r: HTTPRoute) -> Str {
+    if r.kind == Some("GRPCRoute") { "GRPCRoute" } else { "HTTPRoute" }
+}
+
+// ---------- BackendTLSPolicy ----------
+
+// That the way to a service is TLS, and what its certificate must be.
+pub struct BackendTLSPolicy {
+    pub api_version: Option[Str] @key("apiVersion"),
+    pub kind: Option[Str],
+    pub metadata: Option[k8s.ObjectMeta],
+    pub spec: BackendTLSPolicySpec,
+    pub status: Option[PolicyStatus],
+}
+
+pub struct BackendTLSPolicySpec {
+    pub target_refs: List[PolicyTarget] @key("targetRefs"),
+    pub validation: Validation,
+}
+
+pub struct PolicyTarget {
+    pub api_group: Option[Str] @key("group"),
+    pub kind: Str,
+    pub name: Str,
+    // the name of one of the Service's ports
+    pub section_name: Option[Str] @key("sectionName"),
+}
+
+pub struct Validation {
+    pub ca_certificate_refs: Option[List[ObjectRef]] @key("caCertificateRefs"),
+    pub well_known_ca_certificates: Option[Str] @key("wellKnownCACertificates"),
+    pub hostname: Str,
+    pub subject_alt_names: Option[List[json.Value]] @key("subjectAltNames"),
+}
+
+// What a policy has come to at each Gateway it matters to. One list for all
+// controllers, as in a route's status.
+pub struct PolicyStatus {
+    pub ancestors: List[AncestorStatus],
+}
+
+pub struct AncestorStatus {
+    pub ancestor_ref: ParentRef @key("ancestorRef"),
+    pub controller_name: Str @key("controllerName"),
+    pub conditions: Option[List[k8s.Condition]],
+}
+
+pub fn backendtlspolicies(namespace: Str = "") -> kube.Collection[BackendTLSPolicy] {
+    kube.collection("{api_group()}/v1", "BackendTLSPolicy", "backendtlspolicies", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+}
+
 // ---------- ReferenceGrant ----------
 
 pub struct ReferenceGrant {

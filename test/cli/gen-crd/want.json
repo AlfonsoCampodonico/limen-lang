@@ -1,0 +1,323 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "gen-crd",
+      "run": [
+        "sh",
+        "-c",
+        "limen gen widget.lmn | diff expected.yaml -"
+      ],
+      "exit": 0,
+      "stdout": ""
+    },
+    {
+      "name": "gen-crd-out",
+      "run": [
+        "limen",
+        "gen",
+        "widget.lmn",
+        "-o",
+        "out.yaml"
+      ],
+      "exit": 0,
+      "stdout": ""
+    },
+    {
+      "name": "gen-crd-out-file",
+      "run": [
+        "cmp",
+        "out.yaml",
+        "expected.yaml"
+      ],
+      "exit": 0
+    },
+    {
+      "name": "gen-crd-and-back",
+      "run": [
+        "limen",
+        "gen",
+        "out.yaml"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "pub struct Widget {",
+        "pub type WidgetSpecSmall = Int where 0..=255"
+      ]
+    },
+    {
+      "name": "gen-crd-fmt",
+      "run": [
+        "limen",
+        "fmt",
+        "--check",
+        "widget.lmn"
+      ],
+      "exit": 0
+    },
+    {
+      "write": {
+        "bad.lmn": "fn f() -> Int { 1 }\n"
+      }
+    },
+    {
+      "name": "gen-crd-no-kind",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "limen: bad.lmn has no kind of its own"
+      ]
+    },
+    {
+      "write": {
+        "bad.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Status,\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub struct Spec {\n    pub a: Int,\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-status",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "bad.lmn:10:9: `status` is an `Option`"
+      ]
+    },
+    {
+      "write": {
+        "bad.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub struct Spec {\n    pub kids: List[Spec],\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-recursive",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "bad.lmn:22:20: `Spec` holds itself"
+      ]
+    },
+    {
+      "write": {
+        "bad.lmn": "use json\nuse k8s\nuse kube\nuse secret\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |_| json.Null)\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub struct Spec {\n    pub key: secret.Secret[Str],\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-secret",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "is no place for a secret"
+      ]
+    },
+    {
+      "write": {
+        "bad.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub type Port = Int where 1..=65535\n\npub struct Spec {\n    pub port: Port @tag(\"crd.default=0\"),\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-default",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "the default of `port` is not one of its values: 0 is below its minimum, 1"
+      ]
+    },
+    {
+      "write": {
+        "bad.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub struct In {\n    pub a: Int,\n}\n\npub struct Spec {\n    pub x: In @tag(\"crd.default=\\{}\"),\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-default-field",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "the default of `x` is not one of its values: it has no `a`"
+      ]
+    },
+    {
+      "write": {
+        "bad.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub struct Spec {\n    pub a: Int @tag(\"crd.defualt=1\", \"table.skip\"),\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-tag",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "no tag `crd.defualt` goes on a field: those that do are `crd.default`"
+      ]
+    },
+    {
+      "write": {
+        "bad.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\n@tag(\"crd.short=x\")\npub struct Spec {\n    pub a: Int,\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-struct-tag",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "no tag `crd.short` goes on a struct that is not a kind's"
+      ]
+    },
+    {
+      "write": {
+        "bad.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub struct Spec {\n    pub a: List[Str] @tag(\"crd.column\"),\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-column",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "a column shows a string, a number or a Bool"
+      ]
+    },
+    {
+      "write": {
+        "bad.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub struct In {\n    pub a: Option[Int],\n}\n\npub struct Spec {\n    pub x: List[In] @tag(\"crd.keys=a\"),\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-keys",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "cannot be an `Option` without a default"
+      ]
+    },
+    {
+      "write": {
+        "bad.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub enum E {\n    A,\n    B(Int),\n}\n\npub struct Spec {\n    pub x: E,\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-mixed",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "the variants of `E` in a custom resource all hold nothing or all hold one value"
+      ]
+    },
+    {
+      "write": {
+        "bad.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub struct Spec {\n    pub a: Nope,\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-wrong-program",
+      "run": [
+        "limen",
+        "gen",
+        "bad.lmn"
+      ],
+      "exit": 1,
+      "stdout": "",
+      "stderr_has": [
+        "Nope"
+      ]
+    },
+    {
+      "write": {
+        "a.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1beta1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub struct Spec {\n    pub a: Int,\n}\n",
+        "b.lmn": "use json\nuse k8s\nuse kube\n\npub struct App {\n    pub api_version: Option[Str] @key(\"apiVersion\"),\n    pub kind: Option[Str],\n    pub metadata: Option[k8s.ObjectMeta],\n    pub spec: Spec,\n    pub status: Option[Status],\n}\n\npub fn apps() -> kube.Collection[App] {\n    kube.collection(\"example.com/v1\", \"App\", \"apps\", true, \"\", |v| json.from_value(v), |x| json.to_value(x))\n}\n\npub struct Status {\n    pub ready: Option[Str],\n}\n\npub struct Spec {\n    pub b: Int,\n}\n"
+      }
+    },
+    {
+      "name": "gen-crd-versions",
+      "run": [
+        "limen",
+        "gen",
+        "a.lmn",
+        "b.lmn",
+        "--version",
+        "v1"
+      ],
+      "exit": 0,
+      "stdout_has": [
+        "    - name: v1beta1\n      served: true\n      storage: false\n",
+        "    - name: v1\n      served: true\n      storage: true\n"
+      ]
+    },
+    {
+      "name": "gen-crd-no-version",
+      "run": [
+        "limen",
+        "gen",
+        "a.lmn",
+        "b.lmn",
+        "--version",
+        "v2"
+      ],
+      "exit": 1,
+      "stderr": "limen: App has no version v2: it has v1beta1, v1\n"
+    },
+    {
+      "name": "gen-crd-client",
+      "run": [
+        "limen",
+        "gen",
+        "a.lmn",
+        "--client"
+      ],
+      "exit": 2,
+      "stderr_has": [
+        "--client is not for types, which a.lmn has"
+      ]
+    }
+  ]
+}

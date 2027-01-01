@@ -1,0 +1,8 @@
+{
+  "kind": "out",
+  "file": "bytes-pattern-sizes.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "short\nbytes([]) then bytes([])\nbytes([7, 8]) then bytes([9])\nbytes([7, 8, 9]) then bytes([])\nshort\n82: bytes([1, 2])\n82: bytes([])\nno\nno\nno\nno\nno\nu64 bytes([1, 2])\nu64+1 bytes([1, 2, 3])\ni64-4 bytes([1, 2])\n4-i64 bytes([1, 2, 3, 4, 5])\nno\nno\nno\nno\n8* bytes([1, 2, 3, 4, 5, 6, 7, 8])\nno\nno\nno\nbytes([1, 2, 3, 4, 5, 6]) bytes([7, 8, 9])\nno\nbytes([10]) 1 bytes([11]), bytes([10, 1])\nno, bytes([10, 3])\nno, bytes([])\nbytes([]) bytes([9]) 258\nno\nbytes([]) bytes([]) 258\nbytes([5, 6]) bytes([7, 8]) 1\nno\n",
+  "stderr": ""
+}

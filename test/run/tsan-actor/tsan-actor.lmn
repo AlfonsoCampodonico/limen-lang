@@ -1,0 +1,85 @@
+// Actors on many threads: tasks that send while actors end for want of
+// messages, stop themselves and start again. Every message counts once, and
+// a key never has two actors.
+use actor
+
+enum Msg {
+    Add,
+    Get(fn(Int)),
+    Save,
+    Stop,
+    Boom,
+}
+
+fn round(clock: Clock, senders: Int, each: Int, kept: Shared[Map[Int, Int]], two: Atomic, asked: Atomic, booms: Atomic) {
+    let keys = 7
+    let inside = (0..<keys).map(|_| atomic(0))
+    let counters = actor.many(clock, "n", |k: Int, me: actor.Me[Msg]| {
+        if inside[k].swap(1) == 1 {
+            let _ = two.add(1)
+        }
+        me.at_end(Save)
+        Ok((k, kept.get().get(k) ?? 0))
+    }, |mut s: (Int, Int), m: Msg, me| match m {
+        Add => { s.1 = s.1 + 1 },
+        Get(r) => r(s.1),
+        Save => {
+            kept.update(|t| {
+                let mut t = t
+                t[s.0] = s.1
+                t
+            })
+            inside[s.0].set(0)
+        },
+        Stop => me.stop(),
+        Boom => {
+            kept.update(|t| {
+                let mut t = t
+                t[s.0] = s.1
+                t
+            })
+            inside[s.0].set(0)
+            panic("boom")
+        },
+    }, idle: Some(0ms), mailbox: 3, max_restarts: 1000000)
+    let stop: Chan[()] = channel(0)
+    let _ = group g interleaved {
+        g.go(|| counters.run(stop, |e| if e.is_failure() {
+            let _ = booms.add(1)
+        }))
+        let _ = group s {
+            for t in 0..<senders {
+                s.go(|| {
+                    for i in 0..<each {
+                        let k = (t + i) % keys
+                        counters.tell(k, Add)
+                        if i % 10 == 0 {
+                            match counters.ask(k, Get, 20s) {
+                                Ok(_) => {
+                                    let _ = asked.add(1)
+                                },
+                                Err(_) => (),
+                            }
+                        }
+                        if i % 50 == 7 {
+                            counters.tell(k, Stop)
+                        }
+                        if i % 100 == 9 {
+                            counters.tell(k, Boom)
+                        }
+                    }
+                })
+            }
+        }
+        stop.close()
+    }
+}
+
+fn main(root: Root) {
+    let kept: Shared[Map[Int, Int]] = shared(map())
+    let (two, asked, booms) = (atomic(0), atomic(0), atomic(0))
+    for _ in 0..<5 {
+        round(root.clock, 16, 200, kept, two, asked, booms)
+    }
+    root.stdout.print("{kept.get().values().sum()} counted, {asked.get()} answered, {booms.get()} failures, {two.get()} twice")
+}

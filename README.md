@@ -143,7 +143,7 @@ the grants they gave it.
   one that runs MySQL split over shards with Vitess
   ([`vitess_operator`](examples/vitess_operator)), a collector of a cluster's
   logs and metrics ([`node_collector`](examples/node_collector)), and an API
-  gateway that passes the Gateway API's conformance tests for HTTP
+  gateway that passes the Gateway API's conformance tests for HTTP and gRPC
   ([`gateway`](examples/gateway)).
 
 ## What else is in it
@@ -182,7 +182,7 @@ atomics and shared values are safe by construction.
 MySQL, Redis and SQL, JSON, YAML, TOML and protobuf, logs, metrics and traces over
 OTLP, and a `kube` client with watches, work queues and leader election.
 `limen gen` writes typed Limen from an OpenAPI description or a Kubernetes
-CRD, with an HTTP client if you ask for one, and the declarations to call a C
+CRD, with an HTTP client if you ask for one, a CRD from Limen types, and the declarations to call a C
 library from its header.
 
 **From grants to a cluster.** `limen deploy` makes a program's image and the

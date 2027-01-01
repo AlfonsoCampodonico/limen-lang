@@ -749,6 +749,7 @@ fn part_of(mut self: Cg, r: ir.Rhs) -> (Str, types.Ty) {
 // The C condition for value `e` of type `t` matching pattern `p`.
 fn pat_cond(mut self: Cg, e: Str, t: types.Ty, p: ast.Pat) -> Str {
     match p.desc {
+        PBytes(_) => panic("a byte pattern becomes reads in lowering"),
         PWild | PBind(_) | PRest(_) => "true",
         PInt(n) => if n == -9223372036854775807 - 1 { "({e} == INT64_MIN)" } else { "({e} == INT64_C({n}))" },
         PBool(b) => "({e} == {if b { "true" } else { "false" }})",
@@ -1603,6 +1604,7 @@ fn rhs_into(mut self: Cg, ind: Str, dst: Str, t: types.Ty, r: ir.Rhs) {
                 ("limen_float_digits", [x]) => self.set(ind, dst, "w_float_digits({x})"),
                 ("limen_float_exponent", [x]) => self.set(ind, dst, "w_float_exponent({x})"),
                 ("limen_crc32", [crc, data]) => self.set(ind, dst, "w_crc32({crc}, {data})"),
+                ("limen_crc32c", [crc, data]) => self.set(ind, dst, "w_crc32c({crc}, {data})"),
                 ("limen_json_end" | "limen_json_close" | "limen_json_next" | "limen_json_pass" | "limen_json_text" | "limen_json_float", _) => self.set(ind, dst, "w{cs.sym.slice(5, cs.sym.len())}({xs.join(", ")})"),
                 ("limen_huff_decode", [raw, from, to]) => self.set(ind, dst, "w_huff_decode({raw}, {from}, {to})"),
                 ("limen_big_mul", [a, b, signs]) => self.set(ind, dst, "w_big_mul({a}, {b}, {signs})"),
@@ -2340,6 +2342,10 @@ fn prim(mut self: Cg, ind: Str, dst: Str, t: types.Ty, name: Str, rt: types.Ty, 
         ("atomic_get", _) => self.set(ind, dst, "w_atomic_get({arg(0)})"),
         ("atomic_set", _) => {
             self.line(ind, "w_atomic_set({arg(0)}, {arg(1)});")
+            self.set(ind, dst, "0")
+        },
+        ("atomic_point", _) => {
+            self.line(ind, "w_ord_at((const void*)({arg(0)}), {arg(1)}, {self.where(sp)});")
             self.set(ind, dst, "0")
         },
         ("atomic_add", _) => self.set(ind, dst, "w_atomic_add({arg(0)}, {arg(1)})"),
@@ -4088,7 +4094,7 @@ pub fn stands_alone(r: ir.Rhs) -> Bool {
     match r {
         // the runtime's own functions (call_c)
         CallC(_, _, [], _) if uses_openssl(r) || uses_sqlite(r) => true,
-        CallC(cs, _, [], _) => cs.trusted && ["limen_copy", "limen_handle_new", "limen_handle_acquire", "limen_handle_release", "limen_handle_close", "limen_bytes_int", "limen_bytes_float", "limen_float_bits", "limen_float_from_bits", "limen_float_digits", "limen_float_exponent", "limen_hash_blocks", "limen_crc32", "limen_json_8", "limen_json_str", "limen_json_int", "limen_json_num", "limen_json_end", "limen_json_close", "limen_json_text", "limen_json_string", "limen_json_key", "limen_json_hash", "limen_json_number", "limen_json_next", "limen_json_field", "limen_json_pass", "limen_json_float", "limen_huff_decode", "limen_big_mul", "limen_big_div", "limen_runtime_stats", "limen_fs_dir", "limen_fs_items", "limen_fs_make", "limen_eprint", "limen_panic_where", "limen_arena_open", "limen_arena_close", "limen_mmio_load", "limen_mmio_store", "limen_mmio_virtual", "limen_mmio_feed", "limen_mmio_writes", "limen_mmio_buffer", "limen_mmio_bytes", "limen_mmio_done", "limen_irq_wait", "limen_irq_off", "limen_irq_raise", "limen_irq_handle", "limen_vm"].contains(cs.sym),
+        CallC(cs, _, [], _) => cs.trusted && ["limen_copy", "limen_handle_new", "limen_handle_acquire", "limen_handle_release", "limen_handle_close", "limen_bytes_int", "limen_bytes_float", "limen_float_bits", "limen_float_from_bits", "limen_float_digits", "limen_float_exponent", "limen_hash_blocks", "limen_crc32", "limen_crc32c", "limen_json_8", "limen_json_str", "limen_json_int", "limen_json_num", "limen_json_end", "limen_json_close", "limen_json_text", "limen_json_string", "limen_json_key", "limen_json_hash", "limen_json_number", "limen_json_next", "limen_json_field", "limen_json_pass", "limen_json_float", "limen_huff_decode", "limen_big_mul", "limen_big_div", "limen_runtime_stats", "limen_fs_dir", "limen_fs_items", "limen_fs_make", "limen_eprint", "limen_panic_where", "limen_arena_open", "limen_arena_close", "limen_mmio_load", "limen_mmio_store", "limen_mmio_virtual", "limen_mmio_feed", "limen_mmio_writes", "limen_mmio_buffer", "limen_mmio_bytes", "limen_mmio_done", "limen_irq_wait", "limen_irq_off", "limen_irq_raise", "limen_irq_handle", "limen_vm"].contains(cs.sym),
         Call(..) | CallMut(..) | MkClosure(..) | MkDyn(..) | CallC(..) | Static(..) => false,
         _ => true,
     }
@@ -5443,7 +5449,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             // the budget
             m = m + ["static void wbench_loop_(void (*body)(void)) \{", "  int64_t n = wbench_fixed_ > 0 ? wbench_fixed_ : 1;", "  for (;;) \{", "    int64_t a0 = w_allocs();", "    int64_t t0 = w_mono_ns();", "    for (int64_t i = 0; i < n; i++) body();", "    int64_t ns = w_mono_ns() - t0;", "    int64_t al = w_allocs() - a0;", "    if (wbench_fixed_ > 0 || ns >= wbench_budget_ || n >= 1000000000) \{", "      fflush(stdout);", "      fprintf(stderr, \"limen-bench: %lld %lld %lld\\n\", (long long)n, (long long)ns, (long long)al);", "      return;", "    }", "    int64_t next = ns > 0 ? (int64_t)(1.2 * (double)wbench_budget_ * (double)n / (double)ns) : n * 100;", "    if (next > n * 100) next = n * 100;", "    if (next <= n) next = n + 1;", "    if (next > 1000000000) next = 1000000000;", "    n = next;", "  }", "}"]
         }
-        m = m + ["static void wtest_entry_(void* a) \{", "  (void)a;", "  if (!wtest_bench_) switch (wtest_index_) \{"]
+        m = m + ["static int64_t wtest_orders_ = -1;", "static int64_t wtest_orders_ns_;", "static void wtest_entry_(void* a);", "static void wtest_once_(void) \{ wtest_entry_(NULL); }", "static void wtest_entry_(void* a) \{", "  (void)a;", "  if (!wtest_bench_) switch (wtest_index_) \{"]
         for (i, t) in prog.tests.with_index() {
             m.push("    case {i}: {t.cname}({cap_args(t.fields)}); break;")
         }
@@ -5463,7 +5469,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             }
             m.push("  }")
         }
-        m = m + ["  w_main_finished();", "}", "int main(int argc, char** argv) \{"]
+        m = m + ["}", "static void wtest_start_(void* a) \{", "  if (wtest_orders_ >= 0) w_orders(wtest_once_, wtest_orders_, wtest_orders_ns_); else wtest_entry_(a);", "  w_main_finished();", "}", "int main(int argc, char** argv) \{"]
         if self.coverage {
             // the places, as (file number, offset); the files in the order
             // they come
@@ -5487,7 +5493,7 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             m.push("  static const int32_t at_[{(2 * at.len()).max(2)}] = \{ {ats} };")
             m.push("  w_cov_start(files_, at_, w_cov_, {at.len()});")
         }
-        m = m + ["  int fuzz_ = 1;", "  if (argc < 2) return 2;", "  if (strcmp(argv[1], \"bench\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_bench_ = 1;", "    wtest_index_ = atoi(argv[2]);", "    wbench_budget_ = atoll(argv[3]);", "    wbench_fixed_ = atoll(argv[4]);", "    w_init(argc - 4, argv + 4);   /* then `--grant fs=DIR` for a bench that takes Fs */", "  } else if (strcmp(argv[1], \"fuzz\") == 0) \{", "    if (argc < 8) return 2;", "    wtest_index_ = atoi(argv[2]);", "    w_fuzz_start(argv[3], argv[4], atoll(argv[5]), atoll(argv[6]), argv[7]);", "    fuzz_ = 7;", "  } else \{", "    wtest_index_ = atoi(argv[1]);", "  }", "  if (!wtest_bench_) \{"]
+        m = m + ["  int fuzz_ = 1;", "  if (w_alone_arg(argc, argv)) \{ argc--; argv++; }", "  if (argc < 2) return 2;", "  if (strcmp(argv[1], \"bench\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_bench_ = 1;", "    wtest_index_ = atoi(argv[2]);", "    wbench_budget_ = atoll(argv[3]);", "    wbench_fixed_ = atoll(argv[4]);", "    w_init(argc - 4, argv + 4);   /* then `--grant fs=DIR` for a bench that takes Fs */", "  } else if (strcmp(argv[1], \"fuzz\") == 0) \{", "    if (argc < 8) return 2;", "    wtest_index_ = atoi(argv[2]);", "    w_fuzz_start(argv[3], argv[4], atoll(argv[5]), atoll(argv[6]), argv[7]);", "    fuzz_ = 7;", "  } else if (strcmp(argv[1], \"orders\") == 0) \{", "    if (argc < 5) return 2;", "    wtest_index_ = atoi(argv[2]);", "    wtest_orders_ = atoll(argv[3]);", "    wtest_orders_ns_ = atoll(argv[4]);", "    fuzz_ = 4;", "  } else \{", "    wtest_index_ = atoi(argv[1]);", "  }", "  if (!wtest_bench_) \{"]
         // a test that takes `clock: virtual Clock`, or a network of its own,
         // runs on virtual time,
         // from before any thread starts
@@ -5496,9 +5502,10 @@ fn main_fn(mut self: Cg, prog: ir.Program) -> Str {
             t.virtual
         }).map(|q| "case {q.0}:")
         if !virtual.is_empty() {
-            m.push("    switch (wtest_index_) \{ {virtual.join(" ")} w_virtual_start(); }")
+            m.push("    switch (wtest_orders_ < 0 ? wtest_index_ : -1) \{ {virtual.join(" ")} w_virtual_start(); }")
         }
-        m = m + ["    w_init(argc - fuzz_, argv + fuzz_);   /* `--grant fs=DIR` for a test that takes Fs */", "  }", "  w_run(wtest_entry_, NULL);", "  fflush(stdout);", "  w_leakcheck();", "  return 0;", "}"]
+        m.push("    if (wtest_orders_ >= 0) w_virtual_start();")
+        m = m + ["    w_init(argc - fuzz_, argv + fuzz_);   /* `--grant fs=DIR` for a test that takes Fs */", "  }", "  w_run(wtest_start_, NULL);", "  fflush(stdout);", "  w_alone_say();", "  w_leakcheck();", "  return 0;", "}"]
     } else {
         // main runs as the main fiber, so it can wait on groups, channels
         // and sockets

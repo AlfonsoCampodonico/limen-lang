@@ -277,6 +277,13 @@ h = hover("to_bits", 1, u=bits_uri, text=bits_doc)
 ok("lsp-hover-to-bits", h == "```limen\nUInt8\n```", h)
 r = st.result("textDocument/rename", dict(tdp(bits_uri, bits_doc, "syn: Bool", 0), newName="start"))
 ok("lsp-rename-flag", len((r or {}).get("changes", {}).get(bits_uri, [])) == 3, r)
+
+# a name a byte pattern binds, used in a size of the same pattern
+frame_doc = "fn f(b: Bytes) -> Int {\n    match b {\n        bytes[len: u8, x: bytes(len - 1), ..] => x.len() + len.to_int(),\n        _ => 0,\n    }\n}\n"
+frame_uri = bits_uri.rsplit("/", 1)[0] + "/byte_pattern.lmn"
+ok("lsp-byte-pattern", not [d for m in st.open(frame_uri, frame_doc) if m.get("method") == "textDocument/publishDiagnostics" and m["params"]["uri"] == frame_uri for d in m["params"]["diagnostics"]])
+r = st.result("textDocument/rename", dict(tdp(frame_uri, frame_doc, "len: u8", 0), newName="size"))
+ok("lsp-rename-size", len((r or {}).get("changes", {}).get(frame_uri, [])) == 3, r)
 r = st.result("textDocument/documentSymbol", {"textDocument": {"uri": bits_uri}})
 ok("lsp-bits-symbols", [x["name"] for x in r] == ["Flags", "main"], r)
 bits_toks = tokens(bits_uri, bits_doc)

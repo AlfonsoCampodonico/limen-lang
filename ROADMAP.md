@@ -22,24 +22,11 @@ keep what was done and why, release by release.
 
 ### Under way
 
-For web services and small APIs:
-
-- Clients for NATS and Kafka.
-
-For Kubernetes:
-
-- In the API gateway: HTTP/2 to clients, gRPC, and TLS to the services.
-- Faster builds of an operator after an edit.
-
 The language, the library and the tools:
 
 - Contracts proven when the program builds, where they are mostly checked
   when it runs today.
 - Distinct types that need no range (`type UserId = Int` is an alias today).
-- Patterns over bytes.
-- More lazy methods on `Iter`.
-- Tests that try every order of a program's tasks.
-- `limen test` skips what can't have changed since it last passed.
 
 ### Waiting
 
@@ -66,12 +53,23 @@ out on iOS.
 
 ### Done since 2026-12-30
 
+- After 0.9.32: a client for NATS and JetStream (`nats`), and one for Kafka
+  (`kafka`), which shares a topic with a group's other consumers, Java's and
+  Go's among them.
 - After 0.9.32: SQL checked against the database's tables when the program
   builds (`[sql]` in limen.toml), TOML read in one pass, into structs more
   than twice as fast, children added to a supervisor while it runs,
-  `limen audit`, which finds packages with known security problems, and
+  `limen audit`, which finds packages with known security problems,
   requests to an API that are carried out once however often they are sent
-  (`once` in `api`, and `idempotency`).
+  (`once` in `api`, and `idempotency`), an `http` client that asks a
+  failing server again and leaves one alone that keeps failing (`http.guard`).
+  A Kubernetes operator builds again in 0.2 to 0.5 s after most edits, where
+  it took 1.6 to 3 s. `xs.par_map(f)` is a `map` on every core, and tests can
+  try every order of their tasks (`for all orders`).
+- After 0.9.32 too: `todo()` for code still to be written. The program builds,
+  and a warning says what type goes there.
+- After 0.9.32, for operators: a CustomResourceDefinition written from its
+  Limen types (`limen gen app.lmn -o crd.yaml`).
 - After 0.9.32: unions, `Card | Transfer` and `Int | Str`: what error sets
   were, for any struct, enum, number, `Bool`, `Str` or `Bytes`. And variants
   that fix a type, `Num(Int) -> Expr[Int]` (GADTs).
@@ -82,6 +80,9 @@ out on iOS.
   Helm charts from `limen deploy`, `[modules]` limits for a program's own
   modules, proxies, programs that are a virtual machine's kernel, and faster
   builds after an edit to a type.
+- On main, for the next release: more lazy methods on `Iter` (`skip`,
+  `flat_map`, `chunks`, ...), and the ones that read it to an answer (`fold`,
+  `find`, `group_by`, ...).
 - `edit`, `image`, `mcp`, `pdf`, `solid` and `workflow` through `limen add`.
 - A GitHub action that installs Limen (`actions/setup`).
 
@@ -441,12 +442,13 @@ kubeconfig.
   whole new database, from there. It moves the rows to more or fewer shards
   while they are written. Open in it: a chosen moment between two backups,
   TLS inside the cluster, and more than one cell.
-- An API gateway, `examples/gateway` (done): the Gateway API's HTTP routes,
-  with sign-in and rate limits, as a controller and the proxies it makes. All
-  72 conformance tests of v1.7.1 for the features it has pass on k3s. For it
-  `http` got requests and answers in pieces on both sides (`serve_calls`,
-  `upstream`), and a listener several certificates. Open in it: HTTP/2 to
-  clients, gRPC, TLS to the services, and ListenerSets.
+- An API gateway, `examples/gateway` (done): the Gateway API's HTTP and
+  gRPC routes, with sign-in and rate limits, as a controller and the proxies
+  it makes. It speaks HTTP/1.1 and HTTP/2 to clients and to services, and TLS
+  to both. All 99 conformance tests of v1.7.1 for the features it has pass on
+  k3s. For it `http` got requests and answers in pieces on both sides
+  (`serve_calls`, `upstream`), which work over HTTP/2 too, and a listener
+  several certificates. Open in it: ListenerSets.
 - A collector of logs and metrics, `examples/node_collector` (done): one
   program on each node that reads the log files and the kernel's numbers and
   sends them as OTLP, without any access to the API server. It takes about
@@ -522,6 +524,10 @@ kubeconfig.
   `limen remove` takes a package out, `limen deps` shows them as a tree.
   A package that uses one it does not list is E0401 (done; it was
   warning W0005 before 1.0).
+- Saying when a new version of a package breaks the programs that use it.
+  Done: `limen compat` compares a package with its last version by its
+  types, and `limen index entry` warns when a version that `limen update`
+  would take without asking breaks one (SPEC 18).
 - Limits on what each module of a program's own may reach, as `caps` does
   for dependencies. Done: `[modules]` in limen.toml, `pricing = []`,
   `"handlers/*" = ["net"]` or `"*" = []` for every module with no line of
@@ -662,8 +668,10 @@ of it breaks code, so it can land in a 1.x.
   Done: compiled to a state machine, so it needs no fiber and runs in
   `limen eval` as natively. A function whose body has a
   `yield` returns an `Iter[T]` (the prelude's `interface Iter[T]`, a
-  `dyn` value), and `for` reads it; `map`, `filter`, `take` and `zip` on
-  an `Iter` are lazy, `.iter()` reads a `List`, `Map` or `Set`, and
+  `dyn` value), and `for` reads it; `map`, `filter`, `take`, `zip`,
+  `skip`, `flat_map`, `chunks` and the other steps over an `Iter` are
+  lazy, `fold`, `find`, `group_by` and others read one to an answer
+  without a list, `.iter()` reads a `List`, `Map` or `Set`, and
   `stream.lines` and `stream.chunks` read a file. E0134 for a `yield`
   where no generator can take it.
 - Derive, and macros only if derive is not enough. The compiler writes
@@ -762,6 +770,13 @@ of it breaks code, so it can land in a 1.x.
   (L0006), with a fix. Counted on the repository before: 366 `match`es
   with a second arm that does nothing, 24 `let x = match ... { _ => { return } }`
   and 8 loops that end when a pattern fails.
+- Byte patterns, done: `bytes[len: u16_be, body: bytes(len), ..rest]` takes
+  binary data apart, as Elixir's `<<len::16, body::binary-size(len),
+  rest::binary>>` does (SPEC.md section 7). A size that is negative, past
+  the end or overflows does not match, so a length from the network can't
+  make a program panic. Lowering turns them into the reads and compares a
+  program would do by hand, so no backend knows of them. Not yet: making
+  bytes the same way, floats, and numbers of varying length.
 - `limen lint`. Checks the type checker does not make: results and
   variables never used, a capability passed and never used, copies that
   could be borrows, needless `clone`s, a `match` that a `?` would say,
@@ -792,7 +807,8 @@ of it breaks code, so it can land in a 1.x.
   (`LIMEN_STAMP=off` turns it off), so that `check`, `build` and `run`
   on an unchanged program neither parse nor check it: an unchanged
   rebuild of a 60,000-line program takes 0.01 s instead of 0.5 s.
-  `limen test` without `--bench` still runs in full. Done, the third:
+  `limen test` without `--bench` still runs in full (since 2027-01-01 it
+  skips the tests whose result can't have changed, SPEC 12). Done, the third:
   the language server checks each module's function bodies again only
   when the module's text or the program's declarations changed
   (`Check.check_incremental`). It keeps, for each file, the functions it
@@ -977,6 +993,13 @@ of it breaks code, so it can land in a 1.x.
   failing input and saves it in `testdata/fuzz`, where `limen test` tries
   it again. `fuzz/readers.lmn` is written this way; the other fuzzers in
   `fuzz/` are still programs of their own.
+- Every order of a test's tasks, as OCaml's `dscheck` and Blood's model
+  checker try them: a race or a deadlock that one run in a thousand hits
+  is found each time. Done: `test "transfer" for all orders { ... }` runs
+  its body in each order of its tasks that can make a difference (SPEC.md
+  section 12), on virtual time, with files, network and a `kube.fake`
+  cluster in memory, and prints the shortest one that fails, step by
+  step; `limen test --orders` does it to tests already written.
 - Code from a schema: a command that writes typed Limen structs from a
   CustomResourceDefinition or an OpenAPI description, as the `k8s`
   package was generated from Kubernetes's. An operator's own resources
@@ -1025,6 +1048,11 @@ of it breaks code, so it can land in a 1.x.
   `examples/site_operator.lmn` runs its watchers, its worker and its lease
   under them. Children can also be added and removed while it runs
   (`supervisor.crew()`), checked against Elixir's `DynamicSupervisor`.
+- Actors: tasks that own a state and take messages one at a time. Done: the
+  `actor` module (SPEC.md section 19), with questions that carry the type of
+  their answer, actors found by key and started on demand, restarts that keep
+  the messages that wait, timers, and an end for those that are idle.
+  Not yet: actors that send to each other between programs.
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
   Zig's `@Vector` does, for hashing, parsing and compression. Done:

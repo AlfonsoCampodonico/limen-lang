@@ -1,0 +1,11 @@
+use mine
+use part
+
+fn cost(km: Int) -> Int {
+    part.plain() + mine.five() + km
+}
+
+fn main(root: Root) {
+    root.stdout.print("{cost(2)}")
+    root.stdout.print("{part.rate(2)}")
+}

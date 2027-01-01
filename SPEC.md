@@ -291,7 +291,7 @@ pub struct ObjectMeta {
 |---|---|---|
 | `@key("k")` | a named struct field | the field's key in json, yaml and sql; not empty |
 | `@deprecated("msg")` | a function or method, struct, enum, interface, type alias, named struct field or enum variant | the item is on its way out; the message says what to use instead |
-| `@tag("word", ...)` | a named struct field | a library's own words for the field, one or more plain strings, none empty and none twice (E0128). The compiler gives them no meaning: the field's shape carries them (Derive, below, and section 19, `shape`), where a library reads them. A library names its words after itself, `@tag("table.skip", "table.width=12")`, so that two libraries' do not meet |
+| `@tag("word", ...)` | a named struct field, or a struct | a library's own words for the field or the struct, one or more plain strings, none empty and none twice (E0128). They change nothing of the program: a field's are in its shape (Derive, below, and section 19, `shape`), where a library reads them, and `limen gen` reads those that start with `crd.`, a struct's too (section 17). A library names its words after itself, `@tag("table.skip", "table.width=12")`, so that two libraries' do not meet |
 | `@field(n)`, `@field(n, kind)` | a named struct field, or an enum variant with at most one value | the field's or variant's number in protobuf (section 19, protobuf), and how it writes a number, `sint`, `fixed`, `sfixed` or `float`, not on a variant without a value: 1 to 536870911 and not 19000 to 19999 on a field or a variant with a value (a oneof's), 0 to 2147483647 on another variant (E0128 otherwise), unique within its struct or enum (E0124; a variant without one has its index) |
 | `@value(n)` | an enum variant without a payload | the number a `bits` type (Bits types, below) writes the variant as, instead of its place in the enum |
 | `@encode`, `@decode` | a function with a body that is not a method, at most one of the two | the function converts a type to (`@encode`) or from (`@decode`) its representation in json, yaml, sql and protobuf (section 19, json); no arguments |
@@ -1170,6 +1170,21 @@ let report = read_orders(text)
 
 `f(a, b)` calls a function or closure. The number of arguments must match (E0107). `panic(msg: Str)` aborts the program with a message and source location; it can be used where any type is expected.
 
+**Code still to be written.** `todo()`, or `todo(msg: Str)` to say what is missing, stands for it. Like `panic` it can be used where any type is expected, and as the `else` of a `let`, so the rest of the program is checked around the gap, built and run:
+
+```
+fn charge(order: Order, db: postgres.Db) -> Result[Receipt, Str] {
+    let total = order.total()
+    todo("charge the card")
+}
+```
+
+- Each one is warning W0008, which says what goes there and what it could be made from: "this is not written yet: a value of type `Result[Receipt, Str]` goes here", with the note "in scope: `order: Order`, `db: postgres.Db`, `total: Int`" (the 8 bound nearest to it, when there are more; names that start with `_` are left out). Where no value is needed, as in a statement, it says only that the code is not written yet.
+- When the program reaches it, it panics (section 15) with `not written yet: charge the card`, or `not written yet` without a message.
+- `limen check --strict` fails while one is left, as it does on every warning. The lints for what a function never uses (L0001, L0003) wait until its `todo`s are gone.
+- A `@const` function that reaches one does not build (E0163), since the compiler runs it.
+- It is a built-in function and no keyword, so its parentheses are needed: a variable or function of the program's own named `todo` is the one meant where it is in scope.
+
 Evaluation order is left to right: the callee (or a method's receiver), then the arguments in the order they are written. For assignment, the right-hand side is evaluated first, then the target's indexes and keys left to right, each exactly once; a variable used as an index is read where it is written, and the root variable is written as it is after them.
 
 **`mut` arguments.** `f(mut place)` passes a place to a `mut` parameter (section 4), and the callee changes that place. The place's indexes are evaluated where the argument is written, left to right, as written; a plain argument holds the value it had where it is written. A named argument can be `mut` too: `bump(n: mut k)`. It is the same for every callee with `mut` parameters: a function or method, an interface method called on a bounded or `dyn` value, a closure or function value, whose type marks them (`fn(mut Int)`), and a foreign function (section 9). A message about a closure or function value names it as the call writes it ("`g` changes its first parameter").
@@ -1274,8 +1289,8 @@ let [name, url, rev] = line.split(" ") else {
 - `EXPR` is what binds tighter than `&&`: `let x = a == b && c` is `(let x = a == b) && c`. `||` and `|>` beside a `let` at the condition's top need parentheses (E0003), `(a || b) && let P = e` or `let P = (x |> f)`, since with `||` the names would not always be bound. `let` is not an expression: `(let P = e)`, `!let ...`, `f(let P = e)` and a `let` in a `match` guard are E0003. As in any condition, `{` starts the body, so a struct literal or a trailing closure in `EXPR` takes parentheses; the pattern before `=` does not: `if let Point { x: 0, y } = p { ... }`.
 - **`if let` is an expression**, as `if` is: with an `else` both branches have one type, and the type expected of the whole reaches each branch (a `dyn`, a closure); without one the body is `()` (E0203). `else if let` and `else if` mix freely.
 - **`while let`** runs its body while the whole condition holds. `break`, `continue`, `return`, `?` and `defer` behave in it as in a `while`.
-- **`let PATTERN = EXPR else { ... }`.** The names are bound from the next statement on, and not in the `else`. The `else` block must leave (E0216): its end cannot be reached, because one of its statements or its last expression is a `return`, `break` or `continue`, a call of `panic`, a block that leaves, or an `if` with an `else`, an `if let` with an `else` or a `match` all of whose branches leave. A function that always panics does not count, since its type does not say so; nor does `while true`. Here nothing in `EXPR` needs parentheses, since `else` ends it: `let Some(u) = users.find { |u| u.id == id } else { ... }`. `else` may start a new line. The names are immutable, as every pattern's are (`let mut P = e else` is E0003), and a type annotation goes on what is matched, not on the `let`. `??` stays the way to say it for `Some(x)` and `Ok(x)` alone: `let u = found ?? { return }`.
-- **`let` without `else`** takes any pattern that covers its type: `let Wrap(n) = w` when `Wrap` is the enum's only variant. One that does not, `let Some(x) = o`, is E0204, with a fix that adds `else { panic("unhandled") }`. `let NAME = e` is always a new variable, whatever the case of `NAME`; with an `else`, `let None = o else { ... }` reads `None` as the variant, as a pattern does.
+- **`let PATTERN = EXPR else { ... }`.** The names are bound from the next statement on, and not in the `else`. The `else` block must leave (E0216): its end cannot be reached, because one of its statements or its last expression is a `return`, `break` or `continue`, a call of `panic` or `todo`, a block that leaves, or an `if` with an `else`, an `if let` with an `else` or a `match` all of whose branches leave. A function that always panics does not count, since its type does not say so; nor does `while true`. Here nothing in `EXPR` needs parentheses, since `else` ends it: `let Some(u) = users.find { |u| u.id == id } else { ... }`. `else` may start a new line. The names are immutable, as every pattern's are (`let mut P = e else` is E0003), and a type annotation goes on what is matched, not on the `let`. `??` stays the way to say it for `Some(x)` and `Ok(x)` alone: `let u = found ?? { return }`.
+- **`let` without `else`** takes any pattern that covers its type: `let Wrap(n) = w` when `Wrap` is the enum's only variant. One that does not, `let Some(x) = o`, is E0204, with a fix that adds `else { todo() }`. `let NAME = e` is always a new variable, whatever the case of `NAME`; with an `else`, `let None = o else { ... }` reads `None` as the variant, as a pattern does.
 - Every pattern of section 7 works in all three forms. One that always matches is allowed, with warning W0002: `if let x = f()`, or `let Wrap(n) = w else { ... }`, whose `else` never runs.
 - They are written the way they are read: `fmt` keeps them, and the type checker, `eval` and both code generators see them as the `match` they stand for. `limen lint` reports a `match` that one of them would say (L0006).
 
@@ -1374,7 +1389,7 @@ for x in walk(tree) { ... }
 ```
 
 - `Iter[T]` is the prelude's interface `interface Iter[T] { fn next(mut self) -> Option[T] }`, used as a `dyn` value: `next()` runs the generator to its next `yield` and returns `Some` of the value, or `None` once the body has ended (and on every call after). Any `dyn Iter[T]`-shaped value of your own (a struct with `fn next(mut self: S) -> Option[T]`) is an `Iter[T]` as well.
-- `for x in it` reads an `Iter` until `None`; `break` stops reading, and what was not read never runs. `map`, `filter`, `take`, `zip` and `to_list` on an `Iter` (section 11) are lazy except `to_list`: nothing runs until a value is pulled. `take(n)` never pulls more than `n`.
+- `for x in it` reads an `Iter` until `None`; `break` stops reading, and what was not read never runs. The steps over an `Iter` (`map`, `filter`, `take`, `skip`, `flat_map`, `chunks` and the others in section 11) are lazy: nothing runs until a value is pulled, and `take(n)` never pulls more than `n`. `to_list`, `fold`, `find` and the others that give an answer read the values there and then.
 - `.iter()` reads a `List`, a `Map` (its entries, `(K, V)`, in insertion order) and a `Set` (`collections`) the same way, and `stream.lines` and `stream.chunks` read a file. `List.map` and the other list methods stay eager and return lists.
 - An `Iter` is a value, as everything is: `let b = a` copies where `a` had got to, and each reads on separately. Like a closure, it can hold a capability, so it has none of `==`, an order or a printed form beyond its type, and it is not sendable.
 - `yield e` is a statement; `e` has type `T`. The body has no value of its own: it ends at its last statement, or at `return` with no value, and then the `Iter` gives `None`. `return value` in a generator is E0134, as is a `yield` in a function that does not return `Iter[T]`, in a closure, in a `defer` or `errdefer` body, inside a `group`, or after one of those two in a block around it (a generator can be dropped before it ends, and that deferred code would never run), and a `mut` parameter (the caller's place is gone by the time the body runs).
@@ -1396,6 +1411,7 @@ Used in `match` arms, and in `if let`, `while let` and `let` (section 6):
 | `(p1, p2)` | a tuple, matching each item |
 | `[]`, `[p1, p2]` | a list of exactly that length, matching each item |
 | `[p1, ..]`, `[.., pn]`, `[p1, ..rest]` | a list at least that long; `..rest` binds the items it skips, as a list |
+| `bytes[0x82, len: u8, body: bytes(len), ..rest]` | a `Bytes` that is laid out so, from its first byte to its last |
 | `p1 \| p2` | either pattern: an or-pattern |
 | `Point { x, y: 0 }`, `Point { x, .. }` | a struct or a `bits` type, matching the fields it names; `geo.Point { ... }` for another module's |
 | `p as name` | what `p` matches, binding the whole value to `name` as well |
@@ -1422,6 +1438,41 @@ match tokens {
 }
 ```
 
+**Byte patterns.** `bytes[...]` matches a `Bytes` whose bytes are its items, one after another, with nothing left over:
+
+```
+match frame {
+    bytes["PING", id: u32_be] => pong(id),
+    bytes[0x82, len: u8, body: bytes(len), ..rest] => message(body, rest),
+    _ => wait_for_more(),
+}
+```
+
+| Item | Bytes | Value |
+| --- | --- | --- |
+| `p` | 1 | a `UInt8`, matched against the pattern `p`: `0x82`, `_`, `kind`, `1 \| 2 as n` |
+| `"text"` | the string's | |
+| `p: u8`, `p: i8`, `p: u16_be`, `p: u16_le`, ... `p: i64_le` | 1 to 8 | what the method of `Bytes` of that name reads (section 11), with its type: `len: u16_be` is a `UInt16` |
+| `p: u24_be`, `p: u24_le` | 3 | a `UInt32` |
+| `p: bytes(size)` | `size` | a `Bytes`, which `p` can take apart with a byte pattern of its own |
+| `p: Flags`, `p: Head(u16_be)` | the type's | a value of a `bits` type (section 4); one of more than a byte says how its integer is laid out |
+| `..`, `..rest` | the others | a `Bytes`; one per pattern, and items may follow it, `bytes[..body, crc: u32_be]` |
+
+- **A pattern that does not fit does not match.** Nothing is read past the end, and no bytes, whatever they are, make a pattern panic.
+- **A size** is a whole number: numbers, variables that hold an integer of any type, `+`, `-`, `*` by a number, and parentheses, as in `bytes(len - 4)` and `bytes(16 * count)`. The variables are those around the `match` and the names the pattern binds before the item; for an item after a `..`, those bound before the `..`. It is worked out as an `Int`, not in the variables' types. One that is negative or more than the bytes that are left does not match.
+- Parts of a byte are fields of a `bits` type: `bytes[Head { fin: true, opcode, .. }: Head, ..]`.
+- A `Bytes` that gets a name, `body` or `rest`, is a new one with a copy of its bytes, as `slice` makes; a part without a name is not copied. When every arm is a byte pattern or `_`, `match buf.slice(at, buf.len()) { ... }` copies nothing either: the patterns read `buf` from `at` on. A loop over the messages in a buffer is best written so:
+
+```
+while let bytes[len: u16_be, body: bytes(len), ..] = buf.slice(at, buf.len()) {
+    messages.push(body)
+    at = at + 2 + len.to_int()
+}
+```
+
+- Only `bytes[..]` and `bytes[..rest]` match every `Bytes`, so a `match` with other byte patterns needs a `_` or a name.
+- `bytes` is no keyword: it is still the function that makes a `Bytes` from a list.
+
 **Struct patterns.** `Point { x: 0, y }` matches a `Point` whose `x` is `0`, binding its `y`. Each field is `name: pattern`, or `name` alone for `name: name`, which binds the field to a variable of its own name. Every field must be named (E0206), unless the pattern ends with `..`, which matches any value of the fields left out: `Point { x: 0, .. }`. In another module than the struct's, `..` is needed when the struct has private fields or may gain some (section 18). `..` comes last, once. A field named twice is E0106, one the struct does not have E0103 (only the struct's own fields: one promoted from an embedded struct is matched through the embedded field, `Admin { User: User { name, .. }, .. }`), and an enum's or an unknown name E0102. They nest like the other patterns, `Line { from: Point { x, .. }, to }`, and a struct of another module is named as in a type, `geo.Point { x, .. }`. A struct has one shape, so for exhaustiveness its fields are checked like a tuple's items: `Point { x: 0, .. }` and `Point { x: _, .. }` together cover every `Point`.
 
 **As-patterns.** `p as name` matches what `p` matches and binds the whole value to `name` too, next to the names `p` binds: `Some(Point { x, .. } as p) => p.y + x`, `[first, ..] as all => all.len()`. `as` takes in everything before it: `A | B as x` is `(A | B) as x`, binding `x` whichever alternative matched; to name one alternative, use parentheses, `(A as x) | B`, and then every alternative must bind `x` (E0210). `as _` is E0003; leave it out. The name is written after the pattern, as in OCaml, F# and Python, rather than with a sign before it.
@@ -1441,7 +1492,7 @@ match order {
 
 A guarded arm counts for nothing when checking that a `match` is exhaustive, since its guard may be false: above, `Some(_)` is still needed.
 
-Arms are separated by `,` or a newline. An arm's body is an expression, so a statement such as an assignment needs a block: `None => { more = false },`. Patterns nest: `Err(Failed(msg))`, `Some(Some(n))`. A `match` must be exhaustive (E0204); the error comes with an auto-fix that adds the missing arms. An enum of another module that may gain variants also needs an arm for those, `_` or a name (section 18). Matching on `Int` or `Str` needs a `_` or binding arm. Tuples are checked column by column, so `(true, _)` and `(false, _)` together are exhaustive; an or-pattern covers what its alternatives cover; lists are checked by length, so `[]` and `[_, ..]` together are exhaustive, and so are `[]`, `[x]` and `[x, y, ..rest]`; a struct pattern is checked field by field, and `p as name` covers what `p` covers.
+Arms are separated by `,` or a newline. An arm's body is an expression, so a statement such as an assignment needs a block: `None => { more = false },`. Patterns nest: `Err(Failed(msg))`, `Some(Some(n))`. A `match` must be exhaustive (E0204); the error comes with an auto-fix that adds the missing arms, each `todo()` (section 5, Calls), so that warning W0008 lists the ones still to be written. An enum of another module that may gain variants also needs an arm for those, `_` or a name (section 18). Matching on `Int` or `Str` needs a `_` or binding arm. Tuples are checked column by column, so `(true, _)` and `(false, _)` together are exhaustive; an or-pattern covers what its alternatives cover; lists are checked by length, so `[]` and `[_, ..]` together are exhaustive, and so are `[]`, `[x]` and `[x, y, ..rest]`; a struct pattern is checked field by field, and `p as name` covers what `p` covers.
 
 An arm that can never match, because the unguarded arms before it already match everything it would, is reported with a warning (W0002), and so is an alternative of an or-pattern that the arms and alternatives before it cover: in `A | B => 1, B => 2` the second arm never runs.
 
@@ -1818,6 +1869,20 @@ let results = group g {
 - If every task is waiting and nothing can wake one (no socket and no timer can), the program panics with `all tasks are blocked (deadlock)` instead of hanging.
 - A panic in a task ends only that task. The group still waits for the others, then passes the first panic on (section 15).
 
+### par_map
+
+```
+let sums = files.par_map(|f| checksum(f))
+```
+
+`xs.par_map(f)` is `xs.map(f)` run by tasks on every core: a list of `f(x)` for each item, in the order of `xs`. It is a `group` written for you, so the rules above hold: `f` shares data by value, it may wait, what it prints comes out in the order of the items, and a panic in `f` goes on from `par_map` once every task has finished, the first one in the order of the items when there are several. To stop at a deadline, write the group yourself.
+
+- Each item has a task of its own in a list of up to 256. A longer list is cut into 256 runs of neighbors, one task each, whose items are done one after another: at most 256 calls of `f` are under way at once.
+- It pays when `f` takes a few microseconds or more. For less work than that, `map` is often faster, as starting and ending the tasks costs more than they save.
+- `f` runs on a task's stack (8 MB), not on `main`'s, and a list of one item or none is mapped where it is.
+- It waits, so a closure given to `Shared.update` may not call it (E0312), and a function that calls it is not pure (section 9).
+- In `limen eval` and the REPL, which have no tasks, and on a WebAssembly program's or a microcontroller's one thread, it gives the same list without being faster.
+
 ### Output order
 
 What a group's tasks print does not depend on how they are scheduled: the group's output reads as if its body ran first and then each task, one after another, in the order they were started.
@@ -2189,6 +2254,8 @@ These change the bytes in place, so the receiver must be a `mut` place (E0205), 
 | `put_u16_be(at, x)` ... `put_i64_le(at, x)` | writes the value of each read above, same names with `put_`, same types (`put_i64_be` takes an `Int`) |
 | `put_simd(at, v)` | writes the lanes of the `Simd` `v` at `at`, little-endian, as memory holds them (a `Bool` lane as 0 or 1); `simd(b, at)` reads them back (section 11) |
 
+Byte patterns (section 7) take a `Bytes` apart with its lengths checked: `bytes[kind, len: u16_be, body: bytes(len)]`.
+
 A read or a `put_` that does not fit inside the bytes panics with `4 bytes at offset 6 are out of range for bytes of length 8`: `put_` overwrites, it never grows the bytes, so append first (`b.push_all(bytes_of(0, 4))`) and write after.
 
 `+` concatenates, `==` and `<` compare byte by byte, and `Bytes` can be a map key. Building with `push` and `push_all` costs as much as the bytes built, and so does `b = b + x` in a loop (as with `Str`, below) while nothing else holds `b`. Capabilities still read and write `Str`; convert with `to_bytes()` and `to_str()`, which cost nothing when the bytes are held once.
@@ -2217,6 +2284,7 @@ A read or a `put_` that does not fit inside the bytes panics with `4 bytes at of
 | `reverse()`, `take(n)`, `skip(n)` | `List[T]`; `take` and `skip` clamp out-of-range counts |
 | `sort()` | `List[T]`, stable, in the order of `<`; `T` must be ordered (section 5) |
 | `map(f)`, `filter(p)` | `List[U]`, `List[T]` |
+| `par_map(f)` | `List[U]`, what `map(f)` gives, worked out by tasks on every core (section 10, `par_map`) |
 | `fold(init, f)` | `U`, with `f: fn(U, T) -> U` |
 | `join(sep)` | `Str`; `List[Str]` only (for other items, `xs.map(\|x\| "{x}").join(sep)`) |
 | `sum()` | `Int`; `List[Int]` only |
@@ -2271,7 +2339,9 @@ For a missing key with a default, write `m.get(k) ?? default`.
 
 ### Iter[T]
 
-What a generator returns (section 6), and `.iter()` of a `List`, `Map` or `Set`. Every method but `next` and `to_list` is lazy: it returns a new `Iter` and runs nothing until a value is pulled.
+What a generator returns (section 6), and `.iter()` of a `List`, `Map` or `Set`. A method that has the name of a `List` method gives what that one gives, without a list of all the values in between.
+
+All of these but `next` are lazy: each returns a new `Iter` and runs nothing until a value is pulled.
 
 | Method | Result |
 | --- | --- |
@@ -2279,8 +2349,31 @@ What a generator returns (section 6), and `.iter()` of a `List`, `Map` or `Set`.
 | `map(f)` | `Iter[U]`, `f(x)` for each value, with `f: fn(T) -> U` |
 | `filter(p)` | `Iter[T]`, the values for which `p(x)` holds |
 | `take(n)` | `Iter[T]`, the first `n` values; never pulls the `n + 1`th |
+| `skip(n)` | `Iter[T]`, the values after the first `n`, which are read when the first value is pulled |
+| `take_while(p)`, `skip_while(p)` | `Iter[T]`, the values before the first one for which `p` fails (that one is read, and nothing after it), and the rest |
+| `flat_map(f)` | `Iter[U]`, the values of each `f(x)` one after the other, with `f: fn(T) -> Iter[U]`; for a list, return its `iter()`: `pages.flat_map(\|p\| p.items.iter())`. `f` runs on a value once those of the one before have been read |
 | `zip(other)` | `Iter[(T, U)]`, pairs, until either ends |
+| `with_index()` | `Iter[(Int, T)]`, each value with its position, from 0 |
+| `chunks(n)` | `Iter[List[T]]`, lists of `n` values, the last one shorter, holding one at a time; nothing when `n` is below 1 |
+| `windows(n)` | `Iter[List[T]]`, every run of `n` neighbors; nothing when `n` is below 1 or there are fewer values |
+| `chunk_by(key)` | `Iter[List[T]]`, runs of neighbors with equal `key(x)`; a run is handed out once the value after it has been read |
+| `distinct()`, `distinct_by(key)` | `Iter[T]`, the first value of each (or of each key), which must be a map key type; it keeps the ones it has seen |
+
+These read the values there and then. All but `first`, `find`, `any` and `all`, which stop at the value that decides, read to the end, so on an `Iter` without one they never return: `take` first.
+
+| Method | Result |
+| --- | --- |
 | `to_list()` | `List[T]`, every value, in order |
+| `first()` | `Option[T]` |
+| `find(p)` | `Option[T]`, the first value for which `p` holds |
+| `any(p)`, `all(p)` | `Bool` |
+| `fold(init, f)` | `U`, with `f: fn(U, T) -> U` |
+| `count(p)`, `sum_by(f)` | `Int`, with `f: fn(T) -> Int` |
+| `sum()` | `Int`; `Iter[Int]` only |
+| `min()`, `max()`, `min_by(key)`, `max_by(key)` | `Option[T]`, `None` when there are no values; the value or key must be ordered |
+| `group_by(key)`, `count_by(key)`, `tally()` | `Map[K, List[T]]`, `Map[K, Int]`, `Map[T, Int]`; the key must be a map key type |
+
+Like every method but `next`, they take the `Iter` by value: `it.first()` leaves `it` where it was, so calling it again gives the same value, and `it.next()` is what moves on.
 
 `xs.iter()` reads a `List[T]`, `m.iter()` a `Map[K, V]` as `(K, V)` entries in insertion order, and `s.iter()` a `collections.Set[T]` in the order values were first added.
 
@@ -2347,6 +2440,7 @@ A sum or a minimum is in a fixed lane order, so it gives the same result everywh
 | Function | Meaning |
 | --- | --- |
 | `panic(msg)` | stop with a message and source location (section 15) |
+| `todo()`, `todo(msg)` | code still to be written: of any type, warning W0008 when checked, a panic when reached (section 5, Calls) |
 | `catch(f)` | `Result[T, Str]`: run `f: fn() -> T`; `Err(message)` if it panicked (section 15) |
 | `channel(n)` | a new `Chan[T]` with capacity `n` |
 | `atomic(n)` | a new `Atomic` holding `n` |
@@ -2530,9 +2624,54 @@ test "gives up after five seconds" (clock: virtual Clock) {
 - Only `limen test` runs code on virtual time, and only in tests that ask for it; `limen run` and `limen build` always use the real clock, as do tests that take `clock: Clock`.
 - `limen test FILE` runs every test, each isolated, and prints `ok` (with the time it took) or `FAIL` with the panic message and location; it exits with status 1 if any test fails. The tests run as native code, built without optimisation (section 17); `--native`, the default, is still accepted.
 - `--limit KIND=VALUE` holds each test's process to a limit (section 9, Limits): a test that goes over it fails, `limen test --limit memory=256MB --limit time=10s`. `--no-sandbox` runs the tests without the operating-system sandbox, for debugging.
-- `--run TEXT` runs only the tests (and benchmarks) whose name contains `TEXT`. `--json` prints one JSON object instead, for tools and agents: `{"tests": [{"name", "ok", "message"?, "where"?, "seconds"}], "benches": [...], "passed", "failed", "seconds"}`; a test's own output is left out of it.
+- **Unchanged tests.** A test that passed is not run again while nothing it can reach has changed: `ok    add (unchanged)`, and the summary counts them, `15 tests, 0 failed, 11 unchanged (68ms)`. What a test reaches is its own body and every declaration its names lead to, with the bodies, in any file and in the packages used, along with what those files embed, `limen.toml` and `limen.lock`. A comment or a blank line is no change, and neither is an edit to a function that the test cannot reach.
+  - **What always runs.** A test whose result something outside the program had a part in when it last ran: the real `Fs`, `Clock`, `Net`, `Listen` or `Env`, tasks on real threads (without a `virtual Clock`), random bytes of the system's, its time zones, TLS, SQLite, or the process's own statistics. So does a test that can reach a C function of a package's or the program's own, one that printed something, one that `--orders-time 30s` stopped before it had tried every order, and one that failed. `virtual` capabilities, `Rand` and `for all` inputs come from the seed and the program, and do not count.
+  - **`--all`** runs every test. So do `--bench`, `--fuzz`, `--coverage` and `--target`, and `LIMEN_STAMP=off` or `LIMEN_CACHE=off` in the environment. Another `--seed`, `--limit`, `--orders`, compiler or environment variable of the build's starts afresh. The record is in the build cache, `tests/` beside `front/` (section 17), and when no test has to run the program is not built either.
+- `--run TEXT` runs only the tests (and benchmarks) whose name contains `TEXT`. `--json` prints one JSON object instead, for tools and agents: `{"tests": [{"name", "ok", "unchanged"?, "message"?, "where"?, "seconds"}], "benches": [...], "passed", "failed", "seconds"}`; a test's own output is left out of it, and one that ran in many orders has `"orders"`, `"all_orders"` and, when it failed, `"order"` (below).
 - Test names must be unique (E0106). Tests are type-checked by `limen check` and ignored by `limen run` and `limen build`.
 - **The whole project.** `limen test` with no FILE tests every `.lmn` file under the directory of the nearest limen.toml at or above the working directory: every subdirectory, except those whose names start with `.` and those holding a limen.toml of their own (another package), links not followed, in sorted order. Each file is built and tested as `limen test FILE` would, as its own program, so a module's tests run too (when a file is loaded as another's module, its tests are left out). A test is named by its file, as the working directory reaches it, and its name: `ok    util/more.lmn: bang (2ms)`; one summary closes the report, `5 tests in 3 files, 1 failed (1.20s)`, and the status is 1 if anything failed. A file that does not check counts as one failure, `FAIL  examples/broken.lmn` with its count of errors, its diagnostics on stderr, and the other files are still tested; a diagnostic two files share, in a module both use, is said once. `--run`, `--json` and `--bench` work across the project: with `--json` each test and benchmark has a `"file"`, and `"errors"` lists the files that do not check, `{"file", "diagnostics"}` as `limen check --json` gives them. `--coverage` takes a FILE.
+
+### Every order of the tasks
+
+```
+test "two workers, one total" for all orders {
+    let total = atomic(0)
+    group g {
+        for _ in 0..<2 {
+            g.go(|| {
+                let seen = total.get()
+                total.set(seen + 1)           // another task may have added to it since
+            })
+        }
+    }
+    assert_eq(total.get(), 2)
+}
+```
+
+```
+FAIL  two workers, one total
+      assertion failed: 1 != 2
+      --> total.lmn:11:5
+      in order 2 of its tasks:
+        the test starts task 1                total.lmn:5:13
+        the test starts task 2                total.lmn:5:13
+        task 1   reads an Atomic              total.lmn:6:28
+        task 2   reads an Atomic              total.lmn:6:28
+        task 2   sets an Atomic               total.lmn:7:17
+        task 1   sets an Atomic               total.lmn:7:17
+        the test reads an Atomic              total.lmn:11:15
+```
+
+- `for all orders`, after the name and the capabilities, runs the body again and again in one process, each time with its tasks taking turns in another order, until it has tried every order that can make a difference, or a run fails. `orders` is a word only there. It is for tests: a bench (E0003), a fuzz test and a property test or a test with a table of cases cannot have it.
+- A task can lose its turn just before it starts a task; sends to, receives from or closes a channel; selects; uses an `Atomic` or a `Shared`; or uses the files or the network in memory; and wherever it waits. Values are never shared in any other way, so between two such places what a task does is its own, and the order there cannot matter.
+- Two orders that differ only in steps that do not affect each other (two tasks that read one `Atomic`, or use two different ones) count as one, and only one of them is run. So the number of orders says how much the tasks depend on each other, and is often small: three tasks that each `add` to one `Atomic` have 6.
+- The test runs on virtual time. Time moves when every task is waiting, and timers due at the same instant ring in every order. On the network in memory, a read that finds the bytes of several writes is also tried with only the first of them there.
+- It fails as any test does, by a panic or `assert` in some order, and when every task of some order waits for ever: `all tasks are blocked (deadlock)`, with what each was waiting for. The steps that led there are printed, after the order has been made as plain as it gets: with as few turns taken from a task as still fail. A step on the network in memory shows the first line sent (`sends: POST /apis/batch/v1/namespaces/shop/jobs HTTP/1.1`), and steps inside the standard library that say nothing are only counted. `--json` gives them as `"order"`, a list of strings.
+- The body starts afresh each time, so a test cannot take the real `Fs`, `Clock` or `Net`, or a device (E0306); their `virtual` ones, `Faults`, `Rand` (the same numbers in every order) and `Env` are fine. What it prints is shown once.
+- It has to be the same test each time. A body that does something else in another run with the same order (one that keeps a count in a C library, say) fails with a message that says so.
+- It gives up after 10,000 orders, or 5 million steps in all: the first half looks for every order in turn, and the second tries orders at random, which finds a bug far from the first ones sooner. Then the line reads `ok    transfer (10000 orders, not all, 950ms)`, in place of `(all 24 orders, 8ms)`; `--json` has `"orders": 10000, "all_orders": false`. `--seed` changes the random ones.
+- `limen test --orders` does this to every test that could be written so, without changing it; the others run once, as usual. `--orders-time 30s`, or `--orders-time 100000x` for a count, sets how long it goes on for each test, `for all orders` ones too.
+- On a board (`--target`) such a test runs once, in the order its scheduler takes.
 
 ### A network in memory
 
@@ -2818,6 +2957,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | W0003 | a use of a `@deprecated` item from another file |
 | W0006 | a file's own method on a built-in type that hides a built-in method added later (section 20) |
 | W0007 | a tagged query that `[sql]` in limen.toml asks to check and that the check cannot read (section 19, Queries checked against the tables) |
+| W0008 | a `todo()`: code still to be written, with the type of what goes there |
 | L0001-L0007 | `limen lint` (section 17) and `limen check --strict`, never plain `limen check`: a variable never used, a `Result` never used, a capability parameter never used, a `match` that `?` would say, a name that shadows another and is not made from it, a `match` that `if let` or `let ... else` would say, a call whose literal arguments make its `requires` false |
 | E0001-E0011 | lexing and parsing: bad character, unclosed string, unexpected token, missing newline, integer too large, bad escape, empty interpolation, untyped parameter, misshapen multi-line string, nested more than 256 deep (brackets, blocks, arguments, unary operators, interpolations, type arguments and sub-patterns inside one another; a chain such as `a + b + c`, `x.f().g()`, `x \|> f` or an `else if` ladder is not nesting), a chain of more than 50,000 links |
 | E0101 | unknown name (with a suggestion) |
@@ -2896,7 +3036,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0303 | bad `main` signature |
 | E0304 | no longer reported: functions can be stored in fields (section 4) |
 | E0305 | channel, `Atomic` or `Shared` stored in a field, or in a type argument of a struct or enum |
-| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net`, `listen: virtual Listen`, `faults: Faults`, `net: Net`, `env: Env` or a virtual device (section 4, Devices); the real `Net` in a test on virtual time; the real clock beside a virtual network; `faults: Faults` with nothing in memory to break; or a bench that takes something `virtual` |
+| E0306 | a test parameter that is not `fs: Fs`, `fs: virtual Fs`, `clock: Clock`, `clock: virtual Clock`, `rand: Rand`, `net: virtual Net`, `listen: virtual Listen`, `faults: Faults`, `net: Net`, `env: Env` or a virtual device (section 4, Devices); the real `Net` in a test on virtual time; the real clock beside a virtual network; `faults: Faults` with nothing in memory to break; a bench that takes something `virtual`; or a test `for all orders` that takes the real `Fs`, `Clock` or `Net`, or a device |
 | E0310 | misuse of a group handle |
 | E0311 | `return` or `?` leaving a group |
 | E0312 | the function given to a `Shared` value's `update` can wait (a channel, `select`, `group`, `sleep`, stdin, a socket, a program, or another `Shared`) |
@@ -2920,7 +3060,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0405 | an embedded file outside its package (and, for the program's own files, its embed roots), missing, or not UTF-8 for `embed` |
 | E0406 | a literal of another module's struct that may gain fields |
 
-A **panic** (integer overflow, division by zero, a negative shift count, index out of range, a missing map key, `panic(...)`, no matching arm) stops the code that hit it:
+A **panic** (integer overflow, division by zero, a negative shift count, index out of range, a missing map key, `panic(...)`, `todo()`, no matching arm) stops the code that hit it:
 
 - Inside `catch(|| ...)`, the panic ends the closure and `catch` returns `Err(message)`. Otherwise it returns `Ok(value)`.
 - Inside a task, the panic ends only that task; the other tasks of its group run to completion. When the group finishes, it passes the first panic (in the order the tasks were started) on to the code that ran the group, where a `catch` can handle it.
@@ -2956,7 +3096,7 @@ range      = bound ( ".." | "..=" bound | "..<" bound ) | ( "..=" | "..<" ) boun
 bound      = [ "-" ] INT ;
 foreign    = "foreign" STRING "{" { { attr } [ "pub" ] [ "blocking" ] "fn" IDENT "(" [ fnparams ] ")" [ "->" type ] ( NL | ";" ) } "}" ;
 interface  = "interface" IDENT [ generics ] "{" { "fn" IDENT "(" [ "mut" ] "self" { "," fnparam } ")" [ "->" type ] ( "," | NL ) } "}" ;
-test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" | forall ] block ;
+test       = "test" STRING [ "(" [ tparams ] ")" ] [ "for" ( IDENT | tuplepat ) "in" "[" expr { "," expr } [ "," ] "]" | forall | "for" "all" "orders" ] block ;
 forall     = "for" "all" "(" param { "," param } [ "," ] ")" ;
 fuzz       = "fuzz" STRING [ "(" [ tparams ] ")" ] forall [ "from" "[" expr { "," expr } [ "," ] "]" ] block ;
 bench      = "bench" STRING [ "(" [ params ] ")" ] block ;
@@ -3029,7 +3169,14 @@ alt        = "_" | IDENT | [ "-" ] INT | STRING | "true" | "false"
            | IDENT [ "." IDENT [ "." IDENT ] ] [ "(" items ")" ]
            | [ IDENT "." ] UPPER "{" [ fpat { sep fpat } [ sep ".." ] [ "," ] | ".." [ "," ] ] "}"   (* a struct *)
            | "(" items ")"                       (* a tuple, or one pattern in parentheses *)
-           | "[" [ items ] "]" ;                (* a list *)
+           | "[" [ items ] "]"                  (* a list *)
+           | "bytes" "[" [ byteitem { sep byteitem } [ "," ] ] "]" ;   (* a Bytes; at most one ".." *)
+byteitem   = pattern [ ":" form ] | ".." [ IDENT ] ;
+form       = IDENT | "bytes" "(" size ")"        (* `u8`, `u16_be`, ...; so many bytes *)
+           | [ IDENT "." ] UPPER [ "(" IDENT ")" ] ;   (* a `bits` type *)
+size       = product { ( "+" | "-" ) product } ;
+product    = factor { "*" factor } ;            (* a variable on one side at most *)
+factor     = INT | IDENT | "(" size ")" ;
 items      = item { sep item } [ "," ] ;        (* at most one ".." *)
 item       = pattern | ".." [ IDENT ] ;         (* `..name` only in a list *)
 fpat       = IDENT [ ":" pattern ] ;            (* `x` alone is `x: x` *)
@@ -3365,7 +3512,7 @@ upat       = "_" | IDENT | tuplepat ;
 - A development build (`limen build --dev`, `limen run`, `limen test`) is made of units instead: each module of the program is lowered on its own and made one object, which the build cache keeps by the module's source, the declarations of other modules that its names lead to (a type, what its fields are of, its methods; never the body of a function without type parameters), the compiler and its flags. An edit to the bodies of one module's functions compiles that module alone, one to a declaration (a function's, a type, a method, a generic function) also the modules whose names lead to it, and the other modules' objects come from the cache: a one-line edit to a 200-module, 73,000-line program rebuilds in 0.1 to 0.3 s on a 4-core Linux VM, and a clean build of it takes 1.3 s. After such an edit the compiler loads and checks only the modules it makes again and those they use, and when nothing changed and the program is still there, it is left as it is. On Linux (x86-64 and arm64) and macOS (arm64) the compiler writes a unit's machine code itself, unoptimised. The operations that are C functions of the runtime's or the standard library's come compiled inside `limen`. The runtime comes compiled inside `limen`, for the machine it runs on, and the first build with a new `limen` puts it in the cache, once more for programs that use TLS; the C compiler makes the runtime where `limen` was built without it (without OpenSSL 3, for TLS), where a program that uses TLS is not linked by the compiler (below) or `LIMEN_OPENSSL` is set, where `CC` names something other than `cc`, `gcc` or `clang`, and where `MACOSX_DEPLOYMENT_TARGET` is set. That C is kept apart from the program: a library operation is named by its text and by the definitions of the types in it, and a standard library function the C compiler makes has an object of its own, so another program that uses them finds them in the cache, and a program that uses only what others have used runs no C compiler, except to link where the compiler does not (below). The compiler links the program itself, on Linux against the machine's glibc (and libm and libgcc_s, where the program uses something of theirs), and its OpenSSL 3, SQLite and the shared libraries of foreign blocks where the program uses them, into an ordinary position-independent executable with its symbols, unwind tables and debug information. On macOS it does the same against the system's libraries, SQLite among them, and Homebrew's OpenSSL 3 and foreign blocks' libraries where the program uses them, and signs the program for the machine alone (an ad-hoc signature); the debug information stays in the build cache's objects, which the program names, and `limen build --dev` collects it beside the program where the developer tools are installed. A foreign block's library is looked for in `LIBRARY_PATH`'s directories, then where the machine keeps its own (`/usr/local/lib` on macOS, and some of the system's by name). The C compiler links instead for a program whose library is static or found nowhere there, on a machine whose C library is another (musl), where `MACOSX_DEPLOYMENT_TARGET` is set, and wherever the compiler's linker meets something it does not know; `LIMEN_LINK=cc` has it link always, and `LIMEN_LINK=limen` makes what the compiler can't link an error. `LIMEN_BACKEND=c` has the C compiler make all of it, as a build does where `CC` names something other than `cc`, `gcc` or `clang` (a wrapper that adds a sanitizer sees all of the program) and one for `--target`, where `LIMEN_BACKEND=native` asks for the compiler's own. A unit calls the other units' functions by their C names. A module of the standard library or of a dependency has only the functions the program calls and what they reach. Every generic instance and prelude function the units use is in a shared part, kept the same way, which a unit calls by name; it is divided by the modules whose types and functions an instance is of, so that an edit to one of them makes only its own again (with `LIMEN_BACKEND=c` it is one, split into pieces). What one function learns of another (that it is pure, that it only borrows a parameter) stops at the unit's edge, so a development build may copy and free a little more than a release build. `LIMEN_UNITS=0` builds as one program, and so do `--profile` and `--coverage`.
 - A release build (`limen build`) is made of units too, each compiled by the C compiler at `-O3`, and gives up nothing that building the whole program at once knows. Each unit writes down what its functions say of themselves (which functions they call, which parameters they only borrow, what would make them impure, whether they cancel a task), and what all the units' lines come to is part of what each unit's C is made from and of its key in the cache. So when an edit changes what another module may rely on, that module is compiled again, and otherwise only the edited one is. There is no shared part: a unit has its own copy of each generic instance and prelude function it uses and of each short function (a body of 160 bytes or less) of another module it calls, so the C compiler inlines them, and is compiled again when one of them changes; the conversions the compiler writes for a type (what `json.to_value` and `json.from_value` do for it) are in `json`'s own unit, however many modules use them; a function no other unit calls is `static`. As in a development build, after an edit to the bodies of functions the compiler loads and checks only the edited modules and those they use (`LIMEN_KEEP_CHECKED=units` has it look at all of them). A one-line edit to the 200-module program above rebuilds in about 0.45 s (3.8 s as one program), most of it the C compiler's time on the edited module, and a clean build takes as long as it did. On Linux a release build made of units uses clang when it is installed and `CC` is not set, since it makes a large program in about three quarters of gcc's time and most programs run as fast; `CC=gcc` or `CC=cc` keeps the other, and a build clang cannot make goes to `cc`. With gcc the runtime's object is made in parts, on every core (`-flto`, and joined again), so where `limen` does not bring it compiled (above) the first build with a new compiler or flags takes about 2 s for a small program instead of 4.5 s. Programs for `--target` WebAssembly, `limen test`'s release builds, fuzzing, `--emit-c`, `--profile`, `--coverage`, `LIMEN_UNITS=0` and `LIMEN_CACHE=off` build as one program.
 - A quick release build (`limen build --quick`, experimental) is made of the same units, with what each says of its functions, but the compiler writes their machine code. It puts small functions where they are called, keeps values in registers, drops repeated loads, checks and paired retains and releases, and moves what does not change out of loops. As in a development build, the runtime comes compiled inside `limen`, the compiler links the program itself where it does so for a development build, and an operation on a `Simd` value is a call of a function of the runtime's, but for arithmetic, `eq` on lanes of one byte and loads from a list or `Bytes`, which `--quick` writes as vector instructions for values of 16 bytes or more. A function with `defer`, `select`, a group's deadline or a `@const` value is written as a development build writes it. On a 4-core Linux VM with the runtime cached, a clean build of a 73,000-line program takes about 1.7 s, where the C compiler takes over 20 s; six small compute-heavy programs run in 1.3 times the time of their default builds on average, the worst (a recursive Fibonacci) in twice. Where `CC` names something other than `cc`, `gcc` or `clang`, `--quick` builds as without it.
-- **The front-end stamp.** The compiler remembers what a command said of a program, so that a command on a program nothing has changed in does not parse or check it again: `limen check` prints the diagnostics it printed and ends with the status it ended with, and `limen build`, `limen run` and `limen test` go to the binary in the build cache without generating the C that names it. What is remembered is a file in the build cache, `front/KEY` beside `git/` and the binaries, kept and trimmed as they are (the newest 200 stay). KEY is a digest of which build of the compiler this is, the directory it may read and the working directory, the command and its flags, the main file as it was named, and the environment a result depends on: `LIMEN_CACHE`, `XDG_CACHE_HOME` and `HOME`, and for a build `CC`, `LIMEN_OPENSSL` and the variables the binary's own key includes. The file lists every input with a digest of what it was: each source file read (the program's, its modules', a path dependency's, file by file), `limen.toml` and `limen.lock`, each dependency's `limen.toml`, each file an `embed` names and every file with its name under an `embed_dir`, the hash `limen.lock` records for each git dependency, and each place a module was looked for and not found, so a `json.lmn` created beside a program that used the standard library's `json` is seen. Before a stamp is used every one of them is read and compared again; one difference, a stamp that cannot be read, a stamp another build of the compiler wrote, or a binary that is no longer in the cache, and the command runs in full and writes the stamp anew. The standard library is not listed, since it is part of the compiler, whose build is in the key: the compiler knows its build by a digest of its own sources. A stamp is never an error: one that cannot be read or written is not used. With `LIMEN_STAMP=off` in the environment every command runs in full, and so it does with `LIMEN_CACHE=off`, which leaves no cache to keep stamps in. The commands with a stamp are `check FILE` (with `--json` too), `build` (with `--tests` and `--profile`), `run`, and `test --bench`; `check` and `test` with no FILE, `test` without `--bench`, `build --dev`, `build --emit-c`, `--coverage`, `caps`, `derive`, `eval`, `lint`, `fmt` and `doc` always run in full.
+- **The front-end stamp.** The compiler remembers what a command said of a program, so that a command on a program nothing has changed in does not parse or check it again: `limen check` prints the diagnostics it printed and ends with the status it ended with, and `limen build`, `limen run` and `limen test` go to the binary in the build cache without generating the C that names it. What is remembered is a file in the build cache, `front/KEY` beside `git/` and the binaries, kept and trimmed as they are (the newest 200 stay). KEY is a digest of which build of the compiler this is, the directory it may read and the working directory, the command and its flags, the main file as it was named, and the environment a result depends on: `LIMEN_CACHE`, `XDG_CACHE_HOME` and `HOME`, and for a build `CC`, `LIMEN_OPENSSL` and the variables the binary's own key includes. The file lists every input with a digest of what it was: each source file read (the program's, its modules', a path dependency's, file by file), `limen.toml` and `limen.lock`, each dependency's `limen.toml`, each file an `embed` names and every file with its name under an `embed_dir`, the hash `limen.lock` records for each git dependency, and each place a module was looked for and not found, so a `json.lmn` created beside a program that used the standard library's `json` is seen. Before a stamp is used every one of them is read and compared again; one difference, a stamp that cannot be read, a stamp another build of the compiler wrote, or a binary that is no longer in the cache, and the command runs in full and writes the stamp anew. The standard library is not listed, since it is part of the compiler, whose build is in the key: the compiler knows its build by a digest of its own sources. A stamp is never an error: one that cannot be read or written is not used. With `LIMEN_STAMP=off` in the environment every command runs in full, and so it does with `LIMEN_CACHE=off`, which leaves no cache to keep stamps in. The commands with a stamp are `check FILE` (with `--json` too), `build` (with `--tests` and `--profile`), `run`, and `test --bench`; `check` and `test` with no FILE, `test` without `--bench`, `build --dev`, `build --emit-c`, `--coverage`, `caps`, `derive`, `eval`, `lint`, `fmt` and `doc` always run in full (`test` has a record of its own, of the tests that passed: section 12).
 - **Phase times.** With `LIMEN_PHASES=1` in the environment the compiler says on stderr how long each phase of a command took, one line each, `limen: phase NAME N ms`: `manifest` (limen.toml and the dependencies), `parse` (reading and parsing every file, with their count), `rename` (the modules made one program), `check: declarations`, `check: bodies` and `check: summary` (the type checker), `derive` (writing the conversions `@derive`, `json.encode` and the like ask for) and then `recheck: declarations`, `recheck: bodies` and `recheck: summary` (the program checked again with them in it), `caps`, `lower`, `passes` and `cgen` (the IR, the passes over it, the C), `cc` (the C compiler, or the build cache) and `stamp` (reading or writing the front-end stamp, with `hit`, `miss`, `stale`, `unreadable` or `off`). Without the variable nothing is printed and nothing is measured.
 - **`eval`, for the playground.** The compiler (`selfhost/limen.lmn`) has a command for the playground: `limen eval FILE [-- ARGS...]` checks the program as `check` does (errors end it with status 1) and then runs it by interpreting its IR after the passes C generation runs, so it runs where there is no C compiler, as in the playground beside the book, where the compiler is built to WebAssembly. It runs a program with exactly the native build's output, panics (message and place) and exit status, or refuses it before it starts: a program that uses tasks, groups, channels, `select`, calls into C, or the Net, Fs, Listen, Env, Exec or Foreign capability gets `limen eval: FILE:LINE:COL: not available in the playground: WHAT` (WHAT is `tasks`, `channels`, `select`, `calls into C` or `the Fs capability` and so on, LINE and COL where the first such use's statement starts) on stderr and status 2. Stdout, Stderr, Stdin, Clock, Rand and `root.args()` work as natively, `--seed N` included. Its stack is the playground's, not main's 1 GB: past 1,200 nested calls it stops with `limen eval: the program ran out of stack in the playground (more than 1200 nested calls)` and status 1, which neither `catch` nor `defer` sees, as natively neither sees a stack overflow.
 - **`repl`, code as you type it.** `limen repl [--grant KIND=VALUE]... [-- ARGS...]` reads entries from standard input and runs each as it comes. An entry is an expression, one or more statements, or one or more declarations (`fn`, `struct`, `enum`, `interface`, `type`, `use`), and goes on on the next line while a bracket is open or where it cannot end yet, as after `1 +`; there an empty line ends it. `root` is in scope, and `use NAME` takes a module of the working directory, a dependency or a standard one, as in a file there.
@@ -3397,10 +3544,64 @@ upat       = "_" | IDENT | tuplepat ;
   Where it cannot tell that something is no more than before, it says that it is more; and when the program was not there, or does not check with this `limen`, all of it counts as added. Without a FILE it does this for each program of the project (its files with a `main`) and, for a package, its modules. The exit status is 0, or with `--strict` 1 when a permission is added. The action `AlfonsoCampodonico/limen-lang/actions/caps` puts the Markdown on a pull request.
 - `limen derive FILE` prints what the `@derive`s of the file's own types wrote (section 4, Derive), in the order of the declarations: for each type a comment naming it and its derives, a line for each of `eq`, `ord` and `hash` saying that it is built in and nothing was written, and the `to_str`, `default` and `shape` functions as Limen (`fn default() -> Config { Config { name: "", port: 0 } }`, the function `default()` calls where a `Config` is expected; `fn shape() -> shape.Of[Config] { ... }`, the one `shape.of()` calls, in which the shape of another type with `@derive(shape)` is written `shape.of()`). In a program that does not use the `shape` module, `shape` has a line saying that nothing was written. The program must check first: with errors it prints them as `limen check` does and exits 1. A file without derives prints nothing. `limen caps` lists a derived `to_str` like any method, and not the default's function or the shape's.
 - `limen search`, `limen add` and `limen index entry` use the package index (section 18).
+- `limen compat [DIR] [--from VERSION] [--to VERSION] [--json]` compares a package with its last version and says what would break the programs that use it (section 18).
 - `limen update`, `limen remove` and `limen deps` change and show the program's packages (section 18).
 - `limen audit` finds the program's packages with known security problems (section 18).
 - `limen doc FILE|MODULE... [--std] [--all] [--html] [-o OUT]` prints documentation built from doc comments (section 2) and signatures, as Markdown, or with `--html` as one self-contained page in the design of limen-lang.org (light and dark, nothing fetched; signatures highlighted, capability types marked). An argument that is not a file names a standard library module; `--std` documents all of them. It lists `pub` items and fields (everything with `--all`), with `// private fields` in place of a struct's others; methods appear under their type, and methods on a type the module does not declare (such as `Str`) get their own section. Files are parsed, not type-checked.
 - **`gen`.** `limen gen SCHEMA [-o OUT] [--version V] [--client]` writes Limen types from a schema, as the `k8s` package's were written from Kubernetes's OpenAPI description, on stdout or into OUT: a file to keep with the program and generate again when the schema changes, not a step of the build. SCHEMA is YAML or JSON and holds either CustomResourceDefinitions (`apiextensions.k8s.io/v1`, any number of YAML documents) or one OpenAPI 3 description (`components.schemas`) or Swagger 2 one (`definitions`). For a CustomResourceDefinition, the version stored (or the one `--version` names) of each kind becomes a struct with `api_version`, `kind` and `metadata: Option[k8s.ObjectMeta]` and the other properties of its schema, a constructor that fills in the first two (`cron_tab(spec: Some(...))`), `path()` as the `k8s` package's kinds have it (namespaced or not, from the definition's `scope`), a function named by the definition's `plural` that gives the collection of its objects for `kube`'s typed calls, `pub fn crontabs(namespace: Str = "") -> kube.Collection[CronTab]` (without the parameter when the kind is in no namespace), and a `KindList` with `items`; each object inside the schema becomes a struct named from where it is (`CronTabSpec`, `CronTabSpecEnvItem` for the items of `env`). For an OpenAPI description each schema becomes a type named by the last part of its name (`io.k8s.api.core.v1.Pod` is `Pod`), and a `$ref` names that type. An object with properties is a struct with a field per property, in the schema's order, named in snake case with `@key` when that changes the name (`cron_spec: Str @key("cronSpec")`, `group_` for `group`), `Option` unless the property is required and not nullable, and a constructor taking the required fields in order and the others by name; `additionalProperties` with a schema is `Map[Str, T]`, and `true` or `{}` `Map[Str, json.Value]`; `allOf` joins its parts; `x-kubernetes-int-or-string` and the format `int-or-string` are `k8s.IntOrString`; an integer with a `minimum` or `maximum` is a refined type of its own (section 4), named as a struct made there would be (`pub type CronTabSpecReplicas = Int where 1..=10`, or `Port` for a schema called `Port`), and a string with a `minLength` or `maxLength` likewise (`Str where len 1..=63`), so decoding checks them; a string with a `pattern` is one too (`Str where matches "^v[0-9]+$"`, or `Str where len ..=20, matches "..."` with a length beside it), where a pattern that is not anchored with `^` or `$`, which a schema may match anywhere in the string, has `[\s\S]*` added at the open end, since a refined type matches the whole of it, and one that the `regex` module does not read (lookaround, `\p{L}`) or reads otherwise (`[[:alpha:]]`) stays in the comment; an exclusive bound (`exclusiveMinimum: true` beside it, or a number of its own as OpenAPI 3.1 writes it) moves the range one step in, and bounds that are not whole numbers, a range with nothing in it, or an `enum` beside them leave the type plain; a `oneOf` or `anyOf` whose branches are each a different one of string, integer, number and boolean is an enum with a variant per type and its own `@encode` and `@decode`, so in JSON and YAML it is the value itself; a schema with no type, `x-kubernetes-preserve-unknown-fields`, or a `oneOf` with objects among its branches is `json.Value`. A description becomes the comment above its type or field, and what the type does not hold (the values of an `enum`, a number's `minimum` and `maximum`, the lengths of lists and maps, a `pattern` left out of it, `format`, `default`, and a `oneOf` that only restricts an object) is on the comment's last line. A name that is taken gets a number (`ServicePort2`). The file uses `json`, `k8s` and `kube` only when it needs them, and a program using `k8s` lists the package in limen.toml (section 18). A schema it cannot read, a `$ref` to no schema of the file, and a version the definition does not have are errors, status 1. With `--client`, an OpenAPI 3 or Swagger 2 description's `paths` also become a client: `pub struct Client { net: Net, base: Str, headers: List[http.Header] }`, made by `client(net, base = ..., headers = [])`, where `base` defaults to the first server's URL (its variables at their defaults) or Swagger's scheme, host and basePath, and `headers` go with every request. When the description declares security schemes (`components.securitySchemes`, Swagger's `securityDefinitions`), the client also has `auth: List[Auth]` (`shop.client(net, auth: [shop.BearerAuth(token)])` in a program using the file as `shop`), where `pub enum Auth` has a variant per scheme, named by it in Pascal case: HTTP `bearer`, `oauth2` and `openIdConnect` hold a token sent as `Authorization: Bearer ...` (no OAuth flow is run), HTTP `basic` a user and a password, and `apiKey` a key sent as the header, query parameter or cookie the scheme names; schemes it cannot send (`mutualTLS`, other HTTP schemes) are named in its comment. Each request sends the credentials given for the schemes its operation's `security` lists (any of its alternatives), or the description's when the operation has none; `security: []` sends none, and a scheme with no credentials given sends nothing. `pub enum ApiError { Io(IoError), Status(Int, Str), Decode(Str) }` is for a request that could not be made, an answer whose status is not 2xx (with its body, not decoded), and a body that is not what the description says. When an operation documents a JSON body for a failed answer (a status, a range such as `4XX`, or `default`), `ApiError` also has `Failed(Int, T)`: the status and the body decoded as that response's type, or, when operations give several types, as `pub enum ErrorBody` with a variant per type, named by it. The response that decides is the first of the operation's that matches the status, exact statuses before ranges before `default`; a status the operation does not document, a response without a JSON body, or a body that does not decode stays `Status`. A generated type never takes the name of one of the language's own (`Error` is `ErrorType`). The client has a method per operation, named by its `operationId` in snake case or else by its method and path (`delete_items_item_id`), with its summary and description as the comment. The method takes the path parameters and the required query and header parameters in order, then a request body as `body` (`Option` unless required), then the optional parameters by name as `Option`s; a parameter's type is made as a property's is, so `limit` with a `maximum` is a refined type, and one written once for several operations (a `$ref`, or a path's own parameters) is one type named by it (`ItemId`). Path parameters are percent-encoded, a list query parameter is sent once per item, and a value that is not a string, number or boolean goes as its JSON. A JSON body is encoded with `json.encode` and any other content type is a `Str`; cookie and form parameters are left out. The result is the first 2xx response's JSON schema type, decoded, `Str` for another content type, and `()` when it has none. The file then uses `http` and `url` too, and a program calling the client grants `net` for the API's host. `--client` on CustomResourceDefinitions, or on a description without `paths`, is an error, status 1.
+- **`gen` for a custom resource's types.** `limen gen FILE.lmn... [-o OUT] [--version V]` goes the other way: it writes the CustomResourceDefinition of a kind from its Limen types, so that the types are what one edits: `limen gen app.lmn -o crd.yaml`. As with a schema, OUT is a file to keep and generate again when the types change.
+
+  ```
+  // A program that runs as a Deployment.
+  @tag("crd.short=ap")
+  pub struct App {
+      pub api_version: Option[Str] @key("apiVersion"),
+      pub kind: Option[Str],
+      pub metadata: Option[k8s.ObjectMeta],
+      pub spec: Spec,
+      pub status: Option[Status],
+  }
+
+  pub fn apps(namespace: Str = "") -> kube.Collection[App] {
+      kube.collection("example.com/v1", "App", "apps", true, namespace, |v| json.from_value(v), |x| json.to_value(x))
+  }
+
+  pub type Replicas = Int where 0..=50
+
+  pub struct Spec {
+      // The image to run.
+      pub image: Str @tag("crd.column"),
+      pub replicas: Replicas @tag("crd.default=1", "crd.rule=self >= oldSelf // replicas can only grow"),
+  }
+  ```
+
+  - The kinds are those that the file itself makes a `kube.collection` of, with plain strings, in a function whose result is `kube.Collection[App]`: that call has the group, the version, the kind, the plural and the scope. Kubernetes's own kinds, whose group has no dot, are passed over. The program must check.
+  - Several files, or several collections of one kind, are versions of it in one definition. Objects are stored in the one `--version` names, or else the first.
+  - The schema is that of the JSON a type is written as. `Int`, `Float`, `Bool` and `Str` are `integer`, `number`, `boolean` and `string`, a fixed-size integer has its range, and a refined type its `minimum` and `maximum`, its `minLength` and `maxLength` (which the API server counts in characters, and Limen in bytes) and its `pattern`; a distinct type is written as its base, with the limits of its `where`. `List[T]` is an `array`, `Map[Str, T]` an `object` with `additionalProperties`, and a struct an `object` with `properties`. An enum whose variants hold nothing is a `string` with their names as its `enum`, and one whose variants all hold one value an `object` with exactly one of them as its property; an enum with both is an error. `json.Value` is `x-kubernetes-preserve-unknown-fields`, `k8s.IntOrString` is `x-kubernetes-int-or-string`, and a type with `@encode` is what it is written as. Types of the `k8s` package go in like one's own (`Option[k8s.ResourceRequirements]`).
+  - A field is `required` unless it is an `Option` or has a default. A field with a default needs no `Option`: the API server fills it in, so the program always finds it.
+  - The comment above the struct, a field or a field's type is the `description` that `kubectl explain` shows. Those of packages are left out, as they would make the definition larger than `kubectl apply` takes. One that is still over 256 KB, such as a kind that holds several `k8s.PodTemplateSpec`, goes in with `kubectl apply --server-side`.
+  - A `status` field gives the kind its `status` subresource, and must be an `Option`, since an object has none when it is made. `@deprecated` on the struct marks the version deprecated, with its message.
+  - A type that holds itself, a secret (`secret.Secret`), a map whose keys are not `Str` and what has no JSON form are errors, status 1, with their place in the file.
+  - What a type does not say is in a `@tag`. Another word that starts with `crd.` is an error.
+
+    | On a field | |
+    |---|---|
+    | `crd.default=VALUE` | its default: the text itself for a string, and JSON for anything else, which a raw string holds as it is (`` @tag(`crd.default={}`) ``). It must be a value that the schema takes |
+    | `crd.rule=EXPRESSION // MESSAGE` | a validation rule in CEL, with what the API server says when it is false; also on any struct. There may be several |
+    | `crd.column`, `crd.column=NAME`, `crd.column=NAME: PATH` | a column of `kubectl get`, named after the field or NAME. PATH is a part of the field: `crd.column=Ready: [?(@.type=="Ready")].status` on a list of conditions. A kind with columns also gets `Age`, the last |
+    | `crd.wide`, with the same forms | a column that only `kubectl get -o wide` shows |
+    | `crd.enum=1,2,4` | the values it may have |
+    | `crd.items=1..=32` | how many items a list or a map has; either end may be left out |
+    | `crd.keys=type` | the fields that tell the items of a list apart, for server-side apply (`x-kubernetes-list-map-keys`) |
+    | `crd.set` | no item is in the list twice |
+    | `crd.format=date-time` | the `format` of a string |
+    | `crd.scale` | on the replicas asked for in `spec`, those there are in `status`, and a `Str` of `status` with the pods' selector: the `scale` subresource, for `kubectl scale` and autoscalers |
+
+    | On the kind's struct | |
+    |---|---|
+    | `crd.short=ap,app` | short names for `kubectl` |
+    | `crd.categories=all` | the categories it is listed in |
+    | `crd.convert=NAMESPACE/SERVICE:PORT` | the Service that converts between versions, with `kube.convert` (section 19, kube) |
 - **`gen` for C.** `limen gen HEADER.h --lib NAME` writes the `foreign` block (section 9) of a C library from its header, so that nobody writes it by hand: `limen gen zlib.h --lib z -o zlib.lmn`. As with a schema, OUT is a file to keep and generate again when the library changes. No C compiler is needed: the command reads the header itself, for the platform it runs on, with the macros gcc and clang predefine. The header is a path, or a name looked for among the system's headers as `#include <...>` looks for it (`CPATH` and `C_INCLUDE_PATH`, `/usr/local/include`, `/usr/include` and its directory for the platform; on macOS also Homebrew's directory and the SDK's, `SDKROOT` when it is set), after each `-I DIR`; `-D NAME[=VALUE]` defines a macro first. A program calls the functions with the grant any foreign call needs (`zlib.crc32(root.foreign, 0, data, n)`, with `--grant foreign=z`).
   - It writes what belongs to the header: what it declares, and what the files it includes with quotes or from a directory of its own private parts (`<bits/...>`) declare. A header it includes with angle brackets is read for its types; for that one's functions, run `limen gen` on it. Functions keep their C names, with the C declaration as a comment above each. Names that start with `__`, and macros that start with `_`, are the C library's own and are left out without a word.
   - Constants are functions with no parameters, `zlib.Z_OK()`: every `enum` value, and every macro whose value is a constant expression, a string or a pointer constant. Those that are true on this platform are the ones written.
@@ -3626,7 +3827,40 @@ caps = ["stdout"]
 - The index is `https://github.com/AlfonsoCampodonico/limen-index.git`, a git repository cloned each time `limen search` or `limen add` is run; each says on stderr which index it fetches. `LIMEN_INDEX` names another: a git URL, a directory (every `.toml` file at its top) or one file. Empty is the same as unset. An index that cannot be reached is an error, never an empty result.
 - `limen search [WORDS...]` lists the packages whose name or description contains every word (ignoring case), each with its description, its latest version and its capabilities. Versions compare as above, so `v1.10.0` is newer than `v1.2.0`.
 - `limen add NAME[@VERSION]` adds the latest version, or the one named (`color@1.2.0` or `color@v1.2.0`), to the nearest limen.toml (a new one in the current directory if there is none) as `NAME = { git = "URL", tag = "TAG", caps = [...] }` (with the entry's `dir`), with `caps` exactly what the index lists, and prints those capabilities: they are what you are granting. Before writing anything it fetches the tag and refuses when the tag no longer points at the indexed commit (it was moved), or when the package's code takes a capability the index does not list (the same check as E0320, with `caps` set to the index's list). It writes the checked commit to limen.lock. It never grants `foreign`: for a package that calls C it says so, and the program does not build until you add `[trust] foreign = ["NAME"]` yourself. The packages NAME brings are fetched too, at the versions the program will get, and listed; each that takes a capability gets a line in `[caps]`, which is printed as what you are granting, and one that calls C is named. When anything is wrong, neither file is written.
-- `limen index entry [DIR]`, run in a package's directory, the top of a git repository or one in it, prints the entry for the tag on the current commit: the name (limen.toml's `[package] name`, else the directory's), the URL of the `origin` remote, the directory when it is not the top, the tag and commit, limen.toml's `[package] description`, and the capabilities its functions take, computed from the code. It refuses uncommitted changes in that directory, an untagged commit, a `path` dependency outside it, and a package that does not check, which includes one that uses a package its limen.toml does not list (E0401). Publishing a version is adding that entry to the index, for example in a pull request.
+- `limen index entry [DIR]`, run in a package's directory, the top of a git repository or one in it, prints the entry for the tag on the current commit: the name (limen.toml's `[package] name`, else the directory's), the URL of the `origin` remote, the directory when it is not the top, the tag and commit, limen.toml's `[package] description`, and the capabilities its functions take, computed from the code. It refuses uncommitted changes in that directory, an untagged commit, a `path` dependency outside it, and a package that does not check, which includes one that uses a package its limen.toml does not list (E0401). Publishing a version is adding that entry to the index, for example in a pull request. When the version breaks programs that use the last compatible one (below), a warning on stderr says how; the entry is printed all the same.
+
+### What breaks the code that uses a package
+
+`limen update` takes programs to a later version with the same major number (while that is 0, the same minor one) without asking, so a version that breaks them needs another one. `limen compat [DIR]`, run in a package's directory, compares the files on disk with the package's last version, the latest version tag among the commits that the one checked out has behind it; when that commit has a version tag itself and nothing was changed since, with the version before that one.
+
+```
+$ limen compat
+These changes to `fetch` since v1.2.0 break programs that use it:
+  - `fetch.get` takes a new parameter, `tries: Int`, which has no default  (fetch.lmn:1)
+New: `fetch.put`
+
+The next version has to be v2.0.0 or later: `limen update` takes programs to a version compatible with v1.2.0 without asking.
+```
+
+- Both sides are checked as a program that uses the package checks it, and compared by their types, so a type written in another way, moved to another file with an alias left in its place, or a parameter of a generic function with another name is no change. What a function does is not compared.
+- `--from VERSION` names another version to compare with, and `--to VERSION` says which one this will be. Without it that is the tag on the commit checked out, if it has one.
+- The exit status is 1 when something breaks and the version is not known to say so: with `--to v2.0.0` after v1.2.0 it is 0. It is 2 when there is nothing to compare: not a git repository, a version that does not exist, or a side that does not check with this `limen`. A package without a version yet has status 0.
+- `--json` prints one object: `package`, `from`, `to` (or null), `new_package`, `ok` (status 0), `breaks` and `some_uses`, each a list of `{"what", "file", "line", "gone"}` (the line is the last version's when `gone`), `added`, `deprecated`, and `next_breaking`, the first version that may break.
+
+What the package's modules let others use is every `pub` item of its `NAME.lmn` and of its other modules, with their `pub` fields and methods. A change breaks the code that uses it, or only some uses of it, which are listed apart and leave the status 0:
+
+| Of | Breaks | Breaks only some uses | Breaks nothing |
+| --- | --- | --- | --- |
+| anything | gone, or no longer `pub`; another kind of thing; for fewer platforms | | new, unless it is named below; deprecated |
+| a function or method | a parameter that is new without a default or comes before older ones, gone, renamed, moved, `mut` now, of another type, or without its default; another result; a new bound on a type parameter | a new last parameter with a default, where the function is used as a value or is called with a closure after its arguments; a new `requires`; a result that is a wider type, in a `let mut` | types made generic, a bound less |
+| a type | other type parameters; `==`, an order, use as a map key or a derive lost; a capability held now | fields or variants in another order; another `@key`, number or place in a `bits` | |
+| a struct or enum | as the table of "Types that may grow" has it; a field or a variant's values of another type | | |
+| an interface | a new method without a default, a method with another signature or other parameter names, a default gone | a new method with a default, for a type with a method of that name | |
+| a refined or distinct type | a narrower range, another pattern or base; one made the other; a `where` that a distinct type gains or loses | | a wider range |
+| a type moved elsewhere with an alias in its place | where it was open to others: building it, its variants and `from`, which an alias does not have | its patterns, otherwise | types, fields and methods used through the alias |
+| the package | a capability it did not take, or C it did not call: a program has to grant it | a version of another package that is not compatible with the one it asked for; a newer `limen` | fewer of either |
+
+Where it cannot tell that two types go together, it says that the change breaks.
 
 The index also lists known security problems of its packages, in the `.toml` files of its directory `advisories`, one `[[advisory]]` table for each:
 
@@ -3658,6 +3892,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `arena` | nothing; trusted with the runtime's own helpers that open and close an arena, which change where values are kept and nothing a program can see |
 | `mmio` | a device's registers, and `foreign` to write an address to one; trusted with the runtime's own helpers that read and write registers |
 | `supervisor` | `clock`; trusted with the runtime's own helper that says where a caught panic happened |
+| `actor` | `clock`; trusted with the same helper |
 | `http` | `net` (Net, Conn), `listen` (Listener, Conn), `clock` (time limits, rate limits) and `fs` (`files`); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked or a request body that is too large |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -3668,6 +3903,8 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `mysql` | `net` and `rand` (the padding of a password under the server's key) |
 | `kube` | `net`, `listen` (`kube.fake` in tests, no other call), `fs` (the service account directory or the kubeconfig's), `env` (the API server's address), and `exec` and `clock` (a kubeconfig's exec plugin, and when its credential expires; `clock` and `rand` also for how long `keep_following` waits before it tries again, and `rand` for the WebSockets of `exec`, `start`, `connect` and `forward`); trusted with the runtime's own helpers that write a line to stderr and say where a caught panic happened, for a sync that panicked |
 | `redis` | `net` |
+| `nats` | `net`, `rand` (the subject answers come to, and how long it waits before it connects again) and `clock` (deadlines); trusted with the runtime's own helpers that put off a cancellation while tasks change what they share, and let another task go first |
+| `kafka` | `net`, `clock` (timeouts, pauses and the time of messages) and `rand` (a login's nonce, and the partition it starts with); trusted with the runtime's own helpers, for a connection's state and CRC-32C |
 | `stream` | `fs` |
 | `websocket` | `net` and `rand` (a client's masking keys) |
 | `http2` | `net`, `listen` (the server) and `clock` (`request_within`'s deadline and `Server`'s limits); trusted with the same stderr helper as `http` |
@@ -3691,7 +3928,7 @@ A module missing from the list may take nothing. `limen caps FILE --all` shows w
 - The built-in methods of the capabilities themselves (`Net.get`, `Fs.read`, `Listen.on`, ...), written in C in the native runtime. They are where the grants are enforced (host allowlists, the fs root, read-only), so there is nothing below them to check them against; they are covered by the tests.
 - The built-in methods of plain values (`Str`, `List`, `Map`, channels, ...). They take no capability, so they cannot do I/O.
 - The std modules' source. It is embedded in the compiler, not fetched, so it is as trustworthy as the compiler binary; the manifest check makes sure that what it can do stays what it declares.
-- The C libraries that std modules trusted in the manifest's `[trust]` declare in `foreign` blocks (SQLite for `sql`). Their calls need no `Foreign`, and the declarations are private to the module; the module wraps every call and keeps SQLite inside the `Fs` grant (see `sql` below). A standard library module that is not trusted cannot call C. Trusted modules may also declare the runtime's own helper library, `foreign "limen"`, which no other code may: `limen_copy(p, n)` copies C memory into `Bytes`, and a handle table (`limen_handle_new`, `_acquire`, `_release`, `_close`) keeps C pointers out of Limen values. `limen_eprint(s)` writes `s` and a newline to stderr, as `Stderr.print` does; Stderr is always granted, so it gives a module nothing a program lacks, and `http` uses it for what a server cannot return, a handler's panic. `limen_hold(1)` keeps a task that is being cancelled from stopping at a checkpoint, though not at a wait, until `limen_hold(-1)`: for changes to state that tasks share, which must not stop halfway. `limen_hash_blocks` and `limen_crc32` do the inner loops of SHA-256, SHA-1 and CRC-32 with the processor's own instructions, for `hash` and `compress`; where a processor has none they say so, and the module's own functions give the same answer. `limen_big_mul` and `limen_big_div` do the same for the products and quotients of `bigint`. A trusted module's values hold a random id from that table instead of a `Handle`, since any code can write `Handle { addr: ... }` but no code can turn an id into a pointer; an unknown or closed id is an error, and a pointer is freed only once no use of it is in progress.
+- The C libraries that std modules trusted in the manifest's `[trust]` declare in `foreign` blocks (SQLite for `sql`). Their calls need no `Foreign`, and the declarations are private to the module; the module wraps every call and keeps SQLite inside the `Fs` grant (see `sql` below). A standard library module that is not trusted cannot call C. Trusted modules may also declare the runtime's own helper library, `foreign "limen"`, which no other code may: `limen_copy(p, n)` copies C memory into `Bytes`, and a handle table (`limen_handle_new`, `_acquire`, `_release`, `_close`) keeps C pointers out of Limen values. `limen_eprint(s)` writes `s` and a newline to stderr, as `Stderr.print` does; Stderr is always granted, so it gives a module nothing a program lacks, and `http` uses it for what a server cannot return, a handler's panic. `limen_hold(1)` keeps a task that is being cancelled from stopping at a checkpoint, though not at a wait, until `limen_hold(-1)`: for changes to state that tasks share, which must not stop halfway. `limen_hash_blocks`, `limen_crc32` and `limen_crc32c` do the inner loops of SHA-256, SHA-1, CRC-32 and CRC-32C with the processor's own instructions, for `hash`, `compress` and `kafka`; where a processor has none they say so, and the module's own functions give the same answer. `limen_big_mul` and `limen_big_div` do the same for the products and quotients of `bigint`. A trusted module's values hold a random id from that table instead of a `Handle`, since any code can write `Handle { addr: ... }` but no code can turn an id into a pointer; an unknown or closed id is an error, and a pointer is freed only once no use of it is in progress.
 - Callbacks. `http.serve(l, n, handler)` calls `handler` inside std code; the handler carries only the capabilities its closure captured from your code, which appear in your signatures, not std's.
 
 ### errors
@@ -3909,6 +4146,7 @@ HTTP/1.1, plain or over TLS. The server keeps connections alive between requests
 | `struct Response { status: Int, headers, body, .. }`, `respond(status, headers, body)`, `text(status, body)`, `json(status, body)`, `html(status, body)`, `reason(status)` | a response; `text`, `json` and `html` set its Content-Type |
 | `get(net, url)`, `post(net, url, content_type, body)`, `request(net, method, url, headers = [], body = "")` | `Result[Response, IoError]`; `http://` and `https://` URLs, read with the `url` module: the request names the path and query (`/` when there is no path), never the `#fragment`, which stays with the client; an IPv6 host is written in brackets (`http://[::1]:8080/`); a URL `url.parse` rejects is an error with its message. Chunked responses decoded, one connection per request. Unless `headers` has an Accept-Encoding, the request says `Accept-Encoding: gzip`, and a body sent with `Content-Encoding: gzip`, `deflate` or `zstd` is decompressed with the `compress` module (up to 64 MiB; damaged data is an error), the response then leaving out Content-Encoding and Content-Length, which describe the bytes sent |
 | `client(net) -> Client`, `c.request(method, url, headers = [], body = "")`, `c.get(url)`, `c.post(url, content_type, body)` | the same requests, from a client that keeps its connections open for the next request to the same server, which then waits for no TCP or TLS handshake. Copies of a `Client` share the connections (at most 16 idle ones are kept), and tasks may use it at once: each connection carries one request at a time. A connection the server closed in the meantime is replaced. When it closes one just as a request leaves, the request is sent again on a new connection, except a POST or a PATCH, which the server may have acted on: that is `Err(Failed("http: connection closed before the response"))` |
+| `c.guarded(guard) -> Client`, `guard(clock) -> Guard`, `struct Guard { try_ms, all_ms, tries, wait_ms, max_wait_ms, fails, of, open_ms, report }` | the client, with time limits, asking a server that fails again after a wait, and leaving one alone that keeps failing (below) |
 | `request_fold(net, method, url, headers, body, init, f)` | `Result[(Response, T), IoError]`: the body is passed to `f: fn(T, Str) -> T` piece by piece as it arrives instead of being held in memory, as it was sent (not decompressed: it asks for no encoding unless `headers` does); the response comes back with an empty body |
 | `request_lines(net, method, url, headers, body, f)` | `Result[Response, IoError]`: for a stream that may never end (a Kubernetes watch, server-sent events, a log follow), each line of a 2xx body is passed to `f: fn(Str) -> Bool` as soon as it has arrived, without its `\n` or `\r\n`; `f` returns `false` to stop, and the connection is closed. Any other status is returned with its whole body, and `f` is not called |
 | `serve_forever(listener, handler) -> IoError` | serve every connection in its own task until the listener is closed (by another task holding it) or fails; returns that error. The tasks are an `interleaved` group (section 10): what a handler prints goes out at once |
@@ -4096,10 +4334,12 @@ let files = http.upstream(root.net, "http://files:8080")?
 http.server(root.clock).serve_calls_until(l, stop, |mut c: http.Call| pass(files, mut c))?
 ```
 
-- A `Call` has the `request`, with an empty `body`; `client`, the address of who asks; and `body`, an `http.Body` as above. `c.whole()` reads the body and gives the request with it, for a handler that takes one (`c.respond(app(c.whole()?))`); one that is too large it answers itself. `c.send_head(status, headers, length)` starts the answer, `c.send(data)` sends a piece and `c.finish()` ends it; without a `length` the answer is chunked. The head leaves with the first piece, or by `c.flush()`. `c.respond(response)` answers with a whole response. The server writes Connection, Date and the length itself, and refuses headers that would say the length another way.
+- A `Call` has the `request`, with an empty `body`; `client`, the address of who asks; and `body`, an `http.Body` as above. `c.whole()` reads the body and gives the request with it, for a handler that takes one (`c.respond(app(c.whole()?))`); one that is too large it answers itself. `c.send_head(status, headers, length)` starts the answer, `c.send(data)` sends a piece and `c.finish()` ends it; without a `length` the answer is chunked. The head leaves with the first piece, or by `c.flush()`. `c.respond(response)` answers with a whole response. The server writes Connection, Date and the length itself, and refuses headers that would say the length another way. `c.body.arrived()` says whether the next piece of the body, or its end, would come without a wait.
 - A handler that panics or returns an error before its answer began has 500 sent for it. After that the connection is cut, which tells the client that the answer is not whole. `body_ms` and `write_ms` limit each wait, `conn_ms` the whole connection.
 - `c.take() -> Result[(Conn, Str), IoError]` gives the connection, and what the client sent after its request, for a protocol that goes on in place of HTTP, such as after a 101. The server closes the connection when the handler returns.
 - An `Upstream` is one server, with up to `idle` connections kept open for the next requests. `up.open` sends a request; one with a body gives its `length` or `chunked: true`, and then `x.send(data)` and `x.finish()`. `x.head()` waits for the status and headers, `x.read()` gives the next piece of the answer and `""` at its end, `x.arrived()` says whether that would come without a wait, and `x.end()` is called when done: it keeps the connection if the exchange was complete, and closes it otherwise. After a 101, `x.take()` is as for a `Call`.
+- Both ends also work over HTTP/2, with the same handler: `http2`'s `serve_both_until` gives it a `Call`, and `http2.upstream` an `Upstream` (section on `http2`). There `c.body.trailers()` and `x.trailers()` are the header fields that came after the body, once it was read to its end, `c.finish(trailers)` and `x.finish(trailers)` send some (HTTP/1.1 leaves them out), `c.request.version` is `"HTTP/2"`, and `take` is an error, as is a 101. `c.wait_gone()` returns once an HTTP/2 client wants no answer any more, for a task beside the one that answers; over HTTP/1.1 it waits until it is cancelled.
+- For a module that speaks another version of HTTP, as `http2` does: `http.upstream_by(net, url, by)` is an `Upstream` whose requests go by the `http.Carrier` that `by` gives, `s.answer_by(c, request, length, wire, handler)` answers a request that came over an `http.Wire`, and `s.serve_calls_after(c, text, told, handler)` is `serve_calls` once `text` was read from the connection.
 - `until: Some((clock, moment))` is when the exchange must be over, and `x.until` changes it. Past it every wait is an error that starts with `timed out after`.
 - One task may send while another reads, each with a copy of the `Exchange`. The answer can be there before the sending task has seen that its last piece left, so wait for that task a moment before you cancel it: `c.body` goes on to the next request only if the task that read it to the end gives it back. A kept connection that the server closed as the request left is replaced by a new one, if the request has no body and is not a POST or PATCH.
 - `multipart` writes a form as `form` reads it. Names may hold anything: `"` and the ends of lines are written `%22`, `%0D` and `%0A`, as browsers do, and read back.
@@ -4118,6 +4358,36 @@ let handler = http.cors(|r| http.route(r, routes), ["https://app.example.com", "
 - It keeps nothing out: a client that is no browser never asks, and the request of an origin that is not allowed still runs, without the page seeing the answer. `from_other_site` is for that.
 
 `compressed` compresses answers of `min` bytes or more that are text, JSON, a script, XML, SVG or WebAssembly, with what the request's Accept-Encoding takes: zstd, which makes them smaller in less time and which most browsers take, or gzip. `gzipped` only makes gzip. They leave alone an answer that has a Content-Encoding, a 206, and one whose Cache-Control says `no-transform`. A strong `ETag` becomes a weak one (`W/"..."`), so compare `If-None-Match` without the `W/`, as `files` does. Leave out pages that show a secret beside something the sender chose: how well they compress tells the two apart (BREACH). Around both, `http.cors(http.compressed(handler), origins)`.
+
+#### Servers that fail or are slow
+
+A plain client waits for an answer as long as it takes, and asks once. `guarded` keeps a program from being held up by a server it depends on:
+
+```
+let c = http.client(root.net).guarded(http.guard(root.clock))
+let r = c.get("http://prices/today")?
+```
+
+- **Time limits.** A try that takes longer than `try_ms` is given up, and a request is over after `all_ms`, its tries and waits together: `Err(TimedOut(..))`.
+- **Trying again.** A try that gets no answer, or 429, 502, 503 or 504, is made again, up to `tries` in all. Before it the client waits up to `wait_ms`, doubled each time up to `max_wait_ms`, and at random from half of that to all of it, so that programs which failed together do not come back together. A `Retry-After` that asks for more is followed. When there are no more tries, or no time left for the wait, the last answer or error is the result.
+- **What is sent once.** The server may have acted on a request that got no answer, so a POST or a PATCH is made again only if none of it was sent (the connection was refused, say) or it has an `Idempotency-Key` header, by which a server that keeps them (`idempotency`, below) knows it has seen it. Its 409 with a `Retry-After`, which says that the first is still being carried out, is asked again too. Other methods must be safe to repeat, as HTTP says they are.
+- **Leaving a server alone.** Once `fails` of the last `of` tries of a server got no answer or a 5xx, requests to it are `Err(Refused(..))` at once for `open_ms`: the program does not wait for what will not come, and the server gets room to recover. Then one request is let through. If it goes well all are, and otherwise the server is left alone again. A server is a scheme, a host and a port.
+- What the `Net` does not allow is `Err(Denied(..))` at once, and counts for nothing. Neither does a request that the program itself gives up, by a `time.within` around it that is shorter than `try_ms`: set `try_ms` and `all_ms` instead.
+- Copies of the client share what it knows, and it is kept in memory for up to 1024 servers that failed lately. So make one client for the program, not one for each request. Each replica of a program finds out by itself.
+- `report` is called with a line for each request made again and each server left alone or asked again, for a log: `http: GET to prices:80: 503; again in 84 ms`. It names no path or query, which may hold secrets.
+- It is for `c.request`, `c.get` and `c.post`. `request_fold`, `request_lines` and `upstream` are not guarded.
+
+The fields to change, as in `{ http.guard(clock) with tries: 5 }`:
+
+| Field | Default | |
+| --- | --- | --- |
+| `try_ms` | `10s` | the longest a try may take, from connecting to the end of the answer; `0` for no limit. Raise it for large answers |
+| `all_ms` | `30s` | the longest all of a request may take; `0` for no limit |
+| `tries` | `3` | how many times a request is made at most; `1` never makes it again |
+| `wait_ms`, `max_wait_ms` | `100ms`, `5s` | the longest wait before the second try, and before any |
+| `fails`, `of` | `10`, `20` | how many of how many last tries must fail for the server to be left alone; `fails: 0` for never, and `of` is at most 62 |
+| `open_ms` | `10s` | how long it is left alone |
+| `report` | nothing | `fn(Str)`, told what happens |
 
 #### Files
 
@@ -4717,7 +4987,7 @@ k.watch("/apis/limen.dev/v1/staticsites", version, |line| ...)?
   - `.indexed(index)` on a watch keeps its objects in memory, as `.cached()` does, and the index with them, by its `name`. A watch may have several of different names. An index of another kind than the watch, or a name twice, is a panic.
   - Without that, as from `k.live()` or outside `operate`, `all_by` reads the whole collection of the index and picks, so the answer is the same.
   - An object that does not decode as a `T` is in no index, and makes each `all_by` of it a `Mismatch` rather than be missing without a word.
-- **Only the metadata.** `kube.metadata(c)` is the collection `c` as `kube.Meta`: `name`, `namespace` (`""` for a kind in none), `uid`, `labels`, `annotations`, `finalizers`, `created` (RFC 3339) and `deleting`. The API server then sends no more than the metadata, for `k.read`, `k.all`, `k.send_keys` and the watches of `operate`, which with `.cached()` keep no more either:
+- **Only the metadata.** `kube.metadata(c)` is the collection `c` as `kube.Meta`: `name`, `namespace` (`""` for a kind in none), `uid`, `labels`, `annotations`, `finalizers`, `created` (RFC 3339), `deleting` and `version` (its `resourceVersion`). The API server then sends no more than the metadata, for `k.read`, `k.all`, `k.send_keys` and the watches of `operate`, which with `.cached()` keep no more either:
 
   ```
   let watches = [kube.watch(site.sites()).cached(), kube.owned(kube.metadata(k8s.deployments()), "Site").cached()]
@@ -4774,7 +5044,7 @@ k.watch("/apis/limen.dev/v1/staticsites", version, |line| ...)?
   kube.convert(v1.sites(), v2.sites(), |old| Ok(to_v2(old)), |new| Ok(to_v1(new)))
   ```
 
-  - `limen gen crd.yaml --version v1` writes the types of one version, so each has a file.
+  - `limen gen crd.yaml --version v1` writes the types of one version, so each has a file, and `limen gen v1.lmn v2.lmn` the definition from both.
   - With three versions, two `kube.convert` are enough: `v1` becomes `v3` by way of `v2`.
   - The API server asks at `/convert/GROUP/PLURAL`, which the definition says; the program writes the `caBundle`:
 
@@ -4835,6 +5105,81 @@ match cache.get("todo:1")? {
 - Methods for the common commands: `get(key) -> Option[Str]`, `set(key, value, ttl = 0s)` (with `ttl`, an `Int[s]`, `SET ... EX`), `del(key) -> Bool`, `exists(key) -> Bool`, `incr(key, by = 1) -> Int`, `expire(key, seconds: Int[s]) -> Bool`, `ttl(key) -> Int[s]` (`-1s` for no expiry, `-2s` for no key), `publish(channel, message) -> Int` and `ping() -> Bool`. `run(words)` sends any other command, as its words, and returns the reply, a `redis.Reply` (which may gain variants, so a `match` on one needs a `_`): `Simple(Str)`, `Number(Int)`, `Bulk(Str)`, `Nil`, `Many(List[Reply])`. Each word goes as its own bulk string, so keys and values may hold any bytes. An error reply (`-ERR ...`) is `Err(Failed("redis: ..."))`.
 - A `Client` is one connection, used by one task at a time. `redis.pool(net, address, size, password = None, user = "")` (`size` a `redis.PoolSize`, `Int where 1..`) and `redis.using(pool, |c| ...)` lend connections to tasks as `postgres.pool` does. After a command that was cut short, a `Client` takes no more commands, and a pool replaces it, as `postgres`'s does, and one the server closed while it waited.
 
+### nats
+
+NATS and JetStream through their own protocol, written in Limen: no C library, and nothing to grant but the servers' hosts, `rand` and `clock`. While it is new it is **experimental**: outside the promise of section 20.
+
+```
+use nats
+
+let nc = nats.connect(root.net, root.rand, root.clock, "nats://nats.internal:4222")?
+nc.publish("orders.new", json.encode(order))?
+
+let orders = nc.subscribe("orders.*", queue: "billing")?
+while let Some(m) = orders.next()? {
+    bill(m.data)
+}
+```
+
+- `nats.connect(net, rand, clock, address, login = None, name = "", echo = true, inbox = "_INBOX", patience = 1min, report = None)` connects to the first server of `address` that answers: `host:port` or `nats://host:port`, several with commas between them (the port defaults to 4222). `tls://host` insists on TLS, with the server's certificate checked; on `nats://` TLS is used when the server asks for it. `login` is a `nats.Login`: `Password(user, password)`, `Token(token)`, `Nkey(seed)` or `Creds(text)`, the text of a `.creds` file, each secret a `secret.Secret[Str]`. An address may hold one too, `nats://user:password@host` or `nats://token@host`. A login that is refused is `Err(Denied(...))`. With `echo: false` the client's own subscriptions don't get what it publishes; `inbox` is what the subjects for answers start with.
+- A `Client` is one connection that any number of tasks use at once. It starts no task of its own: whichever task waits, for a message or an answer, reads the connection for all of them, and answers the server's pings. So a program that subscribes and then works for minutes without waiting for anything runs `nc.tend(stop)` in a task beside that, or the server takes it for dead.
+- When the connection is lost, the task that reads connects again, to another server of the address or of the cluster, and subscribes again to what was subscribed. A call that needs the connection waits for that, for `patience` at most. `report` gets a line when the connection is lost, when there is one again, and when a handler of `serve` or `run` fails, for a log. What was published meanwhile is not sent again to who was away: NATS itself keeps nothing, JetStream does.
+- `nc.publish(subject, data, headers = [], reply = "")` sends a message. `Ok` says it is on its way; `nc.flush(within = 10s)` waits until the server has handled all that came before, and is `Err(Denied(...))` when it did not let some of it be published. `nc.publish_all(messages)` sends an `Iter[Result[(Str, Str), IoError]]` of subjects and data in few writes. Data is a `Str`, which holds any bytes. A subject with a space, a line break or an empty word, a header that would start another, and data larger than the server takes are an `Err` before anything is sent.
+- `nc.subscribe(subject, queue = "")` takes `*` for one word and `>` at the end for the rest; of the subscriptions with the same `queue`, one gets each message. `next()` waits for a `nats.Message` (`subject`, `data`, `reply`, `headers`, and `header(name)` in any case), and is None once the subscription ended; `next_within(time)` is `Err(TimedOut(...))` after that time. `stop()` ends it at once, `drain()` after what has arrived is taken. Waiting may be cancelled at any time without a message being lost. A subscription holds 524,288 messages or 64 MB for a program that is slow to take them; later ones are dropped, and `next` says so once with an `Err`.
+- `nc.request(subject, data, within = 5s, headers = [])` waits for the first answer: `Err(Refused(...))` at once when nobody subscribes to the subject, `Err(TimedOut(...))` when no answer came. `nc.respond(m, data)` answers one. `nc.serve(subject, stop, handler, queue = "", tasks = 64)` answers requests until `stop` closes, with the `Ok` of `handler`; its `Err` or panic is what the other side's `request` fails with.
+- `nc.close()` ends it: tasks that wait for messages get None.
+
+**JetStream** stores what is published. `nc.jetstream(domain = "")` gives a `JetStream`, whose errors are `IoError`s; `nats.error_code(e)` is the number JetStream gave one, or 0.
+
+```
+let js = nc.jetstream()
+js.stream("ORDERS", ["orders.>"], max_age: 24h)?
+js.publish("orders.new", json.encode(order), id: order.id)?
+
+let billing = js.consumer("ORDERS", "billing", ack_wait: 30s)?
+billing.run(root.signals.stop_requested(), |m| Ok(bill(db, json.decode(m.data)?)?))?
+```
+
+- `js.stream(name, subjects, retention = "", storage = "", max_age = 0ms, max_bytes = 0, max_messages = 0, duplicates = 0ms, replicas = 0, more = [])` makes a stream or changes the one there is. What is left out is JetStream's default for a new one and stays as it is in an old one; `more` has any other field of JetStream's configuration, by its own name, as `json.Field`s. `js.stream_info`, `js.delete_stream`, `js.purge(stream, subject = "")`, `js.message(stream, seq)` and `js.last_message(stream, subject)` do what they say.
+- `js.publish(subject, data, id = "", expect = None, headers = [], within = 5s)` waits until the message is stored, and gives a `nats.Ack` (`stream`, `seq`, `duplicate`). One with an `id` is stored once, however often it is published within the stream's `duplicates`, and is then sent again by itself when the connection is lost. With `expect`, it is stored only when that is the number of the last message on its subject. `js.publish_all(messages)` sends many without waiting for each, and is `Ok` when all are stored.
+- `js.consumer(stream, name, filter = [], start = None, ack_wait = 30s, max_tries = 0, max_unacknowledged = 0, more = [])` makes or changes a durable consumer. `start` is a `nats.Start`: `First`, `New`, `Last`, `LastOfEach`, `Seq(n)` or `At(ms)`. `run(stop, handler, tasks = 16, ahead = 0)` handles its messages, each a `nats.Delivery` (`subject`, `data`, `headers`, `stream`, `consumer`, `seq`, `tries`, `pending`, `at`), until `stop` closes: a handler's `Ok` acknowledges the message, its `Err` or panic has it given out again, after a second and then twice as long each time, up to a minute. A handler may take longer than `ack_wait`: JetStream is told that it is at it. Each message is handled at least once, and after a lost connection perhaps again. By hand: `fetch(n, within = 5s)` and `next(within = 5s)`, then `ack`, `confirm` (which waits until JetStream has it), `nak(m, delay = 0ms)`, `term` or `working`. `progress()` says how far it is, and `js.delete_consumer(stream, name)` deletes it.
+- `js.bucket(name, history = 0, ttl = 0ms, max_bytes = 0, storage = "", replicas = 0, more = [])` makes or changes a bucket of keys and values. `get(key)` is an `Option[nats.Entry]` (`key`, `value`, `revision`, `at`, `deleted`); `put`, `create` (the key must have no value) and `update(key, value, revision)` (the revision must be its last) give the new revision, and the last two `Err(AlreadyExists(...))` when that is not so; `delete`, `purge`, `keys(filter = ">")`, `history(key)`, and `js.delete_bucket(name)`. `watch(filter = ">")` gives the value of every key and then each change: `next()`, `next_within(time)`, `caught_up()`, whether the values of the start are through, and `stop()`.
+
+It is written for servers from 2.10 on. Not here: consumers that push or that are ordered (a durable one or `watch` does), object stores, and NATS over WebSocket.
+
+### kafka
+
+Kafka through its own protocol, written in Limen: no C library, and nothing to grant but the brokers' hosts. For Kafka 2.4 and later and for what speaks its protocol; tested against Kafka 4.1 and 3.9 and Redpanda, and in one group with Java's client and Go's franz-go. It is new, and outside the promise of section 20 for now.
+
+```
+use kafka
+
+let k = kafka.connect(root.net, root.rand, root.clock, "kafka.shop.svc:9092")?
+k.send("orders", kafka.message(json.encode(order), key: Some(order.customer)))?
+
+let c = k.consumer("billing", ["orders"], report: Some(|e: kafka.Event| root.stderr.print(e.line())))
+c.run(root.signals.stop_requested(), |r| {
+    let order: Order = json.decode(r.value)?
+    bill(order)
+})?
+```
+
+- `kafka.connect(net, rand, clock, brokers, tls = false, login = None, weak_login = false, packing = None, timeout = 30s, max_batch = 900000, name = "limen", rack = "")` asks the cluster who its brokers are through one of `brokers`, `host:port` or several with commas between (the port defaults to 9092), and checks that they have the requests it makes. The program needs a `net` grant for every broker, by the names the brokers give themselves (`advertised.listeners`). `tls` connects with TLS, certificates checked; `net.trusting(ca)` and `net.presenting(cert, key)` bring a CA or a certificate of your own. Any number of tasks may use a `Client` at once. `k.close()` closes its connections.
+- Logins (SASL): `kafka.plain(user, password)`, `kafka.scram_sha256(user, password)`, `kafka.scram_sha512(user, password)`, with a `secret.Secret[Str]`, and `kafka.token(|| ...)` (OAUTHBEARER), whose function gives the token for each new connection. `plain` and `token` send what others could read, so without `tls` they are an `Err` unless `weak_login` is `true`. A login that the brokers let last only so long is made anew before it ends. There is nothing that makes the tokens of a cloud's IAM (Amazon MSK's, say): the function has to.
+- `k.send(topic, m) -> Result[Sent, IoError]` returns the message's `partition` and `offset` once every in-sync replica has it (`acks=all`). `k.send_all(topic, messages)` sends many at once and returns where each was put. What tasks send to one partition at the same time shares a batch, so many tasks sending one message each are quick too. A batch whose answer was lost goes again under its number (Kafka's idempotent producer), so it is there once and in order. An `Err` after `timeout`, or a cancelled task, leaves open whether the message is there. `packing` is how batches are packed: `Some(kafka.Zstd)` or `Some(kafka.Gzip)`. `max_batch` must not be more than the topics' `max.message.bytes`.
+- `kafka.message(value, key = None, headers = [])` makes a message; values and keys may hold any bytes. Messages with one key go to one partition, the same one as with Java's client; those without go to the partitions in turn. `{ m with partition: Some(3) }` and `{ m with time: Some(t) }` set what else there is. `kafka.tombstone(key)` has a compacted topic forget the key.
+- `k.consumer(name, topics, start = None, sharing = None, session = 45s, grace = 20s, report = None)` is a consumer of the group `name`, and `c.run(stop, |r| ...)` gives the handler one `Record` after the other until `stop` closes. Each partition has a task of its own, so messages of one partition are handled in order and those of several at once. `c.run_batches(stop, |rs| ...)` gives all that has come of a partition, up to about a megabyte, in one call.
+  - A message is done when the handler returns `Ok`. What is done is kept in Kafka every second, when a partition goes to another consumer, and at the end. So every message is handled at least once: after a crash the last second's messages come again.
+  - After an `Err` the handler gets the same message again, after half a second at first and 30 at most, and the partition waits for it. To set aside a message that can never be handled, send it to another topic or log it, and return `Ok`. A panic ends `run` and is passed on.
+  - When `stop` closes, or a partition is taken away, the handler at work has `grace` to end, and is then cancelled. A consumer that is not heard of for `session` loses its partitions.
+  - `start` is where a partition begins that the group has not read from: `Some(kafka.Latest)`, or from its first message. A partition added to the topic while the consumer runs is read from its first message in either case.
+  - `sharing` is how the group shares out partitions: `Sticky`, unless given, moves only those that have to move, and is the `cooperative-sticky` of other clients, which Java's has on by default; `Some(kafka.Range)` is for a group whose other consumers know only `range`.
+  - `run` goes on trying while brokers are away, and returns an `Err` only for what trying does not help: a topic that does not exist, a login that is refused. `report` hears of everything else, as an `Event` (`Gained`, `Gave`, `Failing`, `Skipped`, `Trouble`, and more may come): `e.line()` is its line for a log, and `e.is_failure()` whether a person should look at it.
+- A `Record` has `topic`, `partition`, `offset`, `time`, `key`, `value`, `deleted` (a tombstone, whose `value` is `""`) and `headers`; `r.header(name)` finds one. Every way of packing that Kafka has can be read (gzip, Snappy, LZ4, Zstandard), each batch's checksum is checked, and messages of transactions that were given up are left out. With `rack`, a consumer reads from a replica in its own zone where the brokers allow it (`replica.selector.class`).
+- Without a group: `k.read(topic, partition, offset, wait = 500ms)` returns messages from `offset` on, `[]` when none came within `wait`; `k.spans(topic)` is each partition's `first` and `next` offset, and `k.offsets_at(topic, time)` the first offset of that time or later.
+- `k.topics()`, `k.create_topic(name, partitions = 0, replicas = 0, settings = [])` (0 is the brokers' default; a topic that exists is `Err(AlreadyExists(...))`), `k.delete_topic(name)`, and `k.lag(name, topic)`, how many messages a group has before it in each partition. `kafka.error_code(e)` is the number of Kafka's error in an `IoError`, if it has one.
+- Not supported: sending in transactions, the newer group protocol of KIP-848 (`group.protocol=consumer`), and static membership (`group.instance.id`).
+
 ### stream
 
 Files larger than memory, a piece at a time, in constant memory. `lines` and `chunks` return an `Iter` (section 6) that a `for` loop or `take`, `filter` and `map` read; the others fold: it hands every piece to `f` with what `f` returned for the piece before, from `init`, and returns what `f` returned last (or the reading error). The file is read with `fs.read_at`, so nothing stays open between pieces.
@@ -4876,7 +5221,8 @@ c.close()
 - `c.open(method, path, headers) -> Result[Exchange, IoError]` starts a request whose body is sent, and whose response is read, as they go, on a stream of its own; the headers are checked as for `request`. `x.send(data)` sends a piece of the body as the windows allow, `x.close_send()` ends it, `x.head()` waits for the response's status and headers, `x.read()` is the next piece of the response's body as it came (`None` at its end), and `x.trailers()` the fields after it once `read` gave `None`. `x.end()` forgets the stream, resetting it (CANCEL) if the server is still sending; call it once done, however the exchange went. `c.open_within(clock, ms, method, path, headers)` ends every wait of the exchange `ms` from when it opened, with `Err(TimedOut("http2: timed out after MS ms"))`. What arrives is held until it is read, at most 64 MB at a time on a stream.
 - `c.usable(clock) -> Bool` is whether new requests can be made on the connection: it reads what the server has sent by now, without waiting, so it knows of a GOAWAY or a closed connection that came while no request was under way. `http2.unprocessed(e) -> Bool` is whether the error of a request says that the server did nothing with it (REFUSED_STREAM, or a GOAWAY that leaves it out), so that it is safe to make again elsewhere. `x.ready()` is whether an exchange's `read` has something without waiting.
 - `c.close()` sends GOAWAY and closes the connection.
-- Not supported: server push (turned off), priorities (ignored), the server's `SETTINGS_MAX_CONCURRENT_STREAMS` (a request past it is one the server refuses), and h2c upgrade.
+- Not supported: server push (turned off), priorities (ignored), and h2c upgrade. Nor does a request wait when as many run as the server takes at once (`SETTINGS_MAX_CONCURRENT_STREAMS`): it is an error that `http2.unprocessed` knows.
+- `http2.upstream(net, clock, url, name = "") -> Result[http.Upstream, IoError]` is the server of `url` for requests whose bodies, and whose answers', go through in pieces, as `http.upstream` is over HTTP/1.1. An `http://` server must be known to speak HTTP/2. Requests share a connection, and another one is opened when the server takes no more on those there are. An answer is taken from the server as it is read, at most 256 KB ahead. A request without a body goes out again, once, when its connection ends before the answer begins, unless it is a POST or a PATCH, or when the server says that it did nothing with it. `name` is as for `http.upstream`.
 
 The server answers each request in a task of its own:
 
@@ -4887,11 +5233,12 @@ let l = (root.listen.offering(["h2"])?).on_tls("127.0.0.1:8443", cert, key)?
 let e = http2.server(root.clock).serve_forever(l, |r| http2.text(200, "hello {r.path}"))
 ```
 
-- `http2.server(clock) -> Server` holds a connection's limits: `idle_ms` (60 s) with no request on it, `wait_ms` (30 s) for one wait on the client (more of a body, room to send, a write), `max_streams` (128) requests at once, and `max_body` (64 MB) for a body read whole, and `log_panics` (`true`) for the line a handler that panics writes to stderr. Change them with `with`; `0` turns a time limit off. `s.serve_conn(c, handler)`, `s.serve_calls(c, handler)` and `s.serve_forever(l, handler)` serve within them; the functions of the same names have no time limits, so use a `Server` for anything that listens on a network.
-- Stopping cleanly: `s.serve_until(listener, stop, handler) -> Result[(), IoError]` and `s.serve_calls_until(listener, stop, handler)` are `serve_forever` and `serve_calls` until `stop: Chan[()]` closes or gives a value (`root.signals.stop_requested()`, say), through `http.accept_until`: the listener is closed, so new connections are refused, and each connection sends GOAWAY with NO_ERROR naming the last stream it took, refuses streams that start after it (REFUSED_STREAM, which a client may send again on another connection), lets the requests under way finish, and closes once the last has ended. What is still running `stop_ms` (a `Server` field, 25 s) after the stop is cancelled; `0` waits for ever. Each returns once every connection has ended: `Ok(())`, or the error that stopped accepting. A `serve_calls_until` handler whose stream has no end of its own (a subscription) captures `stop` too and finishes there, or is cut off after `stop_ms`. The `http2` client reports a request refused this way as `Err(Failed("http2: the server is going away (NO_ERROR): no new requests"))`.
+- `http2.server(clock) -> Server` holds a connection's limits: `idle_ms` (60 s) with no request on it, `wait_ms` (30 s) for one wait on the client (more of a body, room to send, a write), `max_streams` (128) requests at once, and `max_body` (64 MB) for a body read whole, `window` (65,535 bytes) for how much of each body may come before it is read, and `log_panics` (`true`) for the line a handler that panics writes to stderr. Change them with `with`; `0` turns a time limit off. `s.serve_conn(c, handler)`, `s.serve_calls(c, handler)` and `s.serve_forever(l, handler)` serve within them; the functions of the same names have no time limits, so use a `Server` for anything that listens on a network.
+- Stopping cleanly: `s.serve_until(listener, stop, handler) -> Result[(), IoError]` and `s.serve_calls_until(listener, stop, handler)` are `serve_forever` and `serve_calls` until `stop: Chan[()]` closes or gives a value (`root.signals.stop_requested()`, say), through `http.accept_until`: the listener is closed, so new connections are refused, and each connection tells its client to start no more requests: GOAWAY with NO_ERROR and a PING. Requests that were on their way are still taken. Once the client has answered the PING, the connection sends a GOAWAY naming the last stream it took, refuses streams that start after it (REFUSED_STREAM, which a client may send again on another connection), lets the requests under way finish, and closes once the last has ended. What is still running `stop_ms` (a `Server` field, 25 s) after the stop is cancelled; `0` waits for ever. Each returns once every connection has ended: `Ok(())`, or the error that stopped accepting. A `serve_calls_until` handler whose stream has no end of its own (a subscription) captures `stop` too and finishes there, or is cut off after `stop_ms`. The `http2` client reports a request refused this way as `Err(Failed("http2: the server is going away (NO_ERROR): no new requests"))`.
+- HTTP/1.1 and HTTP/2 on one port, with one handler: `s.serve_both_until(listener, stop, one, handler)` serves each connection in the version its client speaks. That is HTTP/2 when the two agreed on it (`root.listen.offering(["h2", "http/1.1"])`), or when its first bytes are HTTP/2's, and HTTP/1.1 otherwise. `handler` takes an `http.Call`, as `http.serve_calls` has it. `s` has the limits of an HTTP/2 connection, and `one`, an `http.Server`, those of an HTTP/1.1 one and the `max_body` of `c.whole()` for both. `s.serve_both(c, one, handler)` is for one connection.
 - `http2.serve_conn(c, handler: fn(Request) -> Response) -> Int` serves one connection until the client closes it, reading each request whole, and returns how many requests it answered. The connection is one that agreed to `h2` (`Listen.offering`) or a plain one whose client speaks HTTP/2 from its first byte. `http2.serve_forever(l, handler)` does it for each connection a listener accepts and returns the error that stopped it. A handler that panics, or whose response HTTP/2 has no place for (a `Connection` header, a line break in a value), is a 500; a body over `max_body` is a 413. A handler that panics, here or in `serve_calls`, writes `http.panic_line` to stderr, as in `http`, unless the `Server`'s `log_panics` (`true` by default) is `false`.
 - `http2.Request` has `method`, `path`, `scheme`, `authority`, `headers` (lower-case names, the pseudo-headers left out, `cookie` fields joined), `body` and `trailers`; `r.header(name)` finds one. `http2.respond(status, headers, body, trailers = [])` and `http2.text(status, body)` make a `Response`, with `content-length` added when it is not given, and `http2.new_request(method, path, headers, body)` a `Request` to call a handler with, in a test say; both types may gain fields. No body is sent for HEAD, 204 or 304.
-- `http2.serve_calls(c, handler: fn(Call) -> Result[(), IoError])` is for handlers that read and write as they go. `call.request` is the head; `call.read()` is the next piece of the body, `None` at its end, and gives the client room to send more; `call.body()` is the rest of it whole, and `call.trailers()` what came after it. `call.send_head(status, headers = [])`, then `call.send(data)` as often as wanted, waiting for the client's windows, then `call.finish(trailers = [])`. One task may read while another sends. A handler that returns an `Err`, panics or does not finish resets the stream (INTERNAL_ERROR). `call.wait_gone()` waits until the client has given the call up, or its connection ended: for an answer that goes on for as long as the client wants it, in a task beside the one that sends.
+- `http2.serve_calls(c, handler: fn(Call) -> Result[(), IoError])` is for handlers that read and write as they go. `call.request` is the head; `call.read()` is the next piece of the body, `None` at its end, and gives the client room to send more; `call.body()` is the rest of it whole, and `call.trailers()` what came after it; `call.ready()` says whether `read` would give something without a wait. `call.send_head(status, headers = [])`, then `call.send(data)` as often as wanted, waiting for the client's windows, then `call.finish(trailers = [])`. One task may read while another sends. A handler that returns an `Err`, panics or does not finish resets the stream (INTERNAL_ERROR). `call.wait_gone()` waits until the client has given the call up, or its connection ended: for an answer that goes on for as long as the client wants it, in a task beside the one that sends.
 - `http2.serve_raw(l, handler: fn(Raw, mut Reply))`, for servers that must be as fast as they can be, answers a connection's requests in the task that reads it, one after another in the order they came, where the functions above start a task for each: a handler that waits holds up the requests behind it on its connection. The answers to all that one read brought go out in one write. `r.method()`, `r.path()`, `r.authority()`, `r.headers()` and `r.header(name) -> Option[Str]` are the request, and `r.body` its body, a `Str`, whole. The handler answers once, with `out.send(status, content_type, body, trailers = [])` or `out.send_with(status, headers, body, trailers = [])`; the server adds content-length when there are no trailers. A handler that sends nothing, or something HTTP/2 has no place for, or that panics (as it does when it sends twice), is a 500. `http2.serve_raw_conn(c, handler) -> Int` serves one connection, and `s.serve_raw`, `s.serve_raw_conn` and `s.serve_raw_until(l, stop, handler)` serve within the limits of the `Server` `s`. Requests are read as strictly as by `serve_conn`. The same handler does for `http3.serve_raw`.
 - `http2.raw(r: Request) -> Raw` makes a request for a raw handler by hand, and `http2.ask(raw, handler) -> Reply` is what the handler answers to it, with no connection, as a test may want: `reply.answer() -> Response` is that answer as a client would have it, without the content-length the server adds, and `reply.parts()` its `(status, content type, headers, body, trailers)`.
 - A malformed request (pseudo-headers missing, repeated or out of place, upper-case or connection-specific names, a body that is not as long as its `content-length`) resets its stream; a request past `max_streams` is refused (REFUSED_STREAM, safe to send again). A frame the protocol does not allow ends the connection with GOAWAY, as do a header block over 64 KB and a client that resets 1000 more requests than it lets be answered. A connection with no request on it for `idle_ms` gets GOAWAY and is closed, whatever PINGs it sends. The server never panics on what a client sends.
@@ -5037,12 +5384,13 @@ Binary data as text of 64 characters, four for every three bytes (RFC 4648). The
 
 ### hash
 
-Cryptographic hashes of `Bytes`: SHA-256 (FIPS 180-4) and HMAC-SHA-256 (RFC 2104) for checksums, signatures and keys, and SHA-1 and MD5 only for formats that still name them (git object ids, TOTP, ETags), since both are broken for security. Digests are `Bytes`; the `_hex` functions give lowercase hex, as `shasum` prints it. Pure functions, written in Limen with 32-bit words in `Int`s; natively SHA-256 runs at about 200 MB/s.
+Cryptographic hashes of `Bytes`: SHA-256 and SHA-512 (FIPS 180-4) and HMAC (RFC 2104) with them for checksums, signatures and keys, and SHA-1 and MD5 only for formats that still name them (git object ids, TOTP, ETags), since both are broken for security. Digests are `Bytes`; the `_hex` functions give lowercase hex, as `shasum` prints it. Pure functions, written in Limen with 32-bit words in `Int`s; natively SHA-256 runs at about 200 MB/s.
 
 | Item | Meaning |
 | --- | --- |
 | `sha256(data) -> Bytes`, `sha256_hex(data) -> Str` | the 32-byte digest: `sha256_hex("abc".to_bytes())` is `"ba7816bf...f20015ad"` |
 | `hmac_sha256(key, data) -> Bytes`, `hmac_sha256_hex(key, data)` | the MAC of `data` under `key`, any length of key (one over 64 bytes is hashed first, as the RFC says) |
+| `sha512(data) -> Bytes`, `sha512_hex(data)`, `hmac_sha512(key, data)` | SHA-512: 64 bytes, all at once only |
 | `sha1(data)`, `sha1_hex(data)`, `hmac_sha1(key, data)` | SHA-1: 20 bytes |
 | `md5(data)`, `md5_hex(data)` | MD5 (RFC 1321): 16 bytes |
 | `blake2b256(data)`, `blake2b256_hex(data)` | BLAKE2b with a 32-byte digest and no key (RFC 7693), what limen.lock records of a dependency's files: `blake2b256_hex("abc".to_bytes())` is `"bddd813c...68d52319"` |
@@ -6057,6 +6405,70 @@ let _ = group g {
 - Once the crew has stopped or gave up, `add` returns `NotRunning`, `remove` `false` and `names` `[]`. Before it runs for the first time, they wait for it. A crew runs once at a time: a second `run_crew` beside the first panics.
 - `report` must not call `add`, `remove` or `names` on its own crew, and a child must not `remove` itself: each would wait for itself. A child that is done returns.
 
+### actor
+
+Actors: tasks that each own a state nobody else can touch, and take messages one at a time. They fit what has a name and a state of its own for a while, such as a chat room, a game, a device or a customer's session.
+
+```
+use actor
+
+enum Msg {
+    Join(Str),
+    Who(fn(List[Str])),      // a question carries the function to answer with
+}
+
+fn main(root: Root) {
+    let rooms = actor.many(root.clock, "room",
+        start: |_id: Int, _| Ok([]),
+        step: |mut names: List[Str], m: Msg, _| match m {
+            Join(name) => names.push(name),
+            Who(reply) => reply(names),
+        },
+        idle: Some(10min),
+    )
+    let stop: Chan[()] = channel(0)
+    let _ = group g interleaved {
+        g.go(|| rooms.run(stop, |e| root.stderr.print(e.line())))
+        rooms.tell(42, Join("ana"))
+        match rooms.ask(42, Who, 1s) {
+            Ok(names) => root.stdout.print("{names}"),      // ["ana"]
+            Err(e) => root.stderr.print(e.message()),
+        }
+        stop.close()
+    }
+}
+```
+
+| Item | Meaning |
+| --- | --- |
+| `many(clock, name, start, step, idle: Option[Int[ms]] = None, mailbox: Int = 64, max_restarts: Int = 3, within_ms: Int[ms] = 5s) -> Many[K, M]` | actors of one kind, one for each key that gets a message. `start: fn(K, Me[M]) -> Result[S, dyn Error]` makes the state for a key and `step: fn(mut S, M, Me[M])` changes it for a message. With `idle`, an actor that got no message for that long ends |
+| `one(clock, name, start, step, mailbox: Int = 64, max_restarts: Int = 3, within_ms: Int[ms] = 5s) -> One[M]` | a single actor, which starts with `run`. Its `start` takes only the `Me[M]` |
+| `rooms.run(stop, report, grace_ms: Int[ms] = 5s)` | runs the actors until the channel `stop` closes. `report: fn(supervisor.Event)` gets what a supervisor's does, with the actor called `room/42`. The `run` of a `One` returns `Result[(), supervisor.GaveUp]` |
+| `rooms.tell(key, m)` | sends `m`, waiting while the mailbox is full |
+| `rooms.try_tell(key, m) -> Bool` | sends `m` if there is room for it now |
+| `rooms.ask(key, make, within: Int[ms] = 5s) -> Result[R, Lost]` | sends the message that `make: fn(fn(R)) -> M` builds around the function to answer with, and waits for the answer. A variant that holds just that function is such a `make`: `rooms.ask(42, Who)`. Another is written out: `rooms.ask(42, \|reply\| Find("ana", reply))` |
+| `rooms.at(key) -> Ref[M]` | the actor for `key`, to keep or hand on, with `tell`, `try_tell` and `ask` without the key. It does not start it. A `One` has those methods too, and its `Ref` is `counter.ref` |
+| `rooms.keys() -> List[K]` | the keys of the actors there are now, in order |
+| `Lost` | why there is no answer: `TimedOut`, `Crashed(why)`, `NotStarted(why)` with the error of `start`, `Stopped`. It is an error, so `?` passes it on |
+| `me.after(wait, m)` | hands `m` to this actor's `step` once `wait` is over; `0ms` is right after this step |
+| `me.stop()` | ends this actor after this step |
+| `me.at_end(m)` | hands `m` to `step` as the last message before the actor ends, to save its state for instance |
+| `me.ref` | this actor's `Ref`, for others to send to |
+
+- **Messages are copied**, as every value is, so sender and actor share nothing. Those of one task to one actor arrive in the order it sent them.
+- **An actor does one thing at a time.** While a `step` waits, for a database for instance, its messages wait too, and other actors go on. Work that takes long and must not hold the actor up belongs in a task outside, which tells the actor the result.
+- **Starting.** The first message for a key starts its actor, and that message waits for `start`. However many tasks send at once, a key has one actor. When `start` returns `Err`, the questions that wait get `NotStarted`, the other messages are lost, and the next message tries again.
+- **Answers** can come later: keep `reply` in the state and call it in another step. Only the first call counts. An actor leaves out a question whose asker has given up, so one that is behind does not work for nobody; use `tell` for what must be done in any case.
+- **A panic** in `step` ends the state, not the actor. Who waits for an answer from it gets `Crashed` at once. The actor starts again with what `start` makes, and goes on with the messages that wait: only the one it panicked at is lost. After more than `max_restarts` panics in `within_ms`, an actor of a `many` gives up, as if its `start` had failed; the other actors do not notice. With a `one`, `run` returns `Err(GaveUp)`, also when it is `start` that fails that often, for a supervisor above or `main` to deal with.
+- **Ending.** An actor that is idle, or that called `me.stop()`, first gets the message of `me.at_end`, then ends. No message is lost over it: one that arrives meanwhile is taken by this actor or starts the next. An actor with a timer set, or with a question it has not answered, is not idle. After a panic there is no last message, so what must survive one is saved in the `step` that changes it.
+- **Stopping.** When `stop` closes, each actor takes the messages that wait for it, gets its `me.at_end`, and ends; timers are forgotten. Those not done after `grace_ms` are cancelled, as at a group's deadline (section 10). After that, `tell` does nothing, `try_tell` is false and `ask` gives `Stopped`, until `run` is called again.
+- What is sent before `run` waits for it, so start `run` in a task first: a mailbox that is full makes the sender wait.
+- **Waiting in circles.** An actor that asks itself, or two that ask each other, wait until the time is over and get `TimedOut`. Two that `tell` each other while both mailboxes are full wait for ever: use `try_tell` between actors that talk in both directions, or `me.after(0ms, m)` for an actor's message to itself, which needs no room.
+- `run` fits a supervisor: `supervisor.child("rooms", supervisor.Always, |stop| { rooms.run(stop, report); Ok(()) })`.
+- Each actor is a task, with about 14 KB of memory while it waits: 100,000 take some 1.3 GB, so give those that come and go an `idle`.
+- Actors live in one program. With several replicas of a service, each has its own actor for a key.
+- In a test, `clock: virtual Clock` (section 12) makes time limits, timers and `idle` instant.
+
 ### ui
 
 Windows on the desktop, made of the platform's own widgets: AppKit on macOS, GTK 4 on Linux. On these two it is under the promise of section 20, which says what of a window may still change. On iOS it is **experimental**, outside the promise, and may change in any release.
@@ -6431,7 +6843,7 @@ Only the latest minor release gets patch releases, security fixes included. A fi
 - The environment variables that tune the runtime, such as `LIMEN_THREADS`, `LIMEN_BLOCKING_THREADS`, `LIMEN_STACK_KB`, `LIMEN_URING` and `LIMEN_LEAKCHECK`. A release may ignore one or give it another default; a program behaves the same without them.
 - `limen eval`, `limen repl` and the playground, which run a subset of the language and may change what they refuse, and what the REPL prints.
 - Which platforms releases are built for (section 21).
-- What is marked experimental: the `ui` module on iOS and `--target ios-simulator`, film and sound in `ui`, and what is new there: `Dark`, `hovers`, `spoken` and `print`; and the `quic` module (section 19).
+- What is marked experimental: the `ui` module on iOS and `--target ios-simulator`, film and sound in `ui`, and what is new there: `Dark`, `hovers`, `spoken` and `print`; the `quic` module; and, while they are new, the `nats` and `kafka` modules (section 19).
 - How a window of the `ui` module looks: the platform's widgets, their sizes, spaces, colours and pictures, and what a newer macOS or GTK makes of them. What a view shows, the messages it sends and when, and what each grant lets the program do are covered. Where section 19 says that a platform lacks something, a release may add it.
 - `limen build --quick` (section 17), experimental too: which programs it takes, and whether the flag stays.
 - Microcontrollers, which have run in emulators and not on a real board: `device`, `chip`, `Addr` and `root.chip` (section 4, Devices), the `mmio` module (section 19), and in sections 17 and 18 the `--target` names of chips, boards and QEMU, `[board.NAME]`, `limen flash` and `limen gen` from an SVD file.

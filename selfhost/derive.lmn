@@ -54,6 +54,7 @@ use env
 use hash
 use ids
 use json
+use links
 use naming
 use typecheck
 use types
@@ -122,7 +123,8 @@ struct Gen {
     // `encode` gives a Result, as toml's does: not every value is a
     // document, and TOML has no null
     fallible: Bool,
-    // the use being expanded, for every node written
+    // where every node written is: the beginning of the module it is written
+    // into, and not the use it is for, which moves
     sp: ast.Span,
     structs: Map[Str, ast.StructDecl],
     enums: Map[Str, ast.EnumDecl],
@@ -136,6 +138,8 @@ struct Gen {
     // `cyclic`'s and `plain`'s answers, by type shown (`classify`)
     cyc: Map[Str, Bool],
     pln: Map[Str, Bool],
+    // what the declarations of each type say (`said`)
+    said: Map[Str, Str],
     // the functions written, in order
     out: List[ast.Item],
     subst: types.Subst,
@@ -148,13 +152,108 @@ struct Fail {
     g: Gen,
 }
 
-// What the names of the functions written for `key` (a type, or a use at a
-// type) end with, `$N` in the comments here: a digest of it. A number in the
-// order of the uses would change when a use is added before it, and the
-// object a development build keeps of another module would go on calling the
-// number it had, by then another type's function.
-fn tag(key: Str) -> Str {
-    hash.md5_hex(key.to_bytes()).slice(0, 12)
+// What the names of the functions written for `key` (the types `ts`, or a use
+// at them) end with, `$N` in the comments here: a digest of it, and of all
+// that those types' declarations lead to (`said`). A function of one name is
+// then the same function in every build of the program, whatever else has
+// changed: a development build keeps the object of its module, and those of
+// the modules that call it, by the names alone.
+fn tag(g: Gen, key: Str, ts: List[types.Ty]) -> Str {
+    let mut names: Map[Str, Bool] = map()
+    for t in ts {
+        types_in(t, mut names)
+    }
+    let said = names.keys().sort().flat_map(|n| match g.said.get(n) {
+        Some(d) => [d],
+        None => [],
+    })
+    hash.md5_hex(([key] + said).join("\0").to_bytes()).slice(0, 12)
+}
+
+// The names of the types in `t`.
+fn types_in(t: types.Ty, mut out: Map[Str, Bool]) {
+    match t {
+        TNamed(n, args) => {
+            out[n] = true
+            for a in args {
+                types_in(a, mut out)
+            }
+        },
+        TRefined(n, a) | TDistinct(n, a) => {
+            out[n] = true
+            types_in(a, mut out)
+        },
+        TList(a) | TSimd(a, _) => types_in(a, mut out),
+        TMap(k, v) => {
+            types_in(k, mut out)
+            types_in(v, mut out)
+        },
+        _ => {},
+    }
+}
+
+// The names in a type as written.
+fn names_in(t: ast.TyExpr, mut out: Map[Str, Bool]) {
+    match t.desc {
+        TyName(n, args) => {
+            out[n] = true
+            for a in args {
+                names_in(a, mut out)
+            }
+        },
+        TyFn(ps, r) => {
+            for p in ps {
+                names_in(p, mut out)
+            }
+            names_in(r, mut out)
+        },
+        TyMut(a) => names_in(a, mut out),
+        TyUnit | TyInt(_) => {},
+    }
+}
+
+// For each struct, enum and type with an `@encode` or `@decode` function, a
+// digest of what its conversions are made from: what its declaration says,
+// and those of the types it holds. Where things are written is not in it.
+fn said(structs: Map[Str, ast.StructDecl], enums: Map[Str, ast.EnumDecl], convs: Map[Str, Conv]) -> Map[Str, Str] {
+    let mut texts: Map[Str, Str] = map()
+    let mut leads: Map[Str, Map[Str, Bool]] = map()
+    for (n, s) in structs.entries() {
+        let mut to: Map[Str, Bool] = map()
+        // (every field is named here, so that one that is new is thought of)
+        let mut fields: List[Str] = []
+        for f in s.fields {
+            let ast.Field { name, span: _, ty, key, num, kind, tags, deprecated: _, public } = f
+            names_in(ty, mut to)
+            fields.push("{name}: {deriving.show_ty(ty)} {key.map(|k| k.0)} {num.map(|k| k.0)} {kind} {tags.map(|k| k.0)} {public}")
+        }
+        let bits = match s.bits {
+            Some(b) => "{deriving.show_ty(b.base)} {b.width} {b.at}",
+            None => "",
+        }
+        texts[n] = "struct {n} {s.generics} {s.embeds} {s.hides} {s.foreign.is_some()} {s.device.is_some()} {ast.derived(s.derive).map(|d| d.0)} {bits}\n" + fields.join("\n")
+        leads[n] = to
+    }
+    for (n, e) in enums.entries() {
+        let mut to: Map[Str, Bool] = map()
+        let mut variants: List[Str] = []
+        for v in e.variants {
+            let ast.Variant { name, span: _, payload, num, kind, deprecated: _, value, makes } = v
+            for t in payload {
+                names_in(t, mut to)
+            }
+            variants.push("{name} {payload.map(deriving.show_ty)} {num.map(|k| k.0)} {kind} {value.map(|k| k.0)} {makes.map(deriving.show_ty)}")
+        }
+        texts[n] = "enum {n} {e.generics} {ast.derived(e.derive).map(|d| d.0)}\n" + variants.join("\n")
+        leads[n] = to
+    }
+    for (n, c) in convs.entries() {
+        let mut to = leads.get(n) ?? map()
+        names_in(c.rep, mut to)
+        texts[n] = (texts.get(n) ?? "") + "\nby {c.gens} {c.enc} {c.dec} {c.pars} {deriving.show_ty(c.rep)}"
+        leads[n] = to
+    }
+    links.led(texts, leads.map_values(|to| to.keys()))
 }
 
 fn ex(g: Gen, d: ast.ExprDesc) -> ast.Expr {
@@ -328,7 +427,7 @@ fn lanes_of(env: List[(Str, types.Ty)], n: ast.TyExpr) -> Option[types.Ty] {
 }
 
 fn fn_item(g: Gen, name: Str, params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics: [], params, ret: Some(ret), body, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
 }
 
 fn param(g: Gen, n: Str, t: ast.TyExpr) -> ast.Param {
@@ -340,7 +439,7 @@ fn value_ty(g: Gen) -> types.Ty {
 }
 
 fn fn_gen(g: Gen, name: Str, generics: List[Str], params: List[ast.Param], ret: ast.TyExpr, body: ast.Block) -> ast.Item {
-    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
+    IFn(ast.FnDecl { name, span: g.sp, generics, params, ret: Some(ret), body, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None })
 }
 
 // What a type holds, for `cyclic`: nothing for a type converted by a
@@ -528,7 +627,7 @@ fn coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
     }
     let key = show(g, t)
     let mut g = classify(g, t)
-    let k = tag(key)
+    let k = tag(g, key, [t])
     g.names[key] = k
     let put = names_of(g, t).0
     let from = jf(g, "from${k}")
@@ -1052,7 +1151,7 @@ fn writer(g0: Gen, t: types.Ty) -> Result[(Str, Gen), Fail] {
     let mut g = g0
     let key = "text " + show(g, t)
     if let Some(k) = g.names.get(key) { return Ok((jf(g, "text${k}"), g)) }
-    let k = tag(key)
+    let k = tag(g, key, [t])
     g.names[key] = k
     let x = var(g, "x")
     let y = var(g, "y")
@@ -1204,7 +1303,7 @@ fn getter(g0: Gen, t: types.Ty) -> Result[(Str, Bool, Gen), Fail] {
     }
     let key = "read " + show(g, t)
     if let Some(k) = g.names.get(key) { return Ok((jf(g, "read${k}"), part, g)) }
-    let k = tag(key)
+    let k = tag(g, key, [t])
     g.names[key] = k
     g = classify(g, t)
     let tt = match written(g, t) {
@@ -1594,7 +1693,7 @@ fn row_coders(g: Gen, t: types.Ty, near: Bool) -> Result[((Str, Str), Gen), Fail
         }
     }
     let mut g = g
-    let k = tag(key)
+    let k = tag(g, key, [t])
     g.names[key] = k
     let reader = jf(g, "{reading}${k}")
     let writer = jf(g, "{writing}${k}")
@@ -1949,7 +2048,7 @@ fn proto_coders(g: Gen, t: types.Ty) -> ((Str, Str, Int), Gen) {
     let key = show(g, t)
     if let Some(k) = g.names.get(key) { return ((jf(g, "to${k}"), jf(g, "from${k}"), wire), g) }
     let mut g = g
-    let k = tag(key)
+    let k = tag(g, key, [t])
     g.names[key] = k
     let to = jf(g, "to${k}")
     let from = jf(g, "from${k}")
@@ -2227,7 +2326,7 @@ pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
         }
     }
     let span0 = ast.Span { file: 0, lo: 0, hi: 0 }
-    let g = Gen { q: "", vt: "", other: "", foreign: [], fallible: false, sp: span0, structs, enums, refined, convs: map(), names: map(), cyc: map(), pln: map(), out: [], subst: c.state.subst }
+    let g = Gen { q: "", vt: "", other: "", foreign: [], fallible: false, sp: span0, structs, enums, refined, convs: map(), names: map(), cyc: map(), pln: map(), said: map(), out: [], subst: c.state.subst }
     let mut convs: Map[Str, Conv] = map()
     let mut order: List[Str] = []
     let mut diags: List[diag.Diag] = []
@@ -2450,6 +2549,59 @@ pub struct Expanded {
     pub changed: Map[Int, Bool],
     pub diags: List[diag.Diag],
     pub next_id: Int,
+    // the uses, one for each function written for them
+    pub uses: List[Use],
+}
+
+// A use of a conversion, without where: what the checker knows of it is all that
+// its conversion is written from.
+pub struct Use {
+    // `json.encode`, or a method's name
+    pub form: Str,
+    // the value's type for a method
+    pub on: Option[types.Ty],
+    // the file it is in, whose private types it may convert
+    pub file: Int,
+    // the type parameters' types
+    pub insts: List[(Str, types.Ty)],
+    // the function written for it
+    pub made: Str,
+    // whether the body it is in was there
+    pub here: Bool,
+}
+
+// Whether the program has the types `u` is of, with as many parameters.
+fn has_types(structs: Map[Str, ast.StructDecl], enums: Map[Str, ast.EnumDecl], refined: Map[Str, Bool], u: Use) -> Bool {
+    let mut todo = u.insts.map(|x| x.1)
+    while let Some(t) = todo.pop() {
+        match t {
+            TNamed(n, args) => {
+                let takes = match (structs.get(n), enums.get(n)) {
+                    (Some(s), _) => s.generics.len(),
+                    (_, Some(e)) => e.generics.len(),
+                    _ => {
+                        return false
+                    },
+                }
+                if takes != args.len() {
+                    return false
+                }
+                todo = todo + args
+            },
+            TRefined(n, a) | TDistinct(n, a) => {
+                if !refined.contains(n) {
+                    return false
+                }
+                todo.push(a)
+            },
+            TList(a) | TSimd(a, _) => todo.push(a),
+            TMap(k, v) => {
+                todo = todo + [k, v]
+            },
+            _ => {},
+        }
+    }
+    true
 }
 
 // Keeps what `x` says of the use `e`, and gives the conversions written so
@@ -2483,7 +2635,14 @@ fn put(x: Converted, e: ast.Expr, mut wrappers: Map[Str, Str], mut rewrites: Map
 // that nothing names keeps its uses as they are, since a unit of a
 // dependency has only what is called (lower.lower_unit): a package may then
 // hold the conversions of hundreds of types, and a program pays for its own.
-pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], shape: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv], deps: List[Str] = []) -> Option[Expanded] {
+// `called`: those of them that bodies left out of `items` call.
+//
+// `also`: uses in those bodies, whose conversions are written too; one that no
+// longer can be is left out.
+//
+// With `names`, for a build that has the conversions' code already, only the
+// functions the uses call are written, and with no more than a panic in them.
+pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: List[Str], proto: Option[Str], grpc: Option[Str], shape: Option[Str], items: List[ast.Item], c: typecheck.Checked, convs: Map[Str, Conv], deps: List[Str] = [], called: List[Str] = [], also: List[Use] = [], names: Bool = false) -> Option[Expanded] {
     let mut structs: Map[Str, ast.StructDecl] = map()
     let mut enums: Map[Str, ast.EnumDecl] = map()
     // the prelude's types too: Result is an enum like any other
@@ -2504,7 +2663,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
         None => "",
     }
     let foreign = |ms: List[(Option[Str], Str)]| ms.map(|m| qualified(m.0, m.1)).filter(|n| n != "")
-    let mut g = Gen { q: json ?? "", vt: "Value", other: qualified(yaml, "Node"), foreign: foreign([(toml, "Value")]), fallible: false, sp: span0, structs, enums, refined: [], convs, names: map(), cyc: map(), pln: map(), out: [], subst: c.state.subst }
+    let mut g = Gen { q: json ?? "", vt: "Value", other: qualified(yaml, "Node"), foreign: foreign([(toml, "Value")]), fallible: false, sp: span0, structs, enums, refined: [], convs, names: map(), cyc: map(), pln: map(), said: map(), out: [], subst: c.state.subst }
     // yaml's conversions are json's, over yaml.Node, in the yaml module
     let mut y = { g with q: yaml ?? "", vt: "Node", other: qualified(json, "Value") }
     // toml's too, over its own Node, a toml.Value or the null TOML lacks,
@@ -2512,7 +2671,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     let mut tg = { g with q: toml ?? "", vt: "Node", other: qualified(toml, "Value"), foreign: foreign([(json, "Value"), (yaml, "Node")]), fallible: true }
     // the modules that read rows into structs, each writing its own
     // conversions, and their problems
-    let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", foreign: [], fallible: false, sp: span0, structs, enums, refined: [], convs, names: map(), cyc: map(), pln: map(), out: [], subst: c.state.subst })
+    let mut rgs = rows.map(|q| Gen { q, vt: "Value", other: "", foreign: [], fallible: false, sp: span0, structs, enums, refined: [], convs, names: map(), cyc: map(), pln: map(), said: map(), out: [], subst: c.state.subst })
     let mut rdiags: List[List[diag.Diag]] = rows.map(|_| [])
     // protobuf's, in the protobuf module
     let mut pg = { g with q: proto ?? "", vt: "", other: "", foreign: [] }
@@ -2553,6 +2712,11 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     // the dependencies' functions, whether something names each, and where
     // the expressions of each with a use are in `raw`
     let mut named_fn = plain_fns(items, deps)
+    for n in called {
+        if named_fn.contains(n) {
+            named_fn[n] = true
+        }
+    }
     let mut spans: List[(Str, Int, Int)] = []
     let mut file_of: Map[Int, Int] = map()
     for i in items {
@@ -2616,13 +2780,58 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     for x in after.sort_by(|x| x.0) {
         uses.push(x.1)
     }
+    // the uses elsewhere, as expressions that are nowhere in the program
+    let own_uses = uses.len()
+    let mut c = c
+    let mut refined: Map[Str, Bool] = map()
+    for n in if also.is_empty() { [] } else { convs.keys() } {
+        refined[n] = true
+    }
+    for u in also {
+        if !has_types(structs, enums, refined, u) {
+            continue
+        }
+        let span = ast.Span { file: u.file, lo: 0, hi: 0 }
+        let (desc, id) = match u.on {
+            None => (EVar(u.form), next),
+            Some(t) => {
+                c.state.types[next] = t
+                (EMethod(ast.Expr { desc: EVar("self"), span, id: next }, u.form, span, []), next + 1)
+            },
+        }
+        c.state.insts[id] = u.insts
+        next = id + 1
+        uses.push(ast.Expr { desc, span, id })
+    }
+    let c = c
+    if !uses.is_empty() {
+        let told = said(structs, enums, convs)
+        // where each module the functions are written into begins
+        let mut begins: Map[Str, ast.Span] = map()
+        for i in items {
+            // (a method on one of its types may be another module's)
+            if let IFn(d) = i && !d.name.contains(":") && !d.name.contains("$") {
+                begins[module_of(d.name)] = ast.Span { file: d.span.file, lo: 0, hi: 0 }
+            }
+        }
+        let ready = |x: Gen| { x with said: told, sp: begins.get(x.q) ?? x.sp }
+        g = ready(g)
+        y = ready(y)
+        tg = ready(tg)
+        pg = ready(pg)
+        rgs = rgs.map(ready)
+    }
     // `shape.of()` (deriving.lmn): the types `@derive(shape)` reads, the
     // functions written for the uses whose type is made of others, by the
     // type, and those functions
     let shape_tables = deriving.tables(items)
     let mut shape_fns: Map[Str, Str] = map()
     let mut shape_out: List[ast.Item] = []
-    for e in uses {
+    let mut before = (diags, rdiags)
+    for (at, e) in uses.with_index() {
+        if at == own_uses {
+            before = (diags, rdiags)
+        }
         match e.desc {
             // `shape.of()`: pointed at the function of the type expected
             // there, `shape$User`, or at one written here that makes the
@@ -2658,10 +2867,10 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                                 (Some(name), _) => name,
                                 (_, Some(name)) => name,
                                 _ => {
-                                    let name = "{q}.of${tag(key)}"
+                                    let name = "{q}.of${tag(g, key, [t])}"
                                     shape_fns[key] = name
                                     let ret = ast.TyExpr { desc: TyName("{q}.Of", [as_written(g, e.span, t)]), span: e.span }
-                                    shape_out.push(IFn(ast.FnDecl { name, span: e.span, generics: [], params: [], ret: Some(ret), body: ast.Block { stmts: [], tail: Some(made), span: e.span }, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None }))
+                                    shape_out.push(IFn(ast.FnDecl { name, span: e.span, generics: [], params: [], ret: Some(ret), body: ast.Block { stmts: [], tail: Some(made), span: e.span }, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: None, convert: None, export: None, konst: None }))
                                     name
                                 },
                             }
@@ -2717,7 +2926,6 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                 found = true
                 let j = row_module(n) ?? 0
                 let mut sg = rgs[j]
-                sg.sp = e.span
                 // `sql`, also when the program names the module `std/sql`
                 let m = sg.q.split("/").last() ?? sg.q
                 let decode = n == jf(sg, "decode")
@@ -2784,7 +2992,6 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                 found = true
                 let j = db_module(c, recv, rgs) ?? 0
                 let mut sg = rgs[j]
-                sg.sp = e.span
                 let what = "db." + m
                 let want = if m == "all" { "List[Todo]" } else { "Option[Todo]" }
                 match known(sg, c, e, what, "say the type: `let t: {want} = db.{m}(...)?`") {
@@ -2805,7 +3012,7 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
                             None => match row_coders(sg, t, sg.structs.contains(jf(sg, "Cells"))) {
                                 Ok(((reader, columns), g2)) => {
                                     sg = g2
-                                    let w = jf(sg, "{m}${tag(key)}")
+                                    let w = jf(sg, "{m}${tag(sg, key, [t])}")
                                     sg.out = sg.out + [all_or_one(sg, w, m, t, reader, columns)]
                                     wrappers[key] = w
                                     Some(w)
@@ -2832,6 +3039,24 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
     if !found {
         return None
     }
+    if own_uses < uses.len() {
+        diags = before.0
+        rdiags = before.1
+    }
+    let mut made: Map[Str, Use] = map()
+    for (at, e) in uses.with_index() {
+        let (w, form, on) = match (rewrites.get(e.id), e.desc) {
+            (Some(EVar(w)), EVar(n)) => (w, n, None),
+            (Some(ECall(ast.Expr { desc: EVar(w), .. }, _)), EMethod(recv, m, _, _)) => (w, m, c.state.types.get(recv.id).map(|t| deep(c.state.subst, t))),
+            _ => {
+                continue
+            },
+        }
+        // (neither `shape.of()` nor `default()`, whose functions are not written here)
+        if !made.contains(w) && ast.converts(w) && shape_of != Some(form) {
+            made[w] = Use { form, on, file: e.span.file, insts: (c.state.insts.get(e.id) ?? []).map(|x| (x.0, deep(c.state.subst, x.1))), made: w, here: at < own_uses }
+        }
+    }
     // a method value whose call was rewritten keeps the checker's closure,
     // so that the rewrite is in the tree
     for v in values {
@@ -2846,13 +3071,36 @@ pub fn expand(json: Option[Str], yaml: Option[Str], toml: Option[Str], rows: Lis
         }
     }
     let items = typecheck.rewrite_items({ c.state with rewrites }, items)
+    let mut asked: Map[Str, Bool] = map()
+    for r in rewrites.values() {
+        match r {
+            EVar(w) | ECall(ast.Expr { desc: EVar(w), .. }, _) => {
+                asked[w] = true
+            },
+            _ => {},
+        }
+    }
     let mut more: List[ast.Item] = []
-    for i in g.out + y.out + tg.out + rgs.flat_map(|x| x.out) + pg.out + shape_out {
+    // (in an order that does not say which use came first)
+    let written = (g.out + y.out + tg.out + rgs.flat_map(|x| x.out) + pg.out).sort_by(|i| match i {
+        IFn(d) => d.name,
+        _ => "",
+    })
+    for i in written + shape_out {
+        let i = match i {
+            IFn(d) if names => {
+                if !asked.contains(d.name) {
+                    continue
+                }
+                IFn({ d with body: only(g, call(g, "panic", [text(g, "not written")])) })
+            },
+            _ => i,
+        }
         let i2 = ids.item(i, mut next)
         more.push(i2)
         changed[typecheck.item_file(i)] = true
     }
-    Some(Expanded { items: items + more, changed, diags: diags + rdiags.flat_map(|d| d), next_id: next })
+    Some(Expanded { items: items + more, changed, diags: diags + rdiags.flat_map(|d| d), next_id: next, uses: made.values() })
 }
 
 // When the checker made `e` a method value, `{ let $recv = x; |a|
@@ -2907,7 +3155,6 @@ struct Converted {
 fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checked, wrappers0: Map[Str, Str]) -> Converted {
     let mut g = g0
     let mut wrappers = wrappers0
-    g.sp = e.span
     // encode and to_value write, decode and from_value read; the `_value`
     // ones without the text
     let op = n.slice(g.q.len() + 1, n.len())
@@ -2933,7 +3180,7 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
     match coders(g, t) {
         Ok(((to, from), g2)) => {
             g = g2
-            let w = jf(g, "{op}${tag(key)}")
+            let w = jf(g, "{op}${tag(g, key, [t])}")
             // the types here have a form in `holds`, so they can be written
             let written_t = written(g, t) ?? te(g, TyUnit)
             let str_t = te(g, TyName("Str", []))
@@ -2985,7 +3232,7 @@ fn convert_proto(g0: Gen, n: Str, e: ast.Expr, c: typecheck.Checked, wrappers: M
     let what = if encode { "protobuf.encode" } else { "protobuf.decode" }
     let note = if encode { "convert where the type is known" } else { "say the type: `let p: Ping = protobuf.decode(b)?`" }
     match known(g0, c, e, what, note) {
-        Err(d) => Converted { g: { g0 with sp: e.span }, wrappers, rewrite: None, diag: Some(d) },
+        Err(d) => Converted { g: g0, wrappers, rewrite: None, diag: Some(d) },
         Ok(t) => proto_wrapper(g0, encode, what, e, t, wrappers),
     }
 }
@@ -2995,7 +3242,6 @@ fn convert_proto(g0: Gen, n: Str, e: ast.Expr, c: typecheck.Checked, wrappers: M
 fn proto_wrapper(g0: Gen, encode: Bool, what: Str, e: ast.Expr, t: types.Ty, wrappers0: Map[Str, Str]) -> Converted {
     let mut g = g0
     let mut wrappers = wrappers0
-    g.sp = e.span
     let key = (if encode { "protobuf.encode" } else { "protobuf.decode" }) + " " + show(g, t)
     if let Some(w) = wrappers.get(key) {
         return Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
@@ -3014,7 +3260,7 @@ fn proto_wrapper(g0: Gen, encode: Bool, what: Str, e: ast.Expr, t: types.Ty, wra
     let ((to, from, _), g2) = proto_coders(g, t)
     g = g2
     let op = if encode { "encode" } else { "decode" }
-    let w = jf(g, "{op}${tag(key)}")
+    let w = jf(g, "{op}${tag(g, key, [t])}")
     let bt = te(g, TyName("Bytes", []))
     let item = if encode {
         fn_item(g, w, [param(g, "x", written(g, t) ?? te(g, TyUnit))], bt, only(g, call(g, to, [var(g, "x")])))
@@ -3031,7 +3277,7 @@ fn proto_wrapper(g0: Gen, encode: Bool, what: Str, e: ast.Expr, t: types.Ty, wra
 fn convert_proto_of(g0: Gen, e: ast.Expr, c: typecheck.Checked, wrappers: Map[Str, Str]) -> Converted {
     let what = "protobuf.of"
     let t = match known(g0, c, e, what, "say the type: `let p: protobuf.Of[Ping] = protobuf.of()`") {
-        Err(d) => { return Converted { g: { g0 with sp: e.span }, wrappers, rewrite: None, diag: Some(d) } },
+        Err(d) => { return Converted { g: g0, wrappers, rewrite: None, diag: Some(d) } },
         Ok(t) => t,
     }
     let key = what + " " + show(g0, t)
@@ -3044,7 +3290,7 @@ fn convert_proto_of(g0: Gen, e: ast.Expr, c: typecheck.Checked, wrappers: Map[St
     let Some(EVar(dec)) = y.rewrite else { return y }
     let mut g = y.g
     let mut done = y.wrappers
-    let w = jf(g, "of${tag(key)}")
+    let w = jf(g, "of${tag(g, key, [t])}")
     let ret = te(g, TyName(jf(g, "Of"), [written(g, t) ?? te(g, TyUnit)]))
     let body = only(g, call(g, jf(g, "made"), [text(g, proto_about(g, t)), var(g, enc), var(g, dec)]))
     g.out = g.out + [fn_item(g, w, [], ret, body)]
@@ -3219,7 +3465,7 @@ fn stream_mut(items: List[ast.Item], q: Str, kind: Str, m: Str) -> Bool {
 // `request_next` on a ServerCall). Its protobuf conversion goes with
 // protobuf's, in `g0`.
 fn convert_stream(g0: Gen, q: Str, kind: Str, m: Str, e: ast.Expr, items: List[ast.Item], c: typecheck.Checked, wrappers0: Map[Str, Str]) -> Converted {
-    let mut g = { g0 with sp: e.span }
+    let mut g = g0
     let mut wrappers = wrappers0
     let what = "grpc.{kind}.{m}"
     let send = m == "send_message"
@@ -3254,7 +3500,7 @@ fn convert_stream(g0: Gen, q: Str, kind: Str, m: Str, e: ast.Expr, items: List[a
     }
     let held = if send { TUnit } else { TNamed("Option", [t]) }
     let ret = written(g, TNamed("Result", [held, TNamed(q + ".Status", [])])) ?? te(g, TyUnit)
-    let w = q + ".{m}${tag(key)}"
+    let w = q + ".{m}${tag(g, key, [t])}"
     g.out = g.out + [fn_item(g, w, params, ret, body)]
     wrappers[key] = w
     Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }
@@ -3266,7 +3512,7 @@ fn convert_stream(g0: Gen, q: Str, kind: Str, m: Str, e: ast.Expr, items: List[a
 // makes the call with `call_bytes` (or `call_bytes_within`) and decodes the
 // response. Its protobuf conversions go with protobuf's, in `g0`.
 fn convert_call(g0: Gen, q: Str, m: Str, e: ast.Expr, items: List[ast.Item], c: typecheck.Checked, wrappers0: Map[Str, Str]) -> Converted {
-    let mut g = { g0 with sp: e.span }
+    let mut g = g0
     let mut wrappers = wrappers0
     let what = "grpc." + m
     let insts = c.state.insts.get(e.id) ?? []
@@ -3309,7 +3555,7 @@ fn convert_call(g0: Gen, q: Str, m: Str, e: ast.Expr, items: List[ast.Item], c: 
     let bytes_call = ex(g, EMethod(var(g, "self"), if m == "call" { "call_bytes" } else { "call_bytes_within" }, g.sp, pass))
     let body = only(g, call(g, q + ".decoded", [bytes_call, var(g, dec)]))
     let ret = written(g, TNamed("Result", [resp, TNamed(q + ".Status", [])])) ?? te(g, TyUnit)
-    let w = q + ".{m}${tag(key)}"
+    let w = q + ".{m}${tag(g, key, [req, resp])}"
     g.out = g.out + [fn_item(g, w, params, ret, body)]
     wrappers[key] = w
     Converted { g, wrappers, rewrite: Some(EVar(w)), diag: None }

@@ -382,7 +382,7 @@ fn examples(src: Str, items: List[ast.Item], mut next: Int) -> Result[List[ast.I
                 },
             }
             let sp = ast.Span { file: 0, lo: tick, hi: tick + 3 }
-            let d = ast.FnDecl { name: "example#{out.len() + 1}", span: sp, generics: [], params: [], ret: None, body, test: Some(name), bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: example_plat(bs, lines, j + 1, items), convert: None, export: None, konst: None }
+            let d = ast.FnDecl { name: "example#{out.len() + 1}", span: sp, generics: [], params: [], ret: None, body, test: Some(name), bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public: false, bounds: [], foreign: None, deprecated: None, plat: example_plat(bs, lines, j + 1, items), convert: None, export: None, konst: None }
             out.push(ids.item(IFn(d), mut next))
         }
         k = j + 1
@@ -786,10 +786,12 @@ fn loaded(fs: Fs, std: Map[Str, Str], place: disk.Place, path: Str, text: Str, h
 // where that build found them. `files` and `placed` are the whole program's,
 // so each file has the number it had, and each module the ids and names; the
 // modules not in `full` are parsed without their bodies, or with `copies` with
-// those other modules get copies of (parser.parse_file_lazy). None when a module
+// those other modules get copies of (parser.parse_file_lazy). `embed_roots`: the
+// directories the files that a module embeds may come from, by its path; the
+// result's inputs are the embed calls, each read. None when a module
 // has a mistake or uses something else than it did: the load of the whole
 // program says what there is to say.
-pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Placed], want: Map[Int, Bool], full: Map[Int, Bool], copies: Bool, tm: Option[phases.Timer]) -> Option[Program] {
+pub fn load_part(fs: Fs, place: disk.Place, std: Map[Str, Str], files: List[diag.Source], placed: List[Placed], want: Map[Int, Bool], full: Map[Int, Bool], copies: Bool, embed_roots: Map[Str, List[Str]], tm: Option[phases.Timer]) -> Option[Program] {
     let t0 = phases.now(tm)
     let trusted = package.parse(-1, "<std>/limen.toml", std.get("limen.toml") ?? "").map(|m| m.trust) ?? []
     // (in the order `loaded` renames them)
@@ -841,9 +843,21 @@ pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Plac
         Some(v) => rename.outer_items(v.0),
         None => map(),
     }
-    let apart = par.tasks(views, |x| {
-        let (m, v) = x
-        let cx = rename.Context { module: m, mods: v, views: seen_by, own: rename.own_items(m.items), gens: [], found: map(), trusted, olds: [], outer: if m.name == "" { map() } else { outer } }
+    let mut read: List[(rename.Module, Map[Str, rename.Module], List[embeds.Call])] = []
+    let mut inputs: List[Input] = []
+    for (m, v) in views {
+        let roots = embed_roots.get(m.path)
+        let calls = if full.contains(m.file) && !rename.is_std(m) { embeds.calls(fs, place, m.path, roots, files[m.file].text, m.items) } else { [] }
+        // (the first one in its module)
+        if !calls.is_empty() && roots.is_none() {
+            return None
+        }
+        read.push((m, v, calls))
+        inputs = inputs + calls.map(|c| Embed(m.path, roots, c))
+    }
+    let apart = par.tasks(read, |x| {
+        let (m, v, calls) = x
+        let cx = rename.Context { module: m, mods: v, views: seen_by, own: rename.own_items(m.items), gens: [], found: embeds.found(calls), trusted, olds: [], outer: if m.name == "" { map() } else { outer } }
         renamed_module({ st with next_id: m.file * block() + block() / 2 }, cx, files[m.file].text, [])
     })
     let mut items: List[ast.Item] = []
@@ -863,7 +877,7 @@ pub fn load_part(std: Map[Str, Str], files: List[diag.Source], placed: List[Plac
     let packages = placed.flat_map(|p| p.package.map(|x| [(p.name, x)]) ?? [])
     let uses = views.map(|x| (x.0.file, x.1.values().map(|m| m.name)))
     let _ = phases.mark(tm, "rename", t0)
-    Some({ failed(files, []) with items: items + promoted, warnings, packages, uses, next_id, forwarders: promoted.map(rename.item_name) })
+    Some({ failed(files, []) with items: items + promoted, warnings, packages, uses, next_id, forwarders: promoted.map(rename.item_name), inputs: Some(inputs) })
 }
 
 struct RenamedModule {
@@ -1377,7 +1391,7 @@ fn defaults(f: ast.IfaceDecl) -> List[ast.Item] {
             let named = |n: Str| ast.TyExpr { desc: TyName(n, []), span: m.span }
             let this = ast.Param { name: "self", span: m.span, ty: named("Self"), default: None, mutable: f.mut_self.contains(m.name) }
             let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
-            out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None }))
+            out.push(IFn(ast.FnDecl { name: f.name + "$" + m.name, span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: [], public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None }))
         }
     }
     out
@@ -1399,7 +1413,7 @@ fn vias(f: ast.IfaceDecl) -> List[ast.FnDecl] {
             let bound = ast.Bound { name: "Self", ifaces: [ast.TyExpr { desc: TyName(f.name, f.generics.map(named)), span: m.span }] }
             let args = m.params.map(|p| if p.mutable { e(EMut(e(EVar(p.name)))) } else { e(EVar(p.name)) })
             let body = ast.Block { stmts: [], tail: Some(e(EMethod(e(EVar("self")), m.name, m.span, args))), span: m.span }
-            out.push(ast.FnDecl { name: f.name + "$" + m.name + "$via", span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: [], table: None, forall: [], contracts: cs.1, public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None })
+            out.push(ast.FnDecl { name: f.name + "$" + m.name + "$via", span: m.span, generics: ["Self"] + f.generics, params: [this] + m.params, ret: m.ret, body, test: None, bench: false, fuzz: None, virtual: [], table: None, orders: false, forall: [], contracts: cs.1, public: f.public, bounds: [bound], foreign: None, deprecated: None, plat: f.plat, convert: None, export: None, konst: None })
         }
     }
     out
@@ -1463,6 +1477,7 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
         fuzz: None,
         virtual: [],
         table: None,
+        orders: false,
         public: true,
         bounds: [],
         foreign: None,
@@ -1523,6 +1538,7 @@ fn bits_fns(s: ast.StructDecl, b: ast.Bits) -> List[ast.Item] {
         fuzz: None,
         virtual: [],
         table: None,
+        orders: false,
         public: s.public || convert.is_some(),
         bounds: [],
         foreign: None,

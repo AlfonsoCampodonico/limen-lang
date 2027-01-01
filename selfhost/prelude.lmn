@@ -81,6 +81,18 @@ fn parse(src: Str, file: Int, next: Int) -> (List[ast.Item], Int) {
     }
 }
 
+// The checked prelude for a program that `limen eval` or the REPL runs, which
+// have no tasks: `par_map` is then what its first `if` holds, a `map`.
+pub fn without_tasks(items: List[ast.Item]) -> List[ast.Item] {
+    items.map(|i| match i {
+        IFn(d) if d.name == "List::par_map" => match d.body.stmts {
+            [ast.Stmt { desc: SExpr(ast.Expr { desc: EIf(_, alone, _), .. }), .. }, ..] => IFn({ d with body: alone }),
+            _ => i,
+        },
+        _ => i,
+    })
+}
+
 // A function whose first parameter is `self` is the method `Type::name`.
 fn as_method(i: ast.Item) -> ast.Item {
     match i {
@@ -140,7 +152,7 @@ pub fn numbered(name: Str, n: Int) -> ast.StructDecl {
     let nowhere = ast.Span { file: -1, lo: 0, hi: 0 }
     let gen = (0..<n).map(|i| "T{i}")
     let fields = gen.with_index().map(|p| ast.Field { name: "{p.0}", span: nowhere, ty: ast.TyExpr { desc: TyName(p.1, []), span: nowhere }, key: None, num: None, kind: None, tags: None, deprecated: None, public: true })
-    ast.StructDecl { name, span: nowhere, generics: gen, fields, bounds: [], embeds: [], public: true, grows: None, foreign: None, deprecated: None, plat: None, derive: None, bits: None, device: None, hides: false }
+    ast.StructDecl { name, span: nowhere, generics: gen, fields, bounds: [], embeds: [], public: true, grows: None, foreign: None, deprecated: None, plat: None, derive: None, tags: None, bits: None, device: None, hides: false }
 }
 
 // The names of the built-in methods written in Limen for type `tn`.

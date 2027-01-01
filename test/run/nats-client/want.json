@@ -1,0 +1,14 @@
+{
+  "kind": "out",
+  "file": "nats-client.lmn",
+  "server": "python3 server.py",
+  "grants": [
+    "net=127.0.0.1"
+  ],
+  "args": [
+    "@PORT@"
+  ],
+  "stdout": "nats: 127.0.0.1:PORT refused the login: Authorization Violation\nErr(Failed(\"nats: a message of 1100 bytes is more than the server takes, 1000\"))\norders.new 5 Some(\"t 1\")\norders.new 6 None\norders.new.far 5 None\ntrue true Err(TimedOut(\"nats: no message on `orders.*` in 20 ms\"))\nOk(None)\nErr(Refused(\"nats: nobody answers on `nobody`\"))\n# nats: serving rpc panicked: ouch\nErr(Failed(\"nats: rpc: no good\")) Err(Failed(\"nats: rpc: it panicked\"))\nanswered 320\n# nats: the connection to 127.0.0.1:PORT was lost: the server closed it\n# nats: connected again, to 127.0.0.1:PORT\n[Ok(()), Ok(())]\nSome(\"fourth\")\npings answered 1\n[Ok(None), Ok(Some(nats.Message { subject: \"orders.late\", data: \"fourth\", reply: \"\", headers: [], status: 0, note: \"\" })), Ok(None)] Err(Closed(\"nats: the client was closed\"))\n",
+  "stderr": "",
+  "exit": 0
+}
