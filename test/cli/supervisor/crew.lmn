@@ -1,0 +1,117 @@
+// A crew of std's `supervisor` does what Elixir's DynamicSupervisor does, in
+// the scenarios of crew.txt: crew.exs says how to read them, and wrote
+// crew-elixir.txt.
+use supervisor
+
+fn leaf(name: Str, restart: supervisor.Restart, kind: Str, clock: Clock, log: Shared[Str], cmds: Shared[Map[Str, Chan[Str]]]) -> supervisor.Child {
+    let starts = atomic(0)
+    supervisor.child_after(name, restart, || {
+        if kind == "noinit" || kind == "flaky" && starts.add(1) > 1 {
+            log.update(|l| l + " !{name}")
+            return refused()
+        }
+        log.update(|l| l + " +{name}")
+        let cmd: Chan[Str] = channel(0)
+        cmds.update(|m| {
+            let mut m2 = m
+            m2[name] = cmd
+            m2
+        })
+        Ok(cmd)
+    }, |cmd, stop| select {
+        _s = stop.recv() => {
+            log.update(|l| l + " -{name}")
+            if kind == "stubborn" { clock.sleep(1000s) }
+            if kind == "bad" { panic("bad stop") }
+            Ok(())
+        },
+        c = cmd.recv() => match c {
+            Some("crash") => panic("told"),
+            Some("err") => told(),
+            _ => Ok(()),
+        },
+    }, grace_ms: 40ms)
+}
+
+fn refused() -> Result[Chan[Str], dyn Error] {
+    Err("refused")
+}
+
+fn told() -> Result[(), dyn Error] {
+    Err("told")
+}
+
+fn act(w: List[Str], crew: supervisor.Crew, clock: Clock, log: Shared[Str], cmds: Shared[Map[Str, Chan[Str]]]) -> Str {
+    match w[0] {
+        "add" => {
+            let restart = match w[2] {
+                "always" => supervisor.Always,
+                "failure" => supervisor.OnFailure,
+                _ => supervisor.Never,
+            }
+            let kid = if w[3] == "sup" {
+                supervisor.nested(w[1], clock, supervisor.OneForOne, ["1", "2"].map(|i| leaf("{w[1]}.{i}", supervisor.Always, "good", clock, log, cmds)), max_restarts: 1, within_ms: 1min)
+            } else {
+                leaf(w[1], restart, w[3], clock, log, cmds)
+            }
+            match supervisor.add(crew, kid) {
+                Ok(_) => "ok",
+                Err(supervisor.Full(_)) => "full",
+                Err(supervisor.Taken(_)) => "taken",
+                Err(supervisor.NotUp(..)) => "notup",
+                Err(supervisor.NotRunning) => "down",
+            }
+        },
+        "del" => if supervisor.remove(crew, w[1]) { "yes" } else { "no" },
+        "names" => supervisor.names(crew).sort().join(","),
+        how => {
+            if let Some(cmd) = cmds.get().get(w[1]) {
+                select {
+                    cmd.send(how) => (),
+                    _ => (),
+                }
+            }
+            "."
+        },
+    }
+}
+
+fn heard(log: Shared[Str]) -> Str {
+    let l = log.get()
+    log.set("")
+    l.trim().split(" ").sort().map(|x| if x == "" { "" } else { " " + x }).join("")
+}
+
+fn play(lines: List[Str], clock: Clock) -> Str {
+    let head = lines[0].split(" ").map(|w| w.parse_int() ?? 0)
+    let log = shared("")
+    let cmds: Shared[Map[Str, Chan[Str]]] = shared(map())
+    let crew = supervisor.crew()
+    let stop: Chan[()] = channel(0)
+    let mut out = "{head[1]}"
+    let r = group g {
+        g.go(|| supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [
+            supervisor.nested_crew("crew", clock, crew, max_children: Some(head[2]), max_restarts: head[3], within_ms: 1min),
+        ], max_restarts: head[4], within_ms: 1min).is_ok())
+        for line in lines.skip(1) {
+            let got = act(line.split(" ").skip(1), crew, clock, log, cmds)
+            clock.sleep(300ms)
+            out = out + " |" + heard(log) + " " + got
+        }
+        stop.close()
+    }
+    out + " |" + heard(log) + if r[0] { " ok" } else { " gaveup" }
+}
+
+test "every scenario goes as in Elixir" (clock: virtual Clock) {
+    let mut scens: List[List[Str]] = []
+    for line in embed("crew.txt").trim().split("\n") {
+        if line.starts_with("S ") { scens.push([]) }
+        scens[scens.len() - 1].push(line)
+    }
+    let want = embed("crew-elixir.txt").trim().split("\n")
+    assert_eq(scens.len(), want.len())
+    for (s, w) in scens.zip(want) {
+        assert_eq(play(s, clock), w)
+    }
+}

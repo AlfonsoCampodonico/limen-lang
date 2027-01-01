@@ -153,3 +153,199 @@ test "events, with where a panic was" (clock: virtual Clock) {
     assert_eq(lines[7], "a stopped")
     assert_eq(r.map_error(|e| e.last.child), Err("n"))
 }
+
+// Run `body` beside a crew that is stopped when it ends, and how the crew
+// ended.
+fn beside(clock: Clock, crew: supervisor.Crew, report: fn(supervisor.Event), body: fn()) -> Result[(), supervisor.GaveUp] {
+    let stop: Chan[()] = channel(0)
+    let r = group g {
+        g.go(|| supervisor.run_crew(clock, stop, report, crew))
+        body()
+        stop.close()
+    }
+    r[0]
+}
+
+test "crew: children come and go" (clock: virtual Clock) {
+    let crew = supervisor.crew()
+    let log = shared("")
+    let r = beside(clock, crew, |e| {
+        log.update(|l| l + e.line() + ";");
+    }, || {
+        assert(supervisor.add(crew, supervisor.child("b", supervisor.Always, |s| idle(s))).is_ok())
+        assert(supervisor.add(crew, supervisor.child("a", supervisor.Always, |s| idle(s))).is_ok())
+        assert_eq(supervisor.names(crew), ["b", "a"])
+        assert_eq(supervisor.add(crew, supervisor.child("a", supervisor.Always, |s| idle(s))).map_error(|e| e.message()), Err("a is there already"))
+        assert_eq((supervisor.remove(crew, "b"), supervisor.remove(crew, "b")), (true, false))
+        // done for good, so its name is free
+        for _ in 0..<2 {
+            assert(supervisor.add(crew, supervisor.child("job", supervisor.OnFailure, |_| Ok(()))).is_ok())
+            clock.sleep(1ms)
+        }
+    })
+    assert(r.is_ok())
+    assert_eq(log.get(), "b started;a started;b stopped;job started;job finished;job started;job finished;a stopped;")
+    // over: nobody waits for it
+    assert_eq(supervisor.add(crew, supervisor.child("a", supervisor.Always, |s| idle(s))).map_error(|e| e.message()), Err("the supervisor is not running"))
+    assert_eq((supervisor.remove(crew, "a"), supervisor.names(crew)), (false, []))
+}
+
+test "crew: no child waits for another" (clock: virtual Clock) {
+    let crew = supervisor.crew()
+    let t = clock.now_ms()
+    let slow = |s: Chan[()]| {
+        let _ = s.recv()
+        clock.sleep(3s)
+        Ok(())
+    }
+    let r = beside(clock, crew, |_| (), || {
+        let _ = group g {
+            g.go(|| {
+                assert(supervisor.add(crew, supervisor.child_after("opens", supervisor.Always, || {
+                    clock.sleep(10s)
+                    Ok(1)
+                }, |_, s| idle(s))).is_ok())
+                assert_eq(clock.now_ms() - t, 10s)
+            })
+            clock.sleep(1s)
+            assert(supervisor.add(crew, supervisor.child("x", supervisor.Always, slow)).is_ok())
+            // two who wait for the same end
+            for _ in 0..<2 {
+                g.go(|| {
+                    assert(supervisor.remove(crew, "x"))
+                    assert_eq(clock.now_ms() - t, 4s)
+                })
+            }
+            clock.sleep(1s)
+            assert(supervisor.add(crew, supervisor.child("x", supervisor.Always, slow)).is_err())
+            assert(supervisor.add(crew, supervisor.child("y", supervisor.Always, slow)).is_ok())
+            assert(supervisor.add(crew, supervisor.child("z", supervisor.Always, slow)).is_ok())
+            assert_eq(clock.now_ms() - t, 2s)
+        }
+    })
+    assert(r.is_ok())
+    // y and z took their 3 seconds at the same time
+    assert_eq(clock.now_ms() - t, 13s)
+}
+
+test "crew: a start that fails, and one that is stopped" (clock: virtual Clock) {
+    let crew = supervisor.crew()
+    let tries = atomic(0)
+    let r = beside(clock, crew, |_| (), || {
+        let bad = supervisor.child_after("db", supervisor.Always, || {
+            tries.add(1)
+            let x: Result[Int, dyn Error] = Err("refused")
+            x
+        }, |_, s| idle(s))
+        for _ in 0..<9 {
+            assert_eq(supervisor.add(crew, bad).map_error(|e| e.message()), Err("db did not start: refused"))
+        }
+        let got = group g {
+            g.go(|| supervisor.add(crew, supervisor.child_after("db", supervisor.Always, || {
+                clock.sleep(1000s)
+                Ok(1)
+            }, |_, s| idle(s), grace_ms: 1s)).map_error(|e| e.message()))
+            clock.sleep(1s)
+            assert(supervisor.remove(crew, "db"))
+        }
+        assert_eq(got[0], Err("db did not start: it was told to stop"))
+    })
+    assert(r.is_ok())
+    assert_eq(tries.get(), 9)
+}
+
+test "crew: gives up, and tells those who wait" (clock: virtual Clock) {
+    let crew = supervisor.crew()
+    let stop: Chan[()] = channel(0)
+    let r = group g {
+        g.go(|| supervisor.run_crew(clock, stop, |_| (), crew))
+        let _ = supervisor.add(crew, supervisor.child("a", supervisor.Always, |_| {
+            clock.sleep(1s)
+            told()
+        }))
+        let got = supervisor.add(crew, supervisor.child_after("slow", supervisor.Always, || {
+            clock.sleep(1000s)
+            Ok(1)
+        }, |_, s| idle(s)))
+        assert_eq(got.map_error(|e| e.message()), Err("slow did not start: it was told to stop"))
+    }
+    assert_eq(r[0].map_error(|e| e.message()), Err("gave up after 3 restarts in 5000 ms: a failed: told"))
+}
+
+test "crew: a deadline cancels it, and nobody is left waiting" (clock: virtual Clock) {
+    let crew = supervisor.crew()
+    let stop: Chan[()] = channel(0)
+    let downs = atomic(0)
+    let _ = group g {
+        g.go(|| {
+            let r = group h until clock.after(500ms) {
+                h.go(|| supervisor.run_crew(clock, stop, |_| (), crew))
+            }
+            assert(r[0].is_none())
+        })
+        let _ = supervisor.add(crew, supervisor.child("a", supervisor.Always, |s| {
+            defer {
+                let _ = downs.add(1)
+            }
+            idle(s)
+        }))
+        let got = supervisor.add(crew, supervisor.child_after("slow", supervisor.Always, || {
+            clock.sleep(1000s)
+            Ok(1)
+        }, |_, s| idle(s)))
+        assert_eq(got.map_error(|e| e.message()), Err("the supervisor is not running"))
+    }
+    assert_eq(downs.get(), 1)
+}
+
+test "crew: a panicking report stops the children, then goes on" (clock: virtual Clock) {
+    let crew = supervisor.crew()
+    let downs = atomic(0)
+    let r = catch(|| beside(clock, crew, |e| if e.is_failure() { panic("no disk") }, || {
+        let _ = supervisor.add(crew, supervisor.child("a", supervisor.Always, |s| {
+            let _ = s.recv()
+            downs.add(1)
+            Ok(())
+        }))
+        let _ = supervisor.add(crew, supervisor.child("b", supervisor.Always, |_| told()))
+        clock.sleep(1s)
+    }).is_ok())
+    match r {
+        Err(why) => assert(why.starts_with("supervisor: reporting on b: no disk (")),
+        Ok(_) => panic("it went on"),
+    }
+    assert_eq(downs.get(), 1)
+}
+
+test "crew: runs once at a time; children can add others" (clock: virtual Clock) {
+    let crew = supervisor.crew()
+    let stop: Chan[()] = channel(0)
+    let r = beside(clock, crew, |_| (), || {
+        let _ = supervisor.add(crew, supervisor.child("first", supervisor.OnFailure, |_| {
+            supervisor.add(crew, supervisor.child("second", supervisor.Always, |s| idle(s)))?
+            Ok(())
+        }))
+        clock.sleep(1ms)
+        assert_eq(supervisor.names(crew), ["second"])
+        assert_eq(catch(|| supervisor.run_crew(clock, stop, |_| (), crew).is_ok()), Err("supervisor: this crew runs already"))
+        assert_eq(supervisor.names(crew), ["second"])
+    })
+    assert(r.is_ok())
+    // and again, empty
+    assert(beside(clock, crew, |_| (), || assert_eq(supervisor.names(crew), [])).is_ok())
+}
+
+test "crew: under a supervisor, events have its name" (clock: virtual Clock) {
+    let crew = supervisor.crew()
+    let stop: Chan[()] = channel(0)
+    let log = shared("")
+    let r = group g {
+        g.go(|| supervisor.run(clock, stop, |e| {
+            log.update(|l| l + e.line() + ";");
+        }, supervisor.OneForOne, [supervisor.nested_crew("shops", clock, crew)]))
+        assert(supervisor.add(crew, supervisor.child("berlin", supervisor.Always, |s| idle(s))).is_ok())
+        stop.close()
+    }
+    assert(r[0].is_ok())
+    assert_eq(log.get(), "shops started;shops/berlin started;shops/berlin stopped;shops stopped;")
+}

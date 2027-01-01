@@ -5904,6 +5904,12 @@ fn main(root: Root) -> Result[(), dyn Error] {
 | `nested(name, clock, strategy, children, max_restarts: Int = 3, within_ms: Int[ms] = 5s) -> Child` | a supervisor as the child of another, started again when it gives up |
 | `Strategy` | what starts again when a child fails: `OneForOne`, that child; `OneForAll`, all of them; `RestForOne`, that child and those after it in the list |
 | `Restart` | when a child starts again: `Always`; `OnFailure`, not when it returned `Ok`; `Never`, not even with the others |
+| `crew() -> Crew` | children that come and go while their supervisor runs (below), none yet |
+| `run_crew(clock, stop, report, crew, max_children: Option[Int] = None, max_restarts: Int = 3, within_ms: Int[ms] = 5s) -> Result[(), GaveUp]` | runs the children added to `crew` until `stop` closes, as `run` does a list of them |
+| `nested_crew(name, clock, crew, max_children: Option[Int] = None, max_restarts: Int = 3, within_ms: Int[ms] = 5s) -> Child` | a crew as the child of a supervisor, started again when it gives up |
+| `add(crew, child) -> Result[(), NotAdded]` | starts `child` and waits until it is up. `NotAdded` is `Taken(name)`, `Full(max_children)`, `NotUp(name, why)` or `NotRunning`, and an `Error` |
+| `remove(crew, name) -> Bool` | stops a child and waits until it has stopped; `false` when there is none of that name |
+| `names(crew) -> List[Str]` | the children it has now, in the order they were added |
 | `Event { child, what }` | what `report` gets: the child's name (`db/watcher` for one under the supervisor `db`) and a `What`: `Started(times)`, `Finished`, `Failed(why)`, `Panicked(why, where)`, `Stopped(why)`, `Cancelled`. `e.line()` is it as text for a log, `e.is_failure()` whether something went wrong |
 | `GaveUp { last, restarts, within_ms }` | the error of a supervisor that gave up, and the `Event` that made it |
 
@@ -5917,7 +5923,31 @@ fn main(root: Root) -> Result[(), dyn Error] {
 - A task a child starts in a group of its own is not supervised: its panic reaches the child, and the supervisor, only when that group ends (section 15). Give such tasks to `nested`.
 - What `catch` cannot stop, a supervisor cannot either: running out of stack or memory, a deadlock and a panic in a callback from C still end the program. A child inside a C call stops only when the call returns.
 - In a test, `clock: virtual Clock` (section 12) makes the restarts and the time to stop instant.
-- It starts, stops and gives up as Elixir's `Supervisor` does; the tests compare the two. What differs: a child that fails to start the first time is started again like any other, where Elixir's supervisor does not start; and there is no adding of children while it runs.
+- It starts, stops and gives up as Elixir's `Supervisor` does; the tests compare the two. What differs: a child that fails to start the first time is started again like any other, where Elixir's supervisor does not start.
+
+**Children added while it runs.** A list fits the parts of a program. For one task for each customer, connection or tenant, a crew takes children at any time, as Elixir's `DynamicSupervisor` does:
+
+```
+let crew = supervisor.crew()
+let _ = group g {
+    g.go(|| supervisor.run_crew(clock, stop, |e| log.info(e.line()), crew, max_children: Some(500)))
+    for shop in shops {
+        supervisor.add(crew, supervisor.child(shop, supervisor.Always, |stop| sync(shop, stop)))?
+    }
+    // later, from any task that has `crew`
+    supervisor.remove(crew, "berlin")
+}
+```
+
+- A `Crew` is shared, not copied, as a channel is: any task can add, remove and list its children, a child of the crew too.
+- Each child starts again by itself, as under `OneForOne`, and keeps its place and name. One that ended and does not start again is forgotten, and its name is free. A crew with no children goes on, until `stop` closes.
+- A name is there once. `add` answers `Taken` while the crew has a child of that name, also one that is still stopping.
+- A child whose `start` fails (`child_after`) when it is added is not kept, tried again or counted as a restart: `add` returns `NotUp`. When that happens in a later start, it is a failure like any other.
+- The limit on restarts is for all children together, as for `run`. With many of them, raise `max_restarts`, or a few bad ones end the crew for all.
+- The children do not depend on each other, so none waits for another: a slow `start` or a slow stop holds up only who asked for it, and at the end all are told to stop at once.
+- A crew that gave up is empty when a supervisor above starts it again (`nested_crew`), as in Elixir: its children were added by someone, who has to add them again.
+- Once the crew has stopped or gave up, `add` returns `NotRunning`, `remove` `false` and `names` `[]`. Before it runs for the first time, they wait for it. A crew runs once at a time: a second `run_crew` beside the first panics.
+- `report` must not call `add`, `remove` or `names` on its own crew, and a child must not `remove` itself: each would wait for itself. A child that is done returns.
 
 ### ui
 

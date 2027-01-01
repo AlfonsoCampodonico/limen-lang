@@ -44,6 +44,58 @@ fn one(clock: Clock, rand: Rand, st: supervisor.Strategy, live: Atomic, bad: Ato
     r[0]
 }
 
+// A crew whose children are added and removed by many tasks at once while
+// they fail: each ask is answered, and nothing is left at the end.
+fn many(clock: Clock, rand: Rand, live: Atomic, bad: Atomic) -> Bool {
+    let stop: Chan[()] = channel(0)
+    let crew = supervisor.crew()
+    let r = group g {
+        g.go(|| supervisor.run(clock, stop, |_| (), supervisor.OneForOne, [
+            supervisor.nested_crew("crew", clock, crew, max_children: Some(9), max_restarts: 20, within_ms: 20ms),
+        ], max_restarts: 100000000).is_ok())
+        let _ = group h {
+            for t in 0..<8 {
+                h.go(|| {
+                    for _ in 0..<60 {
+                        let name = "c{rand.int(0, 12)}"
+                        match rand.int(0, 5) {
+                            0 | 1 => {
+                                let _ = supervisor.remove(crew, name)
+                            },
+                            2 => if supervisor.names(crew).len() > 9 {
+                                bad.add(1);
+                            },
+                            _ => {
+                                let me = atomic(0)
+                                let _ = supervisor.add(crew, supervisor.child_after(name, supervisor.Always, || {
+                                    if rand.int(0, 9) == 0 { panic("start") }
+                                    Ok(t)
+                                }, |_, s| {
+                                    if me.add(1) != 1 {
+                                        bad.add(1);
+                                    }
+                                    live.add(1)
+                                    defer {
+                                        let _ = live.add(-1)
+                                        let _ = me.add(-1)
+                                    }
+                                    select {
+                                        _s = s.recv() => if rand.int(0, 5) == 0 { clock.sleep(1s) },
+                                        clock.after(rand.int(0, 9).with_unit(ms)) => if rand.int(0, 2) == 0 { panic("run") },
+                                    }
+                                    Ok(())
+                                }, grace_ms: 2ms))
+                            },
+                        }
+                    }
+                })
+            }
+        }
+        stop.close()
+    }
+    r[0] && supervisor.names(crew).is_empty()
+}
+
 fn main(root: Root) {
     let live = atomic(0)
     let bad = atomic(0)
@@ -59,4 +111,10 @@ fn main(root: Root) {
         }
     }
     root.stdout.print("{rs.count(|r| r)} ok, live {live.get()}, overlapping {bad.get()}, many starts: {starts.get() > 300}")
+    let crews = group g {
+        for _ in 0..<20 {
+            g.go(|| many(root.clock, root.rand, live, bad))
+        }
+    }
+    root.stdout.print("{crews.count(|r| r)} crews ok, live {live.get()}, wrong {bad.get()}")
 }

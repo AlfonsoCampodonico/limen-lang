@@ -1,0 +1,31 @@
+// Channels of two types, and two `Shared`s, inside channels and a `Shared`:
+// the C that drops and shares them is written once for both.
+fn main(root: Root) {
+    let ints: Chan[Chan[Int]] = channel(1)
+    let texts: Chan[Chan[Str]] = channel(1)
+    let kept: Shared[Chan[List[Int]]] = shared(channel(1))
+    let counts: Chan[Shared[Int]] = channel(1)
+    let names: Chan[Shared[Str]] = channel(1)
+    let r = group g {
+        g.go(|| {
+            if let Some(answer) = ints.recv() { answer.send(7) }
+            if let Some(answer) = texts.recv() { answer.send("seven {7}") }
+            if let Some(n) = counts.recv() { n.set(8) }
+            if let Some(n) = names.recv() { n.set("eight {8}") }
+            kept.get().send([7, 8])
+        })
+        let a: Chan[Int] = channel(1)
+        let b: Chan[Str] = channel(1)
+        let c = shared(0)
+        let d = shared("")
+        ints.send(a)
+        texts.send(b)
+        counts.send(c)
+        names.send(d)
+        g.go(|| {
+            let got = kept.get().recv() ?? []
+            "{a.recv() ?? 0} {b.recv() ?? ""} {c.get()} {d.get()} {got}"
+        })
+    }
+    root.stdout.print(r[0])
+}

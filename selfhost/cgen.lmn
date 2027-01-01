@@ -5095,10 +5095,13 @@ fn program_of(ro: lower.Ro, files: List[diag.Source], starts: List[List[Int]], p
         dynbuf.push("static const struct \{ WVtHead h; void *m[{d.methods.len().max(1)}]; } Dyn_{key}_vt = \{ \{ Dyn_{key}_drop, Dyn_{key}_share, Dyn_{key}_show }, \{ {slots} } };\n")
     }
     let mut tasks: List[Str] = []
+    // one pair for each name: every channel in a channel has the same
+    let mut in_chan: Map[Str, Bool] = map()
     for t in c.chan_tys {
-        if !types.is_scalar(t) {
+        let n = c.cname(t)
+        if !types.is_scalar(t) && !in_chan.contains(n) {
+            in_chan[n] = true
             let ct = c.ctype(t)
-            let n = c.cname(t)
             tasks.push("static void chdrop_{n}(void* p) \{ {n}_drop(*({ct}*)p); }\nstatic void chshare_{n}(void* p) \{ {n}_share(*({ct}*)p); }\n")
         }
     }

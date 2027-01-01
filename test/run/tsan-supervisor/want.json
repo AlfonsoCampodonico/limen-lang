@@ -3,7 +3,7 @@
   "file": "tsan-supervisor.lmn",
   "grants": [],
   "args": [],
-  "stdout": "30 ok, live 0, overlapping 0, many starts: true\n",
+  "stdout": "30 ok, live 0, overlapping 0, many starts: true\n20 crews ok, live 0, wrong 0\n",
   "stderr": "",
   "exit": 0
 }

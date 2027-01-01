@@ -38,7 +38,6 @@ The language, the library and the tools:
 - Distinct types that need no range (`type UserId = Int` is an alias today).
 - Patterns over bytes.
 - More lazy methods on `Iter`.
-- Children added to a supervisor while it runs.
 - Tests that try every order of a program's tasks.
 - `limen test` skips what can't have changed since it last passed.
 
@@ -69,8 +68,8 @@ out on iOS.
 
 - After 0.9.32: SQL checked against the database's tables when the program
   builds (`[sql]` in limen.toml), TOML read in one pass, into structs more
-  than twice as fast, and `limen audit`, which finds packages with known
-  security problems.
+  than twice as fast, children added to a supervisor while it runs, and
+  `limen audit`, which finds packages with known security problems.
 - 0.9.31 and 0.9.32: folders, rate limits and zstd in `http`, compressed
   WebSockets, jobs on a schedule, a page of `workflow` runs, Postgres `COPY`,
   `LISTEN` and `NOTIFY`, limits in API descriptions, React and Vue helpers,
@@ -1019,8 +1018,8 @@ of it breaks code, so it can land in a 1.x.
   `supervisor` module (SPEC.md section 19), with Elixir's strategies,
   restart limits and order of stopping, checked against Elixir itself.
   `examples/site_operator.lmn` runs its watchers, its worker and its lease
-  under them.
-  Not yet: adding children while it runs (Elixir's `DynamicSupervisor`).
+  under them. Children can also be added and removed while it runs
+  (`supervisor.crew()`), checked against Elixir's `DynamicSupervisor`.
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
   Zig's `@Vector` does, for hashing, parsing and compression. Done:
