@@ -1,5 +1,6 @@
 // `par_map` gives what `map` gives, in the same order, whatever the length:
-// around the 256 runs a list is cut in, and past them.
+// around the 256 runs a list is cut in, and past them. (A list of many more
+// texts, three times over, does not fit in a microcontroller's 520 KB.)
 struct Row {
     id: Int,
     name: Str,
@@ -26,7 +27,7 @@ fn twice[T, U](xs: List[T], f: fn(T) -> U) -> List[List[U]] {
 
 fn main(root: Root) {
     let out = root.stdout
-    for n in [0, 1, 2, 3, 255, 256, 257, 511, 1000, 10_007] {
+    for n in [0, 1, 2, 3, 255, 256, 257, 511, 1000, 2003] {
         let xs = (0..<n).map(|i| i + 1)
         assert_eq(xs.par_map(steps), xs.map(steps))
         assert_eq(xs.par_map(|x| "n{x}"), xs.map(|x| "n{x}"))
