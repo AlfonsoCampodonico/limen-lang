@@ -18,6 +18,7 @@
 // A `Client` is one connection, used by one task at a time: a command is a
 // request and its reply. For a server, `redis.pool` opens a few and
 // `redis.using(pool, |c| ...)` lends one to each request.
+use idempotency
 use secret
 use session
 
@@ -374,6 +375,52 @@ pub fn sessions(pool: Chan[Client]) -> session.Store {
             }
             c.del(theirs)?
             Ok(())
+        }),
+    }
+}
+
+// ---------- answers ----------
+
+// Answers kept in Redis, for `idempotency.new`: the entry of ID at
+// `limen:answer:ID`, which Redis removes when it has expired. Redis must not
+// be set to remove other keys when it runs full (`maxmemory-policy
+// noeviction`, as it is unless changed), and what it loses in a crash it no
+// longer knows was done.
+pub fn answers(pool: Chan[Client]) -> idempotency.Store {
+    let written = |e: idempotency.Entry| {
+        let head = "{e.version} {e.until.value()} {e.expires.value()} {e.request}"
+        match e.answer {
+            Some(a) => "{head}\n{a.to_str()}",
+            None => head,
+        }
+    }
+    let left = |e: idempotency.Entry, now: Int[ms]| (e.expires - now).value().max(1).to_str()
+    idempotency.Store {
+        setup: || Ok(()),
+        add: |e, now| using(pool, |c| match c.run(["SET", "limen:answer:" + e.id, written(e), "NX", "PX", left(e, now)])? {
+            Simple(_) => Ok(true),
+            Nil => Ok(false),
+            r => Err(unexpected("SET", r)),
+        }),
+        change: |e, now| using(pool, |c| {
+            // one step, as Redis runs a script whole
+            let script = "local v = redis.call('GET', KEYS[1]) if v and string.match(v, '^%d+') == ARGV[1] then redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3]) return 1 end return 0"
+            Ok(c.number(["EVAL", script, "1", "limen:answer:" + e.id, (e.version - 1).to_str(), written(e), left(e, now)])? == 1)
+        }),
+        find: |id| using(pool, |c| {
+            let Some(s) = c.get("limen:answer:" + id)? else { return Ok(None) }
+            let end = s.index_of("\n")
+            match s.slice(0, end ?? s.len()).split(" ") {
+                [version, until, expires, request] => Ok(Some(idempotency.Entry {
+                    id,
+                    request,
+                    version: version.parse_int() ?? 0,
+                    until: (until.parse_int() ?? 0) * 1ms,
+                    expires: (expires.parse_int() ?? 0) * 1ms,
+                    answer: end.map(|at| s.slice(at + 1, s.len()).to_bytes()),
+                })),
+                _ => Err(Failed("redis: `limen:answer:{id}` is not an answer")),
+            }
         }),
     }
 }

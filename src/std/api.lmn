@@ -24,7 +24,11 @@
 // `@tag("api.string")`, on an integer, sends it as a string, since
 // JavaScript's numbers are exact only up to 2^53. `@tag("about=...")` says
 // what it is for, in the description and in `json_schema`.
+//
+// A route that must not run twice when its request is sent twice, a payment
+// say, takes an idempotency key: `api.post(...).once(keys)`.
 use http
+use idempotency
 use json
 use shape
 
@@ -52,6 +56,11 @@ pub type Fail = Fault | IoError
 pub struct Call {
     pub request: http.Request,
     pub params: http.Params,
+    // on a route made with `once`, a text that stands for who asks and the
+    // key they sent, None when they sent none: for a service that takes such
+    // keys itself, or a unique column
+    pub key: Option[Str],
+    ..
 }
 
 // The path's `:name`, "" when it has none.
@@ -87,10 +96,17 @@ pub struct Route {
     pub status: Int,
     pub input: Input,
     pub output: Option[shape.Type],
-    run: fn(http.Request, http.Params) -> Result[Str, Fail],
+    run: fn(Call) -> Result[Str, Fail],
+    once: Option[Once],
 }
 
-fn route(name: Str, method: Str, path: Str, status: Int, input: Input, output: Option[shape.Type], run: fn(http.Request, http.Params) -> Result[Str, Fail]) -> Route {
+struct Once {
+    // answers a request with what the function makes, or made before
+    answer: fn(http.Request, fn(Str), fn(Option[Str]) -> http.Response) -> http.Response,
+    required: Bool,
+}
+
+fn route(name: Str, method: Str, path: Str, status: Int, input: Input, output: Option[shape.Type], run: fn(Call) -> Result[Str, Fail]) -> Route {
     if !is_name(name) {
         panic("api: `{name}` cannot be the name of a method in the client")
     }
@@ -104,14 +120,14 @@ fn route(name: Str, method: Str, path: Str, status: Int, input: Input, output: O
     if let Some(t) = output {
         check(name, t)
     }
-    Route { name, method, path, status, input, output, run }
+    Route { name, method, path, status, input, output, run, once: None }
 }
 
 // A route that reads: `name` is the client's method, `gives` the shape of
 // what `f` returns, written `shape.of()`.
 pub fn get[T](name: Str, path: Str, gives: shape.Of[T], f: fn(Call) -> Result[T, Fail]) -> Route {
     let written = writer_of(gives)
-    route(name, "GET", path, 200, Nothing, Some(gives.ty), |request, params| Ok(written(f(Call { request, params })?)))
+    route(name, "GET", path, 200, Nothing, Some(gives.ty), |c| Ok(written(f(c)?)))
 }
 
 // A `get` with fields in the address, `/v1/todos?done=true&limit=20`, read
@@ -119,12 +135,12 @@ pub fn get[T](name: Str, path: Str, gives: shape.Of[T], f: fn(Call) -> Result[T,
 // an `Option` of one, or a `List` for a field that repeats.
 pub fn query[Q, T](name: Str, path: Str, takes: shape.Of[Q], gives: shape.Of[T], f: fn(Call, Q) -> Result[T, Fail]) -> Route {
     let written = writer_of(gives)
-    route(name, "GET", path, 200, Query(takes.ty), Some(gives.ty), |request, params| {
-        let q = match from_query(takes.ty, request.query()) {
+    route(name, "GET", path, 200, Query(takes.ty), Some(gives.ty), |c| {
+        let q = match from_query(takes.ty, c.request.query()) {
             Ok(v) => fits((takes.from)(v))?,
             Err(why) => { return Err(fault(400, why)) },
         }
-        Ok(written(f(Call { request, params }, q)?))
+        Ok(written(f(c, q)?))
     })
 }
 
@@ -145,8 +161,8 @@ pub fn patch[A, T](name: Str, path: Str, takes: shape.Of[A], gives: shape.Of[T],
 
 // A route that removes, and answers 204 with no body.
 pub fn delete(name: Str, path: Str, f: fn(Call) -> Result[(), Fail]) -> Route {
-    route(name, "DELETE", path, 204, Nothing, None, |request, params| {
-        f(Call { request, params })?
+    route(name, "DELETE", path, 204, Nothing, None, |c| {
+        f(c)?
         Ok("")
     })
 }
@@ -154,10 +170,29 @@ pub fn delete(name: Str, path: Str, f: fn(Call) -> Result[(), Fail]) -> Route {
 fn sent[A, T](name: Str, method: Str, path: Str, status: Int, takes: shape.Of[A], gives: shape.Of[T], f: fn(Call, A) -> Result[T, Fail]) -> Route {
     let read = reader_of(takes)
     let written = writer_of(gives)
-    route(name, method, path, status, Body(takes.ty), Some(gives.ty), |request, params| {
-        let a = read(request)?
-        Ok(written(f(Call { request, params }, a)?))
+    route(name, method, path, status, Body(takes.ty), Some(gives.ty), |c| {
+        let a = read(c.request)?
+        Ok(written(f(c, a)?))
     })
+}
+
+// The route, whose requests are carried out once, however often they come:
+// one with an `Idempotency-Key` that was seen before gets the answer the
+// first one got (see `idempotency`). The client sends such a key by itself,
+// and sends the request again when the connection fails.
+//
+//     api.post("pay", "/v1/payments", shape.of(), shape.of(), |c, p| pay(db, p)).once(keys)
+//
+// `redo` is for a handler that does all or nothing, in one transaction say,
+// or that hands `c.key` on: after a 500, or when the program stopped halfway,
+// the request runs again. Without it the sender is told that it may have been
+// carried out. `required` refuses requests with no key.
+pub fn once(self: Route, keys: idempotency.Keys, redo: Bool = false, required: Bool = false) -> Route {
+    if self.method == "GET" {
+        panic("api: `{self.name}` only reads, which can be done twice")
+    }
+    let answer = |r: http.Request, report: fn(Str), run: fn(Option[Str]) -> http.Response| keys.answer(r, report, run, redo: redo, required: required)
+    { self with once: Some(Once { answer, required }) }
 }
 
 // ---------- serving ----------
@@ -167,14 +202,20 @@ fn sent[A, T](name: Str, method: Str, path: Str, status: Int, takes: shape.Of[A]
 // gets a line for each `IoError`. Two routes of one name panic.
 pub fn routes(rs: List[Route], report: fn(Str)) -> List[http.Route] {
     check_names(rs)
-    rs.map(|t| http.on("{t.method} {t.path}", |r, params| match (t.run)(r, params) {
-        Ok(_) if t.output.is_none() => http.respond(t.status, [], ""),
-        Ok(body) => http.json(t.status, body),
-        Err(Fault(f)) => refused(f.status, f.error),
-        Err(IoError(e)) => {
-            report("{r.method} {r.path.split("?")[0]}: {e.message()}")
-            refused(500, "internal error")
-        },
+    rs.map(|t| http.on("{t.method} {t.path}", |r, params| {
+        let run = |key: Option[Str]| match (t.run)(Call { request: r, params, key }) {
+            Ok(_) if t.output.is_none() => http.respond(t.status, [], ""),
+            Ok(body) => http.json(t.status, body),
+            Err(Fault(f)) => refused(f.status, f.error),
+            Err(IoError(e)) => {
+                report("{r.method} {r.path.split("?")[0]}: {e.message()}")
+                refused(500, "internal error")
+            },
+        }
+        match t.once {
+            Some(o) => (o.answer)(r, report, run),
+            None => run(None),
+        }
     }))
 }
 
@@ -807,15 +848,15 @@ pub fn typescript(rs: List[Route]) -> Str {
         if r.method == "GET" {
             reads.push("{r.name}: {ps.len()}")
         }
-        ps.push("init?: RequestInit")
+        ps.push(if r.once.is_some() { "init?: Keyed" } else { "init?: RequestInit" })
         let gives = match r.output {
             Some(t) => w.typed(t, map()),
             None => "void",
         }
-        methods.push("    {r.name}: ({ps.join(", ")}): Promise<{gives}> =>\n      call(\"{r.method}\", {address}, init{body}),\n")
+        methods.push("    {r.name}: ({ps.join(", ")}): Promise<{gives}> =>\n      {if r.once.is_some() { "once" } else { "call" }}(\"{r.method}\", {address}, init{body}),\n")
     }
     let search = if queries { "\n" + search_ts() } else { "" }
-    "// Written by the API's program (api.typescript): do not edit.\n\n" + w.out.map(|d| d + "\n").join("") + client_ts() + methods.join("") + reads_ts(reads) + "  };\n}\n" + search
+    "// Written by the API's program (api.typescript): do not edit.\n\n" + w.out.map(|d| d + "\n").join("") + client_ts(rs.any(|r| r.once.is_some())) + methods.join("") + reads_ts(reads) + "  };\n}\n" + search
 }
 
 // The TypeScript types of `ts`, and of what they hold, each as
@@ -851,7 +892,7 @@ fn declare(mut self: Names, n: Str, t: shape.Type, around: Around) -> (Str, Bool
     }
     // what the client's own code calls by name; a description has the same
     // names, and its own `Error`
-    let taken = ["ApiError", "Array", "Error", "Headers", "JSON", "Object", "Promise", "Record", "RequestInit", "String", "URLSearchParams"]
+    let taken = ["ApiError", "Array", "Error", "Headers", "JSON", "Keyed", "Object", "Promise", "Record", "RequestInit", "String", "URLSearchParams"]
     let mut name = n
     let mut i = 2
     while taken.contains(name) || self.made.any(|m| m.name == name) {
@@ -995,7 +1036,7 @@ fn param(n: Str) -> Str {
     if reserved.contains(name) || !is_name(name) { "_" + name } else { name }
 }
 
-fn client_ts() -> Str {
+fn client_ts(once: Bool) -> Str {
     """
     /** An answer that is not the one a method promises. */
     export class ApiError extends Error \{
@@ -1007,6 +1048,8 @@ fn client_ts() -> Str {
       \}
     \}
 
+
+    """ + (if once { keyed_ts() } else { "" }) + """
     export type Client = ReturnType<typeof client>;
 
     /** The API at `base`: `init` goes with every request, and a method's own `init` over it. */
@@ -1026,7 +1069,44 @@ fn client_ts() -> Str {
         \}
         return answer.status === 204 ? (undefined as T) : answer.json();
       \}
+
+    """ + (if once { once_ts() } else { "" }) + """
       return \{
+
+    """
+}
+
+fn keyed_ts() -> Str {
+    """
+    /** What goes with a request that is carried out once: `key` names it, the same for the same request sent again. */
+    export type Keyed = RequestInit & \{ key?: string \};
+
+
+    """
+}
+
+// What sends a request that is carried out once: again when no answer came,
+// or one from a proxy that had nobody to ask.
+fn once_ts() -> Str {
+    """
+      async function once<T>(method: string, path: string, own?: Keyed, body?: unknown): Promise<T> \{
+        const headers = new Headers(own?.headers);
+        if (own?.key !== undefined) headers.set("Idempotency-Key", own.key);
+        if (!headers.has("Idempotency-Key")) \{
+          const random = crypto.getRandomValues(new Uint8Array(16));
+          headers.set("Idempotency-Key", Array.from(random, (b) => b.toString(16).padStart(2, "0")).join(""));
+        \}
+        for (let tries = 1; ; tries++) \{
+          try \{
+            return await call<T>(method, path, \{ ...own, headers \}, body);
+          \} catch (e) \{
+            const lost = e instanceof ApiError ? [502, 503, 504].includes(e.status) : e instanceof TypeError;
+            const signal = own?.signal ?? init.signal;
+            if (!lost || tries === 3 || signal?.aborted) throw e;
+            await new Promise((done) => setTimeout(done, tries * 500));
+          \}
+        \}
+      \}
 
     """
 }
@@ -1129,6 +1209,15 @@ fn operation(mut self: Schemas, r: Route, segs: List[Str]) -> json.Value {
             p.push(json.field("description", json.Str("The rest of the path, `/` included.")))
         }
         params.push(json.Obj(p + [json.field("required", json.Bool(true)), json.field("schema", typed_as("string"))]))
+    }
+    if let Some(o) = r.once {
+        params.push(json.Obj([
+            json.field("name", json.Str("Idempotency-Key")),
+            json.field("in", json.Str("header")),
+            json.field("required", json.Bool(o.required)),
+            json.field("description", json.Str("Names the request: sent again with the same key, it is not carried out again, and gets the first answer.")),
+            json.field("schema", json.Obj([json.field("type", json.Str("string")), json.field("minLength", json.Int(1)), json.field("maxLength", json.Int(255))])),
+        ]))
     }
     let mut body: List[json.Field] = []
     match r.input {

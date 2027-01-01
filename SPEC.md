@@ -3607,6 +3607,8 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `password` | `rand` (salts) |
 | `session` | `rand` (ids) and `clock` (when they end) |
 | `schedule` | `clock` (when jobs are due) |
+| `idempotency` | `clock` (how long answers are kept, and how long a request may take) |
+| `api` | `clock` (`once`, for `idempotency`) |
 | `jwt` | `clock` (when tokens end) and `net` (`fetched` and `provider`, for a provider's keys); trusted with the same helper as `crypto` |
 | `protobuf` | nothing: pure; trusted with the runtime's own helper for a `Float`'s bits |
 | `metrics` | `clock`, for `instrument` alone, which times requests; trusted with the same helper for a `Float`'s bits, to keep one in an `Atomic`, and with the runtime's own numbers (tasks, memory, CPU time, descriptors) for `runtime` |
@@ -4163,7 +4165,8 @@ http.server(root.clock).serve_forever(listener, |r| http.route(r, routes))
 | `post`, `put`, `patch` `(name, path, takes, gives, f)` | a route that is sent JSON, which `f: fn(Call, A) -> Result[T, Fail]` gets as an `A`. `post` answers 201, the others 200 |
 | `delete(name, path, f)` | a route that removes: `f: fn(Call) -> Result[(), Fail]`, and the answer is 204 |
 | `struct Route { name, method, path, status, input, output, .. }` | a route; `{ api.post(...) with status: 200 }` answers otherwise. `input` is `Nothing`, `Query(ty)` or `Body(ty)`, and `output` the type of the answer, if it has a body |
-| `struct Call { request, params }`, `c.str(name) -> Str`, `c.int(name) -> Result[Int, Fault]` | the request, and the path's `:name`: `str` is `""` when there is none, and `int` refuses what is no whole number with a 404 |
+| `route.once(keys, redo = false, required = false) -> Route` | the route, run once for each `Idempotency-Key` (below) |
+| `struct Call { request, params, key, .. }`, `c.str(name) -> Str`, `c.int(name) -> Result[Int, Fault]` | the request, the key of a route with `once`, and the path's `:name`: `str` is `""` when there is none, and `int` refuses what is no whole number with a 404 |
 | `type Fail = Fault \| IoError`, `struct Fault { status, error }`, `fault(status, error) -> Fault` | what a handler fails with: `Err(api.fault(404, "no such todo"))` |
 | `routes(rs, report: fn(Str)) -> List[http.Route]` | the routes for `http.route`, beside others if there are any. `report` gets a line for each `IoError` |
 | `typescript(rs) -> Str` | the client (below) |
@@ -4174,6 +4177,7 @@ http.server(root.clock).serve_forever(listener, |r| http.route(r, routes))
 - **Values** are the JSON `json.encode` writes (section 19, json): a field that is `None` is left out, and an enum's variant that holds something is `{"Moved": [1, 2]}`. A type with no JSON form (`Bytes`, a map whose keys are not `Str`) panics where the route is made.
 - **A field's tags.** `@tag("hidden")` keeps a field here, a password's hash say: it is not sent, never read from a request (it must then be an `Option`), and in neither the client nor the OpenAPI description. `@tag("api.string")` on an integer sends it as a string, for ids past 2^53, which a JavaScript number does not hold exactly. `@tag("about=What it is for")` is the field's description in `openapi` and `json_schema`.
 - **What is refused** is answered `{"error": "why"}`: a body or query that does not fit with 400 and the place (`` `items[2].title`: expected a string, found a number ``), a body whose Content-Type is not JSON with 415, a `Fault` with its status. A value outside a refined type, or too large for its integer type, is refused the same way (`` `items[2].port`: expected a whole number from 1 to 65535, found 0 ``). The check of the Content-Type also keeps other sites' forms out, as a browser sends JSON to another origin only when it may (`http.cors`). An `IoError` is a 500 that says "internal error", and `report` is told why.
+- **What must not happen twice**, a payment say, is a route with `once`: `api.post("pay", "/v1/payments", shape.of(), shape.of(), |c, p| pay(db, p)).once(keys)`, with the `keys` of the module `idempotency` (below), which has the rules. A request with an `Idempotency-Key` that was here before gets the first one's answer, and the handler does not run. `c.key` is a text that stands for who asks and their key, for a service that takes such keys itself or a unique column. A route of `get` or `query` panics, as it only reads.
 
 **The client.** `api.typescript(todos(db))` is a file for the frontend: an `interface` or `type` for each struct and enum, `ApiError`, and `client`.
 
@@ -4187,6 +4191,8 @@ await api.remove(8).catch((e) => { if (e instanceof ApiError && e.status === 404
 ```
 
 `limen-lang/vite`, the Vite plugin of the npm package `limen-lang`, writes the file again each time a `.lmn` file of the API is saved, with `limen({ api: "../main.lmn" })`; the editor then knows the API as it is now. `limen-lang/react` and `limen-lang/vue` make hooks and composables of a client: `useRead("todo", 7)` is what a method that reads gives, and `useWrite("add")` calls one that changes something and loads again what the page shows. `api.$reads` tells them which methods read. Their README is `npm/README.md`.
+
+A method of a route with `once` sends a key of its own with each call, and sends the request again, up to twice, when no answer came or a proxy answered 502, 503 or 504. To name the request yourself, so that it stays one after a reload of the page, give the key: `api.pay({ amount: 5 }, { key: order.id })`.
 
 A method takes the path's parameters in order, then the query or the body, and throws an `ApiError` with the answer's `status` when it is refused. It needs `fetch` and nothing else. Two types of one name, from two modules or a generic one used twice, are told apart by a number (`Page`, `Page2`). Keep the file with the frontend, written by the program itself (`limen run main.lmn -- client > web/src/api.ts`), and let a test say when it is out of date:
 
@@ -5086,6 +5092,38 @@ fn routes(sessions: session.Sessions, or_500: fn(Result[http.Response, IoError])
 - The browser gets 32 random bytes in a cookie that goes over HTTPS only and that page scripts cannot read. The store keeps their SHA-256, so who reads it cannot sign in with what is there.
 - **Other sites' forms.** For a POST, PUT, PATCH or DELETE that another site's page made the browser send (`http.from_other_site`), `user` is `None`, and `start` and `end` answer 403. So forms need no hidden token. A GET is not checked, and must change nothing.
 - Each `start` also removes some of the sessions that have expired, so the table does not grow for good.
+
+### idempotency
+
+Requests that can be sent twice and are carried out once. A client that lost its connection cannot know whether its payment went through; with an `Idempotency-Key` in the request, a text of its own for each thing it wants done, it sends the same again, and gets the answer of the first.
+
+| Item | Meaning |
+| --- | --- |
+| `new(store, clock, who, lasts: Int[ms] = 1d, longest: Int[ms] = 1min, wait: Int[ms] = 10s) -> Keys` | keys whose answers are kept in `store` for `lasts`. `who: fn(http.Request) -> Result[Option[Str], IoError]` says who asks, by a name or id that stays the same when they sign in again |
+| `k.setup() -> Result[(), IoError]` | makes the store's table, if it has one and it is not there. Call it when the program starts |
+| `route.once(k, redo = false, required = false)` | a route of `api` that goes by them (above) |
+| `k.answer(r, report, f, redo = false, required = false) -> http.Response` | the same for any other route: the answer of `f: fn(Option[Str]) -> http.Response`, or the one that was kept. `f` gets what `c.key` is in `api`, and `report: fn(Str)` a line for what went wrong |
+| `sql.answers(db)`, `postgres.answers(pool)`, `mysql.answers(pool)`, `redis.answers(pool)`, `in_memory()` | stores. The databases keep a table `limen_answers`; Redis, keys that start with `limen:answer`; `in_memory` forgets everything when the program stops, and is for a program with one copy |
+| `struct Store { setup, add, change, find }`, `struct Entry { id, request, version, until, expires, answer }` | for a store of your own |
+
+```
+use api
+use idempotency
+use postgres
+use session
+
+let keys = idempotency.new(postgres.answers(pool), root.clock, |r| sessions.user(r))
+keys.setup()?
+let routes = [api.post("pay", "/v1/payments", shape.of(), shape.of(), |c, p| pay(db, p)).once(keys)]
+```
+
+- **A repeat** gets the first answer, status, headers and body, with `Idempotency-Replayed: true`. One that comes while the first still runs, in this copy of the program or another, waits for its answer, and after `wait` gets a 409 with `Retry-After: 1`. A request with no key just runs, or is a 400 with `required`.
+- **Who asks.** A key belongs to who sent it, so that nobody gets the answer of somebody else who chose the same one. `None` is nobody, whose request with a key is refused with a 401. Don't name people by a token that changes when it is renewed: the repeat would then be a request of somebody new. For an API with no sign-in it is `|_| Ok(Some(""))`; then whoever knows a key and its request gets the answer.
+- **One key, one request.** A key that comes back with another method, address or body is refused with a 422. A key is 1 to 255 bytes, with or without the quotes that the draft of the standard gives it.
+- **What failed.** Every answer is kept, a refusal (402) and a 500 too, but a 401, 403, 429 or 503, which say that nothing was done: after those the request may run again. After a 500, a panic, or when the program stopped halfway, nobody knows what was done, so a repeat does not run: it gets the 500, or one that says that the request may have been carried out. `redo: true` has it run again, for a handler that does all or nothing, in one transaction say, or that hands the key on to the service that does the work.
+- **How long it takes.** A request that runs for more than `longest` is stopped, and its answer is a 500. Two copies of the program must agree on the time within 30 seconds.
+- **When the store fails** before the request has run, it does not run, and the answer is a 500. When it fails afterwards, three times in a row, the sender gets the answer, `report` is told, and a repeat counts as one whose first was cut off.
+- The store holds the answers as they were sent: what is secret in them is in the database for `lasts`. Each new key also removes some of the answers that have expired. Redis must not be set to remove keys when it runs full, and forgets the last ones in a crash, so for payments prefer a database.
 
 ### schedule
 

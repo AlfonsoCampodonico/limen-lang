@@ -36,7 +36,8 @@ password = { path = ".", caps = ["rand"] }
 session = { path = ".", caps = ["rand", "clock"] }
 schedule = { path = ".", caps = ["clock"] }
 jwt = { path = ".", caps = ["net", "clock"] }
-api = { path = ".", caps = [] }
+idempotency = { path = ".", caps = ["clock"] }
+api = { path = ".", caps = ["clock"] }
 unicode = { path = ".", caps = [] }
 yaml = { path = ".", caps = [] }
 kube = { path = ".", caps = ["net", "listen", "fs", "env", "exec", "clock", "rand"] }

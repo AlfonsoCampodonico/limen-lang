@@ -26,6 +26,7 @@
 // off; temporary tables live in memory, but for a WebAssembly library, where
 // the files are all the program's own.
 use hash
+use idempotency
 use schedule
 use session
 
@@ -891,6 +892,55 @@ pub fn sessions(db: Db) -> session.Store {
         },
         remove: |id| run("DELETE FROM limen_sessions WHERE id = ?", [Text(id)]),
         remove_user: |user| run("DELETE FROM limen_sessions WHERE owner = ?", [Text(user)]),
+    }
+}
+
+// ---------- answers ----------
+
+// Answers kept in the database, for `idempotency.new`: in the table
+// `limen_answers`, which its `setup` makes. For a program on one machine.
+// Give it a connection that has no transactions of other tasks under way,
+// which would take what is written here with them when they are rolled back.
+pub fn answers(db: Db) -> idempotency.Store {
+    let run = |text: Str, params: List[Value]| db.exec(raw(text, params))
+    idempotency.Store {
+        setup: || {
+            run("CREATE TABLE IF NOT EXISTS limen_answers (id TEXT PRIMARY KEY, request TEXT NOT NULL, version INTEGER NOT NULL, until_ INTEGER NOT NULL, expires INTEGER NOT NULL, answer BLOB)", [])?
+            run("CREATE INDEX IF NOT EXISTS limen_answers_expires ON limen_answers (expires)", []).map(|_| ())
+        },
+        add: |e, now| {
+            let n = run("INSERT INTO limen_answers (id, request, version, until_, expires, answer) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING", [Text(e.id), Text(e.request), Int(e.version), Int(e.until.value()), Int(e.expires.value()), kept(e.answer)])?
+            // Those that have expired, a few at a time. The entry is kept
+            // even if this fails.
+            let _ = run("DELETE FROM limen_answers WHERE id IN (SELECT id FROM limen_answers WHERE expires <= ? LIMIT 100)", [Int(now.value())])
+            Ok(n > 0)
+        },
+        change: |e, _| {
+            let n = run("UPDATE limen_answers SET request = ?, version = ?, until_ = ?, expires = ?, answer = ? WHERE id = ? AND version = ?", [Text(e.request), Int(e.version), Int(e.until.value()), Int(e.expires.value()), kept(e.answer), Text(e.id), Int(e.version - 1)])?
+            Ok(n > 0)
+        },
+        find: |id| {
+            let row = db.query_one(raw("SELECT request, version, until_, expires, answer FROM limen_answers WHERE id = ?", [Text(id)]))?
+            Ok(row.map(|r| answer_row(id, r)))
+        },
+    }
+}
+
+fn kept(answer: Option[Bytes]) -> Value {
+    match answer {
+        Some(b) => Blob(b),
+        None => Null,
+    }
+}
+
+fn answer_row(id: Str, r: Row) -> idempotency.Entry {
+    idempotency.Entry {
+        id,
+        request: r.text("request") ?? "",
+        version: r.int("version") ?? 0,
+        until: (r.int("until_") ?? 0) * 1ms,
+        expires: (r.int("expires") ?? 0) * 1ms,
+        answer: r.blob("answer"),
     }
 }
 

@@ -42,6 +42,7 @@
 // for: `time.within(clock, 5s, || postgres.using(pool, |db| ...))` gives up.
 use base64
 use hash
+use idempotency
 use schedule
 use secret
 use session
@@ -2314,6 +2315,57 @@ pub fn sessions(pool: Chan[Db]) -> session.Store {
         },
         remove: |id| run("DELETE FROM limen_sessions WHERE id = $1", [Text(id)]),
         remove_user: |user| run("DELETE FROM limen_sessions WHERE owner = $1", [Text(user)]),
+    }
+}
+
+// ---------- answers ----------
+
+// Answers kept in the database, for `idempotency.new`: in the table
+// `limen_answers`, which its `setup` makes.
+pub fn answers(pool: Chan[Db]) -> idempotency.Store {
+    let run = |text: Str, params: List[Value]| using(pool, |db| db.exec(raw(text, params)))
+    idempotency.Store {
+        setup: || using(pool, |db| db.transaction(|| {
+            // one copy at a time, as for sessions; the number is this
+            // table's own
+            db.query(raw("SELECT pg_advisory_xact_lock(7596835243154172)"))?
+            db.exec(raw("CREATE TABLE IF NOT EXISTS limen_answers (id TEXT PRIMARY KEY, request TEXT NOT NULL, version BIGINT NOT NULL, until_ BIGINT NOT NULL, expires BIGINT NOT NULL, answer BYTEA)"))?
+            db.exec(raw("CREATE INDEX IF NOT EXISTS limen_answers_expires ON limen_answers (expires)"))?
+            Ok(())
+        })),
+        add: |e, now| {
+            let n = run("INSERT INTO limen_answers (id, request, version, until_, expires, answer) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING", [Text(e.id), Text(e.request), Int(e.version), Int(e.until.value()), Int(e.expires.value()), kept(e.answer)])?
+            // Those that have expired, a few at a time. The entry is kept
+            // even if this fails.
+            let _ = run("DELETE FROM limen_answers WHERE id IN (SELECT id FROM limen_answers WHERE expires <= $1 LIMIT 100 FOR UPDATE SKIP LOCKED)", [Int(now.value())])
+            Ok(n > 0)
+        },
+        change: |e, _| {
+            let n = run("UPDATE limen_answers SET request = $1, version = $2, until_ = $3, expires = $4, answer = $5 WHERE id = $6 AND version = $7", [Text(e.request), Int(e.version), Int(e.until.value()), Int(e.expires.value()), kept(e.answer), Text(e.id), Int(e.version - 1)])?
+            Ok(n > 0)
+        },
+        find: |id| {
+            let row = using(pool, |db| db.query_one(raw("SELECT request, version, until_, expires, answer FROM limen_answers WHERE id = $1", [Text(id)])))?
+            Ok(row.map(|r| answer_row(id, r)))
+        },
+    }
+}
+
+fn kept(answer: Option[Bytes]) -> Value {
+    match answer {
+        Some(b) => Blob(b),
+        None => Null,
+    }
+}
+
+fn answer_row(id: Str, r: Row) -> idempotency.Entry {
+    idempotency.Entry {
+        id,
+        request: r.text("request") ?? "",
+        version: r.int("version") ?? 0,
+        until: (r.int("until_") ?? 0) * 1ms,
+        expires: (r.int("expires") ?? 0) * 1ms,
+        answer: r.blob("answer"),
     }
 }
 
