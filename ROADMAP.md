@@ -615,6 +615,13 @@ decided, and built, before it, though none breaks a program written today:
   `compress.Level`, `url.Port`, and the sizes of pools, buffers, chunks
   and worker groups. `limen gen` writes a schema's `pattern` as one, beside
   its ranges and lengths.
+- Distinct types (done): `type UserId = distinct Int` is a type that does not
+  mix with `Int` or with another made from it, where a refined type goes
+  wherever its base does. `UserId.from(n)` makes one and `id.value()` gives
+  the number; literals, printing, comparing, map keys, JSON and `sql"..."`
+  values need neither (SPEC.md section 4). Not built: type parameters
+  (`type Id[T] = distinct Int`), and a distinct type's methods satisfying an
+  interface.
 - Units of measure (done): `Int[ms]`, `Float[MB/s]`,
   `5ms`, and `unit cpu = 1000 mcpu` for a program's own. Two units do not
   mix, `t.to(s)` converts, and the value is the plain number at run time

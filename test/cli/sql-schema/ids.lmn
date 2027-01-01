@@ -1,0 +1,32 @@
+// Distinct types in queries: what they hold is what the database gets.
+use postgres
+
+type UserId = distinct Int
+
+type Email = distinct Str
+
+type Name = distinct Str where len 1..=40
+
+struct Found {
+    id: UserId,
+    email: Email,
+    nick: Option[Name],
+}
+
+struct Swapped {
+    id: Email,
+}
+
+fn right(db: postgres.Db, id: UserId, email: Email, nick: Option[Name]) -> Result[List[Found], IoError] {
+    db.all(postgres"SELECT id, email, nick FROM users WHERE id = {id} AND email = {email} AND nick = {nick}")
+}
+
+fn wrong(db: postgres.Db, email: Email) -> Result[Int, IoError] {
+    db.exec(postgres"DELETE FROM users WHERE id = {email}")
+}
+
+fn read(db: postgres.Db) -> Result[List[Swapped], IoError] {
+    db.all(postgres"SELECT id FROM users")
+}
+
+fn main(root: Root) {}

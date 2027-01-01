@@ -736,8 +736,23 @@ pub struct AliasDecl {
     pub plat: Option[(Plat, List[Span])],
     // `type Port = Int where 1..=65535`: a refined type, a new type whose
     // values are the base's within the range; not expanded when modules
-    // load, unlike an alias, and erased to its base by lowering
+    // load, unlike an alias, and erased to its base by lowering. Also
+    // `type UserId = distinct Int`, a distinct type, with a range or
+    // without one (`Refine.distinct`)
     pub refine: Option[Refine],
+}
+
+// What a declaration `type Name = ...` says around its base type: `distinct `
+// before it, and ` where 1..=65535` after it.
+pub fn distinct_text(a: AliasDecl) -> Str {
+    if a.refine.map(|r| r.distinct) ?? false { "distinct " } else { "" }
+}
+
+pub fn where_text(a: AliasDecl) -> Str {
+    match a.refine {
+        Some(r) if r.limited() => " where " + refine_text(r),
+        _ => "",
+    }
 }
 
 // A refinement, `where 1..=65535` or `where len 1..=63`: the values of
@@ -745,6 +760,9 @@ pub struct AliasDecl {
 // included, either end open when None. `incl`: the upper end was written
 // `..=` (false: `..<`, and `hi` is one less than written).
 pub struct Refine {
+    // `distinct Int`: a type whose values are never the base's unasked.
+    // Without a `where` it has no limits, and `span` is the word's.
+    pub distinct: Bool,
     pub len: Bool,
     pub lo: Option[Int],
     pub hi: Option[Int],
@@ -755,6 +773,11 @@ pub struct Refine {
     // false and both ends None.
     pub pattern: Option[(Str, Bool)],
     pub span: Span,
+}
+
+// Whether it says anything of the base's values, as a `where` does.
+pub fn limited(self: Refine) -> Bool {
+    self.lo.is_some() || self.hi.is_some() || self.pattern.is_some()
 }
 
 // A refinement's range as written: `1..=65535`, `0..`, `..<10`.

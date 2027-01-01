@@ -1,0 +1,8 @@
+type UserId = distinct Int
+pub type Seat = distinct Int where 1..=400
+type Code = distinct Str where matches "[A-Z]+"
+type Plain = Int
+
+fn distinct(type: Int) -> Int {
+    type
+}

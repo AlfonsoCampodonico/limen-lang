@@ -1372,7 +1372,7 @@ fn item(mut self: F, it: ast.Item) {
     match it {
         IType(a) => {
             self.new_line(0)
-            self.add(pub_kw(a.public) + "type " + a.name + gens(a.generics) + " = " + ty(a.body) + where_text(a))
+            self.add(pub_kw(a.public) + "type " + a.name + gens(a.generics) + " = " + ast.distinct_text(a) + ty(a.body) + ast.where_text(a))
             self.trailing(alias_hi(a))
         },
         IUnit(u) => {
@@ -1771,14 +1771,6 @@ fn item_span(self: F, it: ast.Item) -> (Int, Int) {
     }
 }
 
-// ` where 1..=65535` after a refined type, as written.
-fn where_text(a: ast.AliasDecl) -> Str {
-    match a.refine {
-        Some(r) => " where " + ast.refine_text(r),
-        None => "",
-    }
-}
-
 // Where an alias or refined type's declaration ends.
 fn unit_hi(u: ast.UnitDecl) -> Int {
     u.of.map(|o| o.span.hi) ?? u.span.hi
@@ -1786,8 +1778,8 @@ fn unit_hi(u: ast.UnitDecl) -> Int {
 
 fn alias_hi(a: ast.AliasDecl) -> Int {
     match a.refine {
-        Some(r) => r.span.hi,
-        None => a.body.span.hi,
+        Some(r) if r.limited() => r.span.hi,
+        _ => a.body.span.hi,
     }
 }
 

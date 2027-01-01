@@ -1,0 +1,8 @@
+// `value` is every distinct type's.
+type Id = distinct Int
+
+fn value(self: Id) -> Int {
+    3
+}
+
+fn main(root: Root) {}

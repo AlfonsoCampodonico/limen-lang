@@ -2383,7 +2383,7 @@ pub fn deep(s: types.Subst, t: types.Ty) -> types.Ty {
     let all = |ts: List[types.Ty]| ts.map(|x| deep(s, x))
     match s.repr(t) {
         // a refined type converts as a named type through its functions
-        TRefined(n, _) => TNamed(n, []),
+        TRefined(n, _) | TDistinct(n, _) => TNamed(n, []),
         TList(a) => TList(deep(s, a)),
         TChan(a) => TChan(deep(s, a)),
         TShared(a) => TShared(deep(s, a)),

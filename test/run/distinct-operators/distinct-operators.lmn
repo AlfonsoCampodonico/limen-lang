@@ -1,0 +1,62 @@
+// A distinct type's own operators and methods, and its values in the places
+// where any value goes.
+type Id = distinct Int
+type Ms = distinct Int
+
+fn eq(self: Ms, o: Ms) -> Bool {
+    self.value() / 10 == o.value() / 10
+}
+
+fn abs(self: Ms) -> Ms {
+    if self.value() < 0 { Ms.from(-self.value()) } else { self }
+}
+
+fn bump(mut self: Ms) {
+    self = Ms.from(self.value() + 1)
+}
+
+fn pick[T](a: T, b: T, first: Bool) -> T {
+    if first { a } else { b }
+}
+
+fn check(n: Ms) -> Int
+    requires n > 0
+{
+    n.value()
+}
+
+fn opt(n: Int) -> Option[Id] {
+    if n > 0 { Some(Id.from(n)) } else { None }
+}
+
+fn res(n: Int) -> Result[Id, Str] {
+    let id = match opt(n) {
+        Some(x) => x,
+        None => { return Err("none") },
+    }
+    Ok(id)
+}
+
+fn main(root: Root) {
+    let o = root.stdout
+    let mut a: Ms = 11
+    o.print("{a == 15} {a == 21} {a != 21} {15 == a} {Ms.from(-4).abs()}")
+    a.bump()
+    a.bump()
+    o.print("{a} {pick(a, 3, true)} {check(a)} {res(0)} {res(4)} {opt(3) ?? 9}")
+    let c: Chan[Id] = channel(1)
+    c.send(5)
+    o.print("{c.recv()} {(Id.from(1), Id.from(2)) < (Id.from(1), Id.from(3))}")
+    let pair: (Id, Ms) = (1, 2)
+    o.print("{pair} {[pair.0, 9].len()} {a:>5}|")
+    let mut best: Id = 0
+    for x in [Id.from(3), 8, 5] {
+        if x > best {
+            best = x
+        }
+    }
+    let f = Id.from
+    o.print("{best} {f(3)} {[1, 2].map(f)} {if let Some(3) = opt(3) { "three" } else { "no" }}")
+    let xs: Array[Id, 2] = [1, 2]
+    o.print("{xs[1]} {match (best, a) { (8, _) => "eight", _ => "other" }} {Id.from(3).value().to_str()}")
+}

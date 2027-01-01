@@ -228,7 +228,7 @@ pub fn show(t: types.Ty) -> Str {
         TBytes => "Bytes",
         TFixed(sg, n) => types.fixed_name(sg, n),
         TUnit => "()",
-        TRefined(n, _) => n,
+        TRefined(n, _) | TDistinct(n, _) => n,
         TUnits(b, _) => show(b),
         TList(a) => "List[" + show(a) + "]",
         TFn(ps, r) => "fn(" + show_all(ps) + ") -> " + show(r),
@@ -1422,8 +1422,8 @@ fn panic_block(mut self: Lx, msg: ir.Atom, sp: ast.Span) -> List[ir.Stmt] {
 fn lower_call(mut self: Lx, e: ast.Expr, callee: ast.Expr, args: List[ast.Expr], ty: types.Ty) -> ir.Atom {
     let sp = e.span
     match callee.desc {
-        // a refined value is its base
-        EVar("#refine") => self.lower(args[0]),
+        // a refined or distinct value is its base
+        EVar("#refine" | "#base") => self.lower(args[0]),
         EVar("#device") => {
             let at = self.mmio("limen_mmio_virtual", [], [], u32(), sp)
             self.tmp(ty, MkStruct(ty, [at]))
@@ -4090,6 +4090,7 @@ pub fn encode_ty(t: types.Ty) -> Str {
         TFixed(sg, n) => (if sg { "x1" } else { "x0" }) + "{n};",
         TUnit => "u",
         TRefined(n, b) => "r" + name(n) + encode_ty(b),
+        TDistinct(n, b) => "R" + name(n) + encode_ty(b),
         TUnits(b, us) => "U" + encode_ty(b) + "{us.len()};" + us.map(|u| name(u.0) + "{u.1};").join(""),
         TList(a) => "l" + encode_ty(a),
         TFn(ps, r) => "F" + all(ps) + encode_ty(r),
@@ -4157,6 +4158,10 @@ pub fn decode_ty(s: Str, mut at: Int) -> types.Ty {
         "r" => {
             let n = decode_name(s, mut at)
             TRefined(n, decode_ty(s, mut at))
+        },
+        "R" => {
+            let n = decode_name(s, mut at)
+            TDistinct(n, decode_ty(s, mut at))
         },
         "U" => {
             let b = decode_ty(s, mut at)
@@ -4255,7 +4260,7 @@ fn names_under(t: types.Ty, mut out: Map[Str, Bool]) {
             out[n] = true
             args
         },
-        TRefined(n, b) => {
+        TRefined(n, b) | TDistinct(n, b) => {
             out[n] = true
             [b]
         },

@@ -1,0 +1,25 @@
+// A distinct value in a query, a shape and a schema goes as its base.
+use api
+use json
+use shape
+use sql
+
+type UserId = distinct Int
+type Email = distinct Str
+
+@derive(shape)
+struct User {
+    id: UserId,
+    email: Option[Email],
+}
+
+fn main(root: Root) {
+    let id = UserId.from(7)
+    let none: Option[Email] = None
+    root.stdout.print("{sql"SELECT {id}, {none}"}")
+    let s: shape.Of[User] = shape.of()
+    root.stdout.print("{json.stringify(api.json_schema(s.ty))}")
+    let u = User { id, email: Some("a@b") }
+    let back = (s.from)((s.to)(u))
+    root.stdout.print("{back}")
+}

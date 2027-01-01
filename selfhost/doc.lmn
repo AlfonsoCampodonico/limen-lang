@@ -400,10 +400,7 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
                 if !shown(a.public) {
                     continue
                 }
-                let sig = attr_line(text, a.deprecated) + pub_kw(a.public) + "type " + a.name + generics("", a.generics, []) + " = " + slice(text, a.body.span) + match a.refine {
-                    Some(r) => " where " + ast.refine_text(r),
-                    None => "",
-                }
+                let sig = attr_line(text, a.deprecated) + pub_kw(a.public) + "type " + a.name + generics("", a.generics, []) + " = " + ast.distinct_text(a) + slice(text, a.body.span) + ast.where_text(a)
                 types.push(entry("type", a.name, sig, doc_above(text, bs, a.span.lo), []))
             },
             IUnit(u) => {

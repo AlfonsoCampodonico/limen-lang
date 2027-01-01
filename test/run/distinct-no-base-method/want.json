@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "distinct-no-base-method.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0105",
+  "says": "`.value().to_upper(...)` calls the one of `Str`"
+}

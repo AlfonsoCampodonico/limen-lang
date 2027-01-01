@@ -156,6 +156,10 @@ pub type Pair[T] = (T, T)
     const got = scopeOf(t, text);
     check(`scope of ${JSON.stringify(text)}`, got === want, `got ${got}, want ${want}`);
   }
+  // `distinct` after the `=` of a `type`, and a plain name elsewhere
+  const di = tokenize(grammar, "type UserId = distinct Int\nlet distinct = 1\n");
+  check("distinct type", scopeOf(di, "distinct") === "storage.modifier.distinct.limen", scopeOf(di, "distinct"));
+  check("distinct as a name", scopeOf(di, "distinct", 1) !== "storage.modifier.distinct.limen", scopeOf(di, "distinct", 1));
   // `mut` before a parameter and before an argument
   const mp = tokenize(grammar, "fn f(mut n: Int) { g(mut n) }\n");
   check("mut parameter", scopeOf(mp, "mut") === "storage.modifier.limen", scopeOf(mp, "mut"));

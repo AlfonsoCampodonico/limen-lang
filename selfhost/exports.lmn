@@ -135,7 +135,7 @@ fn crosses(cx: env.Cx, st: env.State, t: types.Ty, inward: Bool, file: Int, seen
         // a number there, in the unit its declaration says
         TUnits(..) => None,
         TUnit => Some("`()` is no value there: leave it out"),
-        TRefined(n, b) => if inward {
+        TRefined(n, b) | TDistinct(n, b) => if inward && (cx.refined.get(n).map(|r| r.1.limited()) ?? true) {
             Some("JavaScript could pass any {st.show(b)}: take {st.show(b)}, and make one with `{n}.from`, which checks it")
         } else {
             None
@@ -270,7 +270,7 @@ fn converter(mut self: Writer, t: types.Ty) -> Str {
         TBytes => "bytes",
         TUnit => "unit",
         TFixed(sg, n) => "{if sg { "int" } else { "uint" }}{n}",
-        TRefined(_, b) | TUnits(b, _) => self.converter(b),
+        TRefined(_, b) | TDistinct(_, b) | TUnits(b, _) => self.converter(b),
         TList(a) => "list({self.converter(a)})",
         TArray(a, n) => "array({self.converter(a)}, {self.length(n)})",
         TMap(k, v) => {
@@ -358,7 +358,7 @@ fn typed(mut self: Writer, t: types.Ty) -> Str {
         TStr => "string",
         TBytes => "Uint8Array",
         TUnit => "undefined",
-        TRefined(_, b) | TUnits(b, _) => self.typed(b),
+        TRefined(_, b) | TDistinct(_, b) | TUnits(b, _) => self.typed(b),
         TList(a) | TArray(a, _) => {
             let x = self.typed(a)
             if x.contains(" ") && !x.ends_with("]") && !x.ends_with(">") || x.contains(" | ") { "({x})[]" } else { x + "[]" }

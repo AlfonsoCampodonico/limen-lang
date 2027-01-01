@@ -172,8 +172,26 @@ fn refined_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                     },
                     _ => None,
                 }
+                // a distinct type is made of any type that is one value
+                let base = match a.body.desc {
+                    TyName(n, []) if r.distinct && !r.limited() => match n {
+                        "Float" => Some(TFloat),
+                        "Float32" => Some(TFloat32),
+                        "Bool" => Some(TBool),
+                        "Bytes" => Some(TBytes),
+                        _ => base,
+                    },
+                    _ => base,
+                }
                 let bad = |m: Str| diag.error("E0141", r.span, m)
                 match base {
+                    None if r.distinct && !r.limited() => {
+                        let what = match a.body.desc {
+                            TyName(n, []) if !ast.is_tuple_name(n) => "`{env.short(n)}`",
+                            _ => "this type",
+                        }
+                        st.report(diag.error("E0141", a.body.span, "a distinct type is made of a number type, `Str`, `Bool` or `Bytes`, not of {what}").note("a `struct` is a type of its own already: give it a field for what it holds"))
+                    },
                     None => {
                         let m = match a.body.desc {
                             TyName(n, []) => "a refined type is an integer type or `Str` with a range, not `{env.short(n)}`",
@@ -183,7 +201,7 @@ fn refined_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                     },
                     Some(b) => {
                         if !a.generics.is_empty() {
-                            st.report(diag.error("E0141", a.span, "a refined type has no type parameters, but `{env.short(a.name)}` has some"))
+                            st.report(diag.error("E0141", a.span, "a {if r.distinct { "distinct" } else { "refined" }} type has no type parameters, but `{env.short(a.name)}` has some"))
                         }
                         match (b, r.pattern) {
                             (TInt, Some(_)) | (TFixed(_, _), Some(_)) => {
@@ -194,6 +212,7 @@ fn refined_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
                             _ => {},
                         }
                         match (b, r.len) {
+                            _ if r.distinct && !r.limited() => {},
                             (TStr, false) if r.pattern.is_some() && r.lo.is_none() && r.hi.is_none() => {},
                             (TStr, false) => st.report(bad("a `Str` is refined by its length or a pattern: `Str where len 1..=63`, `Str where matches \"[a-z]+\"`")),
                             (TInt, true) | (TFixed(_, _), true) if r.pattern.is_none() => {
@@ -228,7 +247,7 @@ fn refined_types(mut cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
 // Whether `i` is a function written for a type (`Port.from`, `Port.to`).
 fn for_refined(i: ast.Item) -> Bool {
     match i {
-        IFn(d) => d.convert.is_some(),
+        IFn(d) => d.convert.is_some() || d.name.ends_with("$from"),
         _ => false,
     }
 }
@@ -237,8 +256,8 @@ fn for_refined(i: ast.Item) -> Bool {
 // refined type that is not one.
 fn keeps_refined_fn(cx: env.Cx, items: List[ast.Item], i: ast.Item) -> Bool {
     match i {
-        IFn(d) if d.convert.is_some() => match d.name.last_index_of("$") {
-            Some(k) if ["from", "to"].contains(d.name.slice(k + 1, d.name.len())) => {
+        IFn(d) if for_refined(i) => match d.name.last_index_of("$") {
+            Some(k) if ["from", "to", "check"].contains(d.name.slice(k + 1, d.name.len())) => {
                 let t = d.name.slice(0, k)
                 cx.refined.contains(t) || !items.any(|x| match x {
                     IType(a) => a.name == t && a.refine.is_some(),
@@ -2463,6 +2482,9 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
                 st.report(diag.error("E0106", d.span, "`{env.short(n)}` already has a method `{name}`, from its base `{st.show(b)}`").note("a refined value has its base's methods; give this one another name"))
             }
         },
+        TDistinct(n, b) => if d.name.ends_with("::value") {
+            st.report(diag.error("E0106", d.span, "`{env.short(n)}` already has a method `value`, which gives its `{st.show(b)}`").note("give this one another name"))
+        },
         t if builtins.type_name(st.subst.repr(t)).is_some() => {
             // a method on a built-in type: private to its file, and no
             // clash with a built-in method
@@ -2489,7 +2511,7 @@ fn check_self(cx: env.Cx, mut st: env.State, d: ast.FnDecl, ps: List[types.Ty]) 
             }
         },
         t => {
-            st.report(diag.error("E0110", p.span, "methods can only be defined on struct, enum and refined types and on Int, Float, Bool, Str, List, Map, Option, Result and IoError, not on `{st.show(t)}`").note("write a plain function that takes the value instead, and rename the parameter"))
+            st.report(diag.error("E0110", p.span, "methods can only be defined on struct, enum, refined and distinct types and on Int, Float, Bool, Str, List, Map, Option, Result and IoError, not on `{st.show(t)}`").note("write a plain function that takes the value instead, and rename the parameter"))
         },
     }
 }

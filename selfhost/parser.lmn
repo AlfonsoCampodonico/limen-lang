@@ -2363,7 +2363,7 @@ fn parse_refine(p0: Parser) -> Parsed[ast.Refine] {
     let start = p0.span()
     if p0.is_word("matches") {
         let (pat, p) = refine_pattern(p0)?
-        return Ok((ast.Refine { len: false, lo: None, hi: None, incl: true, pattern: Some(pat), span: merge(start, p.last_span()) }, p))
+        return Ok((ast.Refine { distinct: false, len: false, lo: None, hi: None, incl: true, pattern: Some(pat), span: merge(start, p.last_span()) }, p))
     }
     let len = p0.is_word("len")
     let p = if len { p0.skip() } else { p0 }
@@ -2403,7 +2403,7 @@ fn parse_refine(p0: Parser) -> Parsed[ast.Refine] {
         },
         _ => (None, p),
     }
-    Ok((ast.Refine { len, lo, hi, incl, pattern, span: merge(start, p.last_span()) }, p))
+    Ok((ast.Refine { distinct: false, len, lo, hi, incl, pattern, span: merge(start, p.last_span()) }, p))
 }
 
 // `matches "..."`: a pattern on one line, without interpolation, in double
@@ -2450,12 +2450,15 @@ fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
         (Ident("type"), Ident(_)) => {
             let (name, p) = p.skip().expect_ident()?
             let (generics, p) = plain_generics(p)?
-            let (body, p) = parse_type(p.need("=")?)?
+            let p = p.need("=")?
+            // `distinct Int`; `distinct.Name` is a type of a module
+            let distinct = if p.is_word("distinct") && !p.skip().is_sym(".") { Some(p.span()) } else { None }
+            let (body, p) = parse_type(if distinct.is_some() { p.skip() } else { p })?
             let (refine, p) = if p.is_word("where") {
                 let (r, p) = parse_refine(p.skip())?
-                (Some(r), p)
+                (Some({ r with distinct: distinct.is_some() }), p)
             } else {
-                (None, p)
+                (distinct.map(|sp| ast.Refine { distinct: true, len: false, lo: None, hi: None, incl: true, pattern: None, span: sp }), p)
             }
             Ok((IType(ast.AliasDecl { name: name.text, span: name.span, generics, body, public: false, deprecated: None, plat: None, refine }), p))
         },

@@ -385,6 +385,27 @@ type Name = Str where len 1..=63, matches `[a-z0-9]([-a-z0-9]*[a-z0-9])?`
 - **Methods.** `fn privileged(self: Port) -> Bool` is a method of `Port`, as on a struct: declared in the type's module, `pub` to call it from another (E0402 otherwise). A refined value has its base's methods too, so a method cannot take one of their names (E0106: "`Port` already has a method `abs`, from its base `Int`"). A method of the base is not one of the refined type's: inside it, `self + 1` is an `Int`, and `Port.from` makes a `Port` again.
 - **Shape.** A struct or enum holding a refined value can `@derive(shape)` (section 19, `shape`): the refined value is described by its name, its base and its limits (`shape.Refined`), taken apart as its base's value, and checked as it is built, so a value out of range does not fit ("shape: `port`: expected a whole number from 1 to 65535, found 0"). `shape.of()` gives the shape of a refined type itself as well.
 
+### Distinct types
+
+`type Name = distinct Base` declares a new type that holds what `Base` holds and does not mix with it, nor with any other type made from it.
+
+```
+type UserId = distinct Int
+type OrderId = distinct Int
+type Email = distinct Str
+type Meters = distinct Float
+type Seat = distinct Int where 1..=400
+```
+
+- The base is a number type (`Int`, a fixed-size integer, `Float`, `Float32`), `Str`, `Bool` or `Bytes`. Any other, a number with a unit, a refined type, another distinct type and type parameters are E0141: a `struct` is a type of its own already. `distinct` is a word only right after the `=` of a `type`.
+- **`UserId.from(v)`** makes a `UserId` of an `Int`, and **`id.value()`** gives the `Int` back. Neither can fail, and nothing else converts: an `Int` or an `OrderId` where a `UserId` is expected, and a `UserId` where an `Int` is, are E0201. This is what sets a distinct type apart from a refined one, which goes wherever its base does. `from` is the only function on the type itself (E0108 for others), and a value without the call, `ids.map(UserId.from)`.
+- **A literal is one where a distinct type is expected**, in the places a refined type takes one (above): `find_user(7)`, `id == 0`, `let at: Meters = 2.5`, `let ids: List[UserId] = [1, 2]`. So is a literal in a pattern: `match id { 0 => ..., _ => ... }`.
+- **With a `where`**, `distinct Int where 1..=400`, it holds only those values, written and checked as a refined type's: `Seat.from(v)` is a `Result[Seat, Str]`, and a literal out of range is E0140. Its base is then one a refined type can have.
+- **What works on it directly:** `==` and `<` with another of the same type, `sort()`, `min()` and `max()`, a map's key where the base can be one, printing and interpolation (as its base's), and a tagged string's value, where it goes in as its base. Arithmetic and the base's methods do not (`id + 1`, `email.len()`): take the `value()`.
+- **Methods.** `fn guest(self: UserId) -> Bool` is a method of `UserId`, by the rules of a refined type's, but may have the name of a base's method, since it has none of them; `value` is taken (E0106). The methods `add`, `sub`, `neg`, `eq` and the others of section 5 give it operators, as they do a struct: with `fn add(self: Meters, other: Meters) -> Meters`, `a + b` is a `Meters`. Its methods do not satisfy an interface's (E0111): for that, hold the value in a `struct`.
+- `json`, `yaml`, `toml` and `sql` read and write it as its base (a map's key in JSON is still a `Str` itself). `@derive(default)` has no default for it. `@derive(shape)` describes it as a `shape.Refined` with its name and its base, with no limits when it has none.
+- At run time it is its base value: it costs nothing to carry. The checks against mixing are all made as the program is checked.
+
 ### Bits types
 
 `bits Name: Base { ... }` declares a type that is an integer whose bits have names: a device's register, a word of a packet's header, a set of flags.
@@ -2764,8 +2785,8 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0132 | a `@derive` the type cannot have: a field without `==`, an order, a map key's form, a default or a shape (one whose type has a field private to another module included) |
 | E0133 | a `default()` or a `shape.of()` whose type is not known, or has no `@derive(default)` or `@derive(shape)`, or a `shape.of()` of a type with a field private to another module |
 | E0134 | a `yield` where no generator can take it (a function that does not return `Iter[T]`, a closure, a `defer` or `errdefer` body, a `group`, after a `defer` or `errdefer`), `return value` in a generator, or a generator with a `mut` parameter |
-| E0140 | a literal outside the range of the refined type expected where it is written (`let p: Port = 0`) |
-| E0141 | a refined type that is not one: a base other than `Int`, a fixed-size integer type or `Str`, type parameters, `len` or `matches` on an integer or neither on a `Str`, a pattern that is not one, an empty range, or one outside the base type |
+| E0140 | a literal outside the range of the refined type, or distinct type with a `where`, expected where it is written (`let p: Port = 0`) |
+| E0141 | a distinct type made of anything but a number type, `Str`, `Bool` or `Bytes`; or a refined type that is not one: a base other than `Int`, a fixed-size integer type or `Str`, type parameters, `len` or `matches` on an integer or neither on a `Str`, a pattern that is not one, an empty range, or one outside the base type |
 | E0142 | a contract's condition that does more than compute: it reads a parameter holding a capability, a function or a channel, or uses `?`, a `mut` place or tasks; a foreign function's reads an `Out` or a callback; a type holding a capability, a function or a channel used for an interface whose contracts read `self` |
 | E0143 | `old(...)` outside an `ensures`, nested, or reading no `mut` parameter; a parameter named `result` in a function with an `ensures` |
 | E0144 | an `ensures` on a generator |
@@ -2855,7 +2876,7 @@ program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface
 attr       = "@" IDENT "(" literal { "," literal } ")" ;   (* no space after "@"; section 4 lists the set *)
            | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
-alias      = "type" IDENT [ generics ] "=" type [ "where" refine ] ;
+alias      = "type" IDENT [ generics ] "=" [ "distinct" ] type [ "where" refine ] ;
 unit       = "unit" IDENT [ "=" [ INT ] uname ] ;
 uname      = IDENT [ "." IDENT ] ;
 units      = [ "1" "/" ] upower { ( "*" | "/" ) upower } ;
@@ -3208,7 +3229,8 @@ upat       = "_" | IDENT | tuplepat ;
   | a struct | an interface with its fields, by their `@key` or name. Code in the function's file must be able to name every field |
   | an enum whose variants hold nothing | its variants' names, `"Red" \| "Green"` |
   | another enum | `{ tag: "Circle", value: number } \| { tag: "Empty" }`; `value` is a tuple for a variant with several |
-  | a refined type | its base, and only as a result: take the base and make one with `from` |
+  | a refined type, or a distinct type with a `where` | its base, and only as a result: take the base and make one with `from` |
+  | a distinct type | its base |
   | a `bits` type | does not cross: take and give its integer, with `from_bits` and `to_bits` |
   | `dyn Error` | its message, a `string`, and only as a result |
   | `fn(A, B) -> R` | `(a: A, b: B) => R`, and only as a parameter of its own (below) |
@@ -5717,7 +5739,7 @@ pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
 | `struct Case { name: Str, payload: List[Type] }` | an enum's variant: its name and the types of what it holds |
 | `enum Value` | a value taken apart: `Null`, an Option's `None` (its `Some(x)` is `x` itself, so `Some(None)` reads back as `None`); `Bool(Bool)`, `Int(Int)` (every integer type), `Float(Float)`, `Str(Str)`, `Bytes(Bytes)`; `Items(List[Value])`, a list, and a map as its entries in order, each `Items([key, value])`; `Fields(List[Value])`, a struct's or a tuple's values in declaration order; `Variant(Int, List[Value])`, an enum's variant by its index, with what it holds |
 | `int()`, `float()`, `float32()`, `bool()`, `str()`, `bytes()`, `int8()`, `int16()`, `int32()`, `uint8()`, `uint16()`, `uint32()`, `uint64()` | the shapes of the plain types (a `Float32` is a `Float` value, rounded to the nearest `Float32` when read back). A fixed-size integer read back from an `Int` it cannot hold is an error ("shape: 300 does not fit in Int8"); a `UInt64` above the largest `Int` is the `Int` of the same bits |
-| `limited(name, limits, base, check, widen)`, `refined(base, check, widen)` | the shape of a refined type (section 4) from its base's: described as `Refined`, or by `refined` as the base alone, which is a number's with a unit; taken apart as the base, and built through `check`, the type's `from`, whose error becomes the shape's ("shape: expected a whole number from 1 to 65535, found 0"); `widen` gives a value's base. `shape.of()` writes these |
+| `limited(name, limits, base, check, widen)`, `refined(base, check, widen)` | the shape of a refined type (section 4) from its base's: described as `Refined`, or by `refined` as the base alone, which is a number's with a unit (a distinct type is described as `Refined` too, with no limits unless it has a `where`); taken apart as the base, and built through `check`, the type's `from`, whose error becomes the shape's ("shape: expected a whole number from 1 to 65535, found 0"); `widen` gives a value's base. `shape.of()` writes these |
 | `simd_int[N]()`, `simd_int8[N]()` to `simd_uint64[N]()`, `simd_float[N]()`, `simd_float32[N]()`, `simd_bool[N]()` | the shape of a `Simd` of `N` lanes of that type, for the `N` expected: its value is `Items` of its lanes, and reading back a different number is an error ("shape: expected 4 lanes, found 1") |
 | `list(item)`, `option(item)`, `map_of(key, value)`, `result(ok, err)`, `tuple2(a, b)`, `tuple3(a, b, c)`, `tuple4(a, b, c, d)` | the shapes of the types made of others, from theirs: `shape.list(shape.int())` is a `shape.Of[List[Int]]`. `shape.of()` writes these calls from the type; a library can write them itself |
 | `name(t: Type) -> Str` | the type as Limen writes it: `List[Option[Int]]`, `User` |

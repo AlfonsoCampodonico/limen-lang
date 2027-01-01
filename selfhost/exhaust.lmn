@@ -130,7 +130,7 @@ pub fn missing_arms(cx: env.Cx, s: types.Subst, file: Int, t: types.Ty, pats: Li
     let underscores = |n: Int| (0..<n).map(|_| "_").join(", ")
     match s.repr(t) {
         TNamed(n, _) if ast.is_tuple_name(n) || cx.sfields.contains(n) => if exhaustive(cx, s, file, pats.map(|p| [p]), [t]) { [] } else { ["_"] },
-        TBool => [true, false].filter(|b| !pats.any(|p| p.desc == PBool(b))).map(|b| "{b}"),
+        TBool | TDistinct(_, TBool) => [true, false].filter(|b| !pats.any(|p| p.desc == PBool(b))).map(|b| "{b}"),
         TList(el) => {
             // the lengths not covered: `[]`, `[_]`, ..., and `[_, .., ]`
             // for the longer ones
@@ -318,7 +318,7 @@ pub fn useful(cx: env.Cx, s: types.Subst, file: Int, unknown: Bool, rows: List[L
                 _ => None,
             }, fields.map(|f| s.subst(env, f.1)))
         },
-        TBool => {
+        TBool | TDistinct(_, TBool) => {
             let one = |b: Bool| go(|p| if p.desc == PBool(b) { Some([]) } else { None }, [])
             let named = |b: Bool| heads.any(|p| p.desc == PBool(b))
             match qh.desc {

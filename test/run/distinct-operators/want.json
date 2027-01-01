@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "distinct-operators.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "true false true true 4\n13 13 13 Err(\"none\") Ok(4) 3\nSome(5) true\n(1, 2) 2    13|\n8 3 [1, 2] three\n2 eight 3\n",
+  "stderr": "",
+  "exit": 0
+}

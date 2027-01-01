@@ -159,6 +159,9 @@ where Go is still ahead).
 - Refined types: `type Port = Int where 1..=65535`,
   `type Label = Str where len 1..=63, matches "[a-z0-9-]+"`, checked at
   compile time for literals and when decoding JSON, YAML and TOML.
+- Distinct types: with `type UserId = distinct Int` and
+  `type OrderId = distinct Int`, passing one where the other belongs does not
+  compile.
 - Units of measure: `Int[ms]`, `5s`, `unit cpu = 1000 mcpu`. Adding
   milliseconds to bytes does not compile, and units cost nothing at run
   time.

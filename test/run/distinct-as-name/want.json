@@ -1,0 +1,12 @@
+{
+  "kind": "out",
+  "file": "distinct-as-name.lmn",
+  "grants": [],
+  "args": [],
+  "modules": [
+    "distinct"
+  ],
+  "stdout": "3 k [1, 2]\n",
+  "stderr": "",
+  "exit": 0
+}

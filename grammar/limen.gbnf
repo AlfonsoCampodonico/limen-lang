@@ -28,8 +28,9 @@ stsep   ::= sp (";" | "\n") ws
 # ---------- items ----------
 top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
-# another name for a type: `type Pair[T] = (T, T)`
-alias    ::= "type" sp1 ident sp generics? sp "=" sp type (sp "where" sp1 refine)?
+# another name for a type: `type Pair[T] = (T, T)`, or a new one:
+# `type Port = Int where 1..=65535`, `type UserId = distinct Int`
+alias    ::= "type" sp1 ident sp generics? sp "=" sp ("distinct" sp1)? type (sp "where" sp1 refine)?
 # a unit of measure: `unit mcpu`, `unit cpu = 1000 mcpu`, `unit m = kube.mcpu`
 unit     ::= "unit" sp1 ident (sp "=" sp (int sp)? ident ("." ident)?)?
 refine   ::= ("len" sp1)? (rbound sp (".." | "..=" sp rbound | "..<" sp rbound) | ("..=" | "..<") sp rbound) (sp "," sp "matches" sp1 plainstr)? | "matches" sp1 plainstr

@@ -329,6 +329,9 @@ pub fn items(files: List[diag.Source], text: Str, file: Int, st: env.State, item
             continue
         }
         match it {
+            // the functions written for a refined or distinct type, which
+            // are where it is declared (loader.refined_fns)
+            IFn(d) if ["$from", "$to", "$check"].any(|x| d.name.ends_with(x)) => {},
             IFn(d) => {
                 acc.push((d.span, match d.test {
                     Some(n) => test_label(d, n),
@@ -390,10 +393,7 @@ pub fn items(files: List[diag.Source], text: Str, file: Int, st: env.State, item
                     acc.push((v.span, doc.variant_sig(text, v)))
                 }
             },
-            IType(a) => acc.push((a.span, "type " + a.name + " = " + lsp_slice(files, text, a.body.span) + match a.refine {
-                Some(r) => " where " + ast.refine_text(r),
-                None => "",
-            })),
+            IType(a) => acc.push((a.span, "type " + a.name + " = " + ast.distinct_text(a) + lsp_slice(files, text, a.body.span) + ast.where_text(a))),
             IUnit(u) => acc.push((u.span, ast.unit_decl_text(u))),
         }
     }

@@ -1410,6 +1410,9 @@ fn vias(f: ast.IfaceDecl) -> List[ast.FnDecl] {
 // check it where a value comes in): `Port$from(v: Int) -> Result[Port, Str]`,
 // which `Port.from(v)` calls, and `Port$to(x: Port) -> Int`. Inside
 // `Port$from`, `#refine(v)` is `v` as a `Port`, which no program can write.
+// A distinct type without a range, `type UserId = distinct Int`, has nothing
+// to check, so `UserId$from(v: Int) -> UserId`, and its `@decode` is
+// `UserId$check(v: Int) -> Result[UserId, Str]`, which never fails.
 fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
     let sp = r.span
     let e = |d: ast.ExprDesc| ast.Expr { desc: d, span: sp, id: 0 }
@@ -1448,7 +1451,7 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
         },
     }
     let body = if conds.is_empty() { block(ok) } else { block(e(EIf(cond, block(ok), Some(fail(msg))))) }
-    let fn_item = |name: Str, p: Str, pty: ast.TyExpr, ret: ast.TyExpr, b: ast.Block, conv: Str| IFn(ast.FnDecl {
+    let fn_item = |name: Str, p: Str, pty: ast.TyExpr, ret: ast.TyExpr, b: ast.Block, conv: Option[Str]| IFn(ast.FnDecl {
         name: a.name + "$" + name,
         span: a.span,
         generics: [],
@@ -1466,15 +1469,24 @@ fn refined_fns(a: ast.AliasDecl, r: ast.Refine) -> List[ast.Item] {
         deprecated: None,
         plat: None,
         konst: None,
-        convert: Some((conv, sp)),
+        convert: conv.map(|c| (c, sp)),
         export: None,
         forall: [],
         contracts: [],
     })
-    [
-        fn_item("from", "v", a.body, ast.TyExpr { desc: TyName("Result", [self_ty, named("Str")]), span: sp }, body, "decode"),
-        fn_item("to", "x", self_ty, a.body, ast.Block { stmts: [], tail: Some(e(EVar("x"))), span: sp }, "encode"),
-    ]
+    let checked = |name: Str| fn_item(name, "v", a.body, ast.TyExpr { desc: TyName("Result", [self_ty, named("Str")]), span: sp }, body, Some("decode"))
+    // a distinct value is made its base by `#base(x)`, as `#refine(v)` makes one
+    let as_base = if r.distinct {
+        let let_r = ast.Stmt { desc: SLet(false, "r", sp, Some(a.body), e(ECall(e(EVar("#base")), [e(EVar("x"))]))), span: sp }
+        ast.Block { stmts: [let_r], tail: Some(e(EVar("r"))), span: sp }
+    } else {
+        block(e(EVar("x")))
+    }
+    let to = fn_item("to", "x", self_ty, a.body, as_base, Some("encode"))
+    if r.limited() {
+        return [checked("from"), to]
+    }
+    [checked("check"), to, fn_item("from", "v", a.body, self_ty, ast.Block { stmts: [let_r], tail: Some(e(EVar("r"))), span: sp }, None)]
 }
 
 // The functions a `bits` type comes with, written beside it. A program

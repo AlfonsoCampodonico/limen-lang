@@ -1,0 +1,12 @@
+{
+  "kind": "out",
+  "file": "distinct-types.lmn",
+  "grants": [],
+  "args": [],
+  "modules": [
+    "ids"
+  ],
+  "stdout": "42 43 user 42 seven nobody false\ntrue true true true true\n[1, 2, 3] Some(3) true 6\n{42: \"ann\", 7: \"bob\"} true true\n4.0 4.0 -1.5 true true\ntrue true y\nErr(\"expected a whole number from 1 to 400, found 0\") Ok(12) Err(\"expected a string that matches `[A-Z]+`\") Ok(\"AB\")\n200 44 2\n{\"id\":1,\"user\":42,\"name\":\"ann\",\"seat\":3,\"tags\":{\"x\":5}}\nOk(Order { id: 1, user: 42, name: \"ann\", seat: Some(3), tags: {\"x\": 5} }) true\nErr(\"`seat`: expected a whole number from 1 to 400, found 900\")\n5 10 8 key 9\n{42: [42], 3: [3]}\n",
+  "stderr": "",
+  "exit": 0
+}

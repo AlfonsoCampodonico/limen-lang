@@ -1,0 +1,10 @@
+// What a distinct type cannot be made of.
+type List1 = distinct List[Int]
+type Port = Int where 1..=65535
+type Again = distinct Port
+type Of[T] = distinct Int
+type Part = distinct Float where 0..
+type Empty = distinct Int where 5..=1
+type Timed = distinct Int[ms]
+
+fn main(root: Root) {}

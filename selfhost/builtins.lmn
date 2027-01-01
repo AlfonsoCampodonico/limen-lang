@@ -78,6 +78,9 @@ pub fn methods(t: types.Ty, u: types.Ty) -> List[Method] {
     match t {
         // a refined value has its base's methods
         TRefined(_, b) => methods(b, u),
+        // a distinct one only gives it: a call of the function written for
+        // it (checker.check_method_value), so `shape` has no such method
+        TDistinct(_, b) => [m("value", [], b)],
         // a number with a unit keeps it where it makes sense; `to`, which
         // takes a unit, is the checker's (checker.unit_method)
         TUnits(b, us) => {

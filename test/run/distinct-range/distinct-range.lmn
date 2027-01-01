@@ -1,0 +1,8 @@
+// A distinct type with a range checks literals.
+type Seat = distinct Int where 1..=400
+
+fn main(root: Root) {
+    let a: Seat = 401
+    let b: Seat = -1
+    let c: List[Seat] = [1, 0]
+}

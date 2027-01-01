@@ -1,0 +1,11 @@
+{
+  "kind": "errs",
+  "file": "distinct-range.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0140",
+    "E0140",
+    "E0140"
+  ]
+}
