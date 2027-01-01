@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | effect | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat (must asep (dep asep)? | dep asep must asep) ("pub" sp1)? (struct | enum) | plat stag ("pub" sp1)? struct | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (proven asep (dep asep)? | dep asep proven asep) ("pub" sp1)? fn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | effect | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat mattr ("pub" sp1)? (struct | enum) | plat stag ("pub" sp1)? struct | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (proven asep (dep asep)? | dep asep proven asep) ("pub" sp1)? fn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`, or a new one:
 # `type Port = Int where 1..=65535`, `type UserId = distinct Int`
@@ -184,6 +184,9 @@ vafd     ::= vaf ad? | ad vaf?
 conv     ::= "@encode" | "@decode"
 # a struct's `@tag`, with the others that go before one, in any order
 stag     ::= tag asep (der asep (dep asep)? | dep asep (der asep)?)? | der asep (tag asep (dep asep)? | dep asep tag asep) | dep asep (tag asep (der asep)? | der asep tag asep)
+# `@must_finish`, with the others that go before a struct or an enum, in any
+# order; `@derive` is refused beside it, but with an error of its own (E0177)
+mattr    ::= must asep (der asep (dep asep)? | dep asep (der asep)?)? | der asep (must asep (dep asep)? | dep asep must asep) | dep asep (must asep (der asep)? | der asep must asep)
 must     ::= "@must_finish"
 der      ::= "@derive(" ws dname (isep dname)* (ws ",")? ws ")"
 dname    ::= "eq" | "ord" | "hash" | "show" | "default" | "shape"
