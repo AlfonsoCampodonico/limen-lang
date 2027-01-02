@@ -2280,46 +2280,48 @@ fn variant_at(mut r: Reader, keys: Str) -> Int {
 }
 
 // Which variant the object that comes next says it is, in its member `key`,
-// or -1; the object is still to be read. Only members that are no object or
-// array may be before it, so that nothing is passed over at each level of a
-// deep value: one that has others goes the longer way.
-fn tag_at(mut r: Reader, key: Str, names: Str) -> Int {
+// or -1. Where that is the first member it is read, `from` is 0, and the
+// others come next; else the object is still to be read, and `from` is -1.
+// Only members that are no object or array may be before it, so that nothing
+// is passed over at each level of a deep value: one that has others goes the
+// longer way. Whether a key is there twice is for who reads the object.
+fn tag_at(mut r: Reader, mut from: Int, key: Str, names: Str) -> Int {
     let start = r.at
-    let mut others: List[Int] = []
-    let mut want = -1
-    let mut k = field_at(mut r, mut want, key)
-    while k < 0 {
-        if (r.at & 255) == 123 || (r.at & 255) == 91 {
-            r.at = -1
-            return -1
-        }
-        not_field(mut r, mut others, k)
-        k = field_at(mut r, mut want, key)
-    }
-    if k != 0 || r.at < 0 {
+    let mut found = -3
+    if start < 0 || limen_json_field(mut r.at, mut found, r.bs, key) != 0 {
         r.at = -1
         return -1
     }
-    want = -2
+    let mut want = -2
     let n = limen_json_field(mut r.at, mut want, r.bs, names)
     if n < 0 || n >= 1000 {
         r.at = -1
         return -1
     }
-    r.at = start
+    from = found
+    if found < 0 {
+        r.at = start
+    }
     n
 }
 
-// Goes past an object of which only the member `key` says anything.
-fn pass_object(mut r: Reader, key: Str) {
+// Goes past a value that says nothing more.
+fn pass_tag(mut r: Reader) {
+    let end = limen_json_pass(r.bs, r.at)
+    r.at = if end > 0 { end } else { -1 }
+}
+
+// Goes past an object, or with `from` at 0 what is left of it, of which only
+// the member `key` says anything.
+fn pass_object(mut r: Reader, from: Int, key: Str) {
     let mut others: List[Int] = []
-    let mut want = -1
-    let mut seen = 0
+    let mut want = from
+    let mut seen = from + 1
     let mut k = field_at(mut r, mut want, key)
     while k < 1000 {
         if k == 0 {
             seen = seen + 1
-            let _ = get_str(mut r)
+            pass_tag(mut r)
         } else {
             not_field(mut r, mut others, k)
         }

@@ -454,11 +454,14 @@ static inline int64_t w_json_name(const char *s, int64_t n, int64_t room) {
    Below 0 for a key that is not there; W_JSON_DONE after the last member,
    with *at after the object; W_JSON_ODD, and *at -1, where the text is wrong
    or a key has an escape in it. With *want at -2 it is a string that is one
-   of `keys` which goes on there, and nothing after it is looked at. */
+   of `keys` which goes on there, and nothing after it is looked at. With it
+   at -3, see w_json_seek. */
+static int64_t w_json_seek(int64_t *at, int64_t *want, WStr *b, WStr *keys);
 #define W_JSON_DONE 1000
 #define W_JSON_ODD 1001
 W_RT int64_t w_json_field(int64_t *at, int64_t *want, WStr *b, WStr *keys) {
   int64_t next = *at, from = *want, i;
+  if (__builtin_expect(from == -3, 0)) return w_json_seek(at, want, b, keys);
   /* the usual case: the next name in `keys`, with no space before it */
   if (from >= 0 && next >= 0 && next + 24 <= b->len && w_json_get2(b->data + next) == (',' | '"' << 8)) {
     const char *k = keys->data + (from >> 16), *s = b->data + next + 2;
@@ -608,6 +611,46 @@ W_RT int64_t w_json_pass(WStr *b, int64_t next) {
   WJsonPass p;
   p.used = p.depth = 0;
   return next < 0 ? 0 : w_json_pass_value(b, next, &p);
+}
+
+/* The object at *at looked through for its member `keys`, a single name: 0,
+   with *at what w_json_next gives for that member's value, and *want 0 where
+   it is the first one, else -1. W_JSON_ODD, and *at -1, where it is not
+   there, or an object or an array is before it: passing over one at each
+   level of a deep value would take the square of its length. The names before
+   it are only passed, so one that is there twice is not seen here. */
+static int64_t w_json_seek(int64_t *at, int64_t *want, WStr *b, WStr *keys) {
+  int64_t next = *at, n = (unsigned char)keys->data[0];
+  WJsonPass p;
+  p.used = p.depth = 0;
+  *want = 0;
+  if (next < 0 || (next & 255) != '{') goto odd;
+  next = w_json_next(b, (next >> 8) + 1);
+  for (;;) {
+    if ((next & 255) != '"') goto odd;
+    int64_t i = (next >> 8) + 1;
+    bool found = w_json_is(keys->data + 1, b, i, n);
+    if (found) i += n;
+    else {
+      i = w_json_plain(b->data, i, b->len);
+      if (i >= b->len || b->data[i] != '"') goto odd;
+      i++;
+    }
+    next = w_json_next(b, i);
+    if ((next & 255) != ':') goto odd;
+    next = w_json_next(b, (next >> 8) + 1);
+    if (found) { *at = next; return 0; }
+    if ((next & 255) == '{' || (next & 255) == '[') goto odd;
+    i = w_json_pass_value(b, next, &p);
+    if (!i) goto odd;
+    next = w_json_next(b, i);
+    if ((next & 255) != ',') goto odd;
+    next = w_json_next(b, (next >> 8) + 1);
+    *want = -1;
+  }
+odd:
+  *at = -1;
+  return W_JSON_ODD;
 }
 
 /* ---------- HPACK's Huffman code ----------

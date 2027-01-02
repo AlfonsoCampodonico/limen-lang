@@ -1358,6 +1358,12 @@ fn json_of(g: Gen, t: types.Ty) -> Result[(ast.Block, Gen), Fail] {
 // that can stand for one that was not read. Fails for a type that is left to
 // its other decoder.
 fn getter(g0: Gen, t: types.Ty) -> Result[(Str, Bool, Gen), Fail] {
+    getter_in(g0, t, None)
+}
+
+// `getter`, or for the struct that a variant of an enum with `@tagged(tag)`
+// holds, one that knows the member `tag` and takes `from` (see `tag_at`).
+fn getter_in(g0: Gen, t: types.Ty, tag_: Option[Str]) -> Result[(Str, Bool, Gen), Fail] {
     let mut g = g0
     let t = bare(t)
     match t {
@@ -1375,7 +1381,7 @@ fn getter(g0: Gen, t: types.Ty) -> Result[(Str, Bool, Gen), Fail] {
         TNamed(..) => true,
         _ => { return Err(unsupported(g, quoted(g, t))) },
     }
-    let key = "read " + show(g, t)
+    let key = "read " + (tag_.map(|m| "beside {m.len()} {m} ") ?? "") + show(g, t)
     if let Some(k) = g.names.get(key) { return Ok((jf(g, "read${k}"), part, g)) }
     let k = tag(g, key, [t])
     g.names[key] = k
@@ -1384,10 +1390,13 @@ fn getter(g0: Gen, t: types.Ty) -> Result[(Str, Bool, Gen), Fail] {
         Ok(w) => w,
         Err(w) => { return Err(unsupported(g, w)) },
     }
-    let (body, g) = read_body(g, t, tt)?
+    let (body, g) = read_body(g, t, tt, tag_)?
     let mut g = g
     let f = jf(g, "read${k}")
-    let params = [{ param(g, "r", te(g, TyName(jf(g, "Reader"), []))) with mutable: true }]
+    let mut params = [{ param(g, "r", te(g, TyName(jf(g, "Reader"), []))) with mutable: true }]
+    if tag_.is_some() {
+        params.push(param(g, "from", te(g, TyName("Int", []))))
+    }
     g.out = g.out + [fn_item(g, f, params, if part { te(g, TyName("Option", [tt])) } else { tt }, body)]
     Ok((f, part, g))
 }
@@ -1443,7 +1452,7 @@ fn is_bare(key: Bytes) -> Bool {
     })
 }
 
-fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), Fail] {
+fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr, tag_: Option[Str]) -> Result[(ast.Block, Gen), Fail] {
     let mut g = g0
     let r = reader_arg(g)
     let block = |stmts: List[ast.Stmt], tail: ast.Expr| ast.Block { stmts, tail: Some(tail), span: g0.sp }
@@ -1509,8 +1518,8 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
             let sd = g.structs[n]
             let fts = fields_of(g, sd.generics.zip(args), sd.fields.map(|f| f.ty))?
             // `got` has a bit for each field
-            let table = match key_table(g, sd.fields.map(|f| ast.field_key(f))) {
-                Some(x) if fts.len() <= 62 => x,
+            let table = match key_table(g, sd.fields.map(|f| ast.field_key(f)) + (tag_.map(|m| [m]) ?? [])) {
+                Some(x) if fts.len() <= 61 => x,
                 _ => { return Err(unsupported(g, quoted(g, t))) },
             }
             let mut lets: List[ast.Stmt] = []
@@ -1555,15 +1564,26 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
                 let value = var(g, "f{i}")
                 inits.push(ast.FieldInit { name: sd.fields[i].name, span: g.sp, value: if part { try_(g, value) } else { value } })
             }
+            if tag_.is_some() {
+                // the tag, which `tag_at` has looked at
+                let bit = num(g, 1 << fts.len())
+                let twice = assign(g, "twice", ex(g, EBin(BitOr, var(g, "twice"), ex(g, EBin(BitAnd, var(g, "got"), bit)))))
+                let got = assign(g, "got", ex(g, EBin(BitOr, var(g, "got"), bit)))
+                arms.push(ast.Arm { pat: pat(g, PInt(fts.len())), guard: None, body: braces(g, [twice, got, do_(g, call(g, jf(g, "pass_tag"), [r]))], None) })
+            }
+            // `from` is 0 where the tag was first and is read already, else -1
+            let (got0, want0) = if tag_.is_some() {
+                (ex(g, EBin(Mul, ex(g, EBin(Add, var(g, "from"), num(g, 1))), num(g, 1 << fts.len()))), var(g, "from"))
+            } else { (num(g, 0), num(g, -1)) }
             let other = braces(g, [do_(g, call(g, jf(g, "not_field"), [r, ex(g, EMut(var(g, "others"))), var(g, "k")]))], None)
             arms.push(ast.Arm { pat: pat(g, PWild), guard: None, body: other })
             let next = call(g, jf(g, "field_at"), [r, ex(g, EMut(var(g, "want"))), text(g, table)])
             let ints = te(g, TyName("List", [te(g, TyName("Int", []))]))
             let lets2 = [
                 var_(g, "others", Some(ints), ex(g, EList([]))),
-                var_(g, "got", None, num(g, 0)),
+                var_(g, "got", None, got0),
                 var_(g, "twice", None, num(g, 0)),
-                var_(g, "want", None, num(g, -1)),
+                var_(g, "want", None, want0),
                 var_(g, "k", None, next),
             ]
             let loop = ast.Stmt { desc: SWhile(ex(g, EBin(Lt, var(g, "k"), num(g, 1000))), ast.Block { stmts: [do_(g, ex(g, EMatch(var(g, "k"), arms))), assign(g, "k", next)], tail: None, span: g.sp }), span: g.sp }
@@ -1578,9 +1598,9 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
                 Some(x) if ed.variants.len() < 1000 => x,
                 _ => { return Err(unsupported(g, quoted(g, t))) },
             }
-            if let Some((member, _, _)) = ed.tagged {
+            if let Some((tag_, _, _)) = ed.tagged {
                 // toml's are left to its other decoder
-                let member = match key_table(g, [member]) {
+                let member = match key_table(g, [tag_]) {
                     Some(x) if !g.fallible => text(g, x),
                     _ => { return Err(unsupported(g, quoted(g, t))) },
                 }
@@ -1588,19 +1608,19 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
                 for (i, vr) in ed.variants.with_index() {
                     let ts = variant_fields(g, env, vr)?
                     let body = match ts.first() {
-                        None => braces(g, [do_(g, call(g, jf(g, "pass_object"), [r, member]))], Some(call(g, "Some", [ex(g, EField(var(g, n), vr.name, g.sp))]))),
+                        None => braces(g, [do_(g, call(g, jf(g, "pass_object"), [r, var(g, "from"), member]))], Some(call(g, "Some", [ex(g, EField(var(g, n), vr.name, g.sp))]))),
                         Some(a) => {
-                            // from the object's start
-                            let (get, _, g2) = getter(g, a)?
+                            let (get, _, g2) = getter_in(g, a, Some(tag_))?
                             g = g2
-                            if_some(g, call(g, get, [r]), call(g, "Some", [ex(g, EMethod(var(g, n), vr.name, g.sp, [y]))]), none)
+                            if_some(g, call(g, get, [r, var(g, "from")]), call(g, "Some", [ex(g, EMethod(var(g, n), vr.name, g.sp, [y]))]), none)
                         },
                     }
                     arms.push(ast.Arm { pat: pat(g, PInt(i)), guard: None, body })
                 }
                 arms.push(ast.Arm { pat: pat(g, PWild), guard: None, body: none })
-                let made = ex(g, EMatch(call(g, jf(g, "tag_at"), [r, member, text(g, table)]), arms))
-                return Ok((if round { block(down + [let_(g, "made", made)] + up, var(g, "made")) } else { block([], made) }, g))
+                let made = ex(g, EMatch(call(g, jf(g, "tag_at"), [r, ex(g, EMut(var(g, "from"))), member, text(g, table)]), arms))
+                let from = var_(g, "from", None, num(g, -1))
+                return Ok((if round { block(down + [from, let_(g, "made", made)] + up, var(g, "made")) } else { block([from], made) }, g))
             }
             let mut arms: List[ast.Arm] = []
             let closed = do_(g, call(g, jf(g, "closed"), [r]))
