@@ -141,8 +141,8 @@ fn error_sets() -> List[ast.Item] {
     let nowhere = ast.Span { file: -1, lo: 0, hi: 0 }
     (2..<ast.max_errors() + 1).map(|n| {
         let gen = (0..<n).map(|i| "T{i}")
-        let variants = gen.with_index().map(|p| ast.Variant { name: "{p.0 + 1}", span: nowhere, payload: [ast.TyExpr { desc: TyName(p.1, []), span: nowhere }], makes: None, num: None, kind: None, deprecated: None, value: None })
-        IEnum(ast.EnumDecl { name: ast.errors_name(n), span: nowhere, generics: gen, variants, bounds: [], public: true, grows: None, deprecated: None, plat: None, derive: None, must: None })
+        let variants = gen.with_index().map(|p| ast.Variant { name: "{p.0 + 1}", span: nowhere, payload: [ast.TyExpr { desc: TyName(p.1, []), span: nowhere }], makes: None, num: None, kind: None, deprecated: None, value: None, key: None })
+        IEnum(ast.EnumDecl { name: ast.errors_name(n), span: nowhere, generics: gen, variants, bounds: [], public: true, grows: None, deprecated: None, plat: None, derive: None, must: None, tagged: None })
     })
 }
 

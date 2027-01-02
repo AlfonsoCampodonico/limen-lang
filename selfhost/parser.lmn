@@ -1954,6 +1954,8 @@ fn attr_usage(name: Str) -> Str {
         "`@derive` takes the names of what the compiler writes for the type: `@derive(eq, show)`"
     } else if name == "tag" {
         "`@tag` takes one or more strings, a library's own words for the field or the struct: `@tag(\"table.skip\")`"
+    } else if name == "tagged" {
+        "`@tagged` takes one string, the member that says which variant a value is: `@tagged(\"type\")`"
     } else if name == "os" {
         "`@os` takes one or more systems, of `\"linux\"`, `\"macos\"`, `\"wasi\"`, `\"bare\"` and `\"ios\"`: `@os(\"linux\")`"
     } else if name == "arch" {
@@ -1989,7 +1991,7 @@ fn edit_distance(a: Str, b: Str) -> Int {
 
 // The one string an attribute takes, and where it is written.
 fn attr_string(p: Parser, a: Attr) -> Result[(Str, ast.Span), ParseError] {
-    let what = if a.name == "key" { "a field's key" } else { "`@{a.name}`'s message" }
+    let what = if a.name == "key" { "a key" } else if a.name == "tagged" { "the member's name" } else { "`@{a.name}`'s message" }
     if a.args.len() != 1 {
         return Err(error("E0128", a.span, attr_usage(a.name)))
     }
@@ -2219,12 +2221,12 @@ fn parse_attrs(p: Parser, given: Option[List[Attr]] = None) -> Parsed[List[Attr]
                 return Err(error("E0003", p.span_of(at), "an attribute is `@` and its name, as in `@deprecated(\"message\")`"))
             },
         }
-        let known = ["deprecated", "key", "field", "tag", "encode", "decode", "derive", "os", "arch", "export", "const", "proven", "value", "must_finish"]
+        let known = ["deprecated", "key", "field", "tag", "encode", "decode", "derive", "os", "arch", "export", "const", "proven", "value", "must_finish", "tagged"]
         if !known.contains(name) {
             let near = known.filter(|k| edit_distance(name, k) <= 2)
             let e = error("E0125", both, "unknown attribute `@{name}`")
             let e = if near.is_empty() { e } else { e.note("did you mean `{near[0]}`?") }
-            return Err(e.note("the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@value(n)`, `@tag(\"word\")`, `@encode`, `@decode`, `@derive(...)`, `@must_finish`, `@const`, `@proven`, `@os(\"linux\")`, `@arch(\"arm64\")` and `@export`"))
+            return Err(e.note("the attributes are `@deprecated(\"message\")`, `@key(\"name\")`, `@field(n)`, `@value(n)`, `@tag(\"word\")`, `@encode`, `@decode`, `@derive(...)`, `@tagged(\"type\")`, `@must_finish`, `@const`, `@proven`, `@os(\"linux\")`, `@arch(\"arm64\")` and `@export`"))
         }
         let q = q.skip()
         let (args, hi, q) = if q.is_sym("(") && !q.nl() {
@@ -2282,11 +2284,12 @@ enum Place {
 }
 
 // The meaning of some attributes on one declaration: the `@deprecated`
-// message and attribute span, and the `@key` key, its string's span and the
-// attribute's span.
+// message and attribute span, and the `@key` key or the `@tagged` member, its
+// string's span and the attribute's span.
 struct Applied {
     deprecated: Option[(Str, ast.Span)],
     key: Option[(Str, ast.Span, ast.Span)],
+    tagged: Option[(Str, ast.Span, ast.Span)],
     convert: Option[(Str, ast.Span)],
     export: Option[ast.Span],
 }
@@ -2323,7 +2326,7 @@ fn export_attr(place: Place, a: Attr) -> Result[Option[ast.Span], ParseError] {
 
 fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, ParseError] {
     let not_here = "`@deprecated` goes on a function, a type, a field or a variant"
-    let mut out = Applied { deprecated: None, key: None, convert: None, export: None }
+    let mut out = Applied { deprecated: None, key: None, tagged: None, convert: None, export: None }
     for a in attrs {
         if is_convert(a.name) {
             out = { out with convert: convert_attr(place, out.convert, a)? }
@@ -2446,16 +2449,21 @@ fn apply_attrs(p: Parser, place: Place, attrs: List[Attr]) -> Result[Applied, Pa
             continue
         }
         let (s, sp) = attr_string(p, a)?
-        if a.name == "key" {
+        if a.name == "tagged" {
+            if place != AtEnum {
+                return Err(error("E0126", a.span, "`@tagged` goes on an enum").note("json, yaml and toml then write a value as an object whose member of that name says which variant it is"))
+            }
+            out = { out with tagged: Some((s, sp, a.span)) }
+        } else if a.name == "key" {
             match place {
-                AtField => {
+                AtField | AtVariant => {
                     out = { out with key: Some((s, sp, a.span)) }
                 },
                 AtEmbed(ty) => {
-                    return Err(error("E0126", a.span, "`@key` goes on a struct field").note("give it a field name to key it, as in `{ty.to_lower()}: {ty} @key(\"key\")`"))
+                    return Err(error("E0126", a.span, "`@key` goes on a struct field or an enum variant").note("give it a field name to key it, as in `{ty.to_lower()}: {ty} @key(\"key\")`"))
                 },
                 _ => {
-                    return Err(error("E0126", a.span, "`@key` goes on a struct field"))
+                    return Err(error("E0126", a.span, "`@key` goes on a struct field or an enum variant"))
                 },
             }
         } else {
@@ -2530,7 +2538,7 @@ fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, Pars
         },
         IEnum(e) => {
             let a = apply_attrs(p, AtEnum, attrs)?
-            Ok(IEnum({ e with deprecated: a.deprecated, derive: derive_of(p, attrs)?, must: attrs.find(|x| x.name == "must_finish").map(|x| x.span), plat: plat_of(p, attrs)? }))
+            Ok(IEnum({ e with deprecated: a.deprecated, tagged: a.tagged, derive: derive_of(p, attrs)?, must: attrs.find(|x| x.name == "must_finish").map(|x| x.span), plat: plat_of(p, attrs)? }))
         },
         IIface(i) => {
             let a = apply_attrs(p, AtIface, attrs)?
@@ -3331,7 +3339,7 @@ fn parse_enum(p: Parser) -> Parsed[ast.Item] {
     let (name, p) = p.skip().expect_ident()?
     let (gs, p) = bounded_generics(p)?
     let ((variants, grows), p) = growing(p.need("\{")?, parse_variant)?
-    Ok((IEnum(ast.EnumDecl { name: name.text, span: name.span, generics: names(gs), variants, bounds: bounds(gs), public: false, grows, deprecated: None, plat: None, derive: None, must: None }), p))
+    Ok((IEnum(ast.EnumDecl { name: name.text, span: name.span, generics: names(gs), variants, bounds: bounds(gs), public: false, grows, deprecated: None, plat: None, derive: None, must: None, tagged: None }), p))
 }
 
 fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
@@ -3364,7 +3372,7 @@ fn parse_variant(p: Parser) -> Parsed[ast.Variant] {
         Some(x) => Some((attr_value(x)?, x.span)),
         None => None,
     }
-    Ok((ast.Variant { name: v.text, span: v.span, payload, makes, num, kind: kind.map(|k| k.0), deprecated: a.deprecated, value }, p))
+    Ok((ast.Variant { name: v.text, span: v.span, payload, makes, num, kind: kind.map(|k| k.0), deprecated: a.deprecated, value, key: a.key }, p))
 }
 
 fn parse_interface(p: Parser) -> Parsed[ast.Item] {

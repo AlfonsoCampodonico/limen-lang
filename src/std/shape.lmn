@@ -85,10 +85,15 @@ pub struct Field {
     pub tags: List[Str],
 }
 
-// A variant of an enum: its name and the types of what it holds.
+// A variant of an enum: its name, the types of what it holds, its key (its
+// `@key`, or its name), and for an enum with `@tagged("type")` the member
+// that says which variant a value is: then the variant holds nothing or one
+// struct, whose fields are beside that member.
 pub struct Case {
     pub name: Str,
     pub payload: List[Type],
+    pub key: Str,
+    pub tag: Option[Str],
 }
 
 // A value taken apart. `Null` is an Option's `None`, and its `Some(x)` is
@@ -576,7 +581,13 @@ pub fn tag(f: Field, word: Str) -> Option[Str] {
 
 // A variant of an enum's description.
 pub fn case(name: Str, payload: List[Type]) -> Case {
-    Case { name, payload }
+    Case { name, payload, key: name, tag: None }
+}
+
+// A variant with a key of its own, or of an enum with `@tagged(tag)`, which
+// is "" for one without.
+pub fn keyed(name: Str, key: Str, tag: Str, payload: List[Type]) -> Case {
+    Case { name, payload, key, tag: if tag == "" { None } else { Some(tag) } }
 }
 
 // The `n` values of a struct or a tuple, or what `v` is in their place.

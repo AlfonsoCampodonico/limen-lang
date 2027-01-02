@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "tagged-formats.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "name: web\nmain:\n  kind: http\n  url: /up\nmore:\n  - kind: exec\n    command:\n      - ls\n      - \"-l\"\n  - kind: \"off\"\n  - kind: http\n    url: /\n    retries: 2\nname = \"web\"\n\n[main]\nkind = \"http\"\nurl = \"/up\"\n\n[[more]]\nkind = \"exec\"\ncommand = [\"ls\", \"-l\"]\n\n[[more]]\nkind = \"off\"\n\n[[more]]\nkind = \"http\"\nurl = \"/\"\nretries = 2\nfirst:\n  do: all\n  name: a\n  steps:\n    - do: wait\n    - do: all\n      name: b\n      steps: []\n    - do: wait\n[first]\ndo = \"all\"\nname = \"a\"\n\n[[first.steps]]\ndo = \"wait\"\n\n[[first.steps]]\ndo = \"all\"\nname = \"b\"\nsteps = []\n\n[[first.steps]]\ndo = \"wait\"\nErr(\"`main.url` is missing\")\nErr(\"`main.kind`: no variant `ftp`; expected one of `http`, `exec`, `off`\")\nErr(\"`main.kind` is missing\")\nErr(\"`main.kind`: expected a string, found an integer\")\nErr(\"`first.steps[0].do`: no variant `nap`; expected one of `all`, `wait`\")\n",
+  "stderr": "",
+  "exit": 0
+}

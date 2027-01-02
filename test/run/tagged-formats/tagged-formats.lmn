@@ -1,0 +1,67 @@
+// An enum with `@tagged` in yaml and toml, through both of their encoders.
+use json
+use toml
+use yaml
+
+struct Http {
+    url: Str,
+    retries: Option[Int],
+}
+
+struct Cmd {
+    command: List[Str],
+}
+
+@tagged("kind")
+enum Probe {
+    Get(Http) @key("http"),
+    Run(Cmd) @key("exec"),
+    Off @key("off"),
+}
+
+struct Config {
+    name: Str,
+    main: Probe,
+    more: List[Probe],
+}
+
+struct Bundle {
+    name: Str,
+    steps: List[Step],
+}
+
+@tagged("do")
+enum Step {
+    All(Bundle) @key("all"),
+    Wait @key("wait"),
+}
+
+struct Plan {
+    first: Step,
+}
+
+fn main(root: Root) -> Result[(), Str] {
+    let c = Config { name: "web", main: Get(Http { url: "/up", retries: None }), more: [Run(Cmd { command: ["ls", "-l"] }), Off, Get(Http { url: "/", retries: Some(2) })] }
+    root.stdout.write(yaml.encode(c))
+    assert_eq(yaml.decode(yaml.encode(c)), Ok(c))
+    let t = toml.encode(c)?
+    root.stdout.write(t)
+    assert_eq(toml.decode(t), Ok(c))
+    let p = Plan { first: All(Bundle { name: "a", steps: [Wait, All(Bundle { name: "b", steps: [] }), Wait] }) }
+    root.stdout.write(yaml.encode(p))
+    assert_eq(yaml.decode(yaml.encode(p)), Ok(p))
+    let t = toml.encode(p)?
+    root.stdout.write(t)
+    assert_eq(toml.decode(t), Ok(p))
+    let bad: Result[Config, Str] = yaml.decode("name: a\nmain: \{kind: http\}\nmore: []\n")
+    root.stdout.print("{bad}")
+    let bad: Result[Config, Str] = yaml.decode("name: a\nmain: \{kind: ftp\}\nmore: []\n")
+    root.stdout.print("{bad}")
+    let bad: Result[Config, Str] = toml.decode("name = \"a\"\nmore = []\n[main]\nurl = \"u\"\n")
+    root.stdout.print("{bad}")
+    let bad: Result[Config, Str] = toml.decode("name = \"a\"\nmore = []\n[main]\nkind = 1\n")
+    root.stdout.print("{bad}")
+    let bad: Result[Plan, Str] = yaml.decode("first: \{do: all, name: a, steps: [\{do: nap\}]\}\n")
+    root.stdout.print("{bad}")
+    Ok(())
+}

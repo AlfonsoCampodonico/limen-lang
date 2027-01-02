@@ -210,7 +210,7 @@ fn simple(t: shape.Type) -> Option[List[json.Field]] {
         shape.IntType | shape.Fixed(_) => Some(ty("integer")),
         shape.FloatType | shape.Float32Type => Some(ty("number")),
         shape.BoolType => Some(ty("boolean")),
-        shape.Enum(_, cs) if cs.all(|c| c.payload.is_empty()) => Some(ty("string") + [json.field("enum", json.Arr(cs.map(|c| json.Str(c.name))))]),
+        shape.Enum(..) => written(t).map(|names| ty("string") + [json.field("enum", json.Arr(names.map(|n| json.Str(n))))]),
         // what a form knows of ranges
         shape.Refined(..) => match api.json_schema(t) {
             json.Obj(fs) => Some(fs.filter(|f| ["type", "minimum", "maximum", "minLength", "maxLength"].contains(f.key))),
@@ -219,6 +219,20 @@ fn simple(t: shape.Type) -> Option[List[json.Field]] {
         shape.List([shape.Enum(n, cs)]) => simple(shape.Enum(n, cs)).map(|s| ty("array") + [json.field("items", json.Obj(s))]),
         _ => None,
     }
+}
+
+// `written` for an enum or an `Option` of one.
+fn texts(t: shape.Type) -> Option[List[Str]] {
+    match t {
+        shape.Option([held]) => written(held),
+        _ => written(t),
+    }
+}
+
+// The texts that stand for the variants of an enum, when each is a text.
+fn written(t: shape.Type) -> Option[List[Str]] {
+    let all = api.json_schema(t).get("enum")?.as_list()?
+    Some(all.map(|v| v.as_str() ?? ""))
 }
 
 // ---------- tools ----------
@@ -646,8 +660,8 @@ pub fn prompt[A](name: Str, about: Str, takes: shape.Of[A], f: fn(Call, A) -> Re
     for a in args {
         match a.ty {
             shape.StrType | shape.Option([shape.StrType]) => {},
-            shape.Enum(_, cs) | shape.Option([shape.Enum(_, cs)]) if cs.all(|c| c.payload.is_empty()) => {
-                let all = cs.map(|c| c.name)
+            shape.Enum(..) | shape.Option([shape.Enum(..)]) if texts(a.ty).is_some() => {
+                let all = texts(a.ty) ?? []
                 completes.push((a.key, |typed: Str| all.filter(|n| n.to_lower().starts_with(typed.to_lower()))))
             },
             _ => panic("mcp: `{name}`: `{a.name}` is a text for a person to fill in, not {shape.name(a.ty)}"),

@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "tagged-two-values.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "`Rgb` holds 3 values"
+}

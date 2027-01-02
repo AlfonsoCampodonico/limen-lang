@@ -1,0 +1,12 @@
+enum F {
+    X,
+}
+
+@tagged("type")
+enum E {
+    A(F),
+}
+
+fn main(root: Root) {
+    root.stdout.print("")
+}

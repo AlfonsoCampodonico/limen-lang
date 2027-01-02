@@ -1,0 +1,6 @@
+@tagged("")
+enum E { A }
+
+fn main(root: Root) {
+    root.stdout.print("")
+}

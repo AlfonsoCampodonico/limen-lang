@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "tagged-field-key.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0124",
+  "says": "`S` has a field with the key `type`, which says the variant of `E`"
+}

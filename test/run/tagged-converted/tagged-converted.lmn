@@ -1,0 +1,17 @@
+struct S {
+    n: Int,
+}
+
+@encode
+fn text(s: S) -> Str {
+    "{s.n}"
+}
+
+@tagged("type")
+enum E {
+    A(S),
+}
+
+fn main(root: Root) {
+    root.stdout.print("")
+}

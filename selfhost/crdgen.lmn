@@ -447,10 +447,13 @@ fn declared(self: Gen, n: Str) -> Option[ast.Span] {
 // An enum is written as a variant's name, or as an object of the name and
 // what it holds, and a schema can say either, but not both.
 fn choice(mut self: Gen, e: ast.EnumDecl, args: List[ast.TyExpr], seen: List[Str]) -> Result[Members, Bad] {
-    if e.variants.all(|v| v.payload.is_empty()) {
-        return Ok(typed("string") + [json.field("enum", strs(e.variants.map(|v| v.name)))])
-    }
     let name = naming.without_module(e.name)
+    if let Some((member, _, sp)) = e.tagged {
+        return Err(Bad { span: sp, text: "`{name}` is `@tagged`, and a custom resource's schema cannot say which fields go with which `{member}`: leave `@tagged` out, and each variant is a property of its own" })
+    }
+    if e.variants.all(|v| v.payload.is_empty()) {
+        return Ok(typed("string") + [json.field("enum", strs(e.variants.map(|v| ast.variant_key(v))))])
+    }
     let pairs = e.generics.zip(args)
     let mut props: Members = []
     for v in e.variants {
@@ -460,7 +463,7 @@ fn choice(mut self: Gen, e: ast.EnumDecl, args: List[ast.TyExpr], seen: List[Str
         let mut m = self.part(rename.subst(pairs, x), seen)?
         let text = self.comment(e.name, v.span)
         if text != "" { m = [json.field("description", json.Str(text))] + m }
-        props.push(json.field(v.name, json.Obj(m)))
+        props.push(json.field(ast.variant_key(v), json.Obj(m)))
     }
     Ok(typed("object") + [json.field("minProperties", json.Int(1)), json.field("maxProperties", json.Int(1)), json.field("properties", json.Obj(props))])
 }

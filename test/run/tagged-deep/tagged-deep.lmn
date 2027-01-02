@@ -1,0 +1,59 @@
+// A `@tagged` enum that holds itself through its structs, however deep.
+use json
+
+struct Bin {
+    left: Expr,
+    right: Expr,
+}
+
+struct Num {
+    value: Int,
+}
+
+struct Neg {
+    of: Expr,
+    note: Option[Str],
+}
+
+struct Many {
+    items: List[Expr],
+    names: Map[Str, Expr],
+    maybe: Option[Expr],
+}
+
+@tagged("op")
+enum Expr {
+    Add(Bin) @key("+"),
+    Lit(Num) @key("num"),
+    Minus(Neg) @key("-"),
+    List_(Many) @key("list"),
+    Hole @key("?"),
+}
+
+fn main(root: Root) {
+    let one = Expr.Lit(Num { value: 1 })
+    let e = Expr.Add(Bin { left: one, right: Minus(Neg { of: Hole, note: None }) })
+    let all = Expr.List_(Many { items: [e, one, Hole], names: map([("h", Hole), ("e", e)]), maybe: Some(one) })
+    for x in [one, e, all, Expr.Hole] {
+        let text = json.encode(x)
+        root.stdout.print(text)
+        assert_eq(json.decode(text), Ok(x))
+        assert_eq(json.from_value(json.to_value(x)), Ok(x))
+    }
+    let bad: Result[Expr, Str] = json.decode(`{"op": "+", "left": {"op": "num", "value": 1}, "right": {"op": "-", "of": {"op": "!"}}}`)
+    root.stdout.print("{bad}")
+    let bad: Result[Expr, Str] = json.decode(`{"op": "+", "left": {"op": "num", "value": 1}}`)
+    root.stdout.print("{bad}")
+    let bad: Result[Expr, Str] = json.decode(`{"op": "+", "left": 1}`)
+    root.stdout.print("{bad}")
+    // as deep as `decode` reads, and deeper than a stack would take
+    let mut deep = one
+    for _ in 0..<500 {
+        deep = Minus(Neg { of: deep, note: None })
+    }
+    assert(json.decode(json.encode(deep)) == Ok(deep))
+    for _ in 0..<200000 {
+        deep = Minus(Neg { of: deep, note: None })
+    }
+    root.stdout.print("{json.encode(deep).len()}")
+}

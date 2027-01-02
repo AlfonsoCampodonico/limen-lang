@@ -1,0 +1,8 @@
+enum E {
+    A @key("B"),
+    B,
+}
+
+fn main(root: Root) {
+    root.stdout.print("")
+}

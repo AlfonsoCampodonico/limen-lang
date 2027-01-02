@@ -633,6 +633,7 @@ fn declared(p: loader.Program, methods: Str, how: How, files: List[diag.Source])
         cx.owners[v] = enums
     }
     no_self_containing(cx, mut st, all)
+    variant_keys(cx, mut st, all)
     check_devices(cx, mut st, all)
     let grows = check_growing(cx, mut st, all)
     authority(cx, mut st, all)
@@ -2079,6 +2080,50 @@ fn makes(mut st: env.State, cx: env.Cx, genv: List[(Str, types.Ty)], e: ast.Enum
 
 fn own_bounds(cx: env.Cx, n: Str) -> List[env.Bounds] {
     cx.type_bounds.get(n).map(|x| x.1) ?? []
+}
+
+// 2c. the keys of an enum's variants differ (E0124), and a variant of one
+// with `@tagged("type")` holds nothing or one struct (E0126), which has no
+// field of that key (E0124): its fields are beside the member
+fn variant_keys(cx: env.Cx, mut st: env.State, items: List[ast.Item]) {
+    let mut structs: Map[Str, ast.StructDecl] = map()
+    for i in items {
+        if let IStruct(s) = i { structs[s.name] = s }
+    }
+    for i in items {
+        let IEnum(e) = i else { continue }
+        if e.tagged.is_none() && !e.variants.any(|v| v.key.is_some()) { continue }
+        let mut owners: Map[Str, Str] = map()
+        for v in e.variants {
+            let k = ast.variant_key(v)
+            match owners.get(k) {
+                Some(w) if w != v.name => st.report(diag.error("E0124", v.key.map(|x| x.1) ?? v.span, "variants `{w}` and `{v.name}` both have the key `{k}`").note("json, yaml and toml write each variant as its key, so the keys must differ")),
+                _ => { owners[k] = v.name },
+            }
+        }
+        let Some((member, _, _)) = e.tagged else { continue }
+        let held = cx.variants.get(e.name) ?? []
+        for v in e.variants {
+            let Some(te) = v.payload.first() else { continue }
+            let t = held.find(|h| h.0 == v.name).flat_map(|h| h.1.first()).map(|t| st.subst.repr(t)) ?? TErr
+            let object = match t {
+                TNamed(n, _) if !ast.is_tuple_name(n) => structs.get(n).flat_map(|s| if s.bits.is_none() && s.device.is_none() && s.foreign.is_none() && !s.hides { Some(s) } else { None }),
+                _ => None,
+            }
+            match object {
+                Some(s) if v.payload.len() == 1 => {
+                    if let Some(f) = s.fields.find(|f| ast.field_key(f) == member) {
+                        st.report(diag.error("E0124", te.span, "`{env.short(s.name)}` has a field with the key `{member}`, which says the variant of `{env.short(e.name)}`").note("the fields of a struct are beside the member of `@tagged`: give `{f.name}` another `@key`, or `@tagged` another name"))
+                    }
+                },
+                _ if t == TErr => {},
+                _ => {
+                    let holds = if v.payload.len() > 1 { "{v.payload.len()} values" } else { "`{st.show(t)}`" }
+                    st.report(diag.error("E0126", te.span, "a variant of a `@tagged` enum holds nothing or one struct, and `{v.name}` holds {holds}").note("the struct's fields are beside the member `{member}`: declare one with a name for each value, as in `struct {v.name}Data \{ value: {st.show(t)} \}`"))
+                },
+            }
+        }
+    }
 }
 
 // 2b. a struct cannot hold itself by value (it would be infinitely large);

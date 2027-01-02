@@ -1,0 +1,75 @@
+// A `@tagged` enum's shape, and what the api module makes of it: the same
+// JSON as json.encode, TypeScript and a schema.
+use api
+use json
+use shape
+
+@derive(shape)
+struct Move {
+    x: Int,
+    y: Int @key("why"),
+    note: Option[Str],
+}
+
+@derive(shape)
+struct Bundle {
+    events: List[Event],
+}
+
+@derive(shape)
+@tagged("type")
+enum Event {
+    Moved(Move) @key("moved"),
+    Many(Bundle) @key("many"),
+    Closed @key("closed"),
+}
+
+@derive(shape)
+enum Color {
+    Red @key("dark-red"),
+    Rgb(Int, Int, Int) @key("rgb"),
+    Gray(Int),
+}
+
+@derive(shape)
+struct Log {
+    event: Event,
+    last: Option[Event],
+    color: Color,
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let event: shape.Of[Event] = shape.of()
+    if let shape.Enum(name, cs) = event.ty {
+        for c in cs {
+            out.print("{name} {c.name} {c.key} {c.tag} {c.payload.len()}")
+        }
+    }
+    let many = Event.Many(Bundle { events: [Closed, Moved(Move { x: 1, y: 2, note: None }), Many(Bundle { events: [] })] })
+    let logs = [
+        Log { event: many, last: None, color: Red },
+        Log { event: Closed, last: Some(Moved(Move { x: 1, y: 2, note: Some("n") })), color: Rgb(1, 2, 3) },
+        Log { event: Closed, last: None, color: Gray(5) },
+    ]
+    let s: shape.Of[Log] = shape.of()
+    let (write, read) = (api.encoder(s), api.decoder(s))
+    for l in logs {
+        assert_eq(write(l), json.encode(l))
+        assert_eq(read(json.to_value(l)), Ok(l))
+        out.print(write(l))
+    }
+    // from the struct, where the enum is inside what it holds
+    let g: shape.Of[Bundle] = shape.of()
+    let whole = Bundle { events: [many, Closed] }
+    assert_eq(api.encoder(g)(whole), json.encode(whole))
+    assert_eq(api.decoder(g)(json.to_value(whole)), Ok(whole))
+    for text in [`{}`, `{"type": 1}`, `{"type": "gone"}`, `{"type": "moved", "x": 1}`, `"closed"`, `{"type": "many", "events": [{"type": "moved", "x": "1"}]}`] {
+        match json.parse(text) {
+            Ok(v) => out.print("{api.decoder(event)(v)}"),
+            Err(e) => out.print(e),
+        }
+    }
+    out.write(api.types([s.ty]))
+    out.print(json.stringify(api.json_schema(s.ty)))
+}

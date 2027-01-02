@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "tagged-no-name.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "`@tagged` takes one string"
+}

@@ -359,7 +359,7 @@ fn check(route: Str, t: shape.Type) {
 fn check_query(route: Str, t: shape.Type) {
     let plain = |t: shape.Type| match shape.base(t) {
         shape.StrType | shape.IntType | shape.FloatType | shape.Float32Type | shape.BoolType | shape.Fixed(_) => true,
-        shape.Enum(_, cs) => cs.all(|c| c.payload.is_empty()),
+        shape.Enum(_, cs) => cs.all(|c| c.payload.is_empty() && c.tag.is_none()),
         _ => false,
     }
     let shape.Struct(_, fs) = t else { panic("api: `{route}`: a query is a struct, not {shape.name(t)}") }
@@ -459,17 +459,20 @@ fn writes(t: shape.Type, around: Around) -> Write {
         shape.Tuple(ts) => all_of(ts, around),
         shape.Struct(_, fs) => struct_of(fs, around),
         shape.Enum(_, cs) => {
-            let all = cs.map(|c| match c.payload {
-                [] => (json.quote(c.name), None),
-                [a] => ("\{" + json.quote(c.name) + ":", Some(first_of(a, around))),
-                ts => ("\{" + json.quote(c.name) + ":", Some(all_of(ts, around))),
+            // what comes first, what it holds, and the end
+            let all = cs.map(|c| match (c.tag, c.payload) {
+                (Some(k), []) => ("\{" + json.quote(k) + ":" + json.quote(c.key) + "}", None, ""),
+                (Some(k), ts) => ("\{" + json.quote(k) + ":" + json.quote(c.key), Some(rest_of(ts[0], around)), ""),
+                (None, []) => (json.quote(c.key), None, ""),
+                (None, [a]) => ("\{" + json.quote(c.key) + ":", Some(first_of(a, around)), "}"),
+                (None, ts) => ("\{" + json.quote(c.key) + ":", Some(all_of(ts, around)), "}"),
             })
             |v: shape.Value, mut out: Str| if let shape.Variant(i, _) = v {
-                let (head, held) = all[i]
+                let (head, held, end) = all[i]
                 out = out + head
                 if let Some(f) = held {
                     f(v, mut out)
-                    out = out + "}"
+                    out = out + end
                 }
             }
         },
@@ -487,7 +490,8 @@ fn writes(t: shape.Type, around: Around) -> Write {
     }
 }
 
-fn struct_of(fs: List[shape.Field], around: Around) -> Write {
+// A struct's object, or with `open` the rest of one that has a member.
+fn struct_of(fs: List[shape.Field], around: Around, open: Bool = false) -> Write {
     // each field's place, its key as JSON, whether it may be left out
     let all = fs.with_index().filter(|f| !f.1.tags.contains("hidden")).map(|f| {
         let one: Write = if as_string(f.1) {
@@ -507,7 +511,7 @@ fn struct_of(fs: List[shape.Field], around: Around) -> Write {
         (f.0, json.quote(f.1.key) + ":", leaves, one)
     })
     |v: shape.Value, mut out: Str| {
-        let mut sep = "\{"
+        let mut sep = if open { "," } else { "\{" }
         if let shape.Fields(xs) = v {
             for (i, key, leaves, one) in all {
                 if leaves && xs[i] == shape.Null {
@@ -526,6 +530,19 @@ fn struct_of(fs: List[shape.Field], around: Around) -> Write {
 fn first_of(t: shape.Type, around: Around) -> Write {
     let one = writes(t, around)
     |v: shape.Value, mut out: Str| if let shape.Variant(_, [x]) = v { one(x, mut out) }
+}
+
+// The struct that a variant of a `@tagged` enum holds, as the rest of the
+// object that says the variant.
+fn rest_of(t: shape.Type, around: Around) -> Write {
+    match t {
+        shape.Again(n) => |v: shape.Value, mut out: Str| rest_of(around[n], around)(v, mut out),
+        shape.Struct(_, fs) => {
+            let rest = struct_of(fs, inside(t, around), true)
+            |v: shape.Value, mut out: Str| if let shape.Variant(_, [x]) = v { rest(x, mut out) }
+        },
+        _ => panic("api: a variant of a `@tagged` enum holds a struct, not {shape.name(t)}"),
+    }
 }
 
 // A tuple's items, or a variant's, as an array.
@@ -664,6 +681,24 @@ fn reads(t: shape.Type, around: Around) -> Read {
         },
         shape.Enum(_, cs) => {
             let all = cs.map(|c| c.payload.map(|t| reads(t, around)))
+            if let Some(tag) = tag_of(cs) {
+                return |v| {
+                    let json.Obj(_) = v else { return wanted("an object", v) }
+                    let name = match v.get(tag) {
+                        Some(json.Str(s)) => s,
+                        Some(x) => { return wanted("one of {names(cs)}", x).map_error(|e| e.under(tag)) },
+                        None => { return bad("is missing").map_error(|e| e.under(tag)) },
+                    }
+                    match cs.with_index().find(|c| c.1.key == name) {
+                        // the struct's fields are beside the member
+                        Some((i, _)) => match all[i] {
+                            [one] => one(v).map(|x| shape.Variant(i, [x])),
+                            _ => Ok(shape.Variant(i, [])),
+                        },
+                        None => bad("expected one of {names(cs)}, found {json.quote(name)}").map_error(|e| e.under(tag)),
+                    }
+                }
+            }
             |v| {
                 let (name, held) = match v {
                     json.Str(s) => (s, None),
@@ -671,7 +706,7 @@ fn reads(t: shape.Type, around: Around) -> Read {
                     _ => { return wanted("one of {names(cs)}", v) },
                 }
                 for (i, c) in cs.with_index() {
-                    if c.name != name {
+                    if c.key != name {
                         continue
                     }
                     let q = json.quote(name)
@@ -757,7 +792,12 @@ fn whole(s: Str, big: Bool) -> Option[Int] {
 }
 
 fn names(cs: List[shape.Case]) -> Str {
-    cs.map(|c| "\"{c.name}\"").join(", ")
+    cs.map(|c| json.quote(c.key)).join(", ")
+}
+
+// The member that says which variant a value is, for a `@tagged` enum.
+fn tag_of(cs: List[shape.Case]) -> Option[Str] {
+    cs.first().flat_map(|c| c.tag)
 }
 
 // A query's fields as the value of the struct `t`.
@@ -781,7 +821,7 @@ fn from_query(t: shape.Type, q: http.Params) -> Result[shape.Value, Str] {
                 "false" => Ok(shape.Bool(false)),
                 _ => wrong("true or false"),
             },
-            shape.Enum(_, cs) => match cs.with_index().find(|c| c.1.name == s) {
+            shape.Enum(_, cs) => match cs.with_index().find(|c| c.1.key == s) {
                 Some((i, _)) => Ok(shape.Variant(i, [])),
                 None => wrong("one of {names(cs)}"),
             },
@@ -968,7 +1008,7 @@ fn declared(mut self: Writer, n: Str, t: shape.Type, around: Around) -> Str {
         shape.Struct(_, fs) => {
             let mut s = "export interface {name} \{\n"
             for f in shown(fs) {
-                let key = if is_name(f.key) { f.key } else { json.quote(f.key) }
+                let key = property(f.key)
                 s = s + match f.ty {
                     shape.Option([shape.Option(_)]) if as_string(f) => "  {key}?: string | null;\n",
                     shape.Option([a]) => "  {key}?: {if as_string(f) { "string" } else { self.typed(a, around) }};\n",
@@ -980,10 +1020,13 @@ fn declared(mut self: Writer, n: Str, t: shape.Type, around: Around) -> Str {
         shape.Enum(_, cs) => {
             let mut s = "export type {name} ="
             for c in cs {
-                s = s + "\n  | " + match c.payload {
-                    [] => "\"{c.name}\"",
-                    [a] => "\{ {c.name}: {self.typed(a, around)} }",
-                    ts => "\{ {c.name}: {self.tuple(ts, around)} }",
+                s = s + "\n  | " + match (c.tag, c.payload) {
+                    (Some(k), []) => "\{ {property(k)}: {json.quote(c.key)} }",
+                    // TypeScript tells the variants apart by the member
+                    (Some(k), ts) => "(\{ {property(k)}: {json.quote(c.key)} } & {self.typed(ts[0], around)})",
+                    (None, []) => json.quote(c.key),
+                    (None, [a]) => "\{ {property(c.key)}: {self.typed(a, around)} }",
+                    (None, ts) => "\{ {property(c.key)}: {self.tuple(ts, around)} }",
                 }
             }
             s + ";\n"
@@ -1018,7 +1061,7 @@ fn same(a: shape.Type, around_a: Around, b: shape.Type, around_b: Around, assume
             if assumed.contains(n) {
                 return true
             }
-            cs.zip(ds).all(|p| p.0.name == p.1.name && all(p.0.payload, p.1.payload, inside(a, around_a), inside(b, around_b), assumed + [n]))
+            cs.zip(ds).all(|p| p.0.name == p.1.name && p.0.key == p.1.key && p.0.tag == p.1.tag && all(p.0.payload, p.1.payload, inside(a, around_a), inside(b, around_b), assumed + [n]))
         },
         (shape.List(xs), shape.List(ys)) | (shape.Option(xs), shape.Option(ys)) | (shape.Map(xs), shape.Map(ys)) | (shape.Tuple(xs), shape.Tuple(ys)) => all(xs, ys, around_a, around_b, assumed),
         (shape.Simd(xs, n), shape.Simd(ys, m)) => n == m && all(xs, ys, around_a, around_b, assumed),
@@ -1035,6 +1078,11 @@ fn optional(t: shape.Type) -> Bool {
         }),
         _ => false,
     }
+}
+
+// A member's name as TypeScript writes it.
+fn property(key: Str) -> Str {
+    if is_name(key) { key } else { json.quote(key) }
 }
 
 fn is_name(s: Str) -> Bool {
@@ -1337,17 +1385,28 @@ fn component(mut self: Schemas, n: Str, t: shape.Type, around: Around) -> Str {
             object(props, required)
         },
         shape.Enum(_, cs) => {
-            let bare = cs.filter(|c| c.payload.is_empty()).map(|c| json.Str(c.name))
+            // one with a tag is an object whatever it holds
+            let tagged = tag_of(cs).is_some()
+            let bare = cs.filter(|c| !tagged && c.payload.is_empty()).map(|c| json.Str(c.key))
             let mut any: List[json.Value] = []
+            if let Some(tag) = tag_of(cs) {
+                for c in cs {
+                    let says = object([json.field(tag, json.Obj([json.field("type", json.Str("string")), json.field("const", json.Str(c.key))]))], [tag])
+                    any.push(match c.payload {
+                        [a] => json.Obj([json.field("allOf", json.Arr([says, self.schema(a, around)]))]),
+                        _ => says,
+                    })
+                }
+            }
             if !bare.is_empty() {
                 any.push(json.Obj([json.field("type", json.Str("string")), json.field("enum", json.Arr(bare))]))
             }
-            for c in cs.filter(|c| !c.payload.is_empty()) {
+            for c in cs.filter(|c| !tagged && !c.payload.is_empty()) {
                 let held = match c.payload {
                     [a] => self.schema(a, around),
                     ts => self.items(ts, around),
                 }
-                let json.Obj(one) = object([json.field(c.name, held)], [c.name]) else { continue }
+                let json.Obj(one) = object([json.field(c.key, held)], [c.key]) else { continue }
                 any.push(json.Obj(one + [json.field("additionalProperties", json.Bool(false))]))
             }
             if any.len() == 1 { any[0] } else { json.Obj([json.field("oneOf", json.Arr(any))]) }

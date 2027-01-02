@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "tagged-empty.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0128",
+  "says": "the member's name cannot be empty"
+}

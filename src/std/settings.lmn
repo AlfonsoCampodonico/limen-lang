@@ -549,7 +549,7 @@ fn of_json(t: shape.Type, v: json.Value) -> Result[shape.Value, Str] {
 fn named(cs: List[shape.Case], word: Str) -> Result[shape.Value, Str] {
     let plain = |s: Str| s.to_lower().replace("-", "").replace("_", "")
     for (i, c) in cs.with_index() {
-        if c.payload.is_empty() && plain(c.name) == plain(word) {
+        if c.payload.is_empty() && plain(c.key) == plain(word) {
             return Ok(shape.Variant(i, []))
         }
     }
@@ -557,7 +557,7 @@ fn named(cs: List[shape.Case], word: Str) -> Result[shape.Value, Str] {
 }
 
 fn choices(cs: List[shape.Case]) -> Str {
-    "one of " + cs.filter(|c| c.payload.is_empty()).map(|c| c.name).join(", ")
+    "one of " + cs.filter(|c| c.payload.is_empty()).map(|c| c.key).join(", ")
 }
 
 // `v`, if it is within a refined type's limits.

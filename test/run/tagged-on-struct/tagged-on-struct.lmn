@@ -1,0 +1,6 @@
+@tagged("type")
+struct S { n: Int }
+
+fn main(root: Root) {
+    root.stdout.print("")
+}

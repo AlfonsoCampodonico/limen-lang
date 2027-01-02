@@ -26,7 +26,7 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | effect | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits | made) | plat mattr ("pub" sp1)? (struct | enum) | plat stag ("pub" sp1)? struct | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (proven asep (dep asep)? | dep asep proven asep) ("pub" sp1)? fn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | effect | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits | made) | plat mattr ("pub" sp1)? (struct | enum) | plat tattr ("pub" sp1)? enum | plat stag ("pub" sp1)? struct | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (proven asep (dep asep)? | dep asep proven asep) ("pub" sp1)? fn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`, or a new one:
 # `type Port = Int where 1..=65535`, `type UserId = distinct Int`, and a
@@ -106,7 +106,10 @@ fkey     ::= "\"" (strchar | escape)+ "\"" | "`" [^`]+ "`"
 # an embedded struct: its type alone, starting with a capital (`User`, `auth.User`, `Box[Int]`)
 embed    ::= ("pub" sp1)? (ident ".")? upper (sp "[" ws typearg (isep typearg)* (ws ",")? ws "]")?
 enum     ::= "enum" sp1 ident sp bgenerics? sp "{" ws (variant (isep variant)* (isep "..")? (ws ",")? | ".." (ws ",")?)? ws "}"
-variant  ::= vnd? ident | ident vafd | vnum sp1 ident ad | dep sp1 ident vaf | dep sp1 vpay | vpay ad? | nd vone | vone afd | fnum sp1 vone ad | dep sp1 vone af | valued | vmake
+variant  ::= vbare | key sp1 vbare | vkeyed
+vbare    ::= vnd? ident | ident vafd | vnum sp1 ident ad | dep sp1 ident vaf | dep sp1 vpay | vpay ad? | nd vone | vone afd | fnum sp1 vone ad | dep sp1 vone af | valued | vmake
+# `@key("k")` after the name or what it holds, before the others
+vkeyed   ::= ident ak vafd? | vnum sp1 ident ak ad? | dep sp1 ident ak vaf? | vpay ak ad? | dep sp1 vpay ak | vone ak afd | fnum sp1 vone ak ad? | dep sp1 vone ak af
 vpay     ::= ident sp "(" ws type (isep type)* (ws ",")? ws ")"
 # a variant that says the type it makes, `Num(Int) -> Expr[Int]`
 vmake    ::= (dep sp1 ident | ident) (sp "(" ws type (isep type)* (ws ",")? ws ")")? sp "->" sp type | ident (sp "(" ws type (isep type)* (ws ",")? ws ")")? sp "->" sp type ad
@@ -127,7 +130,7 @@ value    ::= "@value(" ws int (ws ",")? ws ")"
 # ---------- attributes ----------
 # Only those the compiler knows: `@deprecated("msg")` before a
 # declaration (on its line or the lines above), a field or a variant;
-# `@key("k")` before a field, each with one plain one-line
+# `@key("k")` before a field or a variant, and `@tagged("k")` before an enum, each with one plain one-line
 # string; `@field(n)` before a field or a variant with at most one value,
 # with one integer and, except on a variant without a value, a kind;
 # `@value(n)` before or after a variant without a payload;
@@ -191,6 +194,9 @@ stag     ::= tag asep (der asep (dep asep)? | dep asep (der asep)?)? | der asep 
 # order; `@derive` is refused beside it, but with an error of its own (E0177)
 mattr    ::= must asep (der asep (dep asep)? | dep asep (der asep)?)? | der asep (must asep (dep asep)? | dep asep must asep) | dep asep (must asep (der asep)? | der asep must asep)
 must     ::= "@must_finish"
+# an enum's `@tagged("type")`, with the others that go before one, in any order
+tattr    ::= byname asep (der asep (dep asep)? | dep asep (der asep)?)? | der asep (byname asep (dep asep)? | dep asep byname asep) | dep asep (byname asep (der asep)? | der asep byname asep)
+byname   ::= "@tagged(" fkey ")"
 der      ::= "@derive(" ws dname (isep dname)* (ws ",")? ws ")"
 dname    ::= "eq" | "ord" | "hash" | "show" | "default" | "shape"
 asep     ::= sp1 | sp "\n" ws

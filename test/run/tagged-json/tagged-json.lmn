@@ -1,0 +1,129 @@
+// An enum with `@tagged("type")` in JSON: an object whose member says the
+// variant, beside the fields of the struct it holds.
+use json
+
+struct Move {
+    x: Int,
+    y: Int @key("why"),
+    note: Option[Str],
+}
+
+struct Maybe {
+    a: Option[Int],
+    b: Option[Str],
+}
+
+struct Empty {}
+
+struct Boxed[T] {
+    value: T,
+}
+
+@tagged("type")
+enum Event {
+    Moved(Move) @key("moved"),
+    Some_(Maybe) @key("maybe"),
+    Nothing(Empty),
+    Text(Boxed[Str]) @key("te\"xt é"),
+    Closed @key("closed"),
+}
+
+// a struct made from another, whose field may be null or not there
+type Change = optional Move
+
+@tagged("type")
+enum Patch {
+    Change(Change) @key("change"),
+}
+
+@tagged("a longer member")
+enum Of[T] {
+    One(Boxed[T]),
+    None_,
+}
+
+// without `@tagged`, a variant's `@key` is its name
+enum Plain {
+    Red @key("red"),
+    Rgb(Int, Int, Int) @key("rgb"),
+    Name(Str) @key("color-name"),
+    Other,
+}
+
+struct Log {
+    at: Int,
+    event: Event,
+    last: Option[Event],
+    all: List[Event],
+    by: Map[Str, Event],
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let moved = Event.Moved(Move { x: 1, y: 2, note: None })
+    let all = [
+        moved,
+        Moved(Move { x: -1, y: 0, note: Some("n") }),
+        Some_(Maybe { a: None, b: None }),
+        Some_(Maybe { a: None, b: Some("}") }),
+        Some_(Maybe { a: Some(3), b: None }),
+        Nothing(Empty {}),
+        Text(Boxed { value: "t" }),
+        Closed,
+    ]
+    for e in all {
+        let text = json.encode(e)
+        out.print(text)
+        let back: Result[Event, Str] = json.decode(text)
+        let value: Result[Event, Str] = json.from_value(json.to_value(e))
+        assert(back == Ok(e))
+        assert(value == Ok(e))
+        assert(json.stringify(json.to_value(e)) == text)
+    }
+    let log = Log { at: 5, event: Closed, last: Some(moved), all, by: map([("k", Closed), ("m", moved)]) }
+    let text = json.encode(log)
+    out.print(text)
+    assert(json.decode(text) == Ok(log))
+    let of: List[Of[List[Int]]] = [One(Boxed { value: [1, 2] }), None_]
+    out.print(json.encode(of))
+    assert(json.decode(json.encode(of)) == Ok(of))
+    let plain = [Red, Rgb(1, 2, 3), Name("n"), Plain.Other]
+    out.print(json.encode(plain))
+    assert(json.decode(json.encode(plain)) == Ok(plain))
+
+    // wherever the member is, and with members nobody knows
+    let read = |s: Str| {
+        let e: Result[Event, Str] = json.decode(s)
+        out.print("{e}")
+    }
+    read(`{"x": 1, "why": 2, "type": "moved"}`)
+    read(`{"more": {"type": "closed"}, "x": 1, "type": "moved", "why": 2}`)
+    read(`{"more": [1, {}], "type": "closed", "x": {"y": []}}`)
+    read(` { "type" : "closed" , "x" : 1 } `)
+    read(`{"ty\u0070e": "clos\u0065d"}`)
+    // what does not fit
+    read(`{"x": 1, "why": 2}`)
+    read(`{"type": "moved", "x": 1}`)
+    read(`{"type": "moved", "x": "1", "why": 2}`)
+    read(`{"type": "gone"}`)
+    read(`{"type": 5}`)
+    read(`{"type": null}`)
+    read(`"closed"`)
+    read(`{"moved": {"x": 1, "why": 2}}`)
+    read(`{}`)
+    read(`[]`)
+    read(`{"type": "closed"`)
+    let bad: Result[Log, Str] = json.decode(`{"at": 1, "event": {"type": "closed"}, "all": [{"type": "closed"}, {"type": "moved", "x": 1, "why": []}], "by": {}}`)
+    out.print("{bad}")
+    let bad: Result[Log, Str] = json.decode(`{"at": 1, "event": {"kind": "closed"}, "all": [], "by": {}}`)
+    out.print("{bad}")
+    let bad: Result[Log, Str] = json.decode(`{"at": 1, "event": {"type": "close"}, "all": [], "by": {}}`)
+    out.print("{bad}")
+    let bad: Result[Plain, Str] = json.decode(`"Red"`)
+    out.print("{bad}")
+    for text in [`{"type":"change","x":1}`, `{"type":"change","note":null}`, `{"type":"change","note":"n"}`, `{"note":null,"type":"change"}`] {
+        let p: Result[Patch, Str] = json.decode(text)
+        out.print("{p} {p.map(|p| json.encode(p)) ?? "no"}")
+        assert(p == json.from_value(json.parse(text) ?? json.Null))
+    }
+}

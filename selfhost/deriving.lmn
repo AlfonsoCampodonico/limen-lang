@@ -502,7 +502,15 @@ fn shape_item(t: Tables, q: Str, sp: ast.Span, n: Str, gen: List[Str], bounds: L
             })
             (
                 vs.flat_map(|c| c.1.payload.with_index().map(|a| let_(local(c.0, a.0), shape(a.1)))),
-                made("Type", "Enum", [str(naming.without_module(n)), ex(sp, EList(vs.map(|c| call(sp, "{q}.case", [str(c.1.name), ex(sp, EList(c.1.payload.with_index().map(|a| field(var(local(c.0, a.0)), "ty"))))]))))]),
+                made("Type", "Enum", [str(naming.without_module(n)), ex(sp, EList(vs.map(|c| {
+                    let holds = ex(sp, EList(c.1.payload.with_index().map(|a| field(var(local(c.0, a.0)), "ty"))))
+                    // one that json writes another way says how
+                    if d.tagged.is_none() && c.1.key.is_none() {
+                        call(sp, "{q}.case", [str(c.1.name), holds])
+                    } else {
+                        call(sp, "{q}.keyed", [str(c.1.name), str(ast.variant_key(c.1)), str(d.tagged.map(|t| t.0) ?? ""), holds])
+                    }
+                })))]),
                 ex(sp, EMatch(var(x), to_arms)),
                 ex(sp, EBlock(ast.Block { stmts: [let_(p, try_(call(sp, "{q}.variant_of", [var(v), ex(sp, EList(d.variants.map(|c| int(c.payload.len()))))])))], tail: Some(ex(sp, EMatch(field(var(p), "0"), from_arms))), span: sp })),
             )

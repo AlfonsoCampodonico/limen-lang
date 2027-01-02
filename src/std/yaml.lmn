@@ -871,8 +871,9 @@ pub fn from_json(v: json.Value) -> Node {
 // `let c: Config = yaml.decode(text)?`. They take the types `json.encode`
 // and `json.decode` take, with `Node` in place of `json.Value`, and write
 // them as `json` does: a struct is a mapping with a key per field, an enum
-// value its variant's name or a mapping of the name to the payload, a
-// tuple a sequence. The compiler writes the conversion for each type they
+// value its variant's name or a mapping of the name to the payload (with
+// `@tagged("type")` the variant's fields after `type: moved`), a tuple a
+// sequence. The compiler writes the conversion for each type they
 // are used with, from the functions below, as for `json`; these bodies
 // never run.
 pub fn encode[T](x: T) -> Str {
@@ -973,6 +974,14 @@ fn of_map[V](m: Map[Str, V], f: fn(V) -> Node) -> Node {
 
 fn of_variant(name: Str, payload: Node) -> Node {
     Map([field(name, payload)])
+}
+
+// The entries of a struct after the one that says the variant holding it.
+fn of_tagged(key: Str, name: Str, payload: Node) -> Node {
+    match payload {
+        Map(pairs) => Map([field(key, Str(name))] + pairs),
+        _ => payload,
+    }
 }
 
 fn of_list(items: List[Node]) -> Node {
@@ -1185,6 +1194,15 @@ fn put_variant(name: Str, payload: List[Part]) -> List[Part] {
     }
     out.push(Close)
     out
+}
+
+// The pieces of a struct, which start with the whole of it or its opening,
+// with the member that says the variant holding it.
+fn put_tagged(key: Str, name: Str, payload: List[Part]) -> List[Part] {
+    match payload.first() {
+        Some(Leaf(n)) => [Leaf(of_tagged(key, name, n))],
+        _ => [Open(true), Key(key)] + put_str(name) + payload.skip(1),
+    }
 }
 
 // Decoding. A syntax error keeps its line and column; a node of the wrong
@@ -1445,6 +1463,18 @@ fn from_variant(n: Node, at: Str) -> Result[(Str, Node), Str] {
             _ => Err(wrong(at, "a variant's name", p.key)),
         },
         _ => Err(wrong(at, "a variant's name or a mapping with one key", n)),
+    }
+}
+
+// The member `key` of an enum's value with `@tagged(key)`, `{"type": "moved",
+// "x": 1}`, which says the variant. The struct that the variant holds is read
+// from the same mapping.
+fn from_tagged(n: Node, at: Str, key: Str) -> Result[Str, Str] {
+    need_object(n, at)?
+    match n.get(key) {
+        Some(Str(name)) => Ok(name),
+        Some(x) => Err(wrong(inside(at, key), "a string", x)),
+        None => Err("`{inside(at, key)}` is missing"),
     }
 }
 

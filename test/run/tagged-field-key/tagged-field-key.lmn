@@ -1,0 +1,12 @@
+struct S {
+    kind: Str @key("type"),
+}
+
+@tagged("type")
+enum E {
+    A(S),
+}
+
+fn main(root: Root) {
+    root.stdout.print("")
+}

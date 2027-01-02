@@ -1,0 +1,8 @@
+@tagged("type")
+enum E {
+    A(Int),
+}
+
+fn main(root: Root) {
+    root.stdout.print("")
+}

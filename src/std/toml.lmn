@@ -2610,7 +2610,8 @@ fn value_kind(v: Value) -> Str {
 // `json.encode` and `json.decode` take, with `toml.Value` in place of
 // `json.Value`, and write them as `json` does: a struct is a table with a
 // key per field, an enum value its variant's name or a table of the name
-// to the payload, a tuple an array. TOML has no null, so a `None` field or
+// to the payload (with `@tagged("type")` the variant's fields beside
+// `type = "moved"`), a tuple an array. TOML has no null, so a `None` field or
 // map value is left out, and `encode` is an `Err` for a `None` anywhere
 // else and for a value that is not a table at the top. The compiler writes
 // the conversion for each type they are used with, from the functions
@@ -2739,7 +2740,15 @@ fn of_variant(name: Str, payload: Node) -> Node {
     Map([field(name, payload)])
 }
 
-// The array of a struct for each of `xs`.
+// The entries of a struct after the one that says the variant holding it.
+fn of_tagged(key: Str, name: Str, payload: Node) -> Node {
+    match payload {
+        Map(fields) => Map([field(key, Text(name))] + fields),
+        _ => payload,
+    }
+}
+
+// The array of a table for each of `xs`.
 fn of_tables[T](xs: List[T], f: fn(T) -> Node) -> Node {
     Each(xs.len(), |i| f(xs[i]))
 }
@@ -3221,6 +3230,15 @@ fn put_variant(name: Str, payload: List[Part]) -> List[Part] {
     out
 }
 
+// The pieces of a struct, which start with the whole of it or its opening,
+// with the member that says the variant holding it.
+fn put_tagged(key: Str, name: Str, payload: List[Part]) -> List[Part] {
+    match payload.first() {
+        Some(Leaf(n)) => [Leaf(of_tagged(key, name, n))],
+        _ => [Open(true), Key(key)] + put_str(name) + payload.skip(1),
+    }
+}
+
 // Decoding. A syntax error keeps its line and column; a value of the wrong
 // kind names where it is.
 fn from_text[T](s: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[T, Str] {
@@ -3478,6 +3496,18 @@ fn from_variant(n: Node, at: Str) -> Result[(Str, Node), Str] {
         Is(Str(name)) => Ok((name, Null)),
         Is(Table([p])) => Ok((p.key, Is(p.value))),
         _ => Err(wrong(at, "a variant's name or a table with one key", n)),
+    }
+}
+
+// The member `key` of an enum's value with `@tagged(key)`, `{"type": "moved",
+// "x": 1}`, which says the variant. The struct that the variant holds is read
+// from the same table.
+fn from_tagged(n: Node, at: Str, key: Str) -> Result[Str, Str] {
+    need_object(n, at)?
+    match node_get(n, key) {
+        Some(Is(Str(name))) => Ok(name),
+        Some(x) => Err(wrong(inside(at, key), "a string", x)),
+        None => Err("`{inside(at, key)}` is missing"),
     }
 }
 

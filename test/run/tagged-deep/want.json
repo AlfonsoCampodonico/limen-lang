@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "tagged-deep.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{\"op\":\"num\",\"value\":1}\n{\"op\":\"+\",\"left\":{\"op\":\"num\",\"value\":1},\"right\":{\"op\":\"-\",\"of\":{\"op\":\"?\"}}}\n{\"op\":\"list\",\"items\":[{\"op\":\"+\",\"left\":{\"op\":\"num\",\"value\":1},\"right\":{\"op\":\"-\",\"of\":{\"op\":\"?\"}}},{\"op\":\"num\",\"value\":1},{\"op\":\"?\"}],\"names\":{\"h\":{\"op\":\"?\"},\"e\":{\"op\":\"+\",\"left\":{\"op\":\"num\",\"value\":1},\"right\":{\"op\":\"-\",\"of\":{\"op\":\"?\"}}}},\"maybe\":{\"op\":\"num\",\"value\":1}}\n{\"op\":\"?\"}\nErr(\"`right.of.op`: no variant `!`; expected one of `+`, `num`, `-`, `list`, `?`\")\nErr(\"`right` is missing\")\nErr(\"`left`: expected an object, found a number\")\n3208022\n",
+  "stderr": "",
+  "exit": 0
+}

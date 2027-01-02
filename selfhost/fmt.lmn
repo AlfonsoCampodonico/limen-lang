@@ -1346,7 +1346,7 @@ fn variant_end(v: ast.Variant) -> Int {
         (None, Some(t)) => t.span.hi + 1,
         (None, None) => v.span.hi,
     }
-    after(base, [num_attr(v.num), num_attr(v.value), dep_attr(v.deprecated)])
+    after(base, [v.key.map(|k| k.2), num_attr(v.num), num_attr(v.value), dep_attr(v.deprecated)])
 }
 
 // ` at 0x100 step 0x20`, with the numbers as they are written.
@@ -1597,7 +1597,7 @@ fn item(mut self: F, it: ast.Item) {
             for v in e.variants {
                 self.leading(4, prev, v.span.lo)
                 self.new_line(4)
-                let attrs = self.attr(num_attr(v.num)) + self.attr(num_attr(v.value)) + self.attr(dep_attr(v.deprecated))
+                let attrs = self.attr(v.key.map(|k| k.2)) + self.attr(num_attr(v.num)) + self.attr(num_attr(v.value)) + self.attr(dep_attr(v.deprecated))
                 self.add(v.name + (if v.payload.is_empty() { "" } else { "(" + v.payload.map(ty).join(", ") + ")" }) + (v.makes.map(|t| " -> " + ty(t)) ?? "") + attrs + ",")
                 let hi = variant_end(v)
                 if !single {
@@ -1793,7 +1793,7 @@ fn own_attr_spans(it: ast.Item) -> List[ast.Span] {
     match it {
         IFn(d) => [d.deprecated.map(|x| x.1), d.convert.map(|x| x.1), d.export, d.konst, d.proven].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
         IStruct(s) => [s.deprecated.map(|x| x.1), s.derive.map(|x| x.1), s.tags.map(|x| x.1), s.must].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
-        IEnum(e) => [e.deprecated.map(|x| x.1), e.derive.map(|x| x.1), e.must].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
+        IEnum(e) => [e.deprecated.map(|x| x.1), e.derive.map(|x| x.1), e.must, e.tagged.map(|x| x.2)].flat_map(|o| o.map(|s| [s]) ?? []).sort_by(|s| s.lo),
         _ => deprecated_of(it).map(|x| [x.1]) ?? [],
     }
 }

@@ -303,7 +303,7 @@ pub fn field_sig(text: Str, s: ast.StructDecl, f: ast.Field) -> Str {
 pub fn variant_sig(text: Str, v: ast.Variant) -> Str {
     let head = if v.payload.is_empty() { v.name } else { v.name + "(" + v.payload.map(|t| slice(text, t.span)).join(", ") + ")" }
     let head = head + (v.makes.map(|t| " -> " + slice(text, t.span)) ?? "")
-    head + attr_after(text, v.num.map(|n| n.1)) + attr_after(text, v.value.map(|n| n.1)) + attr_after(text, v.deprecated.map(|d| d.1))
+    head + attr_after(text, v.key.map(|k| k.2)) + attr_after(text, v.num.map(|n| n.1)) + attr_after(text, v.value.map(|n| n.1)) + attr_after(text, v.deprecated.map(|d| d.1))
 }
 
 // `rest`: the lines after the last, without a comma.
@@ -401,7 +401,7 @@ pub fn of_file(all: Bool, name: Str, text: Str, f: ast.File) -> ModuleDoc {
                     continue
                 }
                 let vs = e.variants.map(|v| Member { name: v.name, sig: variant_sig(text, v), doc: doc_above(text, bs, v.span.lo) })
-                types.push(entry("enum", e.name, plat_line(e.plat) + attr_line(text, e.deprecated) + enum_sig(text, e), doc_above(text, bs, e.span.lo), vs))
+                types.push(entry("enum", e.name, plat_line(e.plat) + attr_line(text, e.deprecated) + attr_line(text, e.tagged.map(|t| (t.0, t.2))) + enum_sig(text, e), doc_above(text, bs, e.span.lo), vs))
             },
             IIface(i) => {
                 if !shown(i.public) {

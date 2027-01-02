@@ -233,7 +233,7 @@ fn misfit(t: deriving.Tables, ty: ast.TyExpr, text: Str) -> Option[Str] {
             }
             if let Some(e) = t.enums.get(n) {
                 let plain = |s: Str| s.to_lower().replace("-", "").replace("_", "")
-                let names = e.variants.filter(|v| v.payload.is_empty()).map(|v| v.name)
+                let names = e.variants.filter(|v| v.payload.is_empty()).map(ast.variant_key)
                 if !names.any(|v| plain(v) == plain(word)) {
                     return Some("expected one of {names.join(", ")}{found}")
                 }

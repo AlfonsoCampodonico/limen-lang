@@ -43,7 +43,7 @@ SUPERSET = {
 
 # also given by later passes, so a case that wants one is no sign of a
 # syntax error (`limen fmt` refusing the program still is)
-LATER = {"E0123", "E0128", "E0150"}
+LATER = {"E0123", "E0126", "E0128", "E0150"}
 
 # Refused with one of those codes, but by a later pass: the syntax is fine.
 SEMANTIC = {"default-generic", "select-after-and-default", "select-only-default"}

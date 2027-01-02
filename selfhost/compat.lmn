@@ -743,6 +743,14 @@ fn struct_type(mut self: Both, name: Str, a: ast.StructDecl, c: ast.StructDecl) 
     self.abilities(name, a.name, c.name, a.generics.len(), c.span)
 }
 
+// How json, yaml and toml write an enum's values.
+fn written_as(d: ast.EnumDecl) -> Str {
+    match d.tagged {
+        Some((k, _, _)) => "`@tagged(\"{k}\")`",
+        None => "not `@tagged`",
+    }
+}
+
 fn enum_type(mut self: Both, name: Str, a: ast.EnumDecl, c: ast.EnumDecl) {
     let (old, new) = (self.old, self.new)
     let here = |what: Str| new.at(c.span, false, what)
@@ -766,9 +774,15 @@ fn enum_type(mut self: Both, name: Str, a: ast.EnumDecl, c: ast.EnumDecl) {
         if v.num.map(|n| n.0) != w.num.map(|n| n.0) || v.value.map(|n| n.0) != w.value.map(|n| n.0) {
             self.may(new.at(w.span, false, "`{shown}` has another number now, so what was written with the old one reads differently"))
         }
+        if ast.variant_key(v) != ast.variant_key(w) {
+            self.may(new.at(w.span, false, "`{shown}` has another key now, so what was written with the old one reads differently"))
+        }
         if w.deprecated.is_some() && v.deprecated.is_none() {
             self.report.deprecated.push(shown)
         }
+    }
+    if a.tagged.map(|t| t.0) != c.tagged.map(|t| t.0) {
+        self.may(here("`{name}` is {written_as(c)} now, was {written_as(a)}, so JSON, YAML and TOML written by the last version read differently"))
     }
     for w in c.variants.filter(|w| !a.variants.any(|v| v.name == w.name)) {
         if a.grows.is_some() {

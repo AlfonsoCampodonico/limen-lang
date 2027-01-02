@@ -779,6 +779,16 @@ pub struct Variant {
     // `@value(n)`: the variant's number in a field of a `bits` type, and
     // the attribute's span; without it the number is the variant's index
     pub value: Option[(Int, Span)],
+    // `@key("key")`: the variant's name outside Limen, as a Field's key
+    pub key: Option[(Str, Span, Span)],
+}
+
+// A variant's name outside Limen: its `@key("key")`, or its name.
+pub fn variant_key(v: Variant) -> Str {
+    match v.key {
+        Some((k, _, _)) => k,
+        None => v.name,
+    }
 }
 
 pub struct EnumDecl {
@@ -800,6 +810,10 @@ pub struct EnumDecl {
     pub derive: Option[(List[(Str, Span)], Span)],
     // as StructDecl's
     pub must: Option[Span],
+    // `@tagged("type")`: json, yaml and toml write a value as an object
+    // whose member of this name says the variant, beside the fields of the
+    // struct that the variant holds; the string's span and the attribute's
+    pub tagged: Option[(Str, Span, Span)],
 }
 
 // The names a `@derive` gives, each with where it is written.

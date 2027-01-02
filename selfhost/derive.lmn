@@ -238,13 +238,13 @@ fn said(structs: Map[Str, ast.StructDecl], enums: Map[Str, ast.EnumDecl], convs:
         let mut to: Map[Str, Bool] = map()
         let mut variants: List[Str] = []
         for v in e.variants {
-            let ast.Variant { name, span: _, payload, num, kind, deprecated: _, value, makes } = v
+            let ast.Variant { name, span: _, payload, num, kind, deprecated: _, value, makes, key } = v
             for t in payload {
                 names_in(t, mut to)
             }
-            variants.push("{name} {payload.map(deriving.show_ty)} {num.map(|k| k.0)} {kind} {value.map(|k| k.0)} {makes.map(deriving.show_ty)}")
+            variants.push("{name} {payload.map(deriving.show_ty)} {num.map(|k| k.0)} {kind} {value.map(|k| k.0)} {makes.map(deriving.show_ty)} {key.map(|k| k.0)}")
         }
-        texts[n] = "enum {n} {e.generics} {ast.derived(e.derive).map(|d| d.0)}\n" + variants.join("\n")
+        texts[n] = "enum {n} {e.generics} {ast.derived(e.derive).map(|d| d.0)} {e.tagged.map(|t| t.0)}\n" + variants.join("\n")
         leads[n] = to
     }
     for (n, c) in convs.entries() {
@@ -884,7 +884,7 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
             let step = if self_ { Some(only(g, call(g, jf(g, "list_k"), [v, at, var(g, step_of(g, a)), k]))) } else { None }
             // toml's of structs are made as they are written
             let tables = match bare(a) {
-                TNamed(n, _) => g.fallible && !ast.is_tuple_name(n) && g.structs.contains(n) && !g.convs.contains(n),
+                TNamed(n, _) => g.fallible && !ast.is_tuple_name(n) && (g.structs.contains(n) || (g.enums.get(n).map(|e| e.tagged.is_some()) ?? false)) && !g.convs.contains(n),
                 _ => false,
             }
             Ok(((only(g, if pl && tables { call(g, jf(g, "of_tables"), [x, var(g, e)]) } else if pl { call(g, jf(g, "of_list"), [ex(g, EMethod(x, "map", g.sp, [var(g, e)]))]) } else { call(g, jf(g, "put_list"), [x, var(g, e)]) }), only(g, call(g, jf(g, "from_list"), [v, at, var(g, d)])), step), g))
@@ -1000,34 +1000,38 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
         TNamed(n, args) if g.enums.contains(n) => {
             let ed = g.enums[n]
             let env = ed.generics.zip(args)
-            let mut vs: List[(Str, List[types.Ty])] = []
+            // each variant's name, its key outside Limen, and what it holds
+            let mut vs: List[(Str, Str, List[types.Ty])] = []
             for vr in ed.variants {
-                vs.push((vr.name, variant_fields(g, env, vr)?))
+                vs.push((vr.name, ast.variant_key(vr), variant_fields(g, env, vr)?))
             }
-            let g = need(g, vs.flat_map(|p| p.1))?
+            let g = need(g, vs.flat_map(|p| p.2))?
+            if let Some((member, _, _)) = ed.tagged {
+                return Ok((tagged_bodies(g, n, member, vs, pl, self_), g))
+            }
             let mut arms: List[ast.Arm] = []
-            for (vn, ts) in vs {
+            for (vn, vk, ts) in vs {
                 let names = ts.len() |> names_for
                 let body = if pl && ts.is_empty() {
-                    call(g, jf(g, "of_str"), [text(g, vn)])
+                    call(g, jf(g, "of_str"), [text(g, vk)])
                 } else if pl && ts.len() == 1 {
-                    call(g, jf(g, "of_variant"), [text(g, vn), enc_of(g, ts[0], var(g, "p0"))])
+                    call(g, jf(g, "of_variant"), [text(g, vk), enc_of(g, ts[0], var(g, "p0"))])
                 } else if pl {
                     let mut parts: List[ast.Expr] = []
                     for (i, a) in ts.with_index() {
                         parts.push(enc_of(g, a, var(g, names[i])))
                     }
-                    call(g, jf(g, "of_variant"), [text(g, vn), call(g, jf(g, "of_list"), [ex(g, EList(parts))])])
+                    call(g, jf(g, "of_variant"), [text(g, vk), call(g, jf(g, "of_list"), [ex(g, EList(parts))])])
                 } else if ts.is_empty() {
-                    call(g, jf(g, "put_str"), [text(g, vn)])
+                    call(g, jf(g, "put_str"), [text(g, vk)])
                 } else if ts.len() == 1 {
-                    call(g, jf(g, "put_variant"), [text(g, vn), put_of(g, ts[0], var(g, "p0"))])
+                    call(g, jf(g, "put_variant"), [text(g, vk), put_of(g, ts[0], var(g, "p0"))])
                 } else {
                     let mut parts: List[ast.Expr] = []
                     for (i, a) in ts.with_index() {
                         parts.push(put_of(g, a, var(g, names[i])))
                     }
-                    call(g, jf(g, "put_variant"), [text(g, vn), call(g, jf(g, "put_items"), [ex(g, EList(parts))])])
+                    call(g, jf(g, "put_variant"), [text(g, vk), call(g, jf(g, "put_items"), [ex(g, EList(parts))])])
                 }
                 arms.push(ast.Arm { pat: pat(g, PVariant(Some(n), vn, names.map(|p| pat(g, PBind(p))))), guard: None, body })
             }
@@ -1038,7 +1042,7 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
             let inner = call(g, jf(g, "inside"), [at, name])
             let mut darms: List[ast.Arm] = []
             let mut sarms: List[ast.Arm] = []
-            for (vn, ts) in vs {
+            for (vn, vk, ts) in vs {
                 let made = if ts.is_empty() {
                     ok(g, ex(g, EField(var(g, n), vn, g.sp)))
                 } else if ts.len() == 1 {
@@ -1047,7 +1051,7 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
                     let (s, es) = items_of(g, payload, inner, ts)
                     ex(g, EBlock(ast.Block { stmts: [s], tail: Some(ok(g, ex(g, EMethod(var(g, n), vn, g.sp, es)))), span: g.sp }))
                 }
-                darms.push(ast.Arm { pat: pat(g, PStr(vn)), guard: None, body: made })
+                darms.push(ast.Arm { pat: pat(g, PStr(vk)), guard: None, body: made })
                 let built = |es: List[ast.Expr]| ok(g, if ts.is_empty() { ex(g, EField(var(g, n), vn, g.sp)) } else { ex(g, EMethod(var(g, n), vn, g.sp, es)) })
                 let sbody = if ts.is_empty() {
                     kont(g, built([]))
@@ -1057,9 +1061,9 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
                 } else {
                     items_then(g, payload, inner, ts, built(ds(g, ts.len())))
                 }
-                sarms.push(ast.Arm { pat: pat(g, PStr(vn)), guard: None, body: sbody })
+                sarms.push(ast.Arm { pat: pat(g, PStr(vk)), guard: None, body: sbody })
             }
-            let names = vs.map(|p| "`{p.0}`").join(", ")
+            let names = vs.map(|p| "`{p.1}`").join(", ")
             let no = call(g, "Err", [call(g, jf(g, "no_variant"), [at, name, text(g, names)])])
             let other = ast.Arm { pat: pat(g, PWild), guard: None, body: no }
             let s = let_(g, "got", try_(g, call(g, jf(g, "from_variant"), [v, at])))
@@ -1073,6 +1077,48 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
         },
         _ => Err(unsupported(g, quoted(g, t))),
     }
+}
+
+// The conversions of enum `n` with `@tagged(member)`, whose variants `vs`
+// each hold nothing or one struct: an object with that member, which is the
+// variant's key, and the struct's own. Each goes through the struct's
+// conversion, which reads the same object and passes over the member.
+fn tagged_bodies(g: Gen, n: Str, member: Str, vs: List[(Str, Str, List[types.Ty])], pl: Bool, self_: Bool) -> (ast.Block, ast.Block, Option[ast.Block]) {
+    let v = var(g, "v")
+    let at = var(g, "at")
+    let key = text(g, member)
+    let got = var(g, "got")
+    let mut arms: List[ast.Arm] = []
+    let mut darms: List[ast.Arm] = []
+    let mut sarms: List[ast.Arm] = []
+    for (vn, vk, ts) in vs {
+        let body = match ts.first() {
+            None if pl => call(g, jf(g, "of_fields"), [ex(g, EList([call(g, jf(g, "field"), [key, call(g, jf(g, "of_str"), [text(g, vk)])])]))]),
+            None => call(g, jf(g, "put_fields"), [ex(g, EList([key])), ex(g, EList([call(g, jf(g, "put_str"), [text(g, vk)])]))]),
+            Some(a) if pl => call(g, jf(g, "of_tagged"), [key, text(g, vk), enc_of(g, a, var(g, "p0"))]),
+            // not left for later, as `put_of` has it: its first piece takes
+            // the member
+            Some(a) => call(g, jf(g, "put_tagged"), [key, text(g, vk), if plain(g, a) { put_of(g, a, var(g, "p0")) } else { enc_of(g, a, var(g, "p0")) }]),
+        }
+        arms.push(ast.Arm { pat: pat(g, PVariant(Some(n), vn, names_for(ts.len()).map(|p| pat(g, PBind(p))))), guard: None, body })
+        let built = |es: List[ast.Expr]| ok(g, if es.is_empty() { ex(g, EField(var(g, n), vn, g.sp)) } else { ex(g, EMethod(var(g, n), vn, g.sp, es)) })
+        let made = built(ts.map(|a| try_(g, call(g, names_of(g, a).1, [v, at]))))
+        darms.push(ast.Arm { pat: pat(g, PStr(vk)), guard: None, body: made })
+        if self_ {
+            let parts = ts.map(|a| StepPart { ty: a, direct: call(g, names_of(g, a).1, [v, at]), f: step_of(g, a), args: [v, at] })
+            sarms.push(ast.Arm { pat: pat(g, PStr(vk)), guard: None, body: if ts.is_empty() { kont(g, built([])) } else { seq(g, parts, 0, built(ds(g, 1))) } })
+        }
+    }
+    let names = vs.map(|p| "`{p.1}`").join(", ")
+    let no = call(g, "Err", [call(g, jf(g, "no_variant"), [call(g, jf(g, "inside"), [at, key]), got, text(g, names)])])
+    let read = call(g, jf(g, "from_tagged"), [v, at, key])
+    let dec = ast.Block { stmts: [let_(g, "got", try_(g, read))], tail: Some(ex(g, EMatch(got, darms + [ast.Arm { pat: pat(g, PWild), guard: None, body: no }]))), span: g.sp }
+    let step = if self_ {
+        Some(only(g, on_ok(g, read, "got", ex(g, EMatch(got, sarms + [ast.Arm { pat: pat(g, PWild), guard: None, body: kont(g, no) }])))))
+    } else {
+        None
+    }
+    (only(g, ex(g, EMatch(var(g, "x"), arms))), dec, step)
 }
 
 fn names_for(n: Int) -> List[Str] {
@@ -1153,6 +1199,12 @@ fn put_all(g0: Gen, ts: List[(types.Ty, ast.Expr)]) -> Result[(List[ast.Stmt], G
         out.push(s)
     }
     Ok((out + put_known(g, "]"), g))
+}
+
+// `to = joined(mut b, from, to)`: the object written at `from` goes on with
+// the one before it.
+fn then_put_from(g: Gen) -> ast.Stmt {
+    assign(g, "to", call(g, jf(g, "joined"), [ex(g, EMut(var(g, "b"))), var(g, "from"), var(g, "to")]))
 }
 
 // The function that puts a `t` into a buffer as text, written the first
@@ -1248,8 +1300,20 @@ fn writer(g0: Gen, t: types.Ty) -> Result[(Str, Gen), Fail] {
             for vr in ed.variants {
                 let ts = variant_fields(g, env, vr)?
                 let names = names_for(ts.len())
-                let body = if ts.is_empty() {
-                    put_known(g, json_text(vr.name))
+                let name = json_text(ast.variant_key(vr))
+                let body = if let Some((member, _, _)) = ed.tagged {
+                    let head = "\{" + json_text(member) + ":" + name
+                    match ts.first() {
+                        None => put_known(g, head + "}"),
+                        Some(a) => {
+                            // the struct's text, whose `\{` becomes the comma
+                            let (s, g3) = put_text(g, a, var(g, names[0]))?
+                            g = g3
+                            put_known(g, head) + [let_(g, "from", var(g, "to")), s, then_put_from(g)]
+                        },
+                    }
+                } else if ts.is_empty() {
+                    put_known(g, name)
                 } else {
                     let vs = ts.with_index().map(|p| (p.1, var(g, names[p.0])))
                     let (more, g2) = if ts.len() == 1 {
@@ -1259,7 +1323,7 @@ fn writer(g0: Gen, t: types.Ty) -> Result[(Str, Gen), Fail] {
                         put_all(g, vs)?
                     }
                     g = g2
-                    put_known(g, "\{" + json_text(vr.name) + ":") + more + put_known(g, "}")
+                    put_known(g, "\{" + name + ":") + more + put_known(g, "}")
                 }
                 arms.push(ast.Arm { pat: pat(g, PVariant(Some(n), vr.name, names.map(|p| pat(g, PBind(p))))), guard: None, body: ex(g, EBlock(ast.Block { stmts: body, tail: None, span: g.sp })) })
             }
@@ -1510,9 +1574,33 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
         TNamed(n, args) if g.enums.contains(n) => {
             let ed = g.enums[n]
             let env = ed.generics.zip(args)
-            let table = match key_table(g, ed.variants.map(|v| v.name)) {
+            let table = match key_table(g, ed.variants.map(|v| ast.variant_key(v))) {
                 Some(x) if ed.variants.len() < 1000 => x,
                 _ => { return Err(unsupported(g, quoted(g, t))) },
+            }
+            if let Some((member, _, _)) = ed.tagged {
+                // toml's are left to its other decoder
+                let member = match key_table(g, [member]) {
+                    Some(x) if !g.fallible => text(g, x),
+                    _ => { return Err(unsupported(g, quoted(g, t))) },
+                }
+                let mut arms: List[ast.Arm] = []
+                for (i, vr) in ed.variants.with_index() {
+                    let ts = variant_fields(g, env, vr)?
+                    let body = match ts.first() {
+                        None => braces(g, [do_(g, call(g, jf(g, "pass_object"), [r, member]))], Some(call(g, "Some", [ex(g, EField(var(g, n), vr.name, g.sp))]))),
+                        Some(a) => {
+                            // from the object's start
+                            let (get, _, g2) = getter(g, a)?
+                            g = g2
+                            if_some(g, call(g, get, [r]), call(g, "Some", [ex(g, EMethod(var(g, n), vr.name, g.sp, [y]))]), none)
+                        },
+                    }
+                    arms.push(ast.Arm { pat: pat(g, PInt(i)), guard: None, body })
+                }
+                arms.push(ast.Arm { pat: pat(g, PWild), guard: None, body: none })
+                let made = ex(g, EMatch(call(g, jf(g, "tag_at"), [r, member, text(g, table)]), arms))
+                return Ok((if round { block(down + [let_(g, "made", made)] + up, var(g, "made")) } else { block([], made) }, g))
             }
             let mut arms: List[ast.Arm] = []
             let closed = do_(g, call(g, jf(g, "closed"), [r]))
@@ -2410,6 +2498,17 @@ pub fn conversions(items: List[ast.Item], c: typecheck.Checked) -> Conversions {
             let first = cv.enc ?? (cv.dec ?? "")
             let sp = where_.get(first).map(|w| w.0) ?? span0
             diags.push(diag.error("E0129", sp, "the representation of `{n}`, {quoted(g, rep_at(cv, params_of(cv)))}, holds `{n}` again: converting it would never end"))
+        }
+    }
+    // what goes beside the member of a `@tagged` enum has to be an object
+    for (_, e) in enums.entries() {
+        let Some((member, _, _)) = e.tagged else { continue }
+        for v in e.variants {
+            for te in v.payload {
+                if let TyName(n, _) = te.desc && convs.contains(n) {
+                    diags.push(diag.error("E0126", te.span, "`{v.name}` is beside the member `{member}` as the fields of a struct, and `{short(n)}` is converted by functions of its own").note("hold it in a field of a struct, as in `struct {v.name} \{ value: {short(n)} \}`"))
+                }
+            }
         }
     }
     Conversions { convs, diags }

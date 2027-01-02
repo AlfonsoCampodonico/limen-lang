@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "tagged-on-struct.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "`@tagged` goes on an enum"
+}

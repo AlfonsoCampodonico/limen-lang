@@ -107,6 +107,10 @@ case("enum-grows-variant", "ok", "", EG, EG.replace("    ..\n", "    Mid,\n    .
 case("enum-grows-now", "breaks", "needs an arm for the others", E, EG, "let n = match p.level() { Low => 1, High => 2 }")
 case("enum-variant-gone", "breaks", "`p.Level.High` is gone", E, E.replace("    High,\n", ""), "let n = p.Level.High")
 case("enum-payload", "breaks", "`p.Level.High` holds `Int` now, was nothing", E, E.replace("High,", "High(Int),"), "let n: p.Level = p.Level.High")
+case("enum-variant-key", "runs", "`p.Level.High` has another key now", E, E.replace("High,", 'High @key("high"),'), "let n = p.Level.High")
+case("enum-tagged", "runs", "is `@tagged(\"type\")` now, was not `@tagged`", E, '@tagged("type")\n' + E, "let n = p.Level.High")
+case("enum-tagged-gone", "runs", "is not `@tagged` now, was `@tagged(\"type\")`", '@tagged("type")\n' + E, E, "let n = p.Level.High")
+case("enum-tagged-same", "ok", "", '@tagged("type")\n' + E, '@tagged("type")\n' + E, "let n = p.Level.High")
 case("enum-order", "runs", "has its variants in another order", E, E.replace("    Low,\n    High,\n", "    High,\n    Low,\n"), "let n = p.Level.High")
 
 I = "pub interface Shape {\n    fn area(self, scale: Int) -> Int\n}\npub fn twice[T: Shape](x: T) -> Int { x.area(1) * 2 }\n"

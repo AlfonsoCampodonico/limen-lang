@@ -241,6 +241,17 @@ fn put_close(mut b: Bytes, at: Int, c: Int) -> Int {
     put_byte(mut b, if b[at - 1] == 44 { at - 1 } else { at }, c)
 }
 
+// An object's text that starts at `from` and ends at `to`, after the members
+// of an open one, made the rest of that one.
+fn joined(mut b: Bytes, from: Int, to: Int) -> Int {
+    if b[from + 1] == 125 {
+        b[from] = 125
+        return from + 1
+    }
+    b[from] = 44
+    to
+}
+
 fn put_bool_at(mut b: Bytes, at: Int, x: Bool) -> Int {
     if x { put_8(mut b, at, 0x65757274, 4, 0) } else { put_8(mut b, at, 0x65736c6166, 5, 0) }
 }
@@ -1688,6 +1699,14 @@ fn of_variant(name: Str, payload: Value) -> Value {
     Obj([field(name, payload)])
 }
 
+// The members of a struct after the one that says the variant holding it.
+fn of_tagged(key: Str, name: Str, payload: Value) -> Value {
+    match payload {
+        Obj(fields) => Obj([field(key, Str(name))] + fields),
+        _ => payload,
+    }
+}
+
 fn of_list(items: List[Value]) -> Value {
     Arr(items)
 }
@@ -1841,6 +1860,17 @@ fn put_variant(name: Str, payload: List[Part]) -> List[Part] {
         out.push(p)
     }
     out.push(Text("\}"))
+    out
+}
+
+// The pieces of a struct, whose first is the text of its `\{` at least, with
+// the member that says the variant holding it.
+fn put_tagged(key: Str, name: Str, payload: List[Part]) -> List[Part] {
+    let mut out = payload
+    if let Some(Text(s)) = payload.first() {
+        let rest = s.slice(1, s.len())
+        out[0] = Text("\{" + quote(key) + ":" + quote(name) + (if rest == "}" { "" } else { "," }) + rest)
+    }
     out
 }
 
@@ -2249,6 +2279,55 @@ fn variant_at(mut r: Reader, keys: Str) -> Int {
     if object { k + 1000 } else { k }
 }
 
+// Which variant the object that comes next says it is, in its member `key`,
+// or -1; the object is still to be read. Only members that are no object or
+// array may be before it, so that nothing is passed over at each level of a
+// deep value: one that has others goes the longer way.
+fn tag_at(mut r: Reader, key: Str, names: Str) -> Int {
+    let start = r.at
+    let mut others: List[Int] = []
+    let mut want = -1
+    let mut k = field_at(mut r, mut want, key)
+    while k < 0 {
+        if (r.at & 255) == 123 || (r.at & 255) == 91 {
+            r.at = -1
+            return -1
+        }
+        not_field(mut r, mut others, k)
+        k = field_at(mut r, mut want, key)
+    }
+    if k != 0 || r.at < 0 {
+        r.at = -1
+        return -1
+    }
+    want = -2
+    let n = limen_json_field(mut r.at, mut want, r.bs, names)
+    if n < 0 || n >= 1000 {
+        r.at = -1
+        return -1
+    }
+    r.at = start
+    n
+}
+
+// Goes past an object of which only the member `key` says anything.
+fn pass_object(mut r: Reader, key: Str) {
+    let mut others: List[Int] = []
+    let mut want = -1
+    let mut seen = 0
+    let mut k = field_at(mut r, mut want, key)
+    while k < 1000 {
+        if k == 0 {
+            seen = seen + 1
+            let _ = get_str(mut r)
+        } else {
+            not_field(mut r, mut others, k)
+        }
+        k = field_at(mut r, mut want, key)
+    }
+    all_there(mut r, seen, 1)
+}
+
 fn closed(mut r: Reader) {
     if more(mut r, 125) {
         r.at = -1
@@ -2478,6 +2557,18 @@ fn from_variant(v: Value, at: Str) -> Result[(Str, Value), Str] {
         Str(name) => Ok((name, Null)),
         Obj([f]) => Ok((f.key, f.value)),
         _ => Err(wrong(at, "a variant's name or an object with one member", v)),
+    }
+}
+
+// The member `key` of an enum's value with `@tagged(key)`, `{"type": "moved",
+// "x": 1}`, which says the variant. The struct that the variant holds is read
+// from the same object.
+fn from_tagged(v: Value, at: Str, key: Str) -> Result[Str, Str] {
+    need_object(v, at)?
+    match v.get(key) {
+        Some(Str(name)) => Ok(name),
+        Some(x) => Err(wrong(inside(at, key), "a string", x)),
+        None => Err("`{inside(at, key)}` is missing"),
     }
 }
 

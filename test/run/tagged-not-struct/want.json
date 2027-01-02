@@ -1,0 +1,8 @@
+{
+  "kind": "says",
+  "file": "tagged-not-struct.lmn",
+  "grants": [],
+  "args": [],
+  "code": "E0126",
+  "says": "holds nothing or one struct, and `A` holds `Int`"
+}
