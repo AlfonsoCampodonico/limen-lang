@@ -2549,11 +2549,15 @@ fn added[M](n: Node[M], i: Int, title: Str, k: Int) -> Option[M] {
     lines_of(n, i, title).filter(|c| c.fields.0 != "-").get(k)?.msg
 }
 
-// The message of the line that was number `i` and says `text`, if it still
-// does and can be used.
+// The message of the line that was number `i` and says `text`, if it can be
+// used. The lines may have moved while the menu was open: then the one that says
+// it, unless several do.
 fn chosen[M](lines: List[Choosable[M]], i: Int, text: Str) -> Option[M] {
-    let c = lines.get(i)?
-    if c.fields.1 == text { c.msg } else { None }
+    if let Some(c) = lines.get(i) && c.fields.1 == text {
+        return c.msg
+    }
+    let now = lines.filter(|c| c.fields.0 != "<" && c.fields.1 == text)
+    if now.len() == 1 { now[0].msg } else { None }
 }
 
 // ---------- fonts ----------

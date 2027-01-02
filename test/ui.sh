@@ -169,6 +169,10 @@ if [ "$(uname -s)" = Darwin ]; then steps="2500 Sw0 1 0-;2900 Sw0 0 0" want='["o
 else steps="2500 rw0 1;2700 i 3;2900 rw0 0;3100 i 1" want='["open pear", "keep pear", "drop apple", "about"] p'; fi
 said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/aside.lmn" "1000 F p;1600 rw0 1;2000 i 0;$steps;3400 rl0;3800 i 0;4300 q") || { echo "ui: the menus failed"; exit 1; }
 [ "$said" = "$want" ] || { echo "ui: the menus left $said"; exit 1; }
+# a line's menu and a widget's, whose lines move while they are open: what was
+# chosen is found by its words, unless two lines say them by then
+said=$(sh "$root/dev/ui/drive.sh" "$limen" "$root/test/cli/ui-window-tests/moved.lmn" "1000 rw0 0;1500 cb0;2000 i 1;2500 rl0;3000 cb0;3500 i 1;4000 rw0 0;4500 cb1;5000 i 2;5500 q") || { echo "ui: the moved menus failed"; exit 1; }
+[ "$said" = '["two", "one"] of 9' ] || { echo "ui: the moved menus left $said"; exit 1; }
 # folders the user picks while the sandbox is on: one, one by a note in it, and
 # none. Linux's dialog for notes takes no folder
 mkdir -p "$tmp/pick/one" "$tmp/pick/two"

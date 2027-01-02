@@ -1,0 +1,41 @@
+// Menus that are open while their lines move, in a window worked by a script
+// (test/ui.sh): one button puts a line before the others, and one has each of
+// them twice.
+use ui
+
+struct App {
+    lines: List[Str],
+    said: List[Str],
+}
+
+enum Msg {
+    Add,
+    Double,
+    Say(Str),
+}
+
+fn view(a: App) -> ui.Node[Msg] {
+    let lines = a.lines.map(|s| ui.Item(s, "", Say(s)))
+    ui.Column([
+        ui.ContextMenu(lines, ui.Label("a label with a menu")),
+        ui.Button("Add", Add),
+        ui.Button("Double", Double),
+        ui.Grow(ui.RowMenu(|_| lines, ui.Rows(["a row"], None, |_| Say("row")))),
+        // the script goes on once the window shows what a step did
+        ui.Note("{a.lines.len()} {a.said}"),
+    ])
+}
+
+fn step(mut a: App, m: Msg) {
+    match m {
+        Add => { a.lines = ["new"] + a.lines },
+        Double => { a.lines = ["new"] + a.lines + a.lines },
+        Say(s) => { a.said.push(s) },
+    }
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let end = ui.run(root.ui, "Moved", App { lines: ["one", "two"], said: [] }, channel(0), view, step)?
+    root.stdout.print("{end.said} of {end.lines.len()}")
+    Ok(())
+}
