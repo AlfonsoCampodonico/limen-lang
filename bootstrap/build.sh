@@ -38,6 +38,9 @@ mkdir -p "$(dirname "$out")" _build/seed
 LIMEN_STAMP=off
 LIMEN_CACHE=off
 export LIMEN_STAMP LIMEN_CACHE
+# the -O0 compilers of the rounds use far more stack than the one that is kept
+LIMEN_STACK_KB=${LIMEN_STACK_KB:-65536}
+export LIMEN_STACK_KB
 
 field() { sed -n "s/^$1=//p" bootstrap/seed.txt; }
 seed=$(field seed)
@@ -110,7 +113,11 @@ while :; do
     exit 1
   fi
   step "round $round: cc -O0"
-  PREBUILT=no OPT=-O0 sh dev/compiler-c.sh bin "$tmp/c$round.c" "$tmp/stage$round" > /dev/null
+  # a seed from before names had two `_` may call a variable `ts_32`, which is
+  # a macro in Apple's headers
+  awk '{ print } /^#include <mach\/mach.h>$/ { print "#undef ts_32\n#undef ts_64" }' \
+    "$tmp/c$round.c" > "$tmp/r$round.c"
+  PREBUILT=no OPT=-O0 sh dev/compiler-c.sh bin "$tmp/r$round.c" "$tmp/stage$round" > /dev/null
   done_
   cur=$tmp/stage$round
   from=$tmp/c$round.c
