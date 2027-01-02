@@ -8,7 +8,7 @@
 // at, and writes ordinary Limen functions for that type and every type
 // inside it, into the json module: `json.to$N(x: T) -> json.Value` (for a
 // type that holds a type that holds itself, `json.put$N(x: T) ->
-// List[json.Part]`, the text in pieces) and `json.from$N(v: json.Value, at: Str) ->
+// List[json.Part]`, the text in pieces) and `json.from$N(v: json.Value, at: json.At) ->
 // Result[T, Str]`, built from the helpers at the end of json.lmn; for a
 // type that holds itself also `json.step$N`, its decoder a step at a time. Each use is pointed at a wrapper,
 // `json.encode$N` or `json.decode$N`, and the program is checked again with
@@ -646,12 +646,8 @@ fn coders(g: Gen, t: types.Ty) -> Result[((Str, Str), Gen), Fail] {
         Ok(x) => x,
         Err(w) => { return Err(fail(w)) },
     }
-    let st = match written(g, TStr) {
-        Ok(x) => x,
-        Err(w) => { return Err(fail(w)) },
-    }
     let parts = te(g, TyName("List", [te(g, TyName(jf(g, "Part"), []))]))
-    let dec_params = [param(g, "v", vt), param(g, "at", st)]
+    let dec_params = [param(g, "v", vt), param(g, "at", te(g, TyName(jf(g, "At"), [])))]
     let encoder = fn_item(g, put, [param(g, "x", tt)], if plain(g, t) { vt } else { parts }, enc)
     match step {
         None => {
@@ -861,7 +857,7 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
                 None => if pl { call(g, jf(g, "of_str"), [text(g, "")]) } else { call(g, jf(g, "put_str"), [text(g, "")]) },
             }
             let dec = match c.dec {
-                Some(f) if hides(g, c) => call(g, jf(g, "through"), [call(g, "Ok", [call(g, names_of(g, r).1, [v, text(g, "")])]), at, secretly(g, f, r)]),
+                Some(f) if hides(g, c) => call(g, jf(g, "through"), [call(g, "Ok", [call(g, names_of(g, r).1, [v, call(g, jf(g, "top"), [])])]), at, secretly(g, f, r)]),
                 Some(f) => call(g, jf(g, "through"), [call(g, names_of(g, r).1, [v, at]), at, var(g, f)]),
                 None => call(g, "Err", [text(g, "")]),
             }
@@ -3358,7 +3354,7 @@ fn convert(g0: Gen, m: Str, holds: Str, n: Str, e: ast.Expr, c: typecheck.Checke
                 let body = if plain(g, t) { call(g, to, [var(g, "x")]) } else { call(g, jf(g, "value_of_parts"), [call(g, to, [var(g, "x")])]) }
                 fn_item(g, w, [param(g, "x", written_t)], value_t, only(g, body))
             } else {
-                fn_item(g, w, [param(g, "v", value_t)], rt, only(g, call(g, from, [var(g, "v"), text(g, "")])))
+                fn_item(g, w, [param(g, "v", value_t)], rt, only(g, call(g, from, [var(g, "v"), call(g, jf(g, "top"), [])])))
             }
             g.out = g.out + [item]
             wrappers[key] = w

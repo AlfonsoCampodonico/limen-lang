@@ -1,0 +1,36 @@
+// Reads a document 250 levels deep whose every key is 4 KB, 1 MB in all, in
+// each format: right, then with the innermost value wrong.
+use json
+use toml
+use yaml
+
+struct Node {
+    kids: Map[Str, Node],
+}
+
+fn told(r: Result[Node, Str]) -> Str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => "an error of {e.len()} bytes",
+    }
+}
+
+fn main(root: Root) {
+    let key = (0..<400).map(|_| "0123456789").join("")
+    let of = |inner: Str| (0..<250).map(|_| `{"kids":{"` + key + `":`).join("") + inner + (0..<250).map(|_| "}}").join("")
+    for inner in [`{"kids":{}}`, `{"kids":7}`] {
+        let t = of(inner)
+        match root.args()[0] {
+            "json" => {
+                root.stdout.print("json: {told(json.decode(t))}")
+                let v = json.parse(t) ?? json.Null
+                root.stdout.print("json value: {told(json.from_value(v))}")
+            },
+            "yaml" => root.stdout.print("yaml: {told(yaml.decode(t))}"),
+            _ => {
+                let u = (0..<250).map(|_| "\{kids = \{{key} = ").join("") + inner.replace(`"kids":`, "kids = ") + (0..<250).map(|_| "}}").join("")
+                root.stdout.print("toml: {told(toml.decode("kids = \{a = {u}}"))}")
+            },
+        }
+    }
+}

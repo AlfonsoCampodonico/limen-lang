@@ -1927,7 +1927,7 @@ fn acc_list[T](acc: Acc[T]) -> List[T] {
     out.reverse()
 }
 
-fn option_k[T, R](v: Value, at: Str, f: fn(Value, Str, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[Option[T], Str]) -> Next[R]) -> Next[R] {
+fn option_k[T, R](v: Value, at: At, f: fn(Value, At, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[Option[T], Str]) -> Next[R]) -> Next[R] {
     match v {
         Null => Go(|| k(Ok(None))),
         _ => Go(|| f(v, at, |r| match r {
@@ -1937,31 +1937,31 @@ fn option_k[T, R](v: Value, at: Str, f: fn(Value, Str, fn(Result[T, Str]) -> Nex
     }
 }
 
-fn list_k[T, R](v: Value, at: Str, f: fn(Value, Str, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[List[T], Str]) -> Next[R]) -> Next[R] {
+fn list_k[T, R](v: Value, at: At, f: fn(Value, At, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[List[T], Str]) -> Next[R]) -> Next[R] {
     match v {
         Arr(items) => items_k(items, 0, at, Empty, f, k),
         _ => Go(|| k(Err(wrong(at, "an array", v)))),
     }
 }
 
-fn items_k[T, R](items: List[Value], i: Int, at: Str, acc: Acc[T], f: fn(Value, Str, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[List[T], Str]) -> Next[R]) -> Next[R] {
+fn items_k[T, R](items: List[Value], i: Int, at: At, acc: Acc[T], f: fn(Value, At, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[List[T], Str]) -> Next[R]) -> Next[R] {
     if i == items.len() {
         return Go(|| k(Ok(acc_list(acc))))
     }
-    Go(|| f(items[i], "{at}[{i}]", |r| match r {
+    Go(|| f(items[i], item_at(at, i), |r| match r {
         Ok(x) => items_k(items, i + 1, at, More(x, acc), f, k),
         Err(e) => Go(|| k(Err(e))),
     }))
 }
 
-fn map_k[V, R](v: Value, at: Str, f: fn(Value, Str, fn(Result[V, Str]) -> Next[R]) -> Next[R], k: fn(Result[Map[Str, V], Str]) -> Next[R]) -> Next[R] {
+fn map_k[V, R](v: Value, at: At, f: fn(Value, At, fn(Result[V, Str]) -> Next[R]) -> Next[R], k: fn(Result[Map[Str, V], Str]) -> Next[R]) -> Next[R] {
     match v {
         Obj(fields) => members_k(fields, 0, at, Empty, f, k),
         _ => Go(|| k(Err(wrong(at, "an object", v)))),
     }
 }
 
-fn members_k[V, R](fields: List[Field], i: Int, at: Str, acc: Acc[(Str, V)], f: fn(Value, Str, fn(Result[V, Str]) -> Next[R]) -> Next[R], k: fn(Result[Map[Str, V], Str]) -> Next[R]) -> Next[R] {
+fn members_k[V, R](fields: List[Field], i: Int, at: At, acc: Acc[(Str, V)], f: fn(Value, At, fn(Result[V, Str]) -> Next[R]) -> Next[R], k: fn(Result[Map[Str, V], Str]) -> Next[R]) -> Next[R] {
     if i == fields.len() {
         let mut out: Map[Str, V] = map()
         for e in acc_list(acc) {
@@ -1977,18 +1977,18 @@ fn members_k[V, R](fields: List[Field], i: Int, at: Str, acc: Acc[(Str, V)], f: 
 }
 
 // as `member`, a step at a time
-fn member_k[T, R](v: Value, at: Str, key: Str, f: fn(Value, Str, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[T, Str]) -> Next[R]) -> Next[R] {
+fn member_k[T, R](v: Value, at: At, key: Str, f: fn(Value, At, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[T, Str]) -> Next[R]) -> Next[R] {
     let path = inside(at, key)
     match v.get(key) {
         Some(x) => Go(|| f(x, path, k)),
         None => Go(|| f(Null, path, |r| match r {
             Ok(x) => Go(|| k(Ok(x))),
-            Err(_) => Go(|| k(Err("`{path}` is missing"))),
+            Err(_) => Go(|| k(Err("`{path_of(path)}` is missing"))),
         })),
     }
 }
 
-fn member_given_k[T, R](v: Value, at: Str, key: Str, f: fn(Value, Str, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[Option[T], Str]) -> Next[R]) -> Next[R] {
+fn member_given_k[T, R](v: Value, at: At, key: Str, f: fn(Value, At, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[Option[T], Str]) -> Next[R]) -> Next[R] {
     match v.get(key) {
         Some(x) => Go(|| f(x, inside(at, key), |r| Go(|| k(match r {
             Ok(y) => Ok(Some(y)),
@@ -2014,9 +2014,9 @@ fn some[T](x: T) -> Option[T] {
     Some(x)
 }
 
-fn from_text[T](s: Str, f: fn(Value, Str) -> Result[T, Str]) -> Result[T, Str] {
+fn from_text[T](s: Str, f: fn(Value, At) -> Result[T, Str]) -> Result[T, Str] {
     let v = parse(s)?
-    f(v, "")
+    f(v, AtTop)
 }
 
 // ---------- text to values, straight ----------
@@ -2360,20 +2360,67 @@ fn kind(v: Value) -> Str {
     }
 }
 
-fn wrong(at: Str, want: Str, v: Value) -> Str {
+fn wrong(at: At, want: Str, v: Value) -> Str {
     let found = kind(v)
-    if at.is_empty() {
-        "expected {want}, found {found}"
-    } else {
-        "`{at}`: expected {want}, found {found}"
+    "{place(at)}expected {want}, found {found}"
+}
+
+// Where a value is in the document, for the error message: the way to it,
+// each step held once however deep it goes. As one text at every level, the
+// paths of a deep document with long keys would take far more than itself.
+// (The variants say `At` because another module's enum may have a `Top`.)
+enum At {
+    AtTop,
+    AtKey(At, Str),
+    AtItem(At, Int),
+}
+
+fn top() -> At {
+    AtTop
+}
+
+fn inside(at: At, key: Str) -> At {
+    AtKey(at, key)
+}
+
+// `todos[2].title`, "" at the top.
+fn path_of(at: At) -> Str {
+    // each step's text, and whether a dot goes before it
+    let mut steps: List[(Str, Bool)] = []
+    let mut cur = at
+    let mut going = true
+    while going {
+        match cur {
+            AtKey(up, key) => {
+                steps.push((key, true))
+                cur = up
+            },
+            AtItem(up, i) => {
+                steps.push(("[{i}]", false))
+                cur = up
+            },
+            _ => { going = false },
+        }
     }
+    let mut out: List[Str] = []
+    let mut first = true
+    for (text, dot) in steps.reverse() {
+        if dot && !first {
+            out.push(".")
+        }
+        out.push(text)
+        first = first && text.is_empty()
+    }
+    out.join("")
 }
 
-fn inside(at: Str, key: Str) -> Str {
-    if at.is_empty() { key } else { "{at}.{key}" }
+// What goes before the message for a value there.
+fn place(at: At) -> Str {
+    let path = path_of(at)
+    if path.is_empty() { "" } else { "`{path}`: " }
 }
 
-fn from_int(v: Value, at: Str) -> Result[Int, Str] {
+fn from_int(v: Value, at: At) -> Result[Int, Str] {
     match v.as_int() {
         Some(n) => Ok(n),
         None => Err(wrong(at, "a whole number", v)),
@@ -2383,7 +2430,7 @@ fn from_int(v: Value, at: Str) -> Result[Int, Str] {
 // A fixed-size integer is a whole number in its range, and a number out
 // of it is refused.
 
-fn from_range(v: Value, at: Str, lo: Int, hi: Int) -> Result[Int, Str] {
+fn from_range(v: Value, at: At, lo: Int, hi: Int) -> Result[Int, Str] {
     let want = "a whole number from {lo} to {hi}"
     match v.as_int() {
         Some(x) => if x >= lo && x <= hi { Ok(x) } else { Err(outside(at, want, x.to_str())) },
@@ -2391,41 +2438,37 @@ fn from_range(v: Value, at: Str, lo: Int, hi: Int) -> Result[Int, Str] {
     }
 }
 
-fn outside(at: Str, want: Str, found: Str) -> Str {
-    if at.is_empty() {
-        "expected {want}, found {found}"
-    } else {
-        "`{at}`: expected {want}, found {found}"
-    }
+fn outside(at: At, want: Str, found: Str) -> Str {
+    "{place(at)}expected {want}, found {found}"
 }
 
-fn from_int8(v: Value, at: Str) -> Result[Int8, Str] {
+fn from_int8(v: Value, at: At) -> Result[Int8, Str] {
     Ok((from_range(v, at, -128, 127)?).to_int8())
 }
 
-fn from_int16(v: Value, at: Str) -> Result[Int16, Str] {
+fn from_int16(v: Value, at: At) -> Result[Int16, Str] {
     Ok((from_range(v, at, -32768, 32767)?).to_int16())
 }
 
-fn from_int32(v: Value, at: Str) -> Result[Int32, Str] {
+fn from_int32(v: Value, at: At) -> Result[Int32, Str] {
     Ok((from_range(v, at, -2147483648, 2147483647)?).to_int32())
 }
 
-fn from_uint8(v: Value, at: Str) -> Result[UInt8, Str] {
+fn from_uint8(v: Value, at: At) -> Result[UInt8, Str] {
     Ok((from_range(v, at, 0, 255)?).to_uint8())
 }
 
-fn from_uint16(v: Value, at: Str) -> Result[UInt16, Str] {
+fn from_uint16(v: Value, at: At) -> Result[UInt16, Str] {
     Ok((from_range(v, at, 0, 65535)?).to_uint16())
 }
 
-fn from_uint32(v: Value, at: Str) -> Result[UInt32, Str] {
+fn from_uint32(v: Value, at: At) -> Result[UInt32, Str] {
     Ok((from_range(v, at, 0, 4294967295)?).to_uint32())
 }
 
 // past the largest Int, a whole number is a Float, read as the nearest
 // UInt64
-fn from_uint64(v: Value, at: Str) -> Result[UInt64, Str] {
+fn from_uint64(v: Value, at: At) -> Result[UInt64, Str] {
     let want = "a whole number from 0 to 18446744073709551615"
     match v {
         Int(x) => if x >= 0 { Ok(x.to_uint64()) } else { Err(outside(at, want, x.to_str())) },
@@ -2442,7 +2485,7 @@ fn from_uint64(v: Value, at: Str) -> Result[UInt64, Str] {
     }
 }
 
-fn from_float(v: Value, at: Str) -> Result[Float, Str] {
+fn from_float(v: Value, at: At) -> Result[Float, Str] {
     match v.as_num() {
         Some(x) => Ok(x),
         None => Err(wrong(at, "a number", v)),
@@ -2450,7 +2493,7 @@ fn from_float(v: Value, at: Str) -> Result[Float, Str] {
 }
 
 // the nearest Float32; a finite number past its largest is an error
-fn from_float32(v: Value, at: Str) -> Result[Float32, Str] {
+fn from_float32(v: Value, at: At) -> Result[Float32, Str] {
     let x = from_float(v, at)?
     let y = x.to_float32()
     if x - x == 0.0 && y - y != 0.0 {
@@ -2459,37 +2502,37 @@ fn from_float32(v: Value, at: Str) -> Result[Float32, Str] {
     Ok(y)
 }
 
-fn from_str(v: Value, at: Str) -> Result[Str, Str] {
+fn from_str(v: Value, at: At) -> Result[Str, Str] {
     match v {
         Str(s) => Ok(s),
         _ => Err(wrong(at, "a string", v)),
     }
 }
 
-fn from_bool(v: Value, at: Str) -> Result[Bool, Str] {
+fn from_bool(v: Value, at: At) -> Result[Bool, Str] {
     match v {
         Bool(b) => Ok(b),
         _ => Err(wrong(at, "true or false", v)),
     }
 }
 
-fn from_itself(v: Value, at: Str) -> Result[Value, Str] {
+fn from_itself(v: Value, at: At) -> Result[Value, Str] {
     Ok(v)
 }
 
-fn from_option[T](v: Value, at: Str, f: fn(Value, Str) -> Result[T, Str]) -> Result[Option[T], Str] {
+fn from_option[T](v: Value, at: At, f: fn(Value, At) -> Result[T, Str]) -> Result[Option[T], Str] {
     match v {
         Null => Ok(None),
         _ => Ok(Some(f(v, at)?)),
     }
 }
 
-fn from_list[T](v: Value, at: Str, f: fn(Value, Str) -> Result[T, Str]) -> Result[List[T], Str] {
+fn from_list[T](v: Value, at: At, f: fn(Value, At) -> Result[T, Str]) -> Result[List[T], Str] {
     match v {
         Arr(items) => {
             let mut out: List[T] = []
             for x in items {
-                out.push(f(x, "{at}[{out.len()}]")?)
+                out.push(f(x, item_at(at, out.len()))?)
             }
             Ok(out)
         },
@@ -2497,7 +2540,7 @@ fn from_list[T](v: Value, at: Str, f: fn(Value, Str) -> Result[T, Str]) -> Resul
     }
 }
 
-fn from_map[V](v: Value, at: Str, f: fn(Value, Str) -> Result[V, Str]) -> Result[Map[Str, V], Str] {
+fn from_map[V](v: Value, at: At, f: fn(Value, At) -> Result[V, Str]) -> Result[Map[Str, V], Str] {
     match v {
         Obj(fields) => {
             let mut out: Map[Str, V] = map()
@@ -2511,18 +2554,18 @@ fn from_map[V](v: Value, at: Str, f: fn(Value, Str) -> Result[V, Str]) -> Result
 }
 
 // An array of exactly `n` items, for a tuple or a variant's payload.
-fn from_items(v: Value, at: Str, n: Int) -> Result[List[Value], Str] {
+fn from_items(v: Value, at: At, n: Int) -> Result[List[Value], Str] {
     match v {
         Arr(items) if items.len() == n => Ok(items),
         _ => Err(wrong(at, "an array of {n} items", v)),
     }
 }
 
-fn item_at(at: Str, i: Int) -> Str {
-    "{at}[{i}]"
+fn item_at(at: At, i: Int) -> At {
+    AtItem(at, i)
 }
 
-fn need_object(v: Value, at: Str) -> Result[(), Str] {
+fn need_object(v: Value, at: At) -> Result[(), Str] {
     match v {
         Obj(_) => Ok(()),
         _ => Err(wrong(at, "an object", v)),
@@ -2531,20 +2574,20 @@ fn need_object(v: Value, at: Str) -> Result[(), Str] {
 
 // Field `key` of object `v`. A missing field reads as null, so an `Option`
 // field may be left out; any other is reported missing.
-fn member[T](v: Value, at: Str, key: Str, f: fn(Value, Str) -> Result[T, Str]) -> Result[T, Str] {
+fn member[T](v: Value, at: At, key: Str, f: fn(Value, At) -> Result[T, Str]) -> Result[T, Str] {
     let path = inside(at, key)
     match v.get(key) {
         Some(x) => f(x, path),
         None => match f(Null, path) {
             Ok(x) => Ok(x),
-            Err(_) => Err("`{path}` is missing"),
+            Err(_) => Err("`{path_of(path)}` is missing"),
         },
     }
 }
 
 // A field that is an Option of an Option, whose inner one `f` reads: a
 // member that is not there is `None`, and a null one `Some(None)`.
-fn member_given[T](v: Value, at: Str, key: Str, f: fn(Value, Str) -> Result[T, Str]) -> Result[Option[T], Str] {
+fn member_given[T](v: Value, at: At, key: Str, f: fn(Value, At) -> Result[T, Str]) -> Result[Option[T], Str] {
     match v.get(key) {
         Some(x) => Ok(Some(f(x, inside(at, key))?)),
         None => Ok(None),
@@ -2554,7 +2597,7 @@ fn member_given[T](v: Value, at: Str, key: Str, f: fn(Value, Str) -> Result[T, S
 // An enum value: a unit variant is its name, `"Point"`; one with a payload
 // is an object with one member, `{"Circle": 1.5}`, or for several items
 // `{"Rect": [2, 3]}`. The variant's name and its payload (null for none).
-fn from_variant(v: Value, at: Str) -> Result[(Str, Value), Str] {
+fn from_variant(v: Value, at: At) -> Result[(Str, Value), Str] {
     match v {
         Str(name) => Ok((name, Null)),
         Obj([f]) => Ok((f.key, f.value)),
@@ -2565,25 +2608,24 @@ fn from_variant(v: Value, at: Str) -> Result[(Str, Value), Str] {
 // The member `key` of an enum's value with `@tagged(key)`, `{"type": "moved",
 // "x": 1}`, which says the variant. The struct that the variant holds is read
 // from the same object.
-fn from_tagged(v: Value, at: Str, key: Str) -> Result[Str, Str] {
+fn from_tagged(v: Value, at: At, key: Str) -> Result[Str, Str] {
     need_object(v, at)?
     match v.get(key) {
         Some(Str(name)) => Ok(name),
         Some(x) => Err(wrong(inside(at, key), "a string", x)),
-        None => Err("`{inside(at, key)}` is missing"),
+        None => Err("`{path_of(inside(at, key))}` is missing"),
     }
 }
 
-fn no_variant(at: Str, name: Str, names: Str) -> Str {
-    let place = if at.is_empty() { "" } else { "`{at}`: " }
-    "{place}no variant `{name}`; expected one of {names}"
+fn no_variant(at: At, name: Str, names: Str) -> Str {
+    "{place(at)}no variant `{name}`; expected one of {names}"
 }
 
 // A type with `@encode`/`@decode` (SPEC 19): its representation `r`, read
 // at `at`, through its `@decode` function `f`, whose error is placed there.
-fn through[R, T](r: Result[R, Str], at: Str, f: fn(R) -> Result[T, Str]) -> Result[T, Str] {
+fn through[R, T](r: Result[R, Str], at: At, f: fn(R) -> Result[T, Str]) -> Result[T, Str] {
     match f(r?) {
         Ok(x) => Ok(x),
-        Err(e) => Err(if at.is_empty() { e } else { "`{at}`: {e}" }),
+        Err(e) => Err(place(at) + e),
     }
 }

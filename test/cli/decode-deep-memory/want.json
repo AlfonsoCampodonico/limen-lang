@@ -1,0 +1,47 @@
+{
+  "kind": "steps",
+  "steps": [
+    {
+      "name": "json, in 60 times its size",
+      "run": [
+        "limen",
+        "run",
+        "--limit",
+        "memory=60MB",
+        "deep.lmn",
+        "--",
+        "json"
+      ],
+      "exit": 0,
+      "stdout": "json: ok\njson value: ok\njson: an error of 1001542 bytes\njson value: an error of 1001542 bytes\n"
+    },
+    {
+      "name": "yaml, in 60 times its size",
+      "run": [
+        "limen",
+        "run",
+        "--limit",
+        "memory=60MB",
+        "deep.lmn",
+        "--",
+        "yaml"
+      ],
+      "exit": 0,
+      "stdout": "yaml: ok\nyaml: an error of 1001544 bytes\n"
+    },
+    {
+      "name": "toml, in 60 times its size",
+      "run": [
+        "limen",
+        "run",
+        "--limit",
+        "memory=60MB",
+        "deep.lmn",
+        "--",
+        "toml"
+      ],
+      "exit": 0,
+      "stdout": "toml: ok\ntoml: an error of 1001549 bytes\n"
+    }
+  ]
+}

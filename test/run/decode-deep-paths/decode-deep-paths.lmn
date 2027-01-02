@@ -1,0 +1,79 @@
+// Where a value is wrong, however deep it is: the path of each step, for a
+// type that holds itself and for one that does not, in json, yaml and toml.
+use json
+use yaml
+use toml
+
+struct Node {
+    n: Int,
+    kids: Map[Str, Node],
+    more: List[Node],
+    next: Option[Node],
+}
+
+struct Flat {
+    rows: List[Map[Str, List[Int]]],
+}
+
+enum Tree {
+    Leaf(Int),
+    Two(Tree, Tree),
+}
+
+fn why[T](r: Result[T, Str]) -> Str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => e,
+    }
+}
+
+fn node(inner: Str) -> Str {
+    `{"n":1,"kids":{},"more":[],"next":` + inner + "}"
+}
+
+fn kid(key: Str, inner: Str) -> Str {
+    `{"n":1,"kids":{"` + key + `":` + inner + `},"more":[` + node("null") + "]}"
+}
+
+fn many(inner: Str) -> Str {
+    `{"n":1,"kids":{},"more":[` + node("null") + "," + inner + "]}"
+}
+
+fn main(root: Root) {
+    let bad = `{"n":"x","kids":{},"more":[]}`
+    let missing = `{"kids":{},"more":[]}`
+    for t in [bad, missing, kid("a", bad), many(bad), node(bad), kid("a", many(kid("b.c", node(missing)))), kid("", bad), kid("", kid("", bad)), kid("", kid("a", bad)), "[]"] {
+        let a: Result[Node, Str] = json.decode(t)
+        let b: Result[Node, Str] = yaml.decode(t)
+        root.stdout.print("json {why(a)}")
+        root.stdout.print("yaml {why(b)}")
+        match json.parse(t) {
+            Ok(v) => {
+                let c: Result[Node, Str] = json.from_value(v)
+                root.stdout.print("from {why(c)}")
+            },
+            Err(e) => root.stdout.print(e),
+        }
+    }
+    let flat = `{"rows":[{},{"a":[1,2],"b":[3,true]}]}`
+    let f: Result[Flat, Str] = json.decode(flat)
+    let g: Result[Flat, Str] = yaml.decode(flat)
+    let h: Result[Flat, Str] = toml.decode("rows = [\{}, \{a = [1, 2], b = [3, true]}]")
+    let i: Result[Node, Str] = toml.decode("n = 1\nmore = []\n[kids.a]\nn = 1\nkids = \{}\nmore = [\{n = 2.5, kids = \{}, more = []}]\n")
+    let j: Result[List[Int], Str] = json.decode("[1, 2, null]")
+    let k: Result[Tree, Str] = json.decode(`{"Two":[{"Leaf":1},{"Two":[{"Leaf":1},{"Leaf":"x"}]}]}`)
+    let l: Result[Tree, Str] = json.decode(`{"Two":[{"Leaf":1},{"Three":1}]}`)
+    for e in [why(f), why(g), why(h), why(i), why(j), why(k), why(l)] {
+        root.stdout.print(e)
+    }
+    // right ones, with long keys
+    let long = (0..<40).map(|_| "0123456789").join("")
+    let mut deep = node("null")
+    for _ in 0..<40 {
+        deep = kid(long, deep)
+    }
+    let m: Result[Node, Str] = json.decode(deep)
+    root.stdout.print(why(m))
+    let n: Result[Node, Str] = json.decode(deep.replace(`"next":null`, `"next":7`))
+    root.stdout.print("{why(n).len()}")
+}
