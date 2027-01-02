@@ -4,9 +4,9 @@
 # seed.txt changes on main, and by hand from the Actions tab.
 #
 # The C is made again from the commit `from=` names, with the seed that
-# commit's own seed.txt names (bootstrap/build.sh); the first seed's commit
-# has none, and its C comes from the OCaml compiler there. Either way it
-# must match `sha256=`, or nothing is published.
+# commit's own seed.txt names (bootstrap/build.sh). It must match `sha256=`,
+# or nothing is published. Only seed 1, which is out, came from elsewhere:
+# the OCaml compiler that Limen began with.
 name: seed
 
 on:
@@ -49,21 +49,8 @@ jobs:
           ref: ${{ steps.seed.outputs.from }}
           path: from
 
-      - uses: ocaml/setup-ocaml@v3
-        if: steps.seed.outputs.out != '1' && hashFiles('from/bootstrap/seed.txt') == ''
-        with:
-          ocaml-compiler: "5.3"
-
-      - name: The C, from the OCaml compiler (the first seed)
-        if: steps.seed.outputs.out != '1' && hashFiles('from/bootstrap/seed.txt') == ''
-        working-directory: from
-        run: |
-          opam install -y dune
-          opam exec -- dune build --root . ./bin/main.exe
-          ./_build/default/bin/main.exe build --emit-c selfhost/limen.lmn -o "$RUNNER_TEMP/seed" > /dev/null
-
       - name: The C, from the seed before it
-        if: steps.seed.outputs.out != '1' && hashFiles('from/bootstrap/seed.txt') != ''
+        if: steps.seed.outputs.out != '1'
         working-directory: from
         run: |
           sh bootstrap/build.sh

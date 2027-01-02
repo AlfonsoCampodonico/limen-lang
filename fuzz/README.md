@@ -27,5 +27,3 @@ limen build fuzz/ws/frames.lmn -o /tmp/fw && /tmp/fw --grant listen=127.0.0.1:0 
 ```
 
 With `LIMEN_LEAKCHECK=1`, a native fuzzer also says at exit how many objects it left alive, which should be none.
-
-The front end had a fuzzer of its own, in OCaml (`front/fuzz_front.ml`), that checked the self-hosted compiler against the OCaml one; it went with the OCaml compiler. `formats.lmn` still mutates the readers of outside data.

@@ -294,11 +294,6 @@ pub fn idiv(mut b: Bytes, src: Int) {
     rm_reg(mut b, [], true, [247], 7, src, false)
 }
 
-// unsigned
-pub fn udiv(mut b: Bytes, src: Int) {
-    rm_reg(mut b, [], true, [247], 6, src, false)
-}
-
 pub fn neg(mut b: Bytes, dst: Int) {
     rm_reg(mut b, [], true, [247], 3, dst, false)
 }

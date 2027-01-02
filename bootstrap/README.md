@@ -39,12 +39,11 @@ sh bootstrap/new-seed.sh       # _build/seed/limen-seed-N.c.gz, seed.txt
 
 and merge the change to `bootstrap/seed.txt`. On main, the seed workflow
 (`.github/workflows/seed.yml`) publishes it: it checks out the commit
-`from=` names, builds `limen` there from the seed that commit names (the
-first seed, from the OCaml compiler), checks the C against `sha256=` and
-attaches it to the release `seed-N` (a prerelease, never the latest). It
-does nothing when that release is out, and it can be started by hand from
-the Actions tab. The sha256 is the C's, not the `.gz`'s, so any gzip
-packs it.
+`from=` names, builds `limen` there from the seed that commit names, checks
+the C against `sha256=` and attaches it to the release `seed-N` (a
+prerelease, never the latest). It does nothing when that release is out,
+and it can be started by hand from the Actions tab. The sha256 is the C's,
+not the `.gz`'s, so any gzip packs it.
 
 A seed is never replaced or deleted: an old commit builds from the seed
 its own `seed.txt` names.

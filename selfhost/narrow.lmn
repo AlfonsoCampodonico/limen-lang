@@ -27,11 +27,6 @@ pub fn fixed(cx: env.Cx, n: Str, v: Str) -> List[Option[types.Ty]] {
     cx.narrow.get(n + "." + v) ?? []
 }
 
-// Whether any variant of enum `n` says the type it makes.
-pub fn any_fixed(cx: env.Cx, n: Str) -> Bool {
-    (cx.variants.get(n) ?? []).any(|v| !fixed(cx, n, v.0).is_empty())
-}
-
 // Whether an `n[args]` can be a `v`.
 pub fn fit(cx: env.Cx, s: types.Subst, n: Str, v: Str, args: List[types.Ty]) -> Fit {
     let mut s = s
