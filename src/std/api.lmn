@@ -323,6 +323,7 @@ fn refers(v: json.Value, name: Str) -> Bool {
 // Panics when `t` has no JSON form.
 fn check(route: Str, t: shape.Type) {
     match t {
+        shape.SecretType(_) => panic("api: `{route}`: a secret is neither sent nor read; take a Str, and hide it with `secret.hide`"),
         shape.BytesType => panic("api: `{route}`: Bytes have no JSON form; send them as a Str, with base64"),
         shape.Map([k, v]) => {
             if k != shape.StrType {

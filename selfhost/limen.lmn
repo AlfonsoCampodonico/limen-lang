@@ -101,6 +101,7 @@ use typecheck
 use types
 use unchanged
 use vm
+use wanted
 use watch
 use wrapping
 
@@ -5443,7 +5444,9 @@ fn run_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
             return code
         },
     }
-    let gs = toml + gs
+    // a flag's folder is in place of limen.toml's of that name, as its fs is
+    let name_of = |g: Str| if g.starts_with("folder=") { g.split("=").take(2).join("=") } else { "" }
+    let gs = toml.filter(|g| name_of(g) == "" || !gs.any(|f| name_of(f) == name_of(g))) + gs
     match check_grants(cx.fs, cx.place, gs) {
         Ok(libs) if !libs.is_empty() => err.print("limen: warning: --grant foreign={libs.join(",")} is full access: C code can do anything this process can, past every other grant"),
         Ok(_) => {},
@@ -5629,6 +5632,7 @@ fn deploy_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
     }
     let (prog, _) = lower.lower_program(c.prelude, c.items, c.cx, c.state, false, true)
     let asked = roles.asked(prog)
+    let settings = wanted.wanted(prog, c.items, f.loaded.packages.map(|p| p.0))
     let dir = paths.dirname(man.path)
     let work = scratch(cx, root.env, root.rand, "limen-deploy-")
     // a password goes in a file here, so nobody else reads it
@@ -5641,7 +5645,7 @@ fn deploy_cmd(cx: Ctx, root: Root, args: List[Str]) -> Int {
         Err(why) => Err(die_usage(cx.err, why)),
     }
     let p = deploy.Project { out: cx.out, err: cx.err, stdin: root.stdin, fs: cx.fs, place: cx.place, exec: root.exec, env: root.env, dir: if dir == "." { "" } else { dir }, manifest: man, work, build }
-    let status = p.run(o, asked, f.files)
+    let status = p.run(o, asked, settings, f.files)
     remove_tree(cx.fs, cx.place.locate(work))
     status
 }

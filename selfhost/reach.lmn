@@ -245,7 +245,7 @@ fn one_way(gained: Bool, a: Reach, b: Reach) -> List[Change] {
             continue
         }
         let was = a.grants.filter(|o| o.deploy == g.deploy && o.kind == g.kind && covers(g.kind, g.value, o.value))
-        out.push(add("grant", g.kind, if g.deploy { "grant in the cluster" } else { "grant" }, line("{g.kind}={g.value}"), was.map(|o| line("{o.kind}={o.value}")).join(" and "), b.said(if g.kind == "fs" { "\"" + last_of(g.value, "/") } else { g.value })))
+        out.push(add("grant", g.kind, if g.deploy { "grant in the cluster" } else { "grant" }, line("{g.kind}={g.value}"), was.map(|o| line("{o.kind}={o.value}")).join(" and "), b.said(if g.kind == "fs" { "\"" + last_of(g.value, "/") } else if g.kind == "folder" { last_of(g.value, "/") } else { g.value })))
     }
     for r in b.embed_roots.filter(|r| !a.embed_roots.contains(r)) {
         out.push(add("grant", "embed", "files built into the program", line(r), "", b.said(r)))
@@ -346,6 +346,14 @@ fn covers(kind: Str, a: Str, b: Str) -> Bool {
             }
             let up = db.split("/").contains("..")
             da == db || (da == "." && !up && !db.starts_with("/")) || (!up && db.starts_with(if da.ends_with("/") { da } else { da + "/" }))
+        },
+        "folder" => {
+            let parts = |g: Str| {
+                let i = g.index_of("=") ?? 0
+                (g.slice(0, i), g.slice(i + 1, g.len()))
+            }
+            let ((na, da), (nb, db)) = (parts(a), parts(b))
+            na == nb && covers("fs", da, db)
         },
         // a program alone is that program with any arguments
         "exec" => {
@@ -552,6 +560,8 @@ test "a grant within another is no gain" {
         ("net", "*:443", "a.com:80", false),
         ("net", "*", "a.com/udp", false),
         ("net", "10.0.0.0/8", "10.0.0.0/16", false),
+        ("folder", "a=data", "a=data:ro", true),
+        ("folder", "a=data", "b=data", false),
         ("fs", "data", "data:ro", true),
         ("fs", "data:ro", "data", false),
         ("fs", "data", "data/x", true),

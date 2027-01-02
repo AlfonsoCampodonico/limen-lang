@@ -1,0 +1,11 @@
+{
+  "kind": "steps",
+  "steps": [
+    {"name": "settings", "run": ["limen", "test", "reads.lmn"], "exit": 0, "stdout_lacks": ["FAIL"], "stdout_has": ["9 tests, 0 failed"]},
+    {"name": "settings-property", "run": ["limen", "test", "main.lmn"], "exit": 0, "stdout_has": ["1 test, 0 failed"]},
+    {"write": {"mounted/TOKEN": "hunter2\n", "none/README": "x"}},
+    {"name": "settings-from-the-system", "run": ["sh", "-c", "LOG_LEVEL=WARN REGION=eu limen run --grant fs=mounted:ro --grant env=LOG_LEVEL --grant env=REGION main.lmn"], "exit": 0, "stdout": "Settings { log_level: Warn, token: ***, region: Some(\"eu\") } 7\n"},
+    {"name": "settings-not-granted", "run": ["sh", "-c", "TOKEN=x LOG_LEVEL=x limen run --grant fs=none:ro --grant env=LOG_LEVEL main.lmn"], "exit": 1, "stderr_has": ["error: settings: 2 are missing or wrong\n  LOG_LEVEL: expected one of Debug, Info, Warn, Error, found \"x\"\n  TOKEN is not set, nor ", "/none/TOKEN\n(a variable that the program is not granted counts as not set"]},
+    {"name": "settings-fmt", "run": ["limen", "fmt", "--check", "main.lmn", "reads.lmn"], "exit": 0}
+  ]
+}

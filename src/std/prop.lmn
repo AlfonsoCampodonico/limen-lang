@@ -201,6 +201,8 @@ fn value_of(mut src: Source, t: shape.Type, size: Int) -> shape.Value {
             }
             shape.Items(lanes)
         },
+        // the shape takes a secret's value as it is
+        shape.SecretType(ts) => value_of(mut src, ts[0], size),
         shape.Option(ts) => if (size <= 1 && repeats(ts[0])) || draw(mut src, 4) == 0 { shape.Null } else { value_of(mut src, ts[0], size) },
         shape.Map(ts) => {
             let n = draw(mut src, size + 1)
@@ -289,7 +291,7 @@ fn str_within(mut src: Source, l: shape.Limits, size: Int) -> Str {
 fn repeats(t: shape.Type) -> Bool {
     match t {
         shape.Again(_) => true,
-        shape.List(ts) | shape.Option(ts) | shape.Map(ts) | shape.Tuple(ts) | shape.Simd(ts, _) => ts.any(repeats),
+        shape.List(ts) | shape.Option(ts) | shape.Map(ts) | shape.Tuple(ts) | shape.Simd(ts, _) | shape.SecretType(ts) => ts.any(repeats),
         shape.Struct(_, fields) => fields.any(|f| repeats(f.ty)),
         shape.Enum(_, cases) => cases.any(|c| c.payload.any(repeats)),
         _ => false,
@@ -313,6 +315,7 @@ fn put_in(p: shape.Type, name: Str, t: shape.Type) -> shape.Type {
         shape.Option(ts) => shape.Option(each(ts)),
         shape.Map(ts) => shape.Map(each(ts)),
         shape.Tuple(ts) => shape.Tuple(each(ts)),
+        shape.SecretType(ts) => shape.SecretType(each(ts)),
         // a type of the same name inside is `t` again already
         shape.Struct(n, fields) if n != name => shape.Struct(n, fields.map(|f| { f with ty: put_in(f.ty, name, t) })),
         shape.Enum(n, cases) if n != name => shape.Enum(n, cases.map(|c| { c with payload: each(c.payload) })),
@@ -464,6 +467,9 @@ pub fn written(t: shape.Type, v: shape.Value) -> Str {
     match (t, v) {
         (shape.Option(_), shape.Null) => "None",
         (shape.Option(ts), _) => "Some({written(ts[0], v)})",
+        (_, shape.Secret(_)) => "***",
+        // one a test made up hides nothing
+        (shape.SecretType(ts), _) => "secret.hide({written(ts[0], v)})",
         (_, shape.Int(n)) => "{n}",
         (_, shape.Float(x)) => float_text(x),
         (_, shape.Bool(b)) => "{b}",

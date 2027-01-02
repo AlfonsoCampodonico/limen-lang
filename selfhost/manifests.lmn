@@ -22,6 +22,10 @@ pub struct Plan {
     pub in_cluster: Bool,
     // the variables the program's text names
     pub reads: List[Str],
+    // the variables its settings are in, which it is granted, and those left
+    // as the program has them (wanted.lmn)
+    pub settings: List[Str],
+    pub left: List[Str],
     // whether it answers the API server's own questions
     pub webhooks: Bool,
     // what its calls of the API server need, and in its own namespace
@@ -327,7 +331,7 @@ fn account() -> Str {
 }
 
 // A variable that is the pod's own to say, if `name` is one.
-fn from_pod(name: Str) -> Option[Str] {
+pub fn from_pod(name: Str) -> Option[Str] {
     match name {
         "POD_NAME" => Some("metadata.name"),
         "POD_NAMESPACE" => Some("metadata.namespace"),
@@ -365,6 +369,27 @@ fn directory(p: Plan) -> Result[Option[(Str, Bool)], Str] {
     Ok(Some((if parts.is_empty() { "/data" } else { "/" + parts.join("/") }, false)))
 }
 
+// The directory that [deploy.files] are in: the absolute one that an `fs`
+// or a `folder` grant only reads.
+fn reading(p: Plan) -> Option[Str] {
+    for (kind, v) in p.grants {
+        let at = if kind == "folder" { v.slice((v.index_of("=") ?? 0) + 1, v.len()) } else if kind == "fs" { v } else { "" }
+        if at.ends_with(":ro") && at.starts_with("/") && at != account() + ":ro" {
+            return Some(at.slice(0, at.len() - 3))
+        }
+    }
+    None
+}
+
+// The sources of a projected volume with `files`, one for each Secret and
+// ConfigMap.
+fn sources(files: List[cluster.Mounted]) -> Str {
+    files.map(|f| (f.from, f.of)).distinct().map(|s| {
+        let items = files.filter(|f| (f.from, f.of) == s).map(|f| "\{ key: {word(f.key)}, path: {word(f.name)} \}")
+        "              - {if s.0 == cluster.Secret { "secret" } else { "configMap" }}: \{ name: {word(s.1)}, items: [{items.join(", ")}] \}\n"
+    }).join("")
+}
+
 // A quantity of Kubernetes' in bytes, rounded down.
 fn size(q: Str) -> Int {
     let digits = q.bytes().take_while(|c| c >= 48 && c <= 57 || c == 46).len()
@@ -386,8 +411,23 @@ fn workload(p: Plan, ports: List[Port], mut notes: List[Str]) -> Result[Str, Str
     if disk && (d.replicas ?? 1) > 1 {
         return Err("[deploy] replicas is {d.replicas ?? 1}, and the disk of an `fs` grant is one pod's")
     }
-    if let Some((at, true)) = dir {
-        notes.push("fs = \"{at}:ro\": mount something there in deploy/kustomization.yaml, or the program does not start")
+    let (place, mounted) = (reading(p), !d.files.is_empty())
+    if mounted && place.is_none() {
+        return Err("[deploy.files] are in a directory the program reads and does not write, so grant it one in [deploy.grants]: `{if p.in_cluster { "folder = \"settings=/etc/{p.name}:ro\"" } else { "fs = \"/etc/{p.name}:ro\"" }}`")
+    }
+    for (kind, v) in p.grants {
+        if kind == "folder" {
+            let at = v.slice((v.index_of("=") ?? 0) + 1, v.len())
+            if !at.starts_with("/") {
+                return Err("`folder = \"{v}\"`: the image has the program alone, so grant an absolute path in [deploy.grants]")
+            }
+            if !mounted || place.map(|p| p + ":ro") != Some(at) {
+                notes.push("folder = \"{v}\": mount something there in deploy/kustomization.yaml, or the program does not start")
+            }
+        }
+    }
+    if !mounted && let Some((at, true)) = dir {
+        notes.push("fs = \"{at}:ro\": say what is there in [deploy.files], or mount something in deploy/kustomization.yaml, or the program does not start")
     }
     // the grants, those of the API server first
     let mut args: List[Str] = []
@@ -403,22 +443,25 @@ fn workload(p: Plan, ports: List[Port], mut notes: List[Str]) -> Result[Str, Str
         args.push("fs={at}{if ro { ":ro" } else { "" }}")
     }
     let granted = p.grants.filter(|g| g.0 == "env").map(|g| g.1)
+    let granted = if granted.contains("*") { granted } else { (granted + p.settings).distinct() }
     // the pod says these, so a program that reads one gets it
     let own = p.reads.filter(|v| from_pod(v).is_some() && !granted.contains(v)).distinct()
-    let args = (args + own.map(|v| "env=" + v)).distinct()
+    let args = (args + (granted + own).map(|v| "env=" + v)).distinct()
     // (a chart's values have those that limen.toml says)
     let mut env = if p.helm && !d.env.is_empty() {
-        "            {fill("- range $name, $value := .Values.env")}\n            - name: {fill("$name")}\n              value: {fill("$value | quote")}\n            {fill("- end")}\n            {fill("- range $name, $secret := .Values.secrets")}\n            - name: {fill("$name")}\n              valueFrom: \{ secretKeyRef: \{ name: {fill("$secret.name | quote")}, key: {fill("$secret.key | quote")} \} \}\n            {fill("- end")}\n"
+        "            {fill("- range $name, $value := .Values.env")}\n            - name: {fill("$name")}\n              value: {fill("$value | quote")}\n            {fill("- end")}\n            {fill("- range $name, $secret := .Values.secrets")}\n            - name: {fill("$name")}\n              valueFrom: \{ secretKeyRef: \{ name: {fill("$secret.name | quote")}, key: {fill("$secret.key | quote")}{if d.env.any(|e| e.optional) { ", optional: " + fill("$secret.optional | default false") } else { "" }} \} \}\n            {fill("- end")}\n" + if d.env.any(|e| e.from == cluster.Config) {
+            "            {fill("- range $name, $config := .Values.configs")}\n            - name: {fill("$name")}\n              valueFrom: \{ configMapKeyRef: \{ name: {fill("$config.name | quote")}, key: {fill("$config.key | quote")} \} \}\n            {fill("- end")}\n"
+        } else { "" }
     } else { "" }
     for v in granted + own {
         let says = d.env.find(|e| e.name == v)
         env = env + match (says, from_pod(v)) {
             (Some(_), _) if p.helm => "",
-            (Some(e), _) if e.secret != "" => "            - name: {v}\n              valueFrom: \{ secretKeyRef: \{ name: {word(e.secret)}, key: {word(e.key)} \} \}\n",
+            (Some(e), _) if e.from != cluster.Text => "            - name: {v}\n              valueFrom: \{ {if e.from == cluster.Secret { "secretKeyRef" } else { "configMapKeyRef" }}: \{ name: {word(e.of)}, key: {word(e.key)}{if e.optional { ", optional: true" } else { "" }} \} \}\n",
             (Some(e), _) => "            - name: {v}\n              value: {diag.jstr(e.text)}\n",
             (None, Some(field)) => "            - name: {v}\n              valueFrom: \{ fieldRef: \{ fieldPath: {field} \} \}\n",
             (None, None) => {
-                if !v.starts_with("KUBERNETES_SERVICE_") {
+                if !v.starts_with("KUBERNETES_SERVICE_") && !p.settings.contains(v) {
                     notes.push("env = \"{v}\": [deploy.env] does not say what it is, so the program sees it unset")
                 }
                 ""
@@ -453,6 +496,9 @@ fn workload(p: Plan, ports: List[Port], mut notes: List[Str]) -> Result[Str, Str
     if !args.is_empty() {
         t = t + "          # what the program may do: nothing that is not here\n          args:\n" + args.map(|a| "            - --grant\n            - {if p.helm { plain(word(a)) } else { word(a) }}\n").join("")
     }
+    if !p.left.is_empty() {
+        t = t + "          # settings that [deploy.env] does not name, as the program has them:\n" + p.left.map(|l| "          #   {l.replace("\n", " ")}\n").join("")
+    }
     if env != "" {
         t = t + "          env:\n" + env
     }
@@ -472,8 +518,21 @@ fn workload(p: Plan, ports: List[Port], mut notes: List[Str]) -> Result[Str, Str
     }
     t = t + "          resources:\n" + if p.helm { "            {fill("- toYaml .Values.resources | nindent 12")}\n" } else { resources(d, "            ") }
     t = t + "          securityContext:\n            allowPrivilegeEscalation: false\n            readOnlyRootFilesystem: true\n            capabilities: \{ drop: [ALL] \}\n"
+    let mut mounts: List[Str] = []
+    let mut volumes = ""
     if let Some((at, false)) = dir {
-        t = t + "          volumeMounts: [\{ name: data, mountPath: {word(at)} \}]\n      volumes:\n        - name: data\n          persistentVolumeClaim: \{ claimName: {name} \}\n---\napiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: {name}\nspec:\n  accessModes: [ReadWriteOnce]\n  resources: \{ requests: \{ storage: {value(p, d.storage, ".Values.storage.size")} \} \}\n"
+        mounts.push("\{ name: data, mountPath: {word(at)} \}")
+        volumes = "        - name: data\n          persistentVolumeClaim: \{ claimName: {name} \}\n"
+    }
+    if mounted {
+        mounts.push("\{ name: settings, mountPath: {word(place ?? "")}, readOnly: true \}")
+        volumes = volumes + "        - name: settings\n          projected:\n            sources:\n" + sources(d.files)
+    }
+    if !mounts.is_empty() {
+        t = t + "          volumeMounts: [{mounts.join(", ")}]\n      volumes:\n" + volumes
+    }
+    if disk {
+        t = t + "---\napiVersion: v1\nkind: PersistentVolumeClaim\nmetadata:\n  name: {name}\nspec:\n  accessModes: [ReadWriteOnce]\n  resources: \{ requests: \{ storage: {value(p, d.storage, ".Values.storage.size")} \} \}\n"
         if p.helm {
             t = t + "  {fill("- with .Values.storage.className")}\n  storageClassName: {fill(". | quote")}\n  {fill("- end")}\n"
         }

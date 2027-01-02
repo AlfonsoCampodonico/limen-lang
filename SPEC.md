@@ -1646,7 +1646,7 @@ Memory is managed by reference counting, natively, with no garbage collector (`a
 
 `root.args()` is the `List[Str]` of command-line arguments after `--`: `limen run app.lmn -- a b`. A program with grants built in (section 17) has its whole command line there.
 
-Grants can also be written once in the `[grants]` table of the program's limen.toml (section 18), so they are not retyped every run. `limen run` applies them first and the `--grant` flags add to them; a `--grant fs=...` flag replaces the fs grant, since there is only one. A binary from `limen build` reads only its flags, unless it was built with grants of its own (`limen build --grant`, section 17).
+Grants can also be written once in the `[grants]` table of the program's limen.toml (section 18), so they are not retyped every run. `limen run` applies them first and the `--grant` flags add to them; a `--grant fs=...` flag replaces the fs grant, since there is only one, and a `--grant folder=NAME=...` the folder of that name. A binary from `limen build` reads only its flags, unless it was built with grants of its own (`limen build --grant`, section 17).
 
 **The files the command line names.** `fs=args` is for command-line tools: `root.fs` then holds the files that are arguments of the program, and nothing else. A path is one of the arguments, letter for letter, so absolute paths and `..` work, since whoever typed them named the file:
 
@@ -3394,16 +3394,22 @@ upat       = "_" | IDENT | tuplepat ;
 
   [deploy.env]
   DATABASE_URL = { secret = "orders" }     # its key DATABASE_URL, or `key = "url"`
+  REGION = { config = "cluster", key = "region" }     # of a ConfigMap
   LOG_LEVEL = "info"
+
+  [deploy.files]                   # files in the read-only directory of an `fs` or a `folder` grant
+  TLS_KEY = { secret = "orders-tls", key = "tls.key" }
 
   [deploy.services]                # the pods behind a Service, and their port
   postgres = { pods = { app = "postgres" }, port = 5432 }
   ```
 
   - **Without a flag** it changes nothing outside the project. `--push` also sends the image to its registry, signed in as Docker's config.json says (`docker login`, credential helpers), and writes the digest into `deploy/base`, so that what runs is that image and no other. `--check` writes nothing, and fails with status 1 when `deploy/base` is not what the program needs now; it needs no Zig, for CI.
-  - `--helm` also writes a Helm chart, `deploy/chart`, and from then on each `limen deploy` keeps it up to date and `--check` looks at it too; delete the directory to have none. It has the same objects, as templates. `values.yaml` has what one installation changes: `image`, `replicas`, `resources`, `env` and `secrets` (the lines of `[deploy.env]`), `storage`, `service`, `serviceAccount.annotations` (an IAM role on EKS or GKE), `networkPolicy.enabled`, `imagePullSecrets`, `podAnnotations`, `nodeSelector`, `tolerations`, `affinity`, `fullnameOverride` and `crds.enabled` (false for a second release, since Helm lets one release alone have a CustomResourceDefinition). What the program may do is not there: its grants, role and network policy are the program's, and no value widens them. Objects are named after the release (`helm install orders deploy/chart`), but those of a program with `kube.webhooks`, whose Service's name is in its text. Files of `include` are templates as well, with the release's namespace in place of `namespace`'s, and a CustomResourceDefinition stays when the release is uninstalled. The `version` in `Chart.yaml` is yours to raise, and is kept; what `deploy/kustomization.yaml` changes is not in the chart. A file of your own in `deploy/chart/templates` stays as it is. To publish it: `helm package deploy/chart`, then `helm push`.
+  - `--helm` also writes a Helm chart, `deploy/chart`, and from then on each `limen deploy` keeps it up to date and `--check` looks at it too; delete the directory to have none. It has the same objects, as templates. `values.yaml` has what one installation changes: `image`, `replicas`, `resources`, `env`, `secrets` and `configs` (the lines of `[deploy.env]`), `storage`, `service`, `serviceAccount.annotations` (an IAM role on EKS or GKE), `networkPolicy.enabled`, `imagePullSecrets`, `podAnnotations`, `nodeSelector`, `tolerations`, `affinity`, `fullnameOverride` and `crds.enabled` (false for a second release, since Helm lets one release alone have a CustomResourceDefinition). What the program may do is not there: its grants, role and network policy are the program's, and no value widens them. Objects are named after the release (`helm install orders deploy/chart`), but those of a program with `kube.webhooks`, whose Service's name is in its text. Files of `include` are templates as well, with the release's namespace in place of `namespace`'s, and a CustomResourceDefinition stays when the release is uninstalled. The `version` in `Chart.yaml` is yours to raise, and is kept; what `deploy/kustomization.yaml` changes is not in the chart. A file of your own in `deploy/chart/templates` stays as it is. To publish it: `helm package deploy/chart`, then `helm push`.
   - `--apply` runs `kubectl` with the kubeconfig's current context, or `--context NAME`: it prints `kubectl diff`, asks for the context's name to be typed, applies `deploy/`, making the namespace when it is not there, and waits up to 3 minutes for the pods. `--apply --context NAME --yes` does not ask.
   - **The Deployment** starts the program with its grants, as a user that is not root, on a file system that is read-only, with no capabilities. A `listen` grant gives a Service (port 80, or 443 for 443 and 8443; the others keep theirs) and probes. An `fs` grant is a disk mounted at `/` and its path, `fs = "data"` at `/data`. `POD_NAME`, `POD_NAMESPACE`, `POD_IP` and `NODE_NAME` have the pod's own values when the program reads them. `exec`, `foreign` and `ui` have nothing to use in the image, so they are errors: say in `[deploy.grants]` what the program gets there.
+  - **Settings.** A program that reads its settings with std `settings` (section 19) says by its struct which variables it needs, so the Deployment has them without a list of them. Each is granted, beside those of `[deploy.grants]`. Its value is the line of `[deploy.env]` or `[deploy.files]` with its name. Without one, a field that is a `secret.Secret` comes from the Secret named after the program, by the variable's name (`optional` when the program can do without it), and one with a default or an `Option` is left out and named in a comment of the YAML. What is left is an error, and so is a value in `[deploy.env]`, or a default, that the field's type does not take, and a secret written there as text: all of them at once, before anything is built, so a pod does not start with settings it would refuse. When the program also reads a file (`settings.file`), a setting without a value is a note, since the file may have it. Only structs of the program's own files are looked at; those of a package are a note.
+  - **Files of Secrets and ConfigMaps.** `[deploy.files]` puts keys of Secrets and ConfigMaps in one directory, each as a file by the line's name: `NAME = { secret = "pg" }` or `{ config = "cluster", key = "db" }`, with a name in quotes when it has a dot (`"tls.crt"`). The directory is the one that `[deploy.grants]` gives the program to read, `fs = "/etc/orders:ro"`, or `folder = "settings=/etc/orders:ro"` for a program whose `fs` is its service account (`kube.in_cluster`). Kubernetes writes such a file again when the Secret changes, and a variable only when the pod starts.
   - **The network policy** lets in what the `listen` grants name and out what the `net` grants do. Such a policy knows addresses, pods and ports, but no names. For a host out of the cluster it lets out that port to any address, but for `169.254.169.254`, where clouds keep a machine's credentials, and for a Service every pod of its namespace, unless `[deploy.services]` says which. Each such rule says so, and the program's own grant still refuses the rest. `network` names a network whose policies do know hosts, and writes its kind as well: `cilium` (CiliumNetworkPolicy), `gke` (Dataplane V2, with FQDN network policies on; `*.example.com` is there up to three names deep) or `eks-auto` (EKS Auto Mode).
   - **The role** of a program that uses `kube.in_cluster` comes from its code: the kinds and verbs of the calls that `main` reaches, tests left out, with the lease it takes and what its webhooks need. Commands in pods and connections to them (`k.exec`, `k.forward`) that are for `""`, its own namespace, are in a Role of that namespace; for another, in every namespace. The API server and its service account are granted by themselves. A call whose kind only a run can tell is an error that names the line; `[deploy.rbac]` then has the rules, and adds to the ones found:
 
@@ -3873,11 +3879,11 @@ postgres = "migrations"
 ```
 
 - `[package]` takes `name`, and optionally `version`, `description`, `edition` (the edition the package's files are written in, `"2027"` when it names none) `limen` (the oldest release it builds with; section 20 has these two) and `modules` (the files besides `NAME.lmn` that whoever depends on the package may use).
-- `[grants]` takes `net`, `fs`, `listen`, `env`, `exec`, `foreign` and `ui`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, or `args` for the files the command line names (section 9), with an optional `:ro`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
+- `[grants]` takes `net`, `fs`, `folder`, `listen`, `env`, `exec`, `foreign` and `ui`, each a string or a list of strings written exactly like the text after `--grant KIND=` (`exec = ["git status|log", "make"]`; an empty argument prefix or prefixes for `*` are E0321). `limen caps` lists them, narrowing included (`grant exec=git status|log`, `"grants"` in `--json`). `fs` takes one directory, relative to limen.toml, or `args` for the files the command line names (section 9), with an optional `:ro`; `folder` takes `NAME=DIR` or `NAME=DIR:ro`, also relative to limen.toml, for `root.folder(NAME)`. Stdout, Stderr, Stdin, Clock, Rand and Signals are always granted, so listing them is an error. Flags on the command line add to these grants.
 - `[test]` takes `net` and `env`, written as in `[grants]`: what tests that ask for `net: Net` or `env: Env` reach (section 12, Real servers).
 - `[board.NAME]` describes a microcontroller that `--target NAME` builds for (section 17, Microcontrollers). Only the program's own counts.
 - `[app]` says what the program is called as an app for macOS or iOS: `name`, `id`, `icon` and `version` (section 17, Apps for macOS and Apps for iOS). Only the program's own counts.
-- `[deploy]`, `[deploy.grants]`, `[deploy.env]`, `[deploy.services]` and `[deploy.rbac]` say what `limen deploy` needs to know to run the program in Kubernetes (section 17, A program in Kubernetes). Only the program's own count.
+- `[deploy]`, `[deploy.grants]`, `[deploy.env]`, `[deploy.files]`, `[deploy.services]` and `[deploy.rbac]` say what `limen deploy` needs to know to run the program in Kubernetes (section 17, A program in Kubernetes). Only the program's own count.
 - Grants belong to the program being run: only the limen.toml found for the main file is read for them. A dependency's own limen.toml never grants anything, so adding or updating a dependency cannot widen what the program may do. A dependency gets capabilities in exactly one way: your code passes them to it, and only of the kinds its `caps` allow. `[grants]` decides what reaches `main`; `caps` decides which of those may cross into each dependency.
 - `[embed] roots` lists directories, relative to limen.toml, whose files the program's own files may `embed` besides those of its package (section 11). Each must exist and be a directory, links followed (E0321 otherwise). Like grants, they belong to the program: a dependency embeds only its own directory's files, and a dependency whose limen.toml has an `[embed]` table is E0321. Embedding reads files at compile time, not at run time, so a root grants the program nothing when it runs; it only decides what can be built into it.
 - A dependency is a directory holding `NAME.lmn`, plus any modules that file uses from the same directory. A program that lists it writes `use NAME`; the package's other modules are its own, except those its limen.toml lists: with `modules = ["s3", "util/dates"]` in its `[package]`, `use NAME/s3` is `s3.lmn` of its directory, used as `s3`, and any other `use NAME/x` is E0401. Only the modules a program uses are loaded and checked, so a package of many parts costs a program the parts it uses. `caps` holds for the whole package. It cannot be named `std`, which is the standard library's prefix (E0321).
@@ -4013,6 +4019,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | Module | May take |
 | --- | --- |
 | `json`, `list`, `text`, `format`, `regex`, `errors`, `hex`, `base64`, `hash`, `csv`, `url`, `flags`, `compress`, `unicode`, `hpack`, `qpack`, `collections`, `toml`, `bigint`, `decimal`, `shape`, `prop`, `secret` | nothing: pure |
+| `settings` | `env` and `fs`, for what it reads settings from |
 | `arena` | nothing; trusted with the runtime's own helpers that open and close an arena, which change where values are kept and nothing a program can see |
 | `mmio` | a device's registers, and `foreign` to write an address to one; trusted with the runtime's own helpers that read and write registers |
 | `supervisor` | `clock`; trusted with the runtime's own helper that says where a caught panic happened |
@@ -6398,15 +6405,16 @@ pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
 | --- | --- |
 | `struct Of[T] { ty: Type, to: fn(T) -> Value, from: fn(Value) -> Result[T, Str] }` | the shape of `T`: its description; `to`, which takes a value apart; and `from`, which builds one, or says what does not fit, and where in the value ("shape: `users[2].years`: expected an Int, found a Bool"): fields by their keys, a list's items and a tuple's by `[2]`, a map's by their key when it is a `Str`, and what a variant holds by its name. The fields are functions, called as `(s.to)(x)` |
 | `of[T]() -> Of[T]` | the shape of the type expected where it is written, which the compiler puts in its place (section 4): `let s: shape.Of[User] = shape.of()`. E0133 where the type is not known, is a type parameter, or has no shape |
-| `enum Type` | a type's description: `IntType`, `FloatType`, `Float32Type`, `BoolType`, `StrType`, `BytesType`; `Fixed(Str)`, a fixed-size integer by its name, `"Int32"`; `List(List[Type])` and `Option(List[Type])` with their one item's type, `Map(List[Type])` with its key's and its value's, `Tuple(List[Type])` with its items'; `Simd(List[Type], Int)` with its lane type and its number of lanes; `Struct(Str, List[Field])`, a struct's name and fields; `Enum(Str, List[Case])`, an enum's name and variants (a `Result` is the enum of `Ok` and `Err`); `Again(Str)`, a struct or enum that holds itself, where the description reaches it inside itself: the nearest `Struct` or `Enum` of that name around it; `Refined(Str, List[Type], Limits)`, a refined type's name, its base's type, and what its `where` says. The five plain types end in `Type` because `Int`, `Float`, `Bool`, `Str` and `Bytes` are a `Value`'s variants, and a module's variants share one set of names. It may gain variants, as `Value` may |
+| `enum Type` | a type's description: `IntType`, `FloatType`, `Float32Type`, `BoolType`, `StrType`, `BytesType`; `Fixed(Str)`, a fixed-size integer by its name, `"Int32"`; `List(List[Type])` and `Option(List[Type])` with their one item's type, `Map(List[Type])` with its key's and its value's, `Tuple(List[Type])` with its items'; `Simd(List[Type], Int)` with its lane type and its number of lanes; `Struct(Str, List[Field])`, a struct's name and fields; `Enum(Str, List[Case])`, an enum's name and variants (a `Result` is the enum of `Ok` and `Err`); `Again(Str)`, a struct or enum that holds itself, where the description reaches it inside itself: the nearest `Struct` or `Enum` of that name around it; `Refined(Str, List[Type], Limits)`, a refined type's name, its base's type, and what its `where` says; `SecretType(List[Type])`, a `secret.Secret`, with the type of what it hides. The five plain types and the secret end in `Type` because `Int`, `Float`, `Bool`, `Str`, `Bytes` and `Secret` are a `Value`'s variants, and a module's variants share one set of names. It may gain variants, as `Value` may |
 | `struct Limits { len: Bool, low: Option[Int], high: Option[Int], pattern: Option[Str] }` | a refined type's `where`: its values, or with `len` their length in bytes, are from `low` to `high`, both included, and match `pattern` as a whole |
 | `base(t: Type) -> Type` | a refined type's base, and any other type itself. A refined type's values are its base's, so a library that has nothing to say of ranges matches on `shape.base(t)` |
 | `struct Field { name: Str, key: Str, ty: Type, tags: List[Str] }` | a struct's field: its name, its key outside Limen (its `@key`, or its name), its type, and its tags, the strings of its `@tag(...)` in the order written (section 4) |
 | `struct Case { name: Str, payload: List[Type] }` | an enum's variant: its name and the types of what it holds |
-| `enum Value` | a value taken apart: `Null`, an Option's `None` (its `Some(x)` is `x` itself, so `Some(None)` reads back as `None`); `Bool(Bool)`, `Int(Int)` (every integer type), `Float(Float)`, `Str(Str)`, `Bytes(Bytes)`; `Items(List[Value])`, a list, and a map as its entries in order, each `Items([key, value])`; `Fields(List[Value])`, a struct's or a tuple's values in declaration order; `Variant(Int, List[Value])`, an enum's variant by its index, with what it holds |
+| `enum Value` | a value taken apart: `Null`, an Option's `None` (its `Some(x)` is `x` itself, so `Some(None)` reads back as `None`); `Bool(Bool)`, `Int(Int)` (every integer type), `Float(Float)`, `Str(Str)`, `Bytes(Bytes)`; `Items(List[Value])`, a list, and a map as its entries in order, each `Items([key, value])`; `Fields(List[Value])`, a struct's or a tuple's values in declaration order; `Variant(Int, List[Value])`, an enum's variant by its index, with what it holds; `Secret(secret.Secret[Value])`, a secret, still one, so a library does not write it out without a `reveal()`. It may gain variants |
 | `int()`, `float()`, `float32()`, `bool()`, `str()`, `bytes()`, `int8()`, `int16()`, `int32()`, `uint8()`, `uint16()`, `uint32()`, `uint64()` | the shapes of the plain types (a `Float32` is a `Float` value, rounded to the nearest `Float32` when read back). A fixed-size integer read back from an `Int` it cannot hold is an error ("shape: 300 does not fit in Int8"); a `UInt64` above the largest `Int` is the `Int` of the same bits |
 | `limited(name, limits, base, check, widen)`, `refined(base, check, widen)` | the shape of a refined type (section 4) from its base's: described as `Refined`, or by `refined` as the base alone, which is a number's with a unit (a distinct type is described as `Refined` too, with no limits unless it has a `where`); taken apart as the base, and built through `check`, the type's `from`, whose error becomes the shape's ("shape: expected a whole number from 1 to 65535, found 0"); `widen` gives a value's base. `shape.of()` writes these |
 | `simd_int[N]()`, `simd_int8[N]()` to `simd_uint64[N]()`, `simd_float[N]()`, `simd_float32[N]()`, `simd_bool[N]()` | the shape of a `Simd` of `N` lanes of that type, for the `N` expected: its value is `Items` of its lanes, and reading back a different number is an error ("shape: expected 4 lanes, found 1") |
+| `secret_of(item)` | the shape of a `secret.Secret`: built from a `Secret` or from what it hides, and an error does not show what was found |
 | `list(item)`, `option(item)`, `map_of(key, value)`, `result(ok, err)`, `tuple2(a, b)`, `tuple3(a, b, c)`, `tuple4(a, b, c, d)` | the shapes of the types made of others, from theirs: `shape.list(shape.int())` is a `shape.Of[List[Int]]`. `shape.of()` writes these calls from the type; a library can write them itself |
 | `name(t: Type) -> Str` | the type as Limen writes it: `List[Option[Int]]`, `User` |
 | `kind(v: Value) -> Str` | what a value is, for a message: "an Int", "fields" |
@@ -6475,10 +6483,65 @@ login(config.user, config.password.reveal())
 
 - Inside any value that prints, a secret is `***`, whatever its type and length: in a struct, a list, an `Option`, a `dyn` value, or as a type parameter. That covers logs, returned errors, `assert_eq`, and the values a failed `requires` or `ensures` shows, which also leaves out an operand that is a call of `reveal()`.
 - By itself in a string it is E0201: `"Bearer {token}"` would send `Bearer ***`, so it says `{token.reveal()}` or does not compile. A tagged string refuses one too (E0151).
-- The `json`, `yaml`, `toml`, `sql`, `postgres`, `mysql` and `protobuf` conversions read a secret as they read a plain `T`. When the value is not a `T`, the error names the place and the type and not what was found: `` `password`: expected Str; what was found is not shown, since it is a secret ``. A document that does not parse, or a column of another type than the field's, is the format's own error. Writing a value that holds a secret is E0212.
+- The `json`, `yaml`, `toml`, `sql`, `postgres`, `mysql` and `protobuf` conversions read a secret as they read a plain `T`. When the value is not a `T`, the error names the place and the type and not what was found: `` `password`: expected Str; what was found is not shown, since it is a secret ``. A document that does not parse, or a column of another type than the field's, is the format's own error. Writing a value that holds a secret is E0212. It has a shape, where its value stays a `Secret` (`shape.Secret`); `api` panics at the start for a route that takes or gives one.
 - `==` works. For a `Str` or `Bytes` it takes the same time wherever the two differ (their lengths are not hidden), as `hash.equal` does. There is no order, so no `<` or `sort()`, and a secret cannot be a map key (E0201, E0113).
 - It guards against showing a secret by mistake, not against the program's own code or machine: a revealed value prints as any other, a debugger or a core dump shows the memory, which is not wiped, and the text a secret was read from is still a plain `Str`.
 - `url.Url` keeps its password in one, and a `kube.Client` its token.
+
+### settings
+
+A program's settings, read into a struct when it starts: from environment variables, from a directory with a file for each, as Kubernetes mounts a Secret or a ConfigMap, and from YAML, TOML and JSON files. Everything that is missing or wrong is in one error.
+
+```
+use secret
+use settings
+use shape
+
+type Port = Int where 1..=65535
+
+@derive(shape)
+struct Settings {
+    port: Port @tag("settings.default=8080"),      // PORT
+    workers: Option[Int],                          // WORKERS
+    database: Database,                            // DATABASE_HOST, DATABASE_PASSWORD
+}
+
+@derive(shape)
+struct Database { host: Str, password: secret.Secret[Str] }
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let s: Settings = settings.env(root.env).file(root.fs, "config.yaml", optional: true).read(shape.of())?
+    ...
+}
+```
+
+```
+error: settings: 3 are missing or wrong
+  PORT: expected a whole number from 1 to 65535, found 99999
+  DATABASE_HOST is not set, nor `database.host` in config.yaml
+  DATABASE_PASSWORD is not set (it is empty), nor `database.password` in config.yaml
+```
+
+| Item | Meaning |
+| --- | --- |
+| `env(vars: Env) -> Source` | the environment variables. One that the program is not granted counts as not set |
+| `dir(fs: Fs, path = "", optional = false)` | a directory with a file for each setting, named as its variable is. `""` is the directory `fs` is: `settings.dir(root.fs)` with `--grant fs=/etc/orders:ro`, or `settings.dir(root.folder("settings"))` |
+| `file(fs: Fs, path, optional = false)` | a file with settings by their fields' keys, and a struct's inside its key; its name ends in `.yaml`, `.yml`, `.toml` or `.json` |
+| `values(given: List[(Str, Str)])` | variables that the program gives, for a test: `settings.values([("PORT", "80")])` |
+| `s.env(..)`, `s.dir(..)`, `s.file(..)`, `s.values(..)` | the same, added to a `Source`. For each setting the first source that has it counts, in the order written, and then its default |
+| `s.read[T](of: shape.Of[T]) -> Result[T, Str]` | the settings, a struct with `@derive(shape)`, or the error with everything that is wrong. With `optional: true` a directory or a file need not be there |
+
+- **Names.** A field's variable is its name in capitals, after the names of the structs around it: `database.host` is `DATABASE_HOST`. `@tag("settings.name=NUM_WORKERS")` gives another (for a struct's field, another start). In a file it is the field's key: its `@key`, or its name.
+- **Defaults.** `@tag("settings.default=8080")` is the text to read when no source has the setting. It is checked on every run, used or not. An `Option` without a value is `None`; any other field needs one.
+- **Empty.** A variable or a file with nothing in it is not set, as a shell's `NAME=` or a template's hole leave it. The line's end at the end of a file, `\n` or `\r\n`, is not part of the value; nothing else is taken off a `Str`.
+- **Types.** As one text: `Str`, `Bytes`, the integers, `Float`, `Bool` (`true` or `false`), refined and distinct types, `secret.Secret`, an enum's variant without a payload, in any case and with `-` for `_` (`read-only` for `ReadOnly`; `log.Level` is one), a `List` with commas between (`a, b`) and a `Map` as `a=1, b=2`. A number with a unit is the plain number. A file has these too, lists and maps as its own, and lists of structs. In a file a number may be in quotes, and a `Str` must be a text.
+- **Structs.** An `Option` of a struct is there when a source has any of its settings, and then it needs all that a struct does; a default alone does not make one.
+- **Files.** A key that is no setting is an error ("c.yaml: `log_level` is no setting, did you mean `logLevel`?"), so a misspelt one is found.
+- **Secrets.** What was found for a secret that does not fit is not shown, and the struct prints it as `***`.
+- It reads once. For a setting that changes while the program runs, such as a mounted file that Kubernetes writes again, read again.
+- A file `settings.lmn` of your own beside the program is the module `settings` there, and not this one: call it `config.lmn`.
+
+`limen deploy` writes the variables of the Deployment from the struct (section 17, A program in Kubernetes).
 
 ### mmio
 

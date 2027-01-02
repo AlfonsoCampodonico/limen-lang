@@ -16,6 +16,10 @@
 //     [deploy.env]
 //     DATABASE_URL = { secret = "orders" }
 //     LOG_LEVEL = "info"
+//     REGION = { config = "cluster" }
+//
+//     [deploy.files]           # in the directory that `fs = "/etc/orders:ro"` grants
+//     "config.yaml" = { config = "orders" }
 //
 //     [deploy.services]
 //     postgres = { pods = { app = "postgres" }, port = 5432 }
@@ -49,15 +53,36 @@ pub struct Deploy {
     // None without a [deploy.grants]
     pub grants: Option[List[(Str, Str)]],
     pub env: List[Variable],
+    pub files: List[Mounted],
     pub services: List[Service],
     pub rules: List[Rule],
 }
 
-// The value of a variable: `text`, or with a `secret` its `key`.
+// Where the value of a variable is: here, or under a key of a Secret or a
+// ConfigMap.
+pub enum From {
+    Text,
+    Secret,
+    Config,
+}
+
+// The value of a variable: `text`, or the `key` of the Secret or the
+// ConfigMap `of`. The pod starts without it when it is `optional`.
 pub struct Variable {
     pub name: Str,
     pub text: Str,
-    pub secret: Str,
+    pub from: From,
+    pub of: Str,
+    pub key: Str,
+    pub optional: Bool,
+}
+
+// A file the program finds in its directory, with the `key` of a Secret or a
+// ConfigMap `of` in it.
+pub struct Mounted {
+    pub name: Str,
+    pub from: From,
+    pub of: Str,
     pub key: Str,
 }
 
@@ -77,18 +102,19 @@ pub struct Rule {
 }
 
 pub fn none() -> Deploy {
-    Deploy { image: "", namespace: "", ready: "", live: "", replicas: None, memory: "", cpu: "", storage: "", platforms: [], include: [], network: "", grants: None, env: [], services: [], rules: [] }
+    Deploy { image: "", namespace: "", ready: "", live: "", replicas: None, memory: "", cpu: "", storage: "", platforms: [], include: [], network: "", grants: None, env: [], files: [], services: [], rules: [] }
 }
 
 // The tables, for the message about one there is not.
 pub fn is_table(name: Str) -> Bool {
-    ["deploy", "deploy.grants", "deploy.env", "deploy.services", "deploy.rbac"].contains(name)
+    ["deploy", "deploy.grants", "deploy.env", "deploy.files", "deploy.services", "deploy.rbac"].contains(name)
 }
 
 // `d` with a line more, of the table [`table`].
 pub fn line(d: Deploy, table: Str, k: tables.Key) -> Result[Deploy, diag.Diag] {
     let made = match table {
         "deploy.env" => variable(k).map(|v| { d with env: d.env + [v] }),
+        "deploy.files" => mounted(k).map(|f| { d with files: d.files + [f] }),
         "deploy.services" => service(k).map(|s| { d with services: d.services + [s] }),
         "deploy.rbac" => rules(k).map(|rs| { d with rules: rs }),
         _ => setting(d, k),
@@ -149,20 +175,37 @@ pub fn kube_name(s: Str) -> Bool {
 }
 
 fn variable(k: tables.Key) -> Result[Variable, Str] {
-    let bad = "write a line of [deploy.env] as `NAME = \"value\"` or `NAME = \{ secret = \"SECRET\", key = \"KEY\" \}` (without `key`, the one called NAME)"
-    match k.value {
-        VStr(s) => Ok(Variable { name: k.name, text: s, secret: "", key: "" }),
-        VTable(fields) => {
-            let text = |f: Str| match fields.find(|x| x.0 == f) {
-                Some((_, VStr(s))) => s,
-                _ => "",
-            }
-            if text("secret") == "" || !fields.all(|f| f.0 == "secret" || f.0 == "key" && text("key") != "") {
-                return Err(bad)
-            }
-            Ok(Variable { name: k.name, text: "", secret: text("secret"), key: if text("key") == "" { k.name } else { text("key") } })
-        },
-        _ => Err(bad),
+    if let VStr(s) = k.value {
+        return Ok(Variable { name: k.name, text: s, from: Text, of: "", key: "", optional: false })
+    }
+    match held(k) {
+        Some((from, of, key)) => Ok(Variable { name: k.name, text: "", from, of, key, optional: false }),
+        None => Err("write a line of [deploy.env] as `NAME = \"value\"`, `NAME = \{ secret = \"SECRET\", key = \"KEY\" \}` or `NAME = \{ config = \"CONFIGMAP\", key = \"KEY\" \}` (without `key`, the one called NAME)"),
+    }
+}
+
+fn mounted(k: tables.Key) -> Result[Mounted, Str] {
+    match held(k) {
+        Some((from, of, key)) if !k.name.contains("/") && !k.name.starts_with("..") => Ok(Mounted { name: k.name, from, of, key }),
+        _ => Err("write a line of [deploy.files] as `NAME = \{ secret = \"SECRET\", key = \"KEY\" \}` or `\"config.yaml\" = \{ config = \"CONFIGMAP\" \}` (without `key`, the one called as the file is): NAME is the file's, without a `/`"),
+    }
+}
+
+// The Secret or the ConfigMap that a line names, and its key.
+fn held(k: tables.Key) -> Option[(From, Str, Str)] {
+    let VTable(fields) = k.value else { return None }
+    let text = |f: Str| match fields.find(|x| x.0 == f) {
+        Some((_, VStr(s))) if s != "" => Some(s),
+        _ => None,
+    }
+    if !fields.all(|f| ["secret", "config", "key"].contains(f.0) && text(f.0).is_some()) {
+        return None
+    }
+    let key = text("key") ?? k.name
+    match (text("secret"), text("config")) {
+        (Some(s), None) => Some((Secret, s, key)),
+        (None, Some(c)) => Some((Config, c, key)),
+        _ => None,
     }
 }
 

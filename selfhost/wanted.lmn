@@ -1,0 +1,250 @@
+// What settings a program reads when it starts, for `limen deploy`: the
+// fields of each struct that a call of std's `settings` module fills
+// (`settings.env(root.env).read(shape.of())`) in a function that `main`
+// reaches. The struct is the type the call gives, which the lowered code
+// (ir.lmn) has, and its fields, their types and their tags are in its
+// declaration. Names, defaults and what a value may be are as
+// src/std/settings.lmn has them.
+//
+// `settled` gives each its place in the cluster: the line [deploy.env] or
+// [deploy.files] has for it, the program's own Secret for a secret without
+// one, or the default. One that has none and is needed stops the deploy.
+use ast
+use cluster
+use deriving
+use ir
+use naming
+use regex
+use types
+
+pub struct Setting {
+    // DATABASE_HOST
+    pub name: Str,
+    pub ty: ast.TyExpr,
+    pub secret: Bool,
+    // whether the program does not start without it
+    pub needed: Bool,
+    pub default: Option[Str],
+    // the start of the names of the optional struct it is in, which is all
+    // there or not at all: "REPLICA_"
+    pub part: Option[Str],
+}
+
+pub struct Wanted {
+    pub settings: List[Setting],
+    // the places they are read from
+    pub env: Bool,
+    pub dir: Bool,
+    pub file: Bool,
+    // the structs of packages that are read so, by name
+    pub others: List[Str],
+    pub types: deriving.Tables,
+}
+
+// The name of the function of std's settings module that `cname` is.
+fn own_name(cname: Str) -> Option[Str] {
+    ["wm8_settings_", "wm12_std_settings_"].find(|p| cname.starts_with(p)).map(|p| cname.slice(p.len(), cname.len()))
+}
+
+// `items` are the program's, and `packages` the modules of its packages.
+pub fn wanted(p: ir.Program, items: List[ast.Item], packages: List[Str]) -> Wanted {
+    let mut w = Wanted { settings: [], env: false, dir: false, file: false, others: [], types: deriving.tables(items) }
+    let mut structs: List[Str] = []
+    for f in p.fns {
+        match own_name(f.fname) {
+            Some("env") | Some("Source__env") => { w.env = true },
+            Some("dir") | Some("Source__dir") => { w.dir = true },
+            Some("file") | Some("Source__file") => { w.file = true },
+            Some(n) if n.starts_with("Source__read") => if let TNamed("Result", [TNamed(s, _), _]) = f.ret {
+                structs.push(s)
+            },
+            _ => {},
+        }
+    }
+    for s in structs.distinct() {
+        if let Some(d) = w.types.structs.get(s) {
+            if packages.any(|m| s.starts_with(m + ".")) {
+                w.others.push(s)
+            } else {
+                w.settings = w.settings + fields(w.types, d, "", None)
+            }
+        }
+    }
+    w.settings = w.settings.distinct_by(|s| s.name)
+    w
+}
+
+fn tag(f: ast.Field, word: Str) -> Option[Str] {
+    (f.tags.map(|t| t.0) ?? []).find(|t| t.starts_with(word + "=")).map(|t| t.slice(word.len() + 1, t.len()))
+}
+
+fn fields(t: deriving.Tables, d: ast.StructDecl, prefix: Str, part: Option[Str]) -> List[Setting] {
+    d.fields.flat_map(|f| {
+        let name = prefix + (tag(f, "settings.name") ?? f.name.to_upper())
+        let (ty, optional) = match f.ty.desc {
+            TyName("Option", [a]) => (a, true),
+            _ => (f.ty, false),
+        }
+        match inner(t, ty) {
+            Some(inner) => fields(t, inner, name + "_", if optional { Some(name + "_") } else { part }),
+            None => {
+                let default = tag(f, "settings.default")
+                [Setting { name, ty, secret: is_secret(t, ty), needed: !optional && default.is_none(), default, part }]
+            },
+        }
+    })
+}
+
+// The struct `ty` is, when its fields are settings of their own.
+fn inner(t: deriving.Tables, ty: ast.TyExpr) -> Option[ast.StructDecl] {
+    match ty.desc {
+        TyName(n, _) => match t.structs.get(n) {
+            Some(d) if !d.hides && deriving.has("shape", d.derive) => Some(d),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_secret(t: deriving.Tables, ty: ast.TyExpr) -> Bool {
+    match ty.desc {
+        TyName(n, args) => (t.structs.get(n).map(|d| d.hides) ?? false) || args.any(|a| is_secret(t, a)),
+        _ => false,
+    }
+}
+
+// ---------- their places in the cluster ----------
+
+pub struct Settled {
+    // [deploy.env], with the lines it does not need
+    pub env: List[cluster.Variable],
+    // the variables the program is granted
+    pub names: List[Str],
+    // those left as the program has them, as a comment in the YAML says it
+    pub left: List[Str],
+    pub notes: List[Str],
+}
+
+// `own` is the program's name, and so its Secret's. `pod` says whether a
+// variable is the pod's own to say.
+pub fn settled(w: Wanted, d: cluster.Deploy, own: Str, pod: fn(Str) -> Bool) -> Result[Settled, Str] {
+    let mut env = d.env
+    let mut left: List[Str] = []
+    let mut lacks: List[Str] = []
+    let mut wrong: List[Str] = []
+    let mut keys: List[Str] = []
+    let mut asked: List[Str] = []
+    let given = |name: Str| d.env.any(|e| e.name == name) || d.files.any(|f| f.name == name)
+    for s in w.settings {
+        if let Some(text) = s.default && let Some(why) = misfit(w.types, s.ty, text) {
+            wrong.push("  {s.name}: its default: {why}")
+        }
+        if let Some(e) = d.env.find(|e| e.name == s.name) {
+            if e.from == cluster.Text && s.secret {
+                wrong.push("  {s.name} is a secret, and [deploy.env] has its value as text, which goes in the YAML: `{s.name} = \{ secret = \"{own}\" \}`")
+            } else if e.from == cluster.Text && let Some(why) = misfit(w.types, s.ty, e.text) {
+                wrong.push("  {s.name}: {why}")
+            }
+            continue
+        }
+        if given(s.name) || pod(s.name) {
+            continue
+        }
+        // in an optional struct, needed once another of its settings is there
+        let needed = s.needed && match s.part {
+            Some(p) => w.settings.any(|o| o.name.starts_with(p) && given(o.name)),
+            None => true,
+        }
+        if s.secret && w.env {
+            env.push(cluster.Variable { name: s.name, text: "", from: cluster.Secret, of: own, key: s.name, optional: !needed })
+            if needed { keys.push(s.name) } else { asked.push(s.name) }
+        } else if needed {
+            lacks.push(s.name)
+        } else {
+            left.push(match s.default {
+                Some(text) => s.name + "=" + text,
+                None => s.name + " (not set)",
+            })
+        }
+    }
+    let mut notes: List[Str] = []
+    if !lacks.is_empty() && w.file {
+        notes.push("{lacks.join(", ")}: limen.toml has no value, so the program starts only if its file has {if lacks.len() == 1 { "one" } else { "them" }}")
+    } else {
+        for name in lacks {
+            wrong.push("  {name} has no value")
+        }
+    }
+    if !wrong.is_empty() {
+        let how = if lacks.is_empty() { "" } else if w.env {
+            "\nSay it in limen.toml:\n  [deploy.env]\n  {lacks[0]} = \"...\"     # or \{ config = \"CONFIGMAP\" \}, or \{ secret = \"SECRET\" \}"
+        } else {
+            "\nSay it in limen.toml:\n  [deploy.files]\n  {lacks[0]} = \{ secret = \"SECRET\" \}     # or \{ config = \"CONFIGMAP\" \}"
+        }
+        return Err("the program would not start in the cluster with these settings:\n" + wrong.join("\n") + how)
+    }
+    if !keys.is_empty() {
+        notes.push("the Secret {own} is yours to make, with {if keys.len() == 1 { "the key" } else { "the keys" }} {keys.join(", ")}{if asked.is_empty() { "" } else { " (and {asked.join(", ")}, which can be left out)" }}: `kubectl create secret generic {own}{keys.map(|k| " --from-literal={k}=...").join("")}`")
+    } else if !asked.is_empty() {
+        notes.push("{asked.join(", ")} can be in a Secret {own}, which need not be there")
+    }
+    for s in w.others {
+        notes.push("the settings of {s}, which is a package's, are not looked at: grant their variables in [deploy.grants]")
+    }
+    Ok(Settled { env, names: if w.env { w.settings.map(|s| s.name) } else { [] }, left: if w.env { left } else { [] }, notes })
+}
+
+// Why the program would refuse `text` for a setting of type `ty`; None when
+// it takes it, or when this does not tell.
+fn misfit(t: deriving.Tables, ty: ast.TyExpr, text: Str) -> Option[Str] {
+    let found = ", found " + if is_secret(t, ty) { "another text" } else { "\"{text}\"" }
+    let word = text.trim()
+    let range = |lo: Int, hi: Int| match word.parse_int() {
+        Some(n) if n >= lo && n <= hi => None,
+        _ => Some("expected a whole number from {lo} to {hi}{found}"),
+    }
+    let TyName(n, args) = ty.desc else { return None }
+    match (n, args) {
+        ("Int", []) | ("Int64", []) => if word.parse_int().is_some() { None } else { Some("expected a whole number" + found) },
+        ("Int8", []) => range(-128, 127),
+        ("Int16", []) => range(-32768, 32767),
+        ("Int32", []) => range(-2147483648, 2147483647),
+        ("UInt8", []) => range(0, 255),
+        ("UInt16", []) => range(0, 65535),
+        ("UInt32", []) => range(0, 4294967295),
+        ("Float", []) | ("Float32", []) => if word.parse_float().is_some() { None } else { Some("expected a number" + found) },
+        ("Bool", []) => if ["true", "false"].contains(word.to_lower()) { None } else { Some("expected `true` or `false`" + found) },
+        ("Option", [a]) => misfit(t, a, text),
+        ("List", [a]) => text.split(",").filter(|x| x.trim() != "").map(|x| misfit(t, a, x.trim())).find(|x| x.is_some()) ?? None,
+        (_, [a]) if t.structs.get(n).map(|d| d.hides) ?? false => misfit(t, a, text),
+        _ => {
+            if let Some(a) = t.refined.get(n) && let Some(r) = a.refine {
+                if let Some(why) = misfit(t, a.body, text) {
+                    return Some(why)
+                }
+                let size = if r.len { Some(text.len()) } else { word.parse_int() }
+                if let Some(k) = size && (k < (r.lo ?? k) || k > (r.hi ?? k)) {
+                    return Some("{naming.without_module(n)} is{ast.where_text(a).replace(" where", "")}{found}")
+                }
+                if let Some((p, _)) = r.pattern && let Ok(re) = regex.compile(p) && !re.matches(text) {
+                    return Some("expected a text that matches `{p}`{found}")
+                }
+                return None
+            }
+            if let Some(e) = t.enums.get(n) {
+                let plain = |s: Str| s.to_lower().replace("-", "").replace("_", "")
+                let names = e.variants.filter(|v| v.payload.is_empty()).map(|v| v.name)
+                if !names.any(|v| plain(v) == plain(word)) {
+                    return Some("expected one of {names.join(", ")}{found}")
+                }
+            }
+            None
+        },
+    }
+}
+
+test "the names of module settings" {
+    assert_eq(own_name("wm8_settings_Source__read_a0863511"), Some("Source__read_a0863511"))
+    assert_eq(own_name("wm12_std_settings_env"), Some("env"))
+    assert_eq(own_name("wm3_settings_env"), None)
+}

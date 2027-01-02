@@ -1,0 +1,23 @@
+// The settings of a program that runs: its own variables and files.
+use log
+use prop
+use secret
+use settings
+use shape
+
+@derive(shape)
+struct Settings {
+    log_level: log.Level @tag("settings.default=info"),
+    token: secret.Secret[Str],
+    region: Option[Str],
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let s: Settings = settings.env(root.env).dir(root.fs).read(shape.of())?
+    root.stdout.print("{s} {s.token.reveal().len()}")
+    Ok(())
+}
+
+test "values for a property have secrets too" for all (s: Settings) {
+    assert("{s}".contains("token: ***"))
+}

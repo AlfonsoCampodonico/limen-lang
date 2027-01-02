@@ -1,0 +1,11 @@
+# Written by `limen deploy` from the program and limen.toml. Do not edit it: your
+# changes go in ../kustomization.yaml, which it leaves alone.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: orders
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: orders } }
+  policyTypes: [Ingress, Egress]
+  # it listens on nothing, so nothing comes in
+  # it is granted no host, so nothing goes out

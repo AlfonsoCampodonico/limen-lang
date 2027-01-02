@@ -61,6 +61,9 @@ out on iOS.
   A Kubernetes operator builds again in 0.2 to 0.5 s after most edits, where
   it took 1.6 to 3 s. `xs.par_map(f)` is a `map` on every core, and tests can
   try every order of their tasks (`for all orders`).
+- After 0.9.34: settings read into a struct (`use settings`), from variables,
+  mounted Secrets and ConfigMaps, and files, with one error for everything
+  missing or wrong. `limen deploy` writes the Deployment's variables from it.
 - 0.9.33 too: `todo()` for code still to be written. The program builds,
   and a warning says what type goes there.
 - 0.9.33, for operators: a CustomResourceDefinition written from its

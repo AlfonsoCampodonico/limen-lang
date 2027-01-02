@@ -1,0 +1,633 @@
+// A program's settings, read into a struct when it starts: from environment
+// variables, from a directory with a file for each (a ConfigMap or a Secret
+// that Kubernetes mounts), and from YAML, TOML and JSON files.
+//
+//     @derive(shape)
+//     struct Settings {
+//         port: Port @tag("settings.default=8080"),     // type Port = Int where 1..=65535
+//         database: Database,                           // DATABASE_HOST, DATABASE_PASSWORD
+//         workers: Option[Int],
+//     }
+//
+//     @derive(shape)
+//     struct Database { host: Str, password: secret.Secret[Str] }
+//
+//     let s: Settings = settings.env(root.env).file(root.fs, "config.yaml").read(shape.of())?
+//
+// The first source that has a setting gives it, in the order they are
+// written, and then the field's default. One error lists everything that is
+// missing or wrong, and none shows a secret.
+//
+// `limen deploy` finds the struct by the call of `read`, and writes the
+// variables of the Deployment from it (selfhost/wanted.lmn).
+use json
+use regex
+use shape
+use toml
+use yaml
+
+// Where settings are read from. `env`, `dir`, `file` and `values` make one,
+// and its methods of the same names add to it.
+pub struct Source {
+    places: List[Place],
+}
+
+enum Place {
+    Variables(Env),
+    Values(Map[Str, Str]),
+    // a directory: its Fs, its path there, whether it may be missing
+    Files(Fs, Str, Bool),
+    // a file, in the same way, and what reads its text: a value, so that a
+    // program without a file has no YAML or TOML in it
+    Document(Fs, Str, Bool, Parser),
+}
+
+type Parser = fn(Str) -> Result[json.Value, Str]
+
+// The environment variables: `database_url` is DATABASE_URL.
+pub fn env(vars: Env) -> Source {
+    Source { places: [Variables(vars)] }
+}
+
+// A directory with a file for each setting, named as its variable is. ""
+// is the directory that `fs` is.
+pub fn dir(fs: Fs, path: Str = "", optional: Bool = false) -> Source {
+    Source { places: [Files(fs, path, optional)] }
+}
+
+// A file with settings by their fields' keys, as its name ends: .yaml,
+// .yml, .toml or .json.
+pub fn file(fs: Fs, path: Str, optional: Bool = false) -> Source {
+    Source { places: [Document(fs, path, optional, |text| parsed(path, text))] }
+}
+
+// Variables given by the program, for a test:
+// `settings.values([("PORT", "80")])`.
+pub fn values(given: List[(Str, Str)]) -> Source {
+    Source { places: [Values(map(given))] }
+}
+
+pub fn env(self: Source, vars: Env) -> Source {
+    Source { places: self.places + [Variables(vars)] }
+}
+
+pub fn dir(self: Source, fs: Fs, path: Str = "", optional: Bool = false) -> Source {
+    Source { places: self.places + [Files(fs, path, optional)] }
+}
+
+pub fn file(self: Source, fs: Fs, path: Str, optional: Bool = false) -> Source {
+    Source { places: self.places + [Document(fs, path, optional, |text| parsed(path, text))] }
+}
+
+pub fn values(self: Source, given: List[(Str, Str)]) -> Source {
+    Source { places: self.places + [Values(map(given))] }
+}
+
+// What is missing, or wrong.
+struct Problem {
+    missing: Bool,
+    text: Str,
+}
+
+fn bad(text: Str) -> Problem {
+    Problem { missing: false, text }
+}
+
+// The settings, a struct with `@derive(shape)`, or everything that is wrong
+// with them.
+pub fn read[T](self: Source, of: shape.Of[T]) -> Result[T, Str] {
+    let shape.Struct(_, fields) = of.ty else {
+        return Err("settings: settings are a struct with `@derive(shape)`, not {shape.name(of.ty)}")
+    }
+    let mut wrong: List[Problem] = []
+    let mut places: List[Opened] = []
+    for p in self.places {
+        match opened(p) {
+            Ok(Some(o)) => places.push(o),
+            Ok(None) => {},
+            Err(why) => wrong.push(bad(why)),
+        }
+    }
+    let (v, _) = filled(places, fields, "", mut wrong)
+    if wrong.is_empty() {
+        match (of.from)(v) {
+            Ok(x) => {
+                return Ok(x)
+            },
+            // (every value was checked on the way, so this is a type whose
+            // own `from` asks for more)
+            Err(why) => wrong.push(bad(why.replace("shape: ", ""))),
+        }
+    }
+    let note = if wrong.any(|w| w.missing) && places.any(|p| p.has_env()) {
+        "\n(a variable that the program is not granted counts as not set: `--grant env=NAME`, or `env` in limen.toml)"
+    } else { "" }
+    Err(match wrong {
+        [one] => "settings: {one.text}{note}",
+        all => "settings: {all.len()} are missing or wrong\n" + all.map(|w| "  " + w.text).join("\n") + note,
+    })
+}
+
+// ---------- the sources ----------
+
+// A source that has been opened.
+enum Opened {
+    // what gives the text of a variable, by its name
+    Vars(Env),
+    Given(Map[Str, Str]),
+    // what to call the directory, its Fs, its path and the files in it
+    Dir(Str, Fs, Str, Map[Str, Bool]),
+    // what to call the file, what it has at the struct being read, and the
+    // keys that lead there, "database."
+    Doc(Str, Option[json.Value], Str),
+}
+
+fn has_env(self: Opened) -> Bool {
+    match self {
+        Vars(_) => true,
+        _ => false,
+    }
+}
+
+fn opened(p: Place) -> Result[Option[Opened], Str] {
+    match p {
+        Variables(e) => Ok(Some(Vars(e))),
+        Values(m) => Ok(Some(Given(m))),
+        Files(fs, path, optional) => match fs.list(path) {
+            Ok(names) => Ok(Some(Dir(fs.full_path(path) ?? path, fs, path, map(names.map(|n| (n, true)))))),
+            Err(NotFound(_)) if optional => Ok(None),
+            Err(e) => Err("{if path == "" { "the directory" } else { path }}: {e.message()}"),
+        },
+        Document(fs, path, optional, parse) => {
+            let text = match fs.read(path) {
+                Ok(t) => t,
+                Err(NotFound(_)) if optional => {
+                    return Ok(None)
+                },
+                Err(e) => {
+                    return Err("{path}: {e.message()}")
+                },
+            }
+            match parse(text) {
+                Ok(json.Null) => Ok(Some(Doc(path, None, ""))),
+                Ok(json.Obj(fs)) => Ok(Some(Doc(path, Some(json.Obj(fs)), ""))),
+                Ok(v) => Err("{path}: expected settings by their names, found {kind(v)}"),
+                Err(why) => Err("{path}: {why}"),
+            }
+        },
+    }
+}
+
+fn parsed(path: Str, text: Str) -> Result[json.Value, Str] {
+    if path.ends_with(".yaml") || path.ends_with(".yml") {
+        yaml.to_json(yaml.parse(text)?)
+    } else if path.ends_with(".toml") {
+        Ok(of_toml(toml.parse(text)?))
+    } else if path.ends_with(".json") {
+        json.parse(text)
+    } else {
+        Err("the name of a file with settings ends in .yaml, .yml, .toml or .json")
+    }
+}
+
+fn of_toml(v: toml.Value) -> json.Value {
+    match v {
+        toml.Str(s) => json.Str(s),
+        toml.Int(n) => json.Int(n),
+        toml.Float(x) => json.Num(x),
+        toml.Bool(b) => json.Bool(b),
+        toml.Datetime(d) => json.Str(toml.datetime_text(d)),
+        toml.Array(xs) => json.Arr(xs.map(of_toml)),
+        toml.Table(ps) => json.Obj(ps.map(|p| json.field(p.key, of_toml(p.value)))),
+    }
+}
+
+fn some(s: Str) -> Option[Str] {
+    if s == "" { None } else { Some(s) }
+}
+
+// The text a source has for the variable `name`. An empty one is not set, as
+// a shell's `NAME=` and a template's hole leave it.
+fn text_of(self: Opened, name: Str) -> Result[Option[Str], Str] {
+    match self {
+        Vars(e) => Ok(some(e.get(name) ?? "")),
+        Given(m) => Ok(some(m.get(name) ?? "")),
+        Dir(shown, fs, path, names) => {
+            if !names.contains(name) {
+                return Ok(None)
+            }
+            let s = fs.read(if path == "" { name } else { path + "/" + name }).map_error(|e| "{shown}/{name}: {e.message()}")?
+            // the line's end that an editor or `echo` puts after the value
+            let s = if s.ends_with("\r\n") { s.slice(0, s.len() - 2) } else if s.ends_with("\n") { s.slice(0, s.len() - 1) } else { s }
+            Ok(some(s))
+        },
+        Doc(..) => Ok(None),
+    }
+}
+
+// ---------- the struct ----------
+
+// The value of a struct's fields, whose variables start with `prefix`
+// ("DATABASE_"), and whether a source has any of them. What is missing or
+// wrong goes to `wrong`.
+fn filled(places: List[Opened], fields: List[shape.Field], prefix: Str, mut wrong: List[Problem]) -> (shape.Value, Bool) {
+    for p in places {
+        if let Doc(file, Some(json.Obj(given)), at) = p {
+            for g in given {
+                if !fields.any(|f| f.key == g.key) {
+                    wrong.push(bad("{within_file(file)}`{at}{g.key}` is no setting{near(g.key, fields)}"))
+                }
+            }
+        }
+    }
+    let mut out: List[shape.Value] = []
+    let mut any = false
+    for f in fields {
+        let (v, found) = field_value(places, f, prefix, mut wrong)
+        out.push(v)
+        any = any || found
+    }
+    (shape.Fields(out), any)
+}
+
+// The start of a message about a file; "" is one in the middle of one.
+fn within_file(file: Str) -> Str {
+    if file == "" { "" } else { file + ": " }
+}
+
+// ", did you mean `port`?", for a key that one of `fields` differs from in
+// its case, `-` and `_` only.
+fn near(key: Str, fields: List[shape.Field]) -> Str {
+    let plain = |s: Str| s.to_lower().replace("-", "").replace("_", "")
+    match fields.find(|f| plain(f.key) == plain(key) || plain(f.name) == plain(key)) {
+        Some(f) => ", did you mean `{f.key}`?",
+        None => "",
+    }
+}
+
+fn field_value(places: List[Opened], f: shape.Field, prefix: Str, mut wrong: List[Problem]) -> (shape.Value, Bool) {
+    for t in f.tags {
+        if t.starts_with("settings.") && !t.starts_with("settings.default=") && !t.starts_with("settings.name=") {
+            wrong.push(bad("`{f.name}`: there is no tag `{t}`, only `settings.default=VALUE` and `settings.name=NAME`"))
+        }
+    }
+    let name = prefix + (shape.tag(f, "settings.name") ?? f.name.to_upper())
+    // a struct's settings are each on their own
+    match f.ty {
+        shape.Struct(_, inner) => {
+            let inside = into(places, f.key, mut wrong)
+            return filled(inside, inner, name + "_", mut wrong)
+        },
+        // all of them, or none
+        shape.Option([shape.Struct(_, inner)]) => {
+            let mut lacks: List[Problem] = []
+            let places = into(places, f.key, mut wrong)
+            let (v, any) = filled(places, inner, name + "_", mut lacks)
+            if any {
+                wrong = wrong + lacks
+                return (v, true)
+            }
+            // (a key that is no setting, or a default that does not fit, is
+            // wrong all the same)
+            wrong = wrong + lacks.filter(|w| !w.missing)
+            return (shape.Null, false)
+        },
+        _ => {},
+    }
+    let (ty, optional) = match f.ty {
+        shape.Option([t]) => (t, true),
+        t => (t, false),
+    }
+    // looked at even where it is not needed, so that it is found wrong on
+    // the first run
+    let default = match shape.tag(f, "settings.default") {
+        Some(s) => match of_text(ty, s) {
+            Ok(v) => Some(v),
+            Err(why) => {
+                wrong.push(bad("{name}: its default does not fit: {why}"))
+                Some(shape.Null)
+            },
+        },
+        None => None,
+    }
+    for p in places {
+        let got = match p {
+            Doc(file, here, at) => match here.map(|h| h.get(f.key)) {
+                Some(Some(json.Null)) | Some(None) | None => None,
+                Some(Some(v)) => Some(of_json(ty, v).map_error(|why| "{within_file(file)}`{at}{f.key}`{why}")),
+            },
+            _ => match p.text_of(name) {
+                Ok(None) => None,
+                Ok(Some(s)) => Some(of_text(ty, s).map_error(|why| match p {
+                    Dir(shown, _, _, _) => "{shown}/{name}: {why}",
+                    _ => "{name}: {why}",
+                })),
+                Err(why) => Some(Err(why)),
+            },
+        }
+        match got {
+            Some(Ok(v)) => {
+                return (v, true)
+            },
+            Some(Err(why)) => {
+                wrong.push(bad(why))
+                return (shape.Null, true)
+            },
+            None => {},
+        }
+    }
+    match default {
+        Some(v) => (v, false),
+        None => {
+            if !optional {
+                wrong.push(Problem { missing: true, text: unset(places, name, f) })
+            }
+            (shape.Null, false)
+        },
+    }
+}
+
+// `places` inside the key `key` of each file.
+fn into(places: List[Opened], key: Str, mut wrong: List[Problem]) -> List[Opened] {
+    let mut out: List[Opened] = []
+    for p in places {
+        out.push(match p {
+            Doc(file, here, at) => {
+                let inside = match here.map(|h| h.get(key)) {
+                    Some(Some(json.Obj(fs))) => Some(json.Obj(fs)),
+                    Some(Some(json.Null)) | Some(None) | None => None,
+                    Some(Some(v)) => {
+                        wrong.push(bad("{within_file(file)}`{at}{key}`: expected settings by their names, found {kind(v)}"))
+                        None
+                    },
+                }
+                Doc(file, inside, at + key + ".")
+            },
+            _ => p,
+        })
+    }
+    out
+}
+
+// "PORT is not set", and where else it could be. What is there with nothing
+// in it is said to be empty: a key of a Secret can be.
+fn unset(places: List[Opened], name: Str, f: shape.Field) -> Str {
+    let empty = |there: Bool| if there { " (it is empty)" } else { "" }
+    let mut named: Option[Str] = None
+    let mut also: List[(Str, Str)] = []
+    for p in places {
+        match p {
+            Vars(e) => { named = Some(named ?? empty(e.get(name).is_some())) },
+            Given(m) => { named = Some(named ?? empty(m.contains(name))) },
+            Dir(shown, _, _, names) => also.push(("{shown}/{name}", empty(names.contains(name)))),
+            Doc(file, _, at) => also.push(("`{at}{f.key}`{if file == "" { "" } else { " in " + file }}", "")),
+        }
+    }
+    let nor = |more: List[(Str, Str)]| more.map(|a| ", nor {a.0}{a.1}").join("")
+    match named {
+        Some(note) => "{name} is not set{note}" + nor(also),
+        None if also.is_empty() => "{name} is not set",
+        None => "{also[0].0} is not set{also[0].1}" + nor(also.skip(1)),
+    }
+}
+
+// ---------- one value ----------
+
+// What is found, in quotes; a long text only as its start.
+fn quoted(s: Str) -> Str {
+    if s.len() <= 60 {
+        return json.quote(s)
+    }
+    let mut end = 60
+    while end > 0 && s.bytes()[end] / 64 == 2 {
+        end = end - 1
+    }
+    json.quote(s.slice(0, end)) + "..."
+}
+
+fn hidden(t: shape.Type) -> Str {
+    "expected {shape.name(t)}; what was found is not shown, since it is a secret"
+}
+
+// Whether a part of `t` is a secret, so that no text for it is shown.
+fn holds_secret(t: shape.Type) -> Bool {
+    match t {
+        shape.SecretType(_) => true,
+        shape.List(ts) | shape.Option(ts) | shape.Map(ts) | shape.Tuple(ts) => ts.any(holds_secret),
+        shape.Struct(_, fields) => fields.any(|f| holds_secret(f.ty)),
+        _ => false,
+    }
+}
+
+// The value of type `t` that `s`, a variable's text, says.
+fn of_text(t: shape.Type, s: Str) -> Result[shape.Value, Str] {
+    let wanted = |what: Str| Err("expected {what}, {if holds_secret(t) { "and what was found holds a secret" } else { "found " + quoted(s) }}")
+    // numbers and the like may have spaces around them
+    let word = s.trim()
+    match t {
+        shape.StrType => Ok(shape.Str(s)),
+        shape.BytesType => Ok(shape.Bytes(s.to_bytes())),
+        shape.IntType => match word.parse_int() {
+            Some(n) => Ok(shape.Int(n)),
+            None => wanted("a whole number"),
+        },
+        shape.Fixed(size) => match whole(size, word) {
+            Some(n) => Ok(shape.Int(n)),
+            None => wanted(sizes(size)),
+        },
+        shape.FloatType | shape.Float32Type => match word.parse_float() {
+            Some(x) => Ok(shape.Float(x)),
+            None => wanted("a number"),
+        },
+        shape.BoolType => match word.to_lower() {
+            "true" => Ok(shape.Bool(true)),
+            "false" => Ok(shape.Bool(false)),
+            _ => wanted("`true` or `false`"),
+        },
+        shape.SecretType([a]) => match of_text(a, s) {
+            Ok(v) => Ok(v),
+            Err(_) => Err(hidden(a)),
+        },
+        shape.Refined(_, [a], limits) => within(limits, of_text(a, s)?),
+        shape.Option([a]) => of_text(a, s),
+        shape.Enum(_, cs) => named(cs, word),
+        shape.List([a]) => {
+            let mut out: List[shape.Value] = []
+            for part in s.split(",") {
+                if part.trim() != "" {
+                    out.push(of_text(a, part.trim())?)
+                }
+            }
+            Ok(shape.Items(out))
+        },
+        shape.Map([k, a]) => {
+            let mut out: List[shape.Value] = []
+            for part in s.split(",") {
+                if part.trim() == "" {
+                    continue
+                }
+                let Some(i) = part.index_of("=") else {
+                    return wanted("`NAME=VALUE`, and more after commas")
+                }
+                out.push(shape.Items([of_text(k, part.slice(0, i).trim())?, of_text(a, part.slice(i + 1, part.len()).trim())?]))
+            }
+            Ok(shape.Items(out))
+        },
+        _ => Err("{shape.name(t)} cannot be written as one text, only in a file (`settings.file`)"),
+    }
+}
+
+// The value of type `t` that a file has as `v`. An error starts with what
+// is between it and the setting: "[2]: expected ...".
+fn of_json(t: shape.Type, v: json.Value) -> Result[shape.Value, Str] {
+    let wanted = |what: Str| Err(": expected {what}, {if holds_secret(t) { "and what was found holds a secret" } else { "found " + kind(v) }}")
+    match (t, v) {
+        (shape.SecretType([a]), _) => match of_json(a, v) {
+            Ok(x) => Ok(x),
+            Err(_) => Err(": " + hidden(a)),
+        },
+        (shape.Refined(_, [a], limits), _) => within(limits, of_json(a, v)?).map_error(|why| ": " + why),
+        (shape.Option(_), json.Null) => Ok(shape.Null),
+        (shape.Option([a]), _) => of_json(a, v),
+        (shape.List([a]), json.Arr(xs)) => {
+            let mut out: List[shape.Value] = []
+            for (i, x) in xs.with_index() {
+                out.push(of_json(a, x).map_error(|why| "[{i}]{why}")?)
+            }
+            Ok(shape.Items(out))
+        },
+        (shape.Tuple(ts), json.Arr(xs)) if ts.len() == xs.len() => {
+            let mut out: List[shape.Value] = []
+            for (i, x) in xs.with_index() {
+                out.push(of_json(ts[i], x).map_error(|why| "[{i}]{why}")?)
+            }
+            Ok(shape.Fields(out))
+        },
+        (shape.Map([k, a]), json.Obj(fs)) => {
+            let mut out: List[shape.Value] = []
+            for f in fs {
+                let key = of_text(k, f.key).map_error(|why| ": " + why)?
+                out.push(shape.Items([key, of_json(a, f.value).map_error(|why| ".{f.key}{why}")?]))
+            }
+            Ok(shape.Items(out))
+        },
+        // a struct in a list or a map: the file alone has it
+        (shape.Struct(_, fields), json.Obj(_)) => {
+            let mut wrong: List[Problem] = []
+            let (x, _) = filled([Doc("", Some(v), "")], fields, "", mut wrong)
+            match wrong {
+                [] => Ok(x),
+                _ => Err(": " + wrong.map(|w| w.text).join("; ")),
+            }
+        },
+        (shape.BoolType, json.Bool(b)) => Ok(shape.Bool(b)),
+        (shape.StrType | shape.BytesType | shape.Enum(..), json.Str(s)) => of_text(t, s).map_error(|why| ": " + why),
+        (shape.IntType, json.Int(n)) => Ok(shape.Int(n)),
+        (shape.Fixed(size), json.Int(n)) => match whole(size, "{n}") {
+            Some(_) => Ok(shape.Int(n)),
+            None => Err(": expected {sizes(size)}, found {n}"),
+        },
+        (shape.FloatType | shape.Float32Type, json.Int(n)) => Ok(shape.Float(n.to_float())),
+        (shape.FloatType | shape.Float32Type, json.Num(x)) => Ok(shape.Float(x)),
+        // `port: "8080"`, as a template writes it
+        (shape.IntType | shape.Fixed(_) | shape.FloatType | shape.Float32Type | shape.BoolType, json.Str(s)) => of_text(t, s).map_error(|why| ": " + why),
+        (shape.StrType | shape.BytesType, json.Int(_) | json.Num(_) | json.Bool(_)) => wanted("a text, in quotes"),
+        (shape.Tuple(ts), _) => wanted("a list of {ts.len()}"),
+        (shape.List(_), _) => wanted("a list"),
+        (shape.Map(_) | shape.Struct(..), _) => wanted("values by their names"),
+        (shape.IntType, _) => wanted("a whole number"),
+        (shape.Fixed(size), _) => wanted(sizes(size)),
+        (shape.BoolType, _) => wanted("`true` or `false`"),
+        (shape.Enum(_, cs), _) => wanted(choices(cs)),
+        (shape.Again(_), _) => Err(": a type that holds itself cannot be a setting"),
+        _ => wanted(shape.name(t)),
+    }
+}
+
+// The variant without a payload that `word` names, in any case and with `-`
+// or nothing for `_`: `info` for `Info`, `read-only` for `ReadOnly`.
+fn named(cs: List[shape.Case], word: Str) -> Result[shape.Value, Str] {
+    let plain = |s: Str| s.to_lower().replace("-", "").replace("_", "")
+    for (i, c) in cs.with_index() {
+        if c.payload.is_empty() && plain(c.name) == plain(word) {
+            return Ok(shape.Variant(i, []))
+        }
+    }
+    Err("expected {choices(cs)}, found {quoted(word)}")
+}
+
+fn choices(cs: List[shape.Case]) -> Str {
+    "one of " + cs.filter(|c| c.payload.is_empty()).map(|c| c.name).join(", ")
+}
+
+// `v`, if it is within a refined type's limits.
+fn within(l: shape.Limits, v: shape.Value) -> Result[shape.Value, Str] {
+    let ends = |low: Option[Int], high: Option[Int]| match (low, high) {
+        (Some(a), Some(b)) => "from {a} to {b}",
+        (Some(a), None) => "of at least {a}",
+        (None, Some(b)) => "of at most {b}",
+        (None, None) => "",
+    }
+    let out = |n: Int| n < (l.low ?? n) || n > (l.high ?? n)
+    match v {
+        shape.Int(n) if out(n) => Err("expected a whole number {ends(l.low, l.high)}, found {n}"),
+        shape.Str(s) => {
+            if l.len && out(s.len()) {
+                return Err("expected a text {ends(l.low, l.high)} bytes, found {s.len()}")
+            }
+            match l.pattern {
+                Some(p) if !regex.must(p).matches(s) => Err("expected a text that matches `{p}`, found {quoted(s)}"),
+                _ => Ok(v),
+            }
+        },
+        _ => Ok(v),
+    }
+}
+
+// `s` as an integer type of a fixed size; a UInt64 past the largest Int is
+// the Int of the same bits, as in a shape.
+fn whole(size: Str, s: Str) -> Option[Int] {
+    if size == "UInt64" {
+        let digits = s.bytes().skip_while(|c| c == 48)
+        let most = "18446744073709551615"
+        if s == "" || !digits.all(|c| c >= 48 && c <= 57) || digits.len() > most.len() || digits.len() == most.len() && s.slice(s.len() - digits.len(), s.len()) > most {
+            return None
+        }
+        return Some(digits.fold(0, |n, c| n *% 10 +% (c - 48)))
+    }
+    let n = s.parse_int()?
+    let (low, high) = range(size)
+    if n < low || n > high { None } else { Some(n) }
+}
+
+fn range(size: Str) -> (Int, Int) {
+    match size {
+        "Int8" => (-128, 127),
+        "Int16" => (-32768, 32767),
+        "Int32" => (-2147483648, 2147483647),
+        "UInt8" => (0, 255),
+        "UInt16" => (0, 65535),
+        _ => (0, 4294967295),
+    }
+}
+
+fn sizes(size: Str) -> Str {
+    if size == "UInt64" {
+        return "a whole number from 0 to 18446744073709551615"
+    }
+    let (low, high) = range(size)
+    "a whole number from {low} to {high}"
+}
+
+// What a file has, for a message.
+fn kind(v: json.Value) -> Str {
+    match v {
+        json.Null => "null",
+        json.Bool(b) => "{b}",
+        json.Int(n) => "{n}",
+        json.Num(x) => "{x}",
+        json.Str(s) => quoted(s),
+        json.Arr(_) => "a list",
+        json.Obj(_) => "values by their names",
+    }
+}

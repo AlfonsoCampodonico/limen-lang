@@ -681,6 +681,7 @@ for name, caps, why in [("http", ["net", "listen", "clock", "fs"], "server time 
                         ("time", ["clock", "fs"], "within, load_zone"),
                         ("log", ["stdout", "stderr", "clock", "fs"], "to_file"),
                         ("path", ["fs"], "walk"),
+                        ("settings", ["env", "fs"], "what it reads from"),
                         ("uuid", ["rand", "clock"], ""),
                         ("postgres", ["net", "rand"], "SCRAM's nonce"),
                         ("mysql", ["net", "rand"], "the login's encryption"),
@@ -711,7 +712,7 @@ for name, caps, why in [("http", ["net", "listen", "clock", "fs"], "server time 
     got = deps.get(name, {}).get("caps", [])
     ok("std-manifest-" + name, got == caps, "%s: %s, want %s (%s)" % (name, got, caps, why))
 ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "inspect", "prop", "arena", "ui", "quic", "http3", "supervisor", "actor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "nats", "jwt", "vmnet", "grpc", "kafka", "cache"], repr(manifest.get("trust")))
-with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "mysql", "redis", "nats", "kafka", "stream", "websocket", "crypto", "password", "session", "schedule", "jwt", "idempotency", "api", "kube", "http2", "quic", "http3", "grpc", "metrics", "inspect", "trace", "otlp", "ui", "supervisor", "actor", "pubsub", "cache", "mmio"}
+with_caps = {"settings", "http", "sql", "time", "log", "path", "uuid", "postgres", "mysql", "redis", "nats", "kafka", "stream", "websocket", "crypto", "password", "session", "schedule", "jwt", "idempotency", "api", "kube", "http2", "quic", "http3", "grpc", "metrics", "inspect", "trace", "otlp", "ui", "supervisor", "actor", "pubsub", "cache", "mmio"}
 ok("std-manifest-pure", all(n in with_caps or not d.get("caps") for n, d in deps.items()), "the others are pure")
 # the real standard library checks against it, with no limen.toml of the program's
 put("std/main.lmn", "use http\nuse json\n\nfn main(root: Root) {\n    root.stdout.print(http.reason(200))\n}\n")

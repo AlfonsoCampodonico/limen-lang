@@ -1,0 +1,16 @@
+[package]
+name = "orders"
+
+[deploy]
+platforms = ["linux-amd64"]
+
+[deploy.grants]
+fs = "/etc/orders:ro"
+
+[deploy.env]
+REGION = { config = "cluster", key = "region" }
+MODE = "fast"
+
+[deploy.files]
+DATABASE_HOST = { config = "cluster", key = "db" }
+DATABASE_PASSWORD = { secret = "pg" }

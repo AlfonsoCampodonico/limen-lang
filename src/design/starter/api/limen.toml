@@ -30,10 +30,10 @@ live = "/healthz"
 [deploy.grants]
 listen = "0.0.0.0:8080"
 net = "postgres:5432"
-env = ["DATABASE_URL", "LOG_LEVEL"]
 
+# The values of the settings in main.lmn. DATABASE_URL is a secret, so unless a
+# line here says otherwise it comes from the Secret __NAME__.
 [deploy.env]
-DATABASE_URL = { secret = "__NAME__" }
 LOG_LEVEL = "info"
 
 # The labels of the database's pods, when it runs in the cluster too. Without

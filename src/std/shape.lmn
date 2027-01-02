@@ -18,6 +18,7 @@
 // A `Value` is data and nothing else: a type that holds a capability, a
 // function, a channel or a `dyn` value cannot derive `shape`, so no
 // authority passes through one. `limen derive FILE` prints the functions.
+use secret
 
 // The shape of `T`: its description, `to`, which takes a value apart, and
 // `from`, which builds one, or says what does not fit.
@@ -41,6 +42,7 @@ pub struct Of[T] {
 // `Refined` is a refined type (`type Port = Int where 1..=65535`): its
 // name, its base's type, and what `where` says. Its values are its base's,
 // so a library that has nothing to say of ranges reads it as `base(t)`.
+// `SecretType` holds the type of what a `secret.Secret` hides.
 pub enum Type {
     IntType,
     FloatType,
@@ -58,6 +60,7 @@ pub enum Type {
     Enum(Str, List[Case]),
     Again(Str),
     Refined(Str, List[Type], Limits),
+    SecretType(List[Type]),
     ..
 }
 
@@ -92,7 +95,8 @@ pub struct Case {
 // `x` itself, so `Some(None)` reads back as `None`. Every integer type is
 // an `Int`, and a `Float32` a `Float`. A list or a `Simd` is `Items`, a map `Items` of `Items([key, value])`, a
 // struct or a tuple `Fields` in declaration order, an enum `Variant` with
-// the variant's index and what it holds.
+// the variant's index and what it holds. A `secret.Secret`'s value stays
+// one, so that a library cannot write it out without a `reveal()`.
 pub enum Value {
     Null,
     Bool(Bool),
@@ -103,6 +107,7 @@ pub enum Value {
     Items(List[Value]),
     Fields(List[Value]),
     Variant(Int, List[Value]),
+    Secret(secret.Secret[Value]),
     ..
 }
 
@@ -139,6 +144,7 @@ pub fn kind(v: Value) -> Str {
         Value.Items(_) => "items",
         Value.Fields(_) => "fields",
         Value.Variant(_, _) => "a variant",
+        Value.Secret(_) => "a secret",
     }
 }
 
@@ -161,6 +167,7 @@ pub fn name(t: Type) -> Str {
         Type.Enum(n, _) => n,
         Type.Again(n) => n,
         Type.Refined(n, _, _) => n,
+        Type.SecretType(ts) => "Secret[" + ts.map(name).join(", ") + "]",
     }
 }
 
@@ -470,6 +477,25 @@ pub fn option[T](item: Of[T]) -> Of[Option[T]] {
         from: |v: Value| match v {
             Value.Null => Ok(None),
             _ => Ok(Some((item.from)(v)?)),
+        },
+    }
+}
+
+// A `secret.Secret`, read back from a `Secret` or from the value itself, as
+// a library that fills one has it. What does not fit is not shown.
+pub fn secret_of[T](item: Of[T]) -> Of[secret.Secret[T]] {
+    Of {
+        ty: Type.SecretType([item.ty]),
+        to: |x: secret.Secret[T]| Value.Secret(x.map(item.to)),
+        from: |v: Value| {
+            let held = match v {
+                Value.Secret(s) => s.reveal(),
+                _ => v,
+            }
+            match (item.from)(held) {
+                Ok(x) => Ok(secret.hide(x)),
+                Err(_) => Err("shape: expected {name(item.ty)}; what was found is not shown, since it is a secret"),
+            }
         },
     }
 }

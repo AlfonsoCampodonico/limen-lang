@@ -85,7 +85,10 @@ pub fn id(app: package.App, program: Str) -> Str {
 // directory there, which is made when the app starts.
 pub fn grants(dir: Str, toml: List[(Str, Str)], flags: List[Str], on: target.Target) -> Result[List[Str], Str] {
     let system = if on.is_ios() { "iOS" } else { "macOS" }
-    let own = toml.map(|g| if g.0 == "fs" && dir != "" && g.1.starts_with(paths.concat(dir, "")) { "fs=" + g.1.slice(paths.concat(dir, "").len(), g.1.len()) } else { g.0 + "=" + g.1 })
+    let own = toml.map(|g| {
+        let (kind, v) = package.in_manifest(dir, g)
+        kind + "=" + v
+    })
     let all = own + flags
     let (fs, rest) = all.partition(|g| g.starts_with("fs="))
     let folders = rest.filter(|g| g.starts_with("folder="))
@@ -234,6 +237,7 @@ test "an app's grants" {
     let ios = an_app("ios-simulator", "ios")
     let grants = |dir: Str, toml: List[(Str, Str)], flags: List[Str]| grants(dir, toml, flags, ios)
     assert(grants("x", [("ui", "window"), ("fs", "x/data:ro")], []) == Ok(["ui=window", "fs=data:ro"]))
+    assert(grants("x", [("ui", "window"), ("folder", "a=x/a:ro")], []) == Ok(["ui=window", "folder=a=a:ro"]))
     assert(grants("", [], ["ui=window", "fs=a", "fs=."]) == Ok(["ui=window", "fs=."]))
     assert(grants("x", [("ui", "window"), ("fs", "x/../up")], []).is_err())
     assert(grants("", [], ["ui=window", "fs=/tmp"]).is_err())

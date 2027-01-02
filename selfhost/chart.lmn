@@ -69,7 +69,10 @@ fn values(p: manifests.Plan, to: Str, image: Str, crds: Bool) -> Str {
     }
     t = t + "resources:\n" + manifests.resources(d, "  ")
     if !d.env.is_empty() {
-        t = t + "\n# The variables. The program sees no other than these: it is granted them by name.\nenv:" + table(d.env.filter(|e| e.secret == "").map(|e| (e.name, diag.jstr(e.text)))) + "# Those that a Secret has: its name, and the key in it.\nsecrets:" + table(d.env.filter(|e| e.secret != "").map(|e| (e.name, "\{ name: {diag.jstr(e.secret)}, key: {diag.jstr(e.key)} \}")))
+        t = t + "\n# The variables. The program sees no other than these: it is granted them by name.\nenv:" + table(d.env.filter(|e| e.from == cluster.Text).map(|e| (e.name, diag.jstr(e.text)))) + "# Those that a Secret has: its name, and the key in it.\nsecrets:" + table(held(d, cluster.Secret))
+        if d.env.any(|e| e.from == cluster.Config) {
+            t = t + "# Those that a ConfigMap has.\nconfigs:" + table(held(d, cluster.Config))
+        }
     }
     if d.storage != "" {
         t = t + "\nstorage:\n  size: {d.storage}\n  # \"\" for the cluster's own\n  className: \"\"\n"
@@ -85,6 +88,12 @@ fn values(p: manifests.Plan, to: Str, image: Str, crds: Bool) -> Str {
     }
     t = t + "\nnetworkPolicy:\n  enabled: true\n\npodAnnotations: \{\}\nnodeSelector: \{\}\ntolerations: []\naffinity: \{\}\n"
     if p.webhooks { t } else { t + "\n# In place of the name that comes from the release's.\nfullnameOverride: \"\"\n" }
+}
+
+// The variables whose values are in Secrets, or in ConfigMaps, as values.yaml
+// has them.
+fn held(d: cluster.Deploy, from: cluster.From) -> List[(Str, Str)] {
+    d.env.filter(|e| e.from == from).map(|e| (e.name, "\{ name: {diag.jstr(e.of)}, key: {diag.jstr(e.key)}{if e.optional { ", optional: true" } else { "" }} \}"))
 }
 
 fn table(lines: List[(Str, Str)]) -> Str {

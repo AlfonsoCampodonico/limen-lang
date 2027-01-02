@@ -1,0 +1,40 @@
+// A program whose settings come from a ConfigMap and Secrets, as variables
+// and as files: `limen deploy` writes them all from the struct.
+use log
+use secret
+use settings
+use shape
+
+type Port = Int where 1..=65535
+
+@derive(shape)
+enum Mode {
+    Fast,
+    Safe,
+}
+
+@derive(shape)
+struct Database {
+    host: Str,
+    port: Port @tag("settings.default=5432"),
+    password: secret.Secret[Str],
+}
+
+@derive(shape)
+struct Settings {
+    region: Str,
+    mode: Mode @tag("settings.default=safe"),
+    log_level: log.Level @tag("settings.default=info"),
+    workers: Option[Int] @tag("settings.name=NUM_WORKERS"),
+    database: Database,
+    replica: Option[Database],
+    stripe_key: Option[secret.Secret[Str]],
+    session_key: secret.Secret[Str],
+    pod_name: Option[Str],
+}
+
+fn main(root: Root) -> Result[(), dyn Error] {
+    let s: Settings = settings.env(root.env).dir(root.fs, optional: true).read(shape.of())?
+    root.stdout.print("{s}")
+    Ok(())
+}

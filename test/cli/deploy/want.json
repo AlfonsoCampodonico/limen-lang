@@ -24,6 +24,17 @@
       "stdout": "deploy/base and deploy/chart are up to date\n"
     },
     {
+      "name": "settings: deploy/base and deploy/chart have what its struct needs",
+      "run": [
+        "limen",
+        "deploy",
+        "settings/main.lmn",
+        "--check"
+      ],
+      "exit": 0,
+      "stdout": "deploy/base and deploy/chart are up to date\n"
+    },
+    {
       "name": "operator: its test, with the role of the program alone",
       "run": [
         "limen",
@@ -848,6 +859,104 @@
         "kubectl apply"
       ],
       "when": "command -v zig && command -v python3"
+    },
+    {
+      "write": {
+        "mine/limen.toml": "[package]\nname = \"orders\"\n\n[deploy]\nplatforms = [\"linux-amd64\"]\n\n[deploy.grants]\nfs = \"/etc/orders:ro\"\n\n[deploy.env]\nMODE = \"quick\"\nDATABASE_PORT = \"0\"\nSTRIPE_KEY = \"sk_live\"\nREPLICA_HOST = \"r\"\n"
+      }
+    },
+    {
+      "name": "settings: what is missing and what does not fit, all at once",
+      "run": [
+        "sh",
+        "-c",
+        "cp settings/main.lmn mine/ && limen deploy mine/main.lmn --check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "the program would not start in the cluster with these settings:",
+        "REGION",
+        "MODE: expected one of Fast, Safe",
+        "DATABASE_PORT",
+        "STRIPE_KEY",
+        "DATABASE_HOST"
+      ],
+      "stderr_lacks": [
+        "sk_live"
+      ]
+    },
+    {
+      "write": {
+        "mine/limen.toml": "[package]\nname = \"orders\"\n\n[deploy]\nplatforms = [\"linux-amd64\"]\n\n[deploy.grants]\nenv = \"A\"\n\n[deploy.env]\nREGION = { config = \"cluster\" }\nDATABASE_HOST = \"db\"\n\n[deploy.files]\nSESSION_KEY = { secret = \"s\" }\n"
+      }
+    },
+    {
+      "name": "settings: a file without a directory for it",
+      "run": [
+        "sh",
+        "-c",
+        "cp settings/main.lmn mine/ && limen deploy mine/main.lmn --check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "[deploy.files]"
+      ]
+    },
+    {
+      "write": {
+        "mine/limen.toml": "[package]\nname = \"orders\"\n\n[deploy]\nplatforms = [\"linux-amd64\"]\n\n[deploy.grants]\nfs = \"/etc/orders:ro\"\n\n[deploy.env]\nREGION = { config = \"cluster\" }\nDATABASE_HOST = \"db\"\n\n[deploy.files]\nSESSION_KEY = \"s\"\n"
+      }
+    },
+    {
+      "name": "settings: a line of [deploy.files]",
+      "run": [
+        "sh",
+        "-c",
+        "cp settings/main.lmn mine/ && limen deploy mine/main.lmn --check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321",
+        "[deploy.files]"
+      ]
+    },
+    {
+      "write": {
+        "mine/limen.toml": "[package]\nname = \"orders\"\n\n[deploy]\nplatforms = [\"linux-amd64\"]\n\n[deploy.grants]\nfs = \"/etc/orders:ro\"\n\n[deploy.env]\nREGION = { config = \"a\", secret = \"b\" }\n"
+      }
+    },
+    {
+      "name": "settings: a Secret and a ConfigMap at once",
+      "run": [
+        "sh",
+        "-c",
+        "cp settings/main.lmn mine/ && limen deploy mine/main.lmn --check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "E0321"
+      ]
+    },
+    {
+      "write": {
+        "mine/limen.toml": "[package]\nname = \"orders\"\n\n[deploy]\nplatforms = [\"linux-amd64\"]\n\n[deploy.grants]\nfolder = \"settings=/etc/orders:ro\"\n\n[deploy.env]\nREGION = { config = \"cluster\" }\nDATABASE_HOST = \"db\"\n\n[deploy.files]\nSESSION_KEY = { secret = \"s\" }\n"
+      }
+    },
+    {
+      "name": "settings: in a folder",
+      "run": [
+        "sh",
+        "-c",
+        "cp settings/main.lmn mine/ && limen deploy mine/main.lmn --check"
+      ],
+      "exit": 1,
+      "stderr_has": [
+        "deploy/base/workload.yaml is not there"
+      ],
+      "stderr_lacks": [
+        "E0321",
+        "would not start"
+      ]
     }
   ]
 }

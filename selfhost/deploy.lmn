@@ -25,6 +25,7 @@ use oci
 use package
 use paths
 use roles
+use wanted
 
 pub struct Options {
     pub file: Str,
@@ -120,10 +121,7 @@ fn name(self: Project, file: Str) -> Result[Str, Str] {
 fn grants(self: Project) -> List[(Str, Str)] {
     match self.manifest.deploy.grants {
         Some(g) => g,
-        None => {
-            let own = paths.concat(paths.dirname(self.manifest.path), "")
-            self.manifest.grants.map(|g| if g.0 == "fs" && g.1.starts_with(own) { ("fs", g.1.slice(own.len(), g.1.len())) } else { g })
-        },
+        None => self.manifest.grants.map(|g| package.in_manifest(paths.dirname(self.manifest.path), g)),
     }
 }
 
@@ -139,7 +137,7 @@ struct Written {
 }
 
 // `sources` are the files spans are of.
-fn yaml(self: Project, file: Str, asked: roles.Asked, sources: List[diag.Source]) -> Result[Written, Str] {
+fn yaml(self: Project, file: Str, asked: roles.Asked, settings: wanted.Wanted, sources: List[diag.Source]) -> Result[Written, Str] {
     let (d, name) = (self.manifest.deploy, self.name(file)?)
     let place = |span: ast.Span| "{diag.path_of(sources, span.file)}:{diag.line_col(sources, span.file, span.lo).0}"
     if !asked.unknown.is_empty() && asked.in_cluster && d.rules.is_empty() {
@@ -148,7 +146,8 @@ fn yaml(self: Project, file: Str, asked: roles.Asked, sources: List[diag.Source]
     }
     // (the standard library's own come with what it does with them)
     let reads = asked.reads.filter(|r| !diag.path_of(sources, r.1.file).starts_with("<")).map(|r| r.0).distinct()
-    let plan = manifests.Plan { name, deploy: d, grants: self.grants(), in_cluster: asked.in_cluster, webhooks: asked.webhooks, reads, rules: asked.rules, own: asked.own, leases: asked.leases, helm: false }
+    let set = wanted.settled(settings, d, name, |v| manifests.from_pod(v).is_some())?
+    let plan = manifests.Plan { name, deploy: { d with env: set.env }, settings: set.names, left: set.left, grants: self.grants(), in_cluster: asked.in_cluster, webhooks: asked.webhooks, reads, rules: asked.rules, own: asked.own, leases: asked.leases, helm: false }
     let made = manifests.make(plan)?
     let mut files = made.files
     let mut included: List[(Str, Str)] = []
@@ -161,7 +160,7 @@ fn yaml(self: Project, file: Str, asked: roles.Asked, sources: List[diag.Source]
         included.push((short, text))
         files.push((short, "# Copied by `limen deploy` from {path}, which is the one to edit.\n" + text))
     }
-    Ok(Written { name, files, notes: made.notes, plan, included })
+    Ok(Written { name, files, notes: made.notes + set.notes, plan, included })
 }
 
 // The line in kustomization.yaml that says which image, as `had` has it, if
@@ -175,8 +174,8 @@ fn image_line(had: Str, to: Str) -> Option[Str] {
     if same && (line.starts_with("digest: ") || line.starts_with("newTag: ")) { Some(line) } else { None }
 }
 
-pub fn run(self: Project, o: Options, asked: roles.Asked, sources: List[diag.Source]) -> Int {
-    match self.deployed(o, asked, sources) {
+pub fn run(self: Project, o: Options, asked: roles.Asked, settings: wanted.Wanted, sources: List[diag.Source]) -> Int {
+    match self.deployed(o, asked, settings, sources) {
         Ok(_) => 0,
         Err("") => 1,
         Err(why) => {
@@ -186,9 +185,9 @@ pub fn run(self: Project, o: Options, asked: roles.Asked, sources: List[diag.Sou
     }
 }
 
-fn deployed(self: Project, o: Options, asked: roles.Asked, sources: List[diag.Source]) -> Result[(), Str] {
+fn deployed(self: Project, o: Options, asked: roles.Asked, settings: wanted.Wanted, sources: List[diag.Source]) -> Result[(), Str] {
     let d = self.manifest.deploy
-    let w = self.yaml(o.file, asked, sources)?
+    let w = self.yaml(o.file, asked, settings, sources)?
     let to = oci.reference(if d.image == "" { w.name } else { d.image })
     let had = self.fs.read(self.at("deploy/base/kustomization.yaml")) ?? ""
     let kept = image_line(had, to.text())

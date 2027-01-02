@@ -1,0 +1,8 @@
+# Written by `limen deploy`, all but the version, which is yours: raise it for each
+# chart you publish.
+apiVersion: v2
+name: orders
+description: orders, with a policy and a role for what the program may do
+type: application
+version: 0.1.0
+appVersion: "dev"

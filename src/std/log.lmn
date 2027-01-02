@@ -40,10 +40,12 @@
 //     // ... later, from an admin route or a task watching a file:
 //     v.set(log.Debug)
 use hex
+use shape
 use time
 
 // How much a message matters, from least to most. Levels compare in this
-// order: `Warn > Info`.
+// order: `Warn > Info`. It has a shape, so a setting can be one (std `settings`).
+@derive(shape)
 pub enum Level {
     Debug,
     Info,

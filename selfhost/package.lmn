@@ -209,7 +209,7 @@ pub fn brought_by(d: Dep) -> Str {
 
 // what [grants] can grant the program
 fn grant_kinds() -> List[Str] {
-    ["net", "fs", "listen", "env", "exec", "foreign", "ui"]
+    ["net", "fs", "folder", "listen", "env", "exec", "foreign", "ui"]
 }
 
 // what [test] can grant the tests that ask for it
@@ -242,7 +242,7 @@ pub fn parse(file: Int, path: Str, src: Str) -> Result[Manifest, diag.Diag] {
         let known = t.name == "" || ["package", "dependencies", "grants", "test", "trust", "caps", "modules", "embed", "sql", "app"].contains(t.name) || cluster.is_table(t.name)
         if t.array || !known {
             let header = if t.array { "[[{t.name}]]" } else { "[{t.name}]" }
-            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [test], [dependencies], [caps], [modules], [trust], [embed], [sql], [app], [board.NAME], [deploy], [deploy.grants], [deploy.env], [deploy.services] and [deploy.rbac]"))
+            return Err(bad(t.span, "unknown table {header}; limen.toml has [package], [grants], [test], [dependencies], [caps], [modules], [trust], [embed], [sql], [app], [board.NAME], [deploy], [deploy.grants], [deploy.env], [deploy.files], [deploy.services] and [deploy.rbac]"))
         }
         if t.name == "deploy.grants" && m.deploy.grants.is_none() {
             // an empty one grants nothing
@@ -627,6 +627,21 @@ fn app_id_ok(id: Str) -> Bool {
     parts.len() > 1 && parts.all(|p| p != "" && p.bytes().all(|c| (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45))
 }
 
+// A grant of limen.toml in `dir` as limen.toml has it: an `fs` or a `folder`
+// one names a directory from there, where `grant` has put `dir` before it.
+pub fn in_manifest(dir: Str, g: (Str, Str)) -> (Str, Str) {
+    let own = paths.concat(dir, "")
+    let short = |v: Str| if dir != "" && v.starts_with(own) { v.slice(own.len(), v.len()) } else { v }
+    match g {
+        ("fs", v) => ("fs", short(v)),
+        ("folder", v) => {
+            let i = (v.index_of("=") ?? -1) + 1
+            ("folder", v.slice(0, i) + short(v.slice(i, v.len())))
+        },
+        _ => g,
+    }
+}
+
 // A line of [grants]: its (kind, value) pairs.
 fn grant(kind: Str, v: tables.Value, span: ast.Span, dir: Str, before: List[(Str, Str)]) -> Result[List[(Str, Str)], diag.Diag] {
     let bad = |message: Str| diag.error("E0321", span, message)
@@ -652,13 +667,26 @@ fn grant(kind: Str, v: tables.Value, span: ast.Span, dir: Str, before: List[(Str
     }
     // an fs directory is relative to the manifest, its `:ro` kept; `args` is
     // the files the command line names
-    let values = if kind != "fs" {
-        values
-    } else {
-        values.map(|v| {
-            let (d, ro) = if v.ends_with(":ro") { (v.slice(0, v.len() - 3), ":ro") } else { (v, "") }
-            (if paths.is_relative(d) && d != "args" { paths.concat(dir, d) } else { d }) + ro
-        })
+    let from_here = |v: Str| {
+        let (d, ro) = if v.ends_with(":ro") { (v.slice(0, v.len() - 3), ":ro") } else { (v, "") }
+        (if paths.is_relative(d) && d != "args" { paths.concat(dir, d) } else { d }) + ro
+    }
+    if kind == "folder" {
+        let names = values.map(|v| v.slice(0, v.index_of("=") ?? 0))
+        if names.contains("") || values.any(|v| v.ends_with("=") || v.ends_with("=:ro")) {
+            return Err(bad("a folder grant is NAME=DIR, or NAME=DIR:ro: \"settings=/etc/app:ro\""))
+        }
+        if names.any(|n| names.count(|m| m == n) > 1) {
+            return Err(bad("two folder grants have the same name"))
+        }
+    }
+    let values = match kind {
+        "fs" => values.map(from_here),
+        "folder" => values.map(|v| {
+            let i = v.index_of("=") ?? 0
+            v.slice(0, i + 1) + from_here(v.slice(i + 1, v.len()))
+        }),
+        _ => values,
     }
     if values.any(|v| v == "") {
         return Err(bad("a grant cannot be empty"))

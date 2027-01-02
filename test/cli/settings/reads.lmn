@@ -1,0 +1,191 @@
+// What std `settings` reads, and the one error that lists everything wrong.
+use secret
+use settings
+use shape
+
+type Port = Int where 1..=65535
+type Name = Str where len 1..=20, matches "[a-z]+"
+
+@derive(shape)
+struct Database {
+    host: Str,
+    port: Port @tag("settings.default=5432"),
+    password: secret.Secret[Str],
+}
+
+@derive(shape)
+struct Route {
+    path: Str,
+    to: List[Str],
+    weight: Option[Int],
+}
+
+@derive(shape)
+struct Settings {
+    port: Port @tag("settings.default=8080"),
+    name: Option[Name],
+    level: Level @key("logLevel") @tag("settings.default=info"),
+    database: Database,
+    replica: Option[Database],
+    workers: UInt8 @tag("settings.default=4", "settings.name=NUM_WORKERS"),
+    ratio: Float @tag("settings.default=0.5"),
+    hosts: List[Str] @tag("settings.default="),
+    labels: Map[Str, Int] @tag("settings.default=a=1, b=2"),
+    routes: Option[List[Route]],
+    pin: Option[secret.Secret[Int]],
+    debug: Bool @tag("settings.default=false"),
+}
+
+@derive(shape)
+enum Level {
+    Debug,
+    Info,
+    ReadOnly,
+}
+
+fn load(s: settings.Source) -> Result[Settings, Str] {
+    s.read(shape.of())
+}
+
+fn good[T, E](r: Result[T, E]) -> T {
+    r ?? panic("an error")
+}
+
+fn wrong(s: settings.Source) -> Str {
+    load(s).err() ?? "nothing is wrong"
+}
+
+// What every struct here needs.
+fn enough() -> settings.Source {
+    settings.values([("DATABASE_HOST", "db"), ("DATABASE_PASSWORD", "hunter2")])
+}
+
+test "variables, and the defaults of the others" {
+    let given = [("DATABASE_HOST", "db"), ("DATABASE_PASSWORD", "hunter2"), ("LEVEL", "read-only"), ("HOSTS", "a, b,"), ("PIN", "12"), ("DEBUG", "TRUE"), ("NUM_WORKERS", " 7 ")]
+    let s = good(load(settings.values(given)))
+    assert_eq("{s}", """
+        Settings \{ port: 8080, name: None, level: ReadOnly, database: Database \{ host: "db", port: 5432, password: *** }, replica: None, workers: 7, ratio: 0.5, hosts: ["a", "b"], labels: \{"a": 1, "b": 2}, routes: None, pin: Some(***), debug: true }
+        """)
+    assert_eq(s.database.password.reveal(), "hunter2")
+}
+
+test "everything wrong is in one error, and no secret is" {
+    let given = [("PORT", "99999"), ("NAME", "Web"), ("NUM_WORKERS", "300"), ("LEVEL", "loud"), ("PIN", "abcd"), ("REPLICA_HOST", "r"), ("DEBUG", "yes"), ("LABELS", "x"), ("ROUTES", "q"), ("DATABASE_HOST", "")]
+    assert_eq(wrong(settings.values(given)), """
+        settings: 11 are missing or wrong
+          PORT: expected a whole number from 1 to 65535, found 99999
+          NAME: expected a text that matches `[a-z]+`, found "Web"
+          LEVEL: expected one of Debug, Info, ReadOnly, found "loud"
+          DATABASE_HOST is not set (it is empty)
+          DATABASE_PASSWORD is not set
+          REPLICA_PASSWORD is not set
+          NUM_WORKERS: expected a whole number from 0 to 255, found "300"
+          LABELS: expected `NAME=VALUE`, and more after commas, found "x"
+          ROUTES: Route cannot be written as one text, only in a file (`settings.file`)
+          PIN: expected Int; what was found is not shown, since it is a secret
+          DEBUG: expected `true` or `false`, found "yes"
+        """)
+}
+
+test "an optional struct is there when one of its settings is" {
+    let s = good(load(enough().values([("REPLICA_HOST", "r"), ("REPLICA_PASSWORD", "x")])))
+    assert_eq("{s.replica}", "Some(Database \{ host: \"r\", port: 5432, password: *** })")
+    assert(good(load(enough())).replica.is_none())
+}
+
+test "a directory with a file for each, as Kubernetes mounts a Secret" (fs: virtual Fs) {
+    good(fs.make_dir("s"))
+    good(fs.make_dir("s/..data"))
+    good(fs.write("s/DATABASE_PASSWORD", "hunter2\n"))
+    good(fs.write("s/DATABASE_HOST", "two\n\n"))
+    good(fs.write("s/LEVEL", "debug"))
+    good(fs.write("s/PORT", ""))
+    let s = good(load(settings.values([("LEVEL", "info")]).dir(fs, "s")))
+    assert_eq(s.database.password.reveal(), "hunter2")
+    // one line's end is the file's, and no more
+    assert_eq(s.database.host, "two\n")
+    // the first source that has it
+    assert(s.level == Info)
+    assert_eq(s.port, 8080)
+}
+
+test "a file, in YAML, TOML and JSON" (fs: virtual Fs) {
+    good(fs.write("a.yaml", "logLevel: read_only\ndatabase:\n  host: db\n  password: x\nport: '81'\nratio: 2\nroutes:\n  - path: /a\n    to: [x, y]\nlabels: \{z: 9}\nreplica:\n"))
+    good(fs.write("a.toml", "logLevel = 'ReadOnly'\nport = 81\nratio = 2.0\nlabels = \{ z = 9 }\nroutes = [\{ path = '/a', to = ['x', 'y'] }]\n[database]\nhost = 'db'\npassword = 'x'\n"))
+    good(fs.write("a.json", """
+        \{"logLevel": "readonly", "port": 81, "ratio": 2, "labels": \{"z": 9}, "routes": [\{"path": "/a", "to": ["x", "y"]}], "database": \{"host": "db", "password": "x"}}
+        """))
+    let want = """
+        Settings \{ port: 81, name: None, level: ReadOnly, database: Database \{ host: "db", port: 5432, password: *** }, replica: None, workers: 4, ratio: 2.0, hosts: [], labels: \{"z": 9}, routes: Some([Route \{ path: "/a", to: ["x", "y"], weight: None }]), pin: None, debug: false }
+        """
+    for name in ["a.yaml", "a.toml", "a.json"] {
+        assert_eq("{good(load(settings.file(fs, name)))}", want)
+    }
+}
+
+test "what is wrong in a file, and where" (fs: virtual Fs) {
+    good(fs.write("c.yaml", "port: 0\nlogLevl: info\nlog_level: info\ndatabase:\n  host: 3\n  prt: 1\n  password: [hunter2]\nroutes:\n  - path: /a\n    to: [x, 3]\n"))
+    assert_eq(wrong(settings.file(fs, "c.yaml")), """
+        settings: 7 are missing or wrong
+          c.yaml: `logLevl` is no setting
+          c.yaml: `log_level` is no setting, did you mean `logLevel`?
+          c.yaml: `port`: expected a whole number from 1 to 65535, found 0
+          c.yaml: `database.prt` is no setting
+          c.yaml: `database.host`: expected a text, in quotes, found 3
+          c.yaml: `database.password`: expected Str; what was found is not shown, since it is a secret
+          c.yaml: `routes`[0]: `to`[1]: expected a text, in quotes, found 3
+        """)
+    good(fs.write("list.json", "[1]"))
+    good(fs.write("x.ini", "a=1"))
+    assert_eq(wrong(enough().file(fs, "list.json")), "settings: list.json: expected settings by their names, found a list")
+    assert_eq(wrong(enough().file(fs, "x.ini")), "settings: x.ini: the name of a file with settings ends in .yaml, .yml, .toml or .json")
+}
+
+test "every place a missing one could be" (fs: virtual Fs) {
+    good(fs.write("a.toml", "workers = 7\n[database]\nhost = 'h'\n"))
+    good(fs.make_dir("s"))
+    good(fs.write("s/DATABASE_PASSWORD", "\n"))
+    let from = settings.values([]).dir(fs, "s").file(fs, "a.toml").file(fs, "none.json", optional: true)
+    assert_eq(wrong(from), "settings: DATABASE_PASSWORD is not set, nor s/DATABASE_PASSWORD (it is empty), nor `database.password` in a.toml")
+    assert_eq(wrong(settings.dir(fs, "s")), "settings: 2 are missing or wrong\n  s/DATABASE_HOST is not set\n  s/DATABASE_PASSWORD is not set (it is empty)")
+    // what need not be there, and what must
+    assert(load(enough().dir(fs, "gone", optional: true)).is_ok())
+    assert(wrong(enough().dir(fs, "gone")).starts_with("settings: gone: "))
+    assert(wrong(enough().file(fs, "gone.yaml")).starts_with("settings: gone.yaml: "))
+}
+
+@derive(shape)
+struct Odd {
+    a: Int @tag("settings.default=many"),
+    b: UInt64 @tag("settings.defalt=1"),
+}
+
+test "tags that say something wrong, and the ends of UInt64" {
+    let odd = |b: Str| {
+        let r: Result[Odd, Str] = settings.values([("B", b)]).read(shape.of())
+        r.err() ?? ""
+    }
+    assert_eq(odd("18446744073709551615"), """
+        settings: 2 are missing or wrong
+          A: its default does not fit: expected a whole number, found "many"
+          `b`: there is no tag `settings.defalt=1`, only `settings.default=VALUE` and `settings.name=NAME`
+        """)
+    assert(odd("18446744073709551616").contains("B: expected a whole number from 0 to 18446744073709551615"))
+    let r: Result[Str, Str] = settings.values([]).read(shape.of())
+    assert_eq(r.err() ?? "", "settings: settings are a struct with `@derive(shape)`, not Str")
+}
+
+type Owner = distinct Int
+
+@derive(shape)
+struct More {
+    every: Int[ms] @tag("settings.default=5000"),
+    owner: Owner,
+}
+
+test "a number with a unit, and a distinct type" {
+    let r: Result[More, Str] = settings.values([("OWNER", "7")]).read(shape.of())
+    let m = good(r)
+    assert_eq(m.every, 5s)
+    assert_eq("{m.owner}", "7")
+}

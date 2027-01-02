@@ -55,6 +55,7 @@ toml = { path = ".", caps = [] }
 bigint = { path = ".", caps = [] }
 decimal = { path = ".", caps = [] }
 shape = { path = ".", caps = [] }
+settings = { path = ".", caps = ["env", "fs"] }
 metrics = { path = ".", caps = ["clock"] }
 inspect = { path = ".", caps = ["listen", "clock"] }
 trace = { path = ".", caps = ["net", "clock", "rand", "stdout", "stderr", "fs"] }

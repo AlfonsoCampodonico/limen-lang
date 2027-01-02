@@ -8,8 +8,19 @@ use http
 use log
 use metrics
 use postgres
+use secret
+use settings
+use shape
 use store
 use uuid
+
+// What the environment says: DATABASE_URL and LOG_LEVEL. `limen deploy` gives
+// the program these in a cluster too.
+@derive(shape)
+struct Settings {
+    database_url: secret.Secret[Str],
+    log_level: log.Level @tag("settings.default=info"),
+}
 
 type Handler = fn(http.Request) -> http.Response
 
@@ -37,11 +48,10 @@ fn logged(l: log.Logger, clock: Clock, rand: Rand, next: Handler) -> Handler {
 
 fn main(root: Root) -> Result[(), dyn Error] {
     let clock = root.clock
-    let level = log.parse_level(root.env.get("LOG_LEVEL") ?? "info")? "LOG_LEVEL"
-    let l = log.to_stdout(root.stdout).json().with_clock(clock).level(level)
-    let address = root.env.get("DATABASE_URL")? "DATABASE_URL is not set: README.md has how to start a Postgres and what to set"
+    let s: Settings = settings.env(root.env).read(shape.of())? "README.md has how to start a Postgres and what to set"
+    let l = log.to_stdout(root.stdout).json().with_clock(clock).level(s.log_level)
 
-    let db = postgres.pool(root.net, root.rand, address, 8)? "connecting to the database"
+    let db = postgres.pool(root.net, root.rand, s.database_url.reveal(), 8)? "connecting to the database"
     let ran = postgres.using(db, store.migrate)? "bringing the tables up to date"
     for name in ran {
         l.field("file", name).info("migration")

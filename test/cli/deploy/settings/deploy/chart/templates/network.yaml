@@ -1,0 +1,13 @@
+# Written by `limen deploy` from the program and limen.toml. Do not edit it: what an
+# installation changes is in ../values.yaml.
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "orders.name" . }}
+spec:
+  podSelector: { matchLabels: { app.kubernetes.io/name: orders, app.kubernetes.io/instance: {{ .Release.Name | quote }} } }
+  policyTypes: [Ingress, Egress]
+  # it listens on nothing, so nothing comes in
+  # it is granted no host, so nothing goes out
+{{- end }}

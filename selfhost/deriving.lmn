@@ -319,6 +319,10 @@ fn shape_in(t: Tables, q: Str, params: List[(Str, Str)], seen: List[Str], path: 
                 let check = if a.refine.map(|r| r.limited()) ?? true { "$from" } else { "$check" }
                 return Ok(call(sp, "{q}.limited", [ex(sp, EStr([SPLit(naming.without_module(n))])), limits(q, sp, a), base, ex(sp, EVar(n + check)), ex(sp, EVar(n + "$to"))]))
             }
+            // std's `secret.Secret`, whose field no other module reads
+            if let ([a], Some(s)) = (args, t.structs.get(n)) && s.hides {
+                return Ok(call(sp, "{q}.secret_of", [shape_in(t, q, params, seen, path, sp, a)?]))
+            }
             // a struct or an enum with `@derive(shape)`, and what its parts lack
             let lacks: Option[List[(Str, ast.TyExpr, Lack)]] = match (t.structs.get(n), t.enums.get(n)) {
                 (Some(s), _) if has("shape", s.derive) => if seen.contains(n) { Some([]) } else { Some(shapeless_fields(t, s, [n] + seen, sp)) },

@@ -181,7 +181,7 @@
       "exit": 1,
       "stdout_has": [
         "/deploy/*.oci.tar",
-        "secret = \"shop-api\""
+        "from the Secret shop-api"
       ],
       "stdout_lacks": [
         "__NAME__"
