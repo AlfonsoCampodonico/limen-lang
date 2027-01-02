@@ -19,6 +19,7 @@ uses beside it, and want.json, what it must give:
   native_only  true: not run through `limen eval` (too slow interpreted)
   board_stdout  what it prints on a microcontroller (--target qemu-m33 or qemu-rv32), where
           that is not `stdout`: a program with `@os("bare")` parts
+  vm_stdout  the same for a virtual machine's kernel (--target vm-x86_64)
   blocks  true: a case about the memory the runtime keeps to use again, of
           which it keeps none under a sanitizer. So with --asan it is built
           without, and `tsan` checks the threads that share that memory
@@ -379,6 +380,8 @@ class Runner:
             want = dict(want, stdout=want.get("board_stdout", want.get("stdout")))
         else:
             r, problem = self.run_native(case, want, self.env if want.get("blocks") else self.native_env, "bin")
+            if self.opts.target == VM:
+                want = dict(want, stdout=want.get("vm_stdout", want.get("stdout")))
         if problem and self.target and ("links foreign libraries" in problem or "cannot download OpenSSL" in problem or "has no C libraries" in problem or "has no SQLite" in problem or "error[E0169]" in problem or problem == NO_FILES):
             self.left_out += 1
             return []
