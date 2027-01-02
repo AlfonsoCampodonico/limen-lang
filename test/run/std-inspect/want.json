@@ -4,6 +4,7 @@
   "grants": [],
   "args": [],
   "stdout": "one at a time: true\nthe CPU is in fib: true\nas a table: true\nfor pprof: true\none worked: true\nthe lines are held: true\nby lines: true\nall of them: true\nand given back: true\nfive wait: true\nhere: true\nnone for an hour: true\n/debug/: true\n/debug/tasks: true\n/debug/memory: true\n/debug/cpu: true\n400 seconds is a whole number of seconds, 1 to 300\n\nprofile?seconds=1: true\nheap: true\ngoroutine: true\n",
+  "vm_stdout": "one at a time: true\nthere are no reports on a program of this kind\none worked: true\nthe lines are held: false\nby lines: false\nall of them: true\nand given back: true\nfive wait: false\nhere: false\nnone for an hour: true\n/debug/: true\n/debug/tasks: false\n/debug/memory: false\n/debug/cpu: false\n400 seconds is a whole number of seconds, 1 to 300\n\nprofile?seconds=1: false\nheap: true\ngoroutine: true\n",
   "stderr": "",
   "exit": 0
 }
