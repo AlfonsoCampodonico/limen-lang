@@ -1,0 +1,491 @@
+// Keeping what takes a while to get, and getting it once however many want it
+// at the same moment.
+//
+//     let todos: cache.Cache[Int, Todo] = cache.new(root.clock, ttl: 1min)
+//
+//     // in any task
+//     let t = todos.get(id, || find_todo(db, id))?
+//
+//     // after a change
+//     todos.remove(id)?
+//
+// When a thousand requests miss the same key, one of them asks the database,
+// and the others wait for what it gets. An error goes to all who waited and is
+// not kept, so the next `get` tries again. If the task that asks is cancelled,
+// because its own request ran out of time for instance, one of those that
+// wait asks in its place.
+//
+// What is kept is in memory. `behind` puts a store that several copies of the
+// program share, such as Redis, between it and the database.
+use time
+
+// Keeps a cancellation from stopping the task, except where it waits, until it
+// is called with -1: for a `defer` that must not be cut short when the task is
+// cancelled while it runs.
+foreign "limen" {
+    fn limen_hold(n: Int)
+}
+
+// Values of type `V` by a key. It is shared, not copied, as a channel is.
+pub struct Cache[K, V] {
+    now: fn() -> Int[ms],
+    // what is kept for a key, if it is not too old
+    look: fn(K) -> Option[V],
+    // joins the load of a key, or makes it this one
+    join: fn(K, Load[V]) -> Turn[V],
+    // whether this load is still the one for the key, and the end of that
+    current: fn(K, Int) -> Bool,
+    leave: fn(K, Int),
+    // keeps a value: with the number of a load only if that is still the one
+    // for the key, and without in its place
+    keep: fn(K, V, Option[Int]) -> Int[ms],
+    // forgets a key, and has a load of it that is under way not be kept
+    forget: fn(K),
+    forget_all: fn(),
+    count: fn() -> Int,
+    load: fn() -> Load[V],
+    far: Option[Far[K, V]],
+}
+
+// Where values are kept outside the program, as texts: `redis.cache(pool)`,
+// or one of your own.
+pub struct Store {
+    pub get: fn(Str) -> Result[Option[Str], IoError],
+    // the time is how long it is to be kept
+    pub set: fn(Str, Str, Int[ms]) -> Result[(), IoError],
+    pub remove: fn(Str) -> Result[(), IoError],
+}
+
+// The store behind a cache, with a limit on the time each call may take.
+struct Far[K, V] {
+    get: fn(K) -> Option[V],
+    set: fn(K, V) -> Result[(), IoError],
+    remove: fn(K) -> Result[(), IoError],
+    report: fn(IoError),
+}
+
+// What a load came to, and until when it is good.
+type Got[V] = (Result[V, IoError], Int[ms])
+
+// One load of a key. `wait` is until it has ended, and `got` is `None` then if
+// the task was cancelled.
+struct Load[V] {
+    id: Int,
+    wait: fn(),
+    end: fn(),
+    got: fn() -> Option[Got[V]],
+    set: fn(Got[V]),
+}
+
+enum Turn[V] {
+    // somebody was quicker
+    There(V),
+    Mine,
+    Theirs(Load[V]),
+}
+
+struct Entry[V] {
+    value: V,
+    until: Int[ms],
+    // notes that it was used at this turn, and gives the turn it was last
+    // used at: with 0 only the latter
+    used: fn(Int) -> Int,
+}
+
+// A part of the cache. There are many, as adding to one copies it.
+struct Part[K, V] {
+    kept: Map[K, Entry[V]],
+    loads: Map[K, Load[V]],
+}
+
+// An empty cache, whose values are kept for `ttl` after they were loaded.
+//
+// It holds `max` values at most. When there is no room for another, those that
+// are too old go, or else the one not used for the longest time. A large cache
+// does this in parts of 64 or more, so one that is nearly full may let go of
+// something a little early.
+pub fn new[K: Key, V](clock: Clock, ttl: Int[ms], max: Int = 10000) -> Cache[K, V] {
+    if ttl <= 0ms || max < 1 {
+        panic("cache: a value is kept for more than 0 ms and there is room for 1 or more, not {ttl} ms and {max}")
+    }
+    // so that the sum with the time fits
+    let ttl = ttl.min(1000000d)
+    let mut n = 1
+    while max / (n * 2) >= 64 && n < 65536 { n = n * 2 }
+    let room = max / n
+    let parts: List[Shared[Part[K, V]]] = (0..<n).map(|_| shared(Part { kept: map(), loads: map() }))
+    let turns = (0..<n).map(|_| atomic(1))
+    let ids = atomic(0)
+
+    let fresh = |e: Option[Entry[V]], turn: Atomic| match e {
+        Some(e) if e.until > clock.now_ms() => {
+            // one that is used again and again was the last one already, and
+            // then the tasks that read it write nothing
+            let t = turn.get()
+            if (e.used)(0) != t {
+                (e.used)(turn.add(1));
+            }
+            Some(e.value)
+        },
+        _ => None,
+    }
+    let forget = |k: K| {
+        let p = parts[place(k, n)]
+        let now = p.get()
+        if now.kept.contains(k) || now.loads.contains(k) {
+            p.update(|p| Part { kept: without(p.kept, k), loads: without(p.loads, k) });
+        }
+    }
+    Cache {
+        now: || clock.now_ms(),
+        look: |k| {
+            let i = place(k, n)
+            fresh(parts[i].get().kept.get(k), turns[i])
+        },
+        join: |k, mine| {
+            let i = place(k, n)
+            let now = clock.now_ms()
+            let p = parts[i].update(|p| {
+                let there = match p.kept.get(k) {
+                    Some(e) => e.until > now,
+                    None => false,
+                }
+                if there || p.loads.contains(k) {
+                    return p
+                }
+                let mut loads = p.loads
+                loads[k] = mine
+                { p with loads }
+            })
+            match p.loads.get(k) {
+                Some(l) if l.id == mine.id => Mine,
+                theirs => match (fresh(p.kept.get(k), turns[i]), theirs) {
+                    (Some(v), _) => There(v),
+                    (None, Some(l)) => Theirs(l),
+                    // it got too old just now
+                    (None, None) => Theirs(mine),
+                },
+            }
+        },
+        current: |k, id| match parts[place(k, n)].get().loads.get(k) {
+            Some(l) => l.id == id,
+            None => false,
+        },
+        leave: |k, id| {
+            let p = parts[place(k, n)]
+            let ours = |p: Part[K, V]| match p.loads.get(k) {
+                Some(l) => l.id == id,
+                None => false,
+            }
+            if ours(p.get()) {
+                p.update(|p| if ours(p) { { p with loads: without(p.loads, k) } } else { p });
+            }
+        },
+        keep: |k, value, id| {
+            let i = place(k, n)
+            let now = clock.now_ms()
+            let until = now + ttl
+            let last = atomic(turns[i].add(1))
+            let used = |t: Int| {
+                if t != 0 {
+                    last.set(t)
+                }
+                last.get()
+            }
+            let e = Entry { value, until, used }
+            parts[i].update(|p| match (id, p.loads.get(k)) {
+                (None, _) => Part { kept: added(p.kept, k, e, room, now), loads: without(p.loads, k) },
+                (Some(id), Some(l)) if l.id == id => { p with kept: added(p.kept, k, e, room, now) },
+                _ => p,
+            })
+            until
+        },
+        forget,
+        forget_all: || {
+            for p in parts { p.set(Part { kept: map(), loads: map() }) }
+        },
+        count: || parts.map(|p| p.get().kept.len()).sum(),
+        load: || {
+            let got: Shared[Option[Got[V]]] = shared(None)
+            let over: Chan[()] = channel(0)
+            Load {
+                id: ids.add(1),
+                wait: || {
+                    let _ = over.recv()
+                },
+                end: || over.close(),
+                got: || got.get(),
+                set: |g| got.set(Some(g)),
+            }
+        },
+        far: None,
+    }
+}
+
+// The same cache with `store` behind it, for several copies of a program: a
+// value that is not in memory is looked for there, and only then loaded, and
+// one that was loaded is put there for `ttl`. So it can be as old as this
+// `ttl` and that of the cache together.
+//
+//     let todos = cache.new(root.clock, ttl: 10s).behind(
+//         root.clock, redis.cache(pool), "todos", ttl: 10min,
+//         encode: |t| json.encode(t),
+//         decode: |s| json.decode(s),
+//         report: |e| log.warn(e.message()),
+//     )
+//
+// `name` keeps the keys of one cache apart from another's in the same store.
+//
+// `get` goes on without the store when that fails, or takes longer than
+// `wait`, and tells `report`. It does the same with a text that `decode`
+// refuses, which another version of the program may have put there.
+pub fn behind[K: Key, V](
+    self: Cache[K, V],
+    clock: Clock,
+    store: Store,
+    name: Str,
+    ttl: Int[ms],
+    encode: fn(V) -> Str,
+    decode: fn(Str) -> Result[V, Str],
+    report: fn(IoError),
+    wait: Int[ms] = 500ms,
+) -> Cache[K, V] {
+    if ttl <= 0ms {
+        panic("cache: a value is kept for more than 0 ms, not {ttl}")
+    }
+    if name.contains(":") {
+        panic("cache: a name has no `:`, which comes between it and the key, and `{name}` does")
+    }
+    let key = |k: K| "{name}:{k}"
+    let far = Far {
+        get: |k| match time.within(clock, wait, || (store.get)(key(k))) {
+            Ok(Some(text)) => match decode(text) {
+                Ok(v) => Some(v),
+                Err(why) => {
+                    report(Failed("cache: {key(k)}: {why}"))
+                    None
+                },
+            },
+            Ok(None) => None,
+            Err(e) => {
+                report(e)
+                None
+            },
+        },
+        set: |k, v| {
+            let text = encode(v)
+            time.within(clock, wait, || (store.set)(key(k), text, ttl))
+        },
+        remove: |k| time.within(clock, wait, || (store.remove)(key(k))),
+        report,
+    }
+    { self with far: Some(far) }
+}
+
+// What is kept for `key`, or else what `load` gives, which is then kept.
+//
+// While one task loads a key, others that want it wait for that one and get
+// the same, an error too. Errors are not kept. If `load` panics the panic goes
+// on in its own task, and those that wait get an error.
+//
+// If its task is cancelled, one of those that wait calls its own `load`. A
+// `load` must not `get` its own key, as it would wait for itself.
+pub fn get[K: Key, V](self: Cache[K, V], key: K, load: fn() -> Result[V, IoError]) -> Result[V, IoError] {
+    if let Some(v) = (self.look)(key) {
+        return Ok(v)
+    }
+    let began = (self.now)()
+    while true {
+        let mine = (self.load)()
+        // it has to be there before others can see `mine`, since this task
+        // may be cancelled at any moment
+        defer {
+            limen_hold(1)
+            (self.leave)(key, mine.id)
+            limen_hold(-1)
+        }
+        match self.turn(key, mine, began, load) {
+            Done(r) => {
+                return r
+            },
+            // nobody waits for this
+            Loaded(v) => {
+                self.hand_on(key, mine.id, v)
+                return Ok(v)
+            },
+            Again => (),
+        }
+    }
+    panic("cache: unreachable")
+}
+
+enum Step[V] {
+    Done(Result[V, IoError]),
+    // from `load`, and not from the store
+    Loaded(V),
+    Again,
+}
+
+fn turn[K: Key, V](self: Cache[K, V], key: K, mine: Load[V], began: Int[ms], load: fn() -> Result[V, IoError]) -> Step[V] {
+    defer {
+        limen_hold(1)
+        // a cancelled one makes place for the next before it wakes them
+        if (mine.got)().is_none() {
+            (self.leave)(key, mine.id)
+        }
+        (mine.end)()
+        limen_hold(-1)
+    }
+    match (self.join)(key, mine) {
+        There(v) => Done(Ok(v)),
+        Theirs(l) if l.id == mine.id => Again,
+        Theirs(l) => {
+            (l.wait)()
+            match (l.got)() {
+                Some((r, until)) if until > began => Done(r),
+                // it is being put in the store for longer than it is good
+                Some(_) => {
+                    (self.leave)(key, l.id)
+                    Again
+                },
+                None => Again,
+            }
+        },
+        Mine => {
+            let failed = |e: IoError| {
+                (mine.set)((Err(e), (self.now)() + 1ms))
+                // the next one tries again
+                (self.leave)(key, mine.id)
+            }
+            let got = catch(|| {
+                if let Some(far) = self.far && let Some(v) = (far.get)(key) {
+                    return Done(Ok(v))
+                }
+                match load() {
+                    Ok(v) => Loaded(v),
+                    Err(e) => Done(Err(e)),
+                }
+            })
+            match got {
+                Ok(Done(Ok(v)) | Loaded(v)) => {
+                    let until = (self.keep)(key, v, Some(mine.id))
+                    (mine.set)((Ok(v), until))
+                },
+                Ok(Done(Err(e))) => failed(e),
+                Ok(Again) => (),
+                Err(why) => {
+                    failed(Failed("cache: the load panicked: {why}"))
+                    panic(why)
+                },
+            }
+            got ?? Again
+        },
+    }
+}
+
+// Puts what was loaded in the store, unless the key was removed meanwhile.
+fn hand_on[K: Key, V](self: Cache[K, V], key: K, id: Int, v: V) {
+    let Some(far) = self.far else { return }
+    if !(self.current)(key, id) {
+        return
+    }
+    if let Err(e) = (far.set)(key, v) {
+        (far.report)(e)
+    }
+    // `remove` may have come before it got there
+    if !(self.current)(key, id) {
+        if let Err(e) = (far.remove)(key) {
+            (far.report)(e)
+        }
+    }
+}
+
+// What is kept for `key` in memory, without loading it.
+pub fn peek[K: Key, V](self: Cache[K, V], key: K) -> Option[V] {
+    (self.look)(key)
+}
+
+// Keeps `v` for `key`, in place of what was there. The error is the store's:
+// then the other copies of the program may still get the old value.
+pub fn put[K: Key, V](self: Cache[K, V], key: K, v: V) -> Result[(), IoError] {
+    let r = match self.far {
+        Some(far) => {
+            (self.forget)(key)
+            (far.set)(key, v)
+        },
+        None => Ok(()),
+    }
+    let _ = (self.keep)(key, v, None)
+    r
+}
+
+// Forgets `key`, here and in the store: call it after a change to what it was
+// loaded from. A load that is under way may have seen the old, so what it gets
+// goes to those who wait for it and is not kept, and a `get` from now on does
+// not wait for it.
+//
+// The error is the store's: then it may still have the old value. Other copies
+// of the program keep theirs in memory until its time is over.
+pub fn remove[K: Key, V](self: Cache[K, V], key: K) -> Result[(), IoError] {
+    (self.forget)(key)
+    let Some(far) = self.far else { return Ok(()) }
+    let r = (far.remove)(key)
+    // somebody may have got the old one from the store just before
+    (self.forget)(key)
+    r
+}
+
+// Forgets all that is in memory, as `remove` does for one key. What is in the
+// store stays.
+pub fn clear[K: Key, V](self: Cache[K, V]) {
+    (self.forget_all)()
+}
+
+// How many values are in memory, those included that are too old and were not
+// let go yet.
+pub fn len[K: Key, V](self: Cache[K, V]) -> Int {
+    (self.count)()
+}
+
+fn without[K: Key, T](m: Map[K, T], k: K) -> Map[K, T] {
+    if !m.contains(k) {
+        return m
+    }
+    let mut m = m
+    m.remove(k)
+    m
+}
+
+fn added[K: Key, V](m: Map[K, Entry[V]], k: K, e: Entry[V], room: Int, now: Int[ms]) -> Map[K, Entry[V]] {
+    let mut m = m
+    if m.len() >= room && !m.contains(k) {
+        m = m.filter(|_, e| e.until > now)
+        if m.len() >= room {
+            let mut oldest = k
+            let mut least = 1 << 62
+            for (k, e) in m.entries() {
+                let t = (e.used)(0)
+                if t < least {
+                    oldest = k
+                    least = t
+                }
+            }
+            m.remove(oldest)
+        }
+    }
+    m[k] = e
+    m
+}
+
+// Which of `n` parts `k` is in.
+fn place[K: Key](k: K, n: Int) -> Int {
+    if n == 1 {
+        return 0
+    }
+    let mut h = 0
+    let text = "{k}".to_bytes()
+    for i in 0..<text.len() {
+        h = (h ^ text[i]) *% 1099511628211
+    }
+    ((h >> 32) ^ h) & (n - 1)
+}

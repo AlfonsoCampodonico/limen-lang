@@ -4018,6 +4018,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `supervisor` | `clock`; trusted with the runtime's own helper that says where a caught panic happened |
 | `actor` | `clock`; trusted with the same helper |
 | `pubsub` | `rand`, for `link` alone (a name for this copy of the program) |
+| `cache` | `clock`; trusted with the runtime's own helper that keeps a cleanup from being cut short by a cancellation |
 | `http` | `net` (Net, Conn), `listen` (Listener, Conn), `clock` (time limits, rate limits) and `fs` (`files`); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked or a request body that is too large |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -5239,6 +5240,7 @@ match cache.get("todo:1")? {
 - `redis.connect(net, address, password = None, user = "")` connects to `address`: `host:port` or `redis://host:port` in plain TCP, `rediss://host:port` over TLS with the server's certificate checked (the port defaults to 6379). It logs in with `AUTH` when given a password, an `Option[secret.Secret[Str]]` such as `root.env.get("REDIS_PASSWORD").map(secret.hide)` (and a user, for an ACL user).
 - Methods for the common commands: `get(key) -> Option[Str]`, `set(key, value, ttl = 0s)` (with `ttl`, an `Int[s]`, `SET ... EX`), `del(key) -> Bool`, `exists(key) -> Bool`, `incr(key, by = 1) -> Int`, `expire(key, seconds: Int[s]) -> Bool`, `ttl(key) -> Int[s]` (`-1s` for no expiry, `-2s` for no key), `publish(channel, message) -> Int` and `ping() -> Bool`. `run(words)` sends any other command, as its words, and returns the reply, a `redis.Reply` (which may gain variants, so a `match` on one needs a `_`): `Simple(Str)`, `Number(Int)`, `Bulk(Str)`, `Nil`, `Many(List[Reply])`. Each word goes as its own bulk string, so keys and values may hold any bytes. An error reply (`-ERR ...`) is `Err(Failed("redis: ..."))`.
 - A `Client` is one connection, used by one task at a time. `redis.pool(net, address, size, password = None, user = "")` (`size` a `redis.PoolSize`, `Int where 1..`) and `redis.using(pool, |c| ...)` lend connections to tasks as `postgres.pool` does. After a command that was cut short, a `Client` takes no more commands, and a pool replaces it, as `postgres`'s does, and one the server closed while it waited.
+- `redis.sessions(pool)`, `redis.answers(pool)` and `redis.cache(pool)` are stores for `session`, `idempotency` and `cache`.
 
 ### nats
 
@@ -6722,6 +6724,57 @@ fn relay(net: Net, rand: Rand, address: Str, orders: pubsub.Topics[Event], stop:
 - Postgres takes less than 8000 bytes in a notification, the topic included, and `link` ends with an error at a longer one: send the id of what is large. NATS fits as well, with `nc.publish` and `next` of a subscription.
 - Whoever can send on that channel can publish here, so keep it to the program.
 
+### cache
+
+Keeping what takes a while to get, and getting it once however many want it at the same moment, as .NET's HybridCache does: a row that every page shows, an answer of a slow service. When a thousand requests miss the same key, one of them asks the database and the others wait for what it gets. While it is new it is **experimental**: outside the promise of section 20.
+
+```
+use cache
+
+let todos: cache.Cache[Int, Todo] = cache.new(root.clock, ttl: 1min)
+
+// in any task
+let t = todos.get(id, || find_todo(db, id))?
+
+// after a change
+todos.remove(id)?
+```
+
+| Item | Meaning |
+| --- | --- |
+| `new(clock, ttl, max: Int = 10000) -> Cache[K, V]` | an empty cache that keeps a value for `ttl` after it was loaded, and `max` of them at most. It is shared, not copied, as a channel is. `K` is anything a map takes as a key |
+| `c.get(key, load) -> Result[V, IoError]` | what is kept, or else what `load: fn() -> Result[V, IoError]` gives, which is then kept |
+| `c.peek(key) -> Option[V]` | what is kept in memory, without loading it |
+| `c.put(key, v) -> Result[(), IoError]` | keeps `v` in place of what was there |
+| `c.remove(key) -> Result[(), IoError]` | forgets a key: call it after a change to what it was loaded from |
+| `c.clear()` | forgets all that is in memory |
+| `c.len() -> Int` | how many values are in memory, those included that are too old and were not let go yet |
+| `c.behind(clock, store, name, ttl, encode, decode, report, wait: Int[ms] = 500ms) -> Cache[K, V]` | the same cache with a store behind it that several copies of the program share (below) |
+| `Store` | such a store, for one of your own: `get`, `set` and `remove` of a text by its key. `redis.cache(pool)` is one |
+
+- **When the load fails**, all who waited for it get its error. It is not kept, so the next `get` tries again. To keep that there is nothing, load an `Option`: `cache.Cache[Int, Option[Todo]]`.
+- **When the task that loads is cancelled**, because its own request ran out of time for instance, one of those that wait calls its own `load` in its place. One that waits and is cancelled is noticed by nobody.
+- **When `load` panics**, the panic goes on in its own task, and those that wait get an error.
+- **A change while it is loaded.** What was being loaded when its key was removed may be the old value. It goes to those who wait for it and is not kept, and a `get` after the `remove` does not wait for it.
+- **When it is full**, values that are too old go first, and then the one not used for the longest time. A large cache does this in parts of 64 or more, so one that is nearly full may let go of something a little early. `max` counts values, whatever their size.
+- A `load` must not `get` its own key, as it would wait for itself.
+
+**Several copies of a program.** Each has its own memory and loads for itself, so with five of them a key is loaded five times at most. With Redis behind it they share what one has loaded:
+
+```
+let todos = cache.new(root.clock, ttl: 10s).behind(
+    root.clock, redis.cache(pool), "todos", ttl: 10min,
+    encode: |t| json.encode(t),
+    decode: |s| json.decode(s),
+    report: |e| log.warn(e.message()),
+)
+```
+
+- A value that is not in memory is looked for in the store, and only then loaded; one that was loaded is put there for the second `ttl`. So it can be as old as both together. `name` keeps the caches in one store apart, and has no `:` in it. In Redis the key is `limen:cache:todos:7`.
+- `get` goes on without the store when that fails or takes longer than `wait`, and tells `report`. A text that `decode` refuses, from another version of the program, is loaded again.
+- `put` and `remove` return the store's error: then it may still have the old value.
+- **`remove` reaches the store and this copy's memory.** The others keep what they have in memory until its `ttl` is over, so keep that one short, or tell them with `pubsub`. And a copy that read the old value just before the change may put it in the store just after: then it stays for the store's `ttl` at most.
+
 ### ui
 
 Windows on the desktop, made of the platform's own widgets: AppKit on macOS, GTK 4 on Linux. On these two it is under the promise of section 20, which says what of a window may still change. On iOS it is **experimental**, outside the promise, and may change in any release.
@@ -7096,7 +7149,7 @@ Only the latest minor release gets patch releases, security fixes included. A fi
 - The environment variables that tune the runtime, such as `LIMEN_THREADS`, `LIMEN_BLOCKING_THREADS`, `LIMEN_STACK_KB`, `LIMEN_URING` and `LIMEN_LEAKCHECK`. A release may ignore one or give it another default; a program behaves the same without them.
 - `limen eval`, `limen repl` and the playground, which run a subset of the language and may change what they refuse, and what the REPL prints.
 - Which platforms releases are built for (section 21).
-- What is marked experimental: the `ui` module on iOS and `--target ios-simulator`, film and sound in `ui`, and what is new there: `Dark`, `hovers`, `spoken` and `print`; the `quic` module; and, while they are new, the `nats`, `kafka` and `pubsub` modules (section 19).
+- What is marked experimental: the `ui` module on iOS and `--target ios-simulator`, film and sound in `ui`, and what is new there: `Dark`, `hovers`, `spoken` and `print`; the `quic` module; and, while they are new, the `nats`, `kafka`, `pubsub` and `cache` modules (section 19).
 - How a window of the `ui` module looks: the platform's widgets, their sizes, spaces, colours and pictures, and what a newer macOS or GTK makes of them. What a view shows, the messages it sends and when, and what each grant lets the program do are covered. Where section 19 says that a platform lacks something, a release may add it.
 - `limen build --quick` (section 17), experimental too: which programs it takes, and whether the flag stays.
 - Microcontrollers, which have run in emulators and not on a real board: `device`, `chip`, `Addr` and `root.chip` (section 4, Devices), the `mmio` module (section 19), and in sections 17 and 18 the `--target` names of chips, boards and QEMU, `[board.NAME]`, `limen flash` and `limen gen` from an SVD file.

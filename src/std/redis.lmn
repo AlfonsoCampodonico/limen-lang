@@ -18,6 +18,7 @@
 // A `Client` is one connection, used by one task at a time: a command is a
 // request and its reply. For a server, `redis.pool` opens a few and
 // `redis.using(pool, |c| ...)` lends one to each request.
+use cache
 use idempotency
 use secret
 use session
@@ -376,6 +377,19 @@ pub fn sessions(pool: Chan[Client]) -> session.Store {
             c.del(theirs)?
             Ok(())
         }),
+    }
+}
+
+// ---------- cached values ----------
+
+// Values kept in Redis, for a cache's `behind`: the one of KEY in the cache
+// NAME at `limen:cache:NAME:KEY`, which expires with it. Redis may be set to
+// remove keys when it runs full (`maxmemory-policy allkeys-lru`).
+pub fn cache(pool: Chan[Client]) -> cache.Store {
+    cache.Store {
+        get: |key| using(pool, |c| c.get("limen:cache:" + key)),
+        set: |key, text, ttl| using(pool, |c| c.run(["SET", "limen:cache:" + key, text, "PX", ttl.value().to_str()]).map(|_| ())),
+        remove: |key| using(pool, |c| c.del("limen:cache:" + key).map(|_| ())),
     }
 }
 

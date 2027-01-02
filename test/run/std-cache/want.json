@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-cache.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "16 ended, 0 wrong, true, few loads true\n",
+  "stderr": "",
+  "exit": 0
+}

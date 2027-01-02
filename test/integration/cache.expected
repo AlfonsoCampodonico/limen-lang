@@ -1,0 +1,12 @@
+{Ok(Todo { id: 7, title: "load 1 4" }): 1000}
+the other copy Ok(Todo { id: 7, title: "load 1 4" }), 1 loads
+expires true
+from Redis None Ok("load 1 4")
+put Ok("put")
+removed Ok("load 2 4")
+expired Ok("load 3 4")
+cut Ok("load 3 4")
+report: timed out after 500 ms
+report: timed out after 500 ms
+hangs Ok("load 4 4") true
+back Ok(()) Ok(())

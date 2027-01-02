@@ -1,0 +1,59 @@
+// The cache module with Redis behind it: two caches stand for two copies of a
+// program.
+use cache
+use json
+use redis
+
+struct Todo {
+    id: Int,
+    title: Str,
+}
+
+fn copy(clock: Clock, pool: Chan[redis.Client], ttl: Int[ms], out: Stdout) -> cache.Cache[(Str, Int), Todo] {
+    cache.new(clock, ttl: 100ms).behind(clock, redis.cache(pool), "todos", ttl: ttl, encode: |t| json.encode(t), decode: |s| json.decode(s), report: |e| out.print("report: {e.message()}"))
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let (out, clock) = (root.stdout, root.clock)
+    let c = redis.connect(root.net, "127.0.0.1:REDISPORT")?
+    let (one, two) = (redis.pool(root.net, "127.0.0.1:REDISPORT", 4)?, redis.pool(root.net, "127.0.0.1:REDISPORT", 4)?)
+    let (a, b) = (copy(clock, one, 2s, out), copy(clock, two, 2s, out))
+    let key = ("ana: \"1\"\n", 7)
+    a.remove(key)?
+    let loads = atomic(0)
+    let load = || {
+        clock.sleep(50ms)
+        Ok(Todo { id: 7, title: "load {loads.add(1)} {bytes([0, 200, 13, 10]).to_str().len()}" })
+    }
+    let got = group g {
+        for _ in 0..<1000 { g.go(|| a.get(key, load)) }
+    }
+    out.print("{got.tally()}")
+    out.print("the other copy {b.get(key, load)}, {loads.get()} loads")
+    let left = c.run(["PTTL", "limen:cache:todos:(\"ana: \\\"1\\\"\\n\", 7)"])?
+    out.print("expires {match left {
+        Number(n) => n > 1000 && n <= 2000,
+        _ => false,
+    }}")
+    clock.sleep(150ms)
+    out.print("from Redis {a.peek(key)} {a.get(key, load).map(|t| t.title)}")
+    b.put(key, Todo { id: 7, title: "put" })?
+    clock.sleep(150ms)
+    out.print("put {a.get(key, load).map(|t| t.title)}")
+    b.remove(key)?
+    clock.sleep(150ms)
+    out.print("removed {a.get(key, load).map(|t| t.title)}")
+    clock.sleep(2100ms)
+    out.print("expired {a.get(key, load).map(|t| t.title)}")
+    // the connections are cut, and made again
+    clock.sleep(150ms)
+    c.run(["CLIENT", "KILL", "TYPE", "normal", "SKIPME", "yes"])?
+    out.print("cut {a.get(key, load).map(|t| t.title)}")
+    // a Redis that answers nobody for two seconds
+    c.run(["CLIENT", "PAUSE", "2000", "ALL"])?
+    let began = clock.now_ms()
+    out.print("hangs {b.get(("bo", 1), load).map(|t| t.title)} {clock.now_ms() - began < 1900ms}")
+    clock.sleep(2s)
+    out.print("back {b.remove(("bo", 1))} {b.remove(key)}")
+    Ok(())
+}

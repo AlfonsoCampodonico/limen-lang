@@ -705,12 +705,13 @@ for name, caps, why in [("http", ["net", "listen", "clock", "fs"], "server time 
                         ("otlp", ["net", "clock", "stdout", "stderr", "fs"], "exporters, times, logs.logger"),
                         ("supervisor", ["clock"], "how often it restarts, how long it waits"),
                         ("pubsub", ["rand"], "the name of a copy of the program, for link"),
+                        ("cache", ["clock"], "how old a value is, how long the store may take"),
                         ("mmio", ["mmio", "foreign=mmio"], "registers, and addresses written to them"),
                         ("ui", ["ui", "foreign=limen_ui"], "windows, their backends")]:
     got = deps.get(name, {}).get("caps", [])
     ok("std-manifest-" + name, got == caps, "%s: %s, want %s (%s)" % (name, got, caps, why))
-ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "inspect", "prop", "arena", "ui", "quic", "http3", "supervisor", "actor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "nats", "jwt", "vmnet", "grpc", "kafka"], repr(manifest.get("trust")))
-with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "mysql", "redis", "nats", "kafka", "stream", "websocket", "crypto", "password", "session", "schedule", "jwt", "idempotency", "api", "kube", "http2", "quic", "http3", "grpc", "metrics", "inspect", "trace", "otlp", "ui", "supervisor", "actor", "pubsub", "mmio"}
+ok("std-manifest-trust", manifest.get("trust", {}).get("foreign") == ["sql", "mysql", "crypto", "protobuf", "http", "http2", "metrics", "inspect", "prop", "arena", "ui", "quic", "http3", "supervisor", "actor", "kube", "hash", "compress", "bigint", "path", "mmio", "json", "hpack", "postgres", "redis", "nats", "jwt", "vmnet", "grpc", "kafka", "cache"], repr(manifest.get("trust")))
+with_caps = {"http", "sql", "time", "log", "path", "uuid", "postgres", "mysql", "redis", "nats", "kafka", "stream", "websocket", "crypto", "password", "session", "schedule", "jwt", "idempotency", "api", "kube", "http2", "quic", "http3", "grpc", "metrics", "inspect", "trace", "otlp", "ui", "supervisor", "actor", "pubsub", "cache", "mmio"}
 ok("std-manifest-pure", all(n in with_caps or not d.get("caps") for n, d in deps.items()), "the others are pure")
 # the real standard library checks against it, with no limen.toml of the program's
 put("std/main.lmn", "use http\nuse json\n\nfn main(root: Root) {\n    root.stdout.print(http.reason(200))\n}\n")

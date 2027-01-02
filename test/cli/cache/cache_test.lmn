@@ -1,0 +1,363 @@
+use cache
+use time
+
+fn todos(clock: Clock, max: Int = 10000) -> cache.Cache[Int, Str] {
+    cache.new(clock, ttl: 1min, max: max)
+}
+
+fn ok(r: Result[(), IoError]) {
+    assert_eq(r, Ok(()))
+}
+
+fn never() -> Result[Str, IoError] {
+    panic("this is not to be loaded")
+}
+
+test "a value is loaded once, until its time is over" (clock: virtual Clock) {
+    let c = todos(clock)
+    let loads = atomic(0)
+    let load = || Ok("v{loads.add(1)}")
+    assert_eq(c.peek(1), None)
+    assert_eq(c.get(1, load), Ok("v1"))
+    clock.sleep(59s)
+    assert_eq(c.get(1, load), Ok("v1"))
+    assert_eq(c.peek(1), Some("v1"))
+    clock.sleep(1s)
+    assert_eq(c.peek(1), None)
+    assert_eq(c.get(1, load), Ok("v2"))
+    assert_eq(c.get(2, load), Ok("v3"))
+    assert_eq(c.len(), 2)
+}
+
+test "a thousand that want it at once load it once" (clock: virtual Clock) {
+    let c = todos(clock)
+    let loads = atomic(0)
+    let got = group g {
+        for _ in 0..<1000 {
+            g.go(|| c.get(7, || {
+                clock.sleep(1s)
+                Ok("v{loads.add(1)}")
+            }))
+        }
+    }
+    assert_eq(got.tally(), map([(Ok("v1"), 1000)]))
+    assert_eq(loads.get(), 1)
+}
+
+test "keys do not wait for each other" (clock: virtual Clock) {
+    let c = todos(clock)
+    let began = clock.now_ms()
+    let _ = group g {
+        for i in 0..<100 {
+            g.go(|| c.get(i, || {
+                clock.sleep(1s)
+                Ok("{i}")
+            }))
+        }
+    }
+    assert_eq(clock.now_ms() - began, 1s)
+    assert_eq(c.len(), 100)
+}
+
+test "an error goes to all who waited, and is not kept" (clock: virtual Clock) {
+    let c = todos(clock)
+    let loads = atomic(0)
+    let bad = || {
+        loads.add(1)
+        clock.sleep(1s)
+        Err(Failed("down"))
+    }
+    let got = group g {
+        for _ in 0..<10 { g.go(|| c.get(1, bad)) }
+    }
+    assert(got.all(|r| r == Err(Failed("down"))))
+    assert_eq(loads.get(), 1)
+    assert_eq(c.get(1, || Ok("up")), Ok("up"))
+}
+
+test "a panic goes on in its own task, and the others get an error" (clock: virtual Clock) {
+    let c = todos(clock)
+    let got = group g {
+        g.go(|| catch(|| c.get(1, || {
+            clock.sleep(1s)
+            panic("oh")
+        })))
+        g.go(|| {
+            clock.sleep(1ms)
+            catch(|| c.get(1, never))
+        })
+    }
+    assert_eq(got, [Err("oh"), Ok(Err(Failed("cache: the load panicked: oh")))])
+    assert_eq(c.get(1, || Ok("up")), Ok("up"))
+}
+
+test "when the one that loads is cancelled, one that waits does it" (clock: virtual Clock) {
+    let c = todos(clock)
+    let loads = atomic(0)
+    let load = || {
+        let n = loads.add(1)
+        clock.sleep(1s)
+        Ok("v{n}")
+    }
+    let got = group g {
+        g.go(|| time.within(clock, 500ms, || c.get(1, load)))
+        for _ in 0..<10 {
+            g.go(|| {
+                clock.sleep(1ms)
+                c.get(1, load)
+            })
+        }
+        // one that waits gives up, which nobody else notices
+        g.go(|| {
+            clock.sleep(1ms)
+            time.within(clock, 100ms, || c.get(1, load))
+        })
+    }
+    assert(got[0].is_err() && got[11].is_err())
+    assert(got.skip(1).take(10).all(|r| r == Ok("v2")))
+    assert_eq(loads.get(), 2)
+}
+
+test "the one not used for the longest time goes first" (clock: virtual Clock) {
+    let c = todos(clock, max: 3)
+    for i in 1..<4 { assert_eq(c.get(i, || Ok("{i}")), Ok("{i}")) }
+    assert_eq(c.peek(1), Some("1"))
+    assert_eq(c.get(4, || Ok("4")), Ok("4"))
+    assert_eq((1..<5).filter(|i| c.peek(i).is_some()), [1, 3, 4])
+    assert_eq(c.put(3, "three"), Ok(()))
+    assert_eq(c.len(), 3)
+}
+
+test "those that are too old go before any other" (clock: virtual Clock) {
+    let c = todos(clock, max: 2)
+    ok(c.put(1, "1"))
+    clock.sleep(30s)
+    ok(c.put(2, "2"))
+    assert_eq(c.peek(1), Some("1"))
+    clock.sleep(30s)
+    ok(c.put(3, "3"))
+    assert_eq((1..<4).filter(|i| c.peek(i).is_some()), [2, 3])
+}
+
+test "there are never more than `max`" (clock: virtual Clock) {
+    let c = todos(clock, max: 1000)
+    for i in 0..<5000 { ok(c.put(i, "")) }
+    assert(c.len() <= 1000 && c.len() > 900)
+    c.clear()
+    assert_eq(c.len(), 0)
+}
+
+test "what was being loaded when it was removed is not kept" (clock: virtual Clock) {
+    let c = todos(clock)
+    let got = group g {
+        g.go(|| c.get(1, || {
+            clock.sleep(1s)
+            Ok("old")
+        }))
+        g.go(|| {
+            clock.sleep(10ms)
+            ok(c.remove(1))
+            // and does not wait for the old one
+            c.get(1, || Ok("new"))
+        })
+    }
+    assert_eq(got, [Ok("old"), Ok("new")])
+    assert_eq(c.peek(1), Some("new"))
+}
+
+test "what was put while it was loaded stays" (clock: virtual Clock) {
+    let c = todos(clock)
+    let _ = group g {
+        g.go(|| c.get(1, || {
+            clock.sleep(1s)
+            Ok("old")
+        }))
+        clock.sleep(10ms)
+        ok(c.put(1, "new"))
+    }
+    assert_eq(c.get(1, never), Ok("new"))
+}
+
+// ---------- in every order ----------
+
+test "nobody waits for ever, however it is cancelled" (clock: virtual Clock) for all orders {
+    let c = todos(clock)
+    let stop: Chan[()] = channel(0)
+    let got = group g {
+        g.go(|| {
+            let _ = group h until stop.recv() {
+                h.go(|| c.get(1, || Ok("a")))
+            }
+            "stopped"
+        })
+        g.go(|| c.get(1, || Ok("b")) ?? "error")
+        g.go(|| {
+            stop.close()
+            "closed"
+        })
+    }
+    assert(got[1] == "a" || got[1] == "b")
+    assert(c.peek(1).is_some())
+}
+
+test "after a remove nobody gets the old one" (clock: virtual Clock) for all orders {
+    let c = todos(clock)
+    let truth: Shared[Str] = shared("old")
+    let load = || Ok(truth.get())
+    let _ = group g {
+        g.go(|| {
+            let _ = c.get(1, load)
+        })
+        g.go(|| {
+            truth.set("new")
+            assert_eq(c.remove(1), Ok(()))
+            assert_eq(c.get(1, load), Ok("new"))
+        })
+    }
+    assert_eq(c.get(1, load), Ok("new"))
+}
+
+// ---------- a store behind it ----------
+
+struct Shelf {
+    store: cache.Store,
+    texts: fn() -> Map[Str, Str],
+    // what each call does first
+    before: fn(fn() -> Result[(), IoError]),
+}
+
+fn shelf() -> Shelf {
+    let texts: Shared[Map[Str, Str]] = shared(map())
+    let first: Shared[fn() -> Result[(), IoError]] = shared(|| Ok(()))
+    Shelf {
+        store: cache.Store {
+            get: |k| {
+                first.get()()?
+                Ok(texts.get().get(k))
+            },
+            set: |k, v, _| {
+                first.get()()?
+                texts.update(|m| {
+                    let mut m = m
+                    m[k] = v
+                    m
+                })
+                Ok(())
+            },
+            remove: |k| {
+                first.get()()?
+                texts.update(|m| m.filter(|q, _| q != k))
+                Ok(())
+            },
+        },
+        texts: || texts.get(),
+        before: |f| first.set(f),
+    }
+}
+
+fn over(clock: Clock, s: Shelf, report: fn(IoError)) -> cache.Cache[Int, Str] {
+    cache.new(clock, ttl: 10s).behind(clock, s.store, "todos", ttl: 10min, encode: |t| "<{t}>", decode: |s| if s.starts_with("<") { Ok(s.slice(1, s.len() - 1)) } else { Err("not mine") }, report: report)
+}
+
+fn quiet(e: IoError) {
+    panic(e.message())
+}
+
+test "copies of a program load it once between them" (clock: virtual Clock) {
+    let s = shelf()
+    let (a, b) = (over(clock, s, quiet), over(clock, s, quiet))
+    assert_eq(a.get(1, || Ok("one")), Ok("one"))
+    assert_eq((s.texts)(), map([("todos:1", "<one>")]))
+    assert_eq(b.get(1, never), Ok("one"))
+    clock.sleep(11s)
+    assert_eq(a.peek(1), None)
+    assert_eq(a.get(1, never), Ok("one"))
+    ok(b.put(1, "two"))
+    assert_eq((s.texts)(), map([("todos:1", "<two>")]))
+    ok(b.remove(1))
+    assert_eq((s.texts)(), map())
+    assert_eq(b.get(1, || Ok("three")), Ok("three"))
+}
+
+test "without its store it goes on, and says so" (clock: virtual Clock) {
+    let s = shelf()
+    let said: Shared[List[Str]] = shared([])
+    let c = over(clock, s, |e| {
+        said.update(|xs| xs + [e.message()])
+        ()
+    })
+    (s.before)(|| Err(Failed("gone")))
+    assert_eq(c.get(1, || Ok("one")), Ok("one"))
+    assert_eq(said.get(), ["gone", "gone"])
+    assert_eq(c.get(1, never), Ok("one"))
+    assert(c.put(1, "two").is_err() && c.peek(1) == Some("two"))
+    assert(c.remove(1).is_err() && c.peek(1).is_none())
+    // one that hangs holds it up for `wait`, and not for ever
+    (s.before)(|| {
+        clock.sleep(1h)
+        Ok(())
+    })
+    let began = clock.now_ms()
+    assert_eq(c.get(2, || Ok("two")), Ok("two"))
+    assert_eq(clock.now_ms() - began, 1s)
+    // and one with a text of another version
+    (s.before)(|| Ok(()))
+    ok((s.store.set)("todos:3", "3", 1s))
+    assert_eq(c.get(3, || Ok("three")), Ok("three"))
+    assert_eq(said.get().last(), Some("cache: todos:3: not mine"))
+}
+
+test "those that wait do not wait for the store to have it" (clock: virtual Clock) {
+    let s = shelf()
+    let c = over(clock, s, quiet)
+    (s.before)(|| {
+        clock.sleep(100ms)
+        Ok(())
+    })
+    let began = clock.now_ms()
+    let times = group g {
+        for _ in 0..<3 {
+            g.go(|| {
+                assert_eq(c.get(1, || Ok("one")), Ok("one"))
+                clock.now_ms() - began
+            })
+        }
+    }
+    assert_eq(times.sort(), [100ms, 100ms, 200ms])
+}
+
+test "a cancelled one leaves nothing behind that others wait for" (clock: virtual Clock) for all orders {
+    let s = shelf()
+    let c = over(clock, s, quiet)
+    let stop: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| {
+            let _ = group h until stop.recv() {
+                h.go(|| c.get(1, || Ok("a")))
+            }
+        })
+        g.go(|| stop.close())
+    }
+    let r = c.get(1, || Ok("b"))
+    assert(r == Ok("a") || r == Ok("b"))
+    // it may have been cancelled before the store had it
+    assert((s.texts)().get("todos:1").map(|t| Ok(t)) ?? r.map(|v| "<{v}>") == r.map(|v| "<{v}>"))
+}
+
+test "what was removed while it went to the store is not left there" (clock: virtual Clock) for all orders {
+    let s = shelf()
+    let c = over(clock, s, quiet)
+    let truth: Shared[Str] = shared("old")
+    let load = || Ok(truth.get())
+    let _ = group g {
+        g.go(|| {
+            let _ = c.get(1, load)
+        })
+        g.go(|| {
+            truth.set("new")
+            assert_eq(c.remove(1), Ok(()))
+        })
+    }
+    assert_eq(c.get(1, load), Ok("new"))
+    assert((s.texts)().get("todos:1") != Some("<old>"))
+}

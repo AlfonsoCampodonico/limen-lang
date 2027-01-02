@@ -42,6 +42,8 @@ out on iOS.
 
 ### Done since 2026-12-30
 
+- After 0.9.34: `cache`, which loads a value once however many tasks miss it
+  at the same moment, in memory and with Redis behind it.
 - 0.9.34: `pubsub`, topics that any part of a program publishes on and
   listens to, joined between copies of it over Postgres or a broker.
 - 0.9.33: a client for NATS and JetStream (`nats`), and one for Kafka

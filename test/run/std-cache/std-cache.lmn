@@ -1,0 +1,66 @@
+// A cache on many threads: tasks that load, wait, are cancelled, remove and
+// put, in a cache too small for all keys. Nobody gets another key's value or
+// one older than the last `remove`, and nobody waits for ever.
+use cache
+use time
+
+fn main(root: Root) {
+    let clock = root.clock
+    let c: cache.Cache[Int, (Int, Int)] = cache.new(clock, ttl: 20ms, max: 200)
+    // what a key stands for, which only ever goes up
+    let truth = (0..<300).map(|_| atomic(0))
+    let floor = (0..<300).map(|_| atomic(0))
+    let wrong = atomic(0)
+    let ended = atomic(0)
+    let _ = group g {
+        for who in 0..<16 {
+            g.go(|| {
+                let mut x = who * 7919 + 1
+                for n in 0..<2000 {
+                    x = (x * 1103515245 + 12345) % 2147483648
+                    let k = (x / 65536) % (if n % 2 == 0 { 300 } else { 5 })
+                    let load = || {
+                        let v = truth[k].get()
+                        if n % 50 == 0 { clock.sleep(1ms) }
+                        Ok((k, v))
+                    }
+                    if n % 9 == 0 {
+                        let now = truth[k].add(1)
+                        if c.remove(k).is_err() {
+                            wrong.add(1);
+                        }
+                        // whoever asks from here on gets this or a later one
+                        let mut f = floor[k].get()
+                        while f < now && !floor[k].compare_and_set(f, now) { f = floor[k].get() }
+                    }
+                    let least = floor[k].get()
+                    match if n % 7 == 0 { time.within(clock, 1ms, || c.get(k, load)) } else { c.get(k, load) } {
+                        Ok((q, v)) => if q != k || v < least {
+                            wrong.add(1);
+                        },
+                        Err(_) => if n % 7 != 0 {
+                            wrong.add(1);
+                        },
+                    }
+                }
+                ended.add(1);
+            })
+        }
+    }
+    // one key that all want, over and over
+    let loads = atomic(0)
+    let _ = group g {
+        for _ in 0..<2000 {
+            g.go(|| {
+                let r = c.get(1000, || {
+                    clock.sleep(5ms)
+                    Ok((1000, loads.add(1)))
+                })
+                if r.is_err() {
+                    wrong.add(1);
+                }
+            })
+        }
+    }
+    root.stdout.print("{ended.get()} ended, {wrong.get()} wrong, {c.len() <= 200}, few loads {loads.get() < 20}")
+}
