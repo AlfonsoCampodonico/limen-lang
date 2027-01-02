@@ -1,0 +1,441 @@
+// Telling every part of a program that wants to know what happened: whoever
+// publishes on a topic does not know who listens, nor wait for them.
+//
+//     let orders: pubsub.Topics[Event] = pubsub.topics()
+//
+//     // in any task
+//     let sub = orders.subscribe("shop:42")
+//     defer sub.stop()
+//     while let Some(heard) = sub.next() {
+//         match heard {
+//             Said(e) => show(e),
+//             Missed(_) | Cut => reload(),
+//         }
+//     }
+//
+//     // in any other
+//     orders.publish("shop:42", Paid(7))
+//
+// Each listener has room for some messages that it has yet to take. One that
+// falls further behind misses some, and hears that it did at the place where
+// they would have been; nobody else notices. `link` joins the topics of
+// several copies of a program, over a database or a broker.
+
+// What a listener hears.
+pub enum Heard[T] {
+    // somebody published this
+    Said(T),
+    // it was too far behind for the next messages, this many
+    Missed(Int),
+    // other copies of the program may have published what did not arrive
+    // here, as the `link` to them was down
+    Cut,
+}
+
+// Topics whose messages are `T`s. It is shared, not copied, as a channel is.
+pub struct Topics[T] {
+    put: fn(Str, Heard[T]) -> Int,
+    join: fn(Str, Int) -> Sub[T],
+    say: fn(Str, T) -> Int,
+    shut: fn(),
+    // tells everyone that there is a gap
+    cut: fn(),
+    out: fn(Int) -> Sub[(Str, T)],
+    // notes that other copies did not hear of something, and whether that
+    // was so, which is then forgotten
+    owe: fn(),
+    owed: fn() -> Bool,
+}
+
+// One listener to one topic. When several tasks wait for the `next`, each
+// message goes to one of them.
+pub struct Sub[T] {
+    take: fn() -> Option[Heard[T]],
+    // takes no more, and with `true` forgets what waits too
+    end: fn(Bool),
+}
+
+// How a listener is reached.
+struct Ear[T] {
+    put: fn(Heard[T]),
+    end: fn(),
+}
+
+// Topics nobody listens to yet. A topic is there while somebody does, so
+// there can be as many as there are orders or rooms.
+pub fn topics[T]() -> Topics[T] {
+    // the listeners by topic, in many small maps, as adding to one copies it
+    let places: List[Shared[Map[Str, Map[Int, Ear[T]]]]] = (0..<256).map(|_| shared(map()))
+    let links: Shared[Map[Int, Ear[(Str, T)]]] = shared(map())
+    let ids = atomic(0)
+    let closed = atomic(0)
+    let unsent = atomic(0)
+
+    let put = |topic: Str, h: Heard[T]| {
+        let ears = (places[place(topic, places.len())].get().get(topic) ?? map()).values()
+        for e in ears {
+            (e.put)(h)
+        }
+        ears.len()
+    }
+    Topics {
+        put,
+        join: |topic, room| {
+            let id = ids.add(1)
+            let home = places[place(topic, places.len())]
+            let (sub, ear) = listener(room, || {
+                home.update(|m| {
+                    let mut m = m
+                    let those = (m.get(topic) ?? map()).filter(|k, _| k != id)
+                    if those.is_empty() {
+                        m.remove(topic)
+                    } else {
+                        m[topic] = those
+                    }
+                    m
+                })
+                ()
+            })
+            home.update(|m| {
+                let mut m = m
+                let mut those = m.get(topic) ?? map()
+                those[id] = ear
+                m[topic] = those
+                m
+            })
+            // `close` may have looked here before
+            if closed.get() == 1 {
+                (ear.end)()
+            }
+            sub
+        },
+        say: |topic, x| {
+            if closed.get() == 1 {
+                return 0
+            }
+            let out = links.get().values()
+            if out.is_empty() {
+                unsent.set(1)
+            }
+            for e in out {
+                (e.put)(Said((topic, x)))
+            }
+            put(topic, Said(x))
+        },
+        shut: || {
+            closed.set(1)
+            for p in places {
+                for those in p.get().values() {
+                    for e in those.values() {
+                        (e.end)()
+                    }
+                }
+            }
+            for e in links.get().values() {
+                (e.end)()
+            }
+        },
+        cut: || {
+            for p in places {
+                for those in p.get().values() {
+                    for e in those.values() {
+                        (e.put)(Cut)
+                    }
+                }
+            }
+        },
+        out: |room| {
+            let id = ids.add(1)
+            let (sub, ear) = listener(room, || {
+                links.update(|m| m.filter(|k, _| k != id))
+                ()
+            })
+            links.update(|m| {
+                let mut m = m
+                m[id] = ear
+                m
+            })
+            if closed.get() == 1 {
+                (ear.end)()
+            }
+            sub
+        },
+        owe: || unsent.set(1),
+        owed: || unsent.swap(0) == 1,
+    }
+}
+
+// Tells `x` to everyone who listens to `topic` now, without waiting for them,
+// and gives how many there are in this program. What one task publishes on a
+// topic arrives in that order.
+pub fn publish[T](self: Topics[T], topic: Str, x: T) -> Int {
+    (self.say)(topic, x)
+}
+
+// Hears what is published on `topic` from now on, until `stop`. Subscribe
+// before reading what the messages are about, so that no change falls in
+// between. `room` is how many messages can wait to be taken.
+pub fn subscribe[T](self: Topics[T], topic: Str, room: Int = 64) -> Sub[T] {
+    if room < 1 {
+        panic("pubsub: a listener needs room for a message, not for {room}")
+    }
+    (self.join)(topic, room)
+}
+
+// Ends every subscription, once it has given what it has, and lets nobody
+// publish or listen any more: for when a program stops.
+pub fn close[T](self: Topics[T]) {
+    (self.shut)()
+}
+
+// Waits for the next message; `None` once the subscription has ended. It may
+// be given up, `time.within(clock, 30s, || Ok(sub.next()))`, and called again:
+// none is lost.
+pub fn next[T](self: Sub[T]) -> Option[Heard[T]] {
+    (self.take)()
+}
+
+// Hears no more, and forgets what was not taken yet.
+pub fn stop[T](self: Sub[T]) {
+    (self.end)(true)
+}
+
+// ---------- between programs ----------
+
+// Joins these topics with those of the other copies of the program until
+// `stop` closes: what one publishes, all hear. `send` tells all copies a
+// text, and `receive` waits for the next one somebody sent, `None` at the
+// end; connect both first. `encode` and `decode` turn a message into text and
+// back.
+//
+// It returns the error of `send` or `receive`. Run it again then, from a
+// supervisor for instance: everyone hears `Cut` at each start, as something
+// may have been published while there was no link.
+//
+// At the stop it sends what was published before.
+pub fn link[T](
+    self: Topics[T],
+    rand: Rand,
+    stop: Chan[()],
+    send: fn(Str) -> Result[(), IoError],
+    receive: fn() -> Result[Option[Str], IoError],
+    encode: fn(T) -> Str,
+    decode: fn(Str) -> Result[T, Str],
+    room: Int = 1024,
+) -> Result[(), IoError] {
+    // what this copy sent comes back to it too
+    let me = "{rand.int(0, 1 << 62)}"
+    let out = (self.out)(room)
+    let over: Chan[()] = channel(0)
+    let result: Shared[Result[(), IoError]] = shared(Ok(()))
+    let fail = |e: IoError| {
+        result.update(|r| if r.is_ok() { Err(e) } else { r })
+        ()
+    }
+    let sending = atomic(1)
+    // also when this is cancelled
+    defer {
+        out.stop()
+        if sending.get() == 1 {
+            (self.owe)()
+        }
+    }
+    let _ = group g interleaved until over.recv() {
+        let ended: Chan[()] = channel(3)
+        g.go(|| {
+            let _ = stop.recv()
+            (out.end)(false)
+        })
+        g.go(|| {
+            match forward(self, me, out, send, encode) {
+                Ok(_) => sending.set(0),
+                Err(e) => fail(e),
+            }
+            ended.send(())
+        })
+        g.go(|| {
+            if let Err(e) = backward(self, me, receive, decode) {
+                fail(e)
+            }
+            ended.send(())
+        })
+        let _ = ended.recv()
+        over.close()
+    }
+    result.get()
+}
+
+// Sends the others what this copy publishes, until `out` ends.
+fn forward[T](
+    topics: Topics[T],
+    me: Str,
+    out: Sub[(Str, T)],
+    send: fn(Str) -> Result[(), IoError],
+    encode: fn(T) -> Str,
+) -> Result[(), IoError] {
+    if (topics.owed)() {
+        send("{me}!")?
+    }
+    while let Some(heard) = out.next() {
+        match heard {
+            Said((topic, x)) => send("{me}:{topic.len()}:{topic}{encode(x)}")?,
+            Missed(_) | Cut => send("{me}!")?,
+        }
+    }
+    Ok(())
+}
+
+// Tells the listeners here what the others published.
+fn backward[T](
+    topics: Topics[T],
+    me: Str,
+    receive: fn() -> Result[Option[Str], IoError],
+    decode: fn(Str) -> Result[T, Str],
+) -> Result[(), IoError] {
+    (topics.cut)()
+    while let Some(text) = receive()? {
+        match read(text) {
+            Some((who, _)) if who == me => (),
+            Some((_, Some((topic, body)))) => {
+                let _ = (topics.put)(topic, match decode(body) {
+                    Ok(x) => Said(x),
+                    // another version of the program, which a deploy is
+                    // replacing or bringing
+                    Err(_) => Missed(1),
+                })
+            },
+            Some((_, None)) => (topics.cut)(),
+            None => (),
+        }
+    }
+    Ok(())
+}
+
+// Who sent `text`, and the topic and the message in it, or `None` in their
+// place when it says that some were lost. `None` when no `link` wrote it.
+fn read(text: Str) -> Option[(Str, Option[(Str, Str)])] {
+    if text.ends_with("!") && number(text.slice(0, text.len() - 1)).is_some() {
+        return Some((text.slice(0, text.len() - 1), None))
+    }
+    let a = text.index_of(":")?
+    let who = text.slice(0, a)
+    let _ = number(who)?
+    let rest = text.slice(a + 1, text.len())
+    let b = rest.index_of(":")?
+    let n = number(rest.slice(0, b))?
+    if n > rest.len() - b - 1 {
+        return None
+    }
+    Some((who, Some((rest.slice(b + 1, b + 1 + n), rest.slice(b + 1 + n, rest.len())))))
+}
+
+fn number(s: Str) -> Option[Int] {
+    if s != "" && s.bytes().all(|b| b >= 48 && b <= 57) { s.parse_int() } else { None }
+}
+
+// ---------- a listener ----------
+
+enum Stack[T] {
+    Nothing,
+    Top(Heard[T], Stack[T]),
+}
+
+// What waits for a listener: `front` has the oldest on top, and what comes
+// after it is in `back`, the newest on top. So adding and taking do not copy
+// the rest, which they would of a list in a `Shared`.
+struct Line[T] {
+    front: Stack[T],
+    back: Stack[T],
+    len: Int,
+    over: Bool,
+    // what the last `take` took
+    got: Option[Heard[T]],
+}
+
+// A listener with `room` messages, and how to reach it. `gone` is called when
+// it ends.
+fn listener[T](room: Int, gone: fn()) -> (Sub[T], Ear[T]) {
+    let line: Shared[Line[T]] = shared(Line { front: Nothing, back: Nothing, len: 0, over: false, got: None })
+    let wake: Chan[()] = channel(1)
+    let end = |forget: Bool| {
+        line.update(|l| if forget {
+            { l with front: Nothing, back: Nothing, len: 0, got: None, over: true }
+        } else {
+            { l with over: true }
+        })
+        nudge(wake)
+        gone()
+    }
+    let take = || {
+        while true {
+            let l = line.update(taken)
+            if l.got.is_some() {
+                // another task may wait for the one after it
+                if l.len > 0 || l.over {
+                    nudge(wake)
+                }
+                return l.got
+            }
+            if l.over {
+                nudge(wake)
+                return None
+            }
+            let _ = wake.recv()
+        }
+        None
+    }
+    let put = |h: Heard[T]| {
+        line.update(|l| added(l, h, room))
+        nudge(wake)
+    }
+    (Sub { take, end }, Ear { put, end: || end(false) })
+}
+
+fn added[T](l: Line[T], h: Heard[T], room: Int) -> Line[T] {
+    if l.over {
+        return l
+    }
+    let back = match (h, l.back) {
+        // one is as good as two
+        (Cut, Top(Cut, _)) => { return l },
+        // whoever is that far behind has a gap there in any case
+        (Cut, Top(Missed(_), _)) | (Said(_) | Missed(_), Top(Cut, _)) if l.len >= room => { return l },
+        (Said(_), Top(Missed(n), rest)) if l.len >= room => { return { l with back: Top(Missed(n + 1), rest) } },
+        (Said(_), b) if l.len >= room => Top(Missed(1), b),
+        (Missed(n), Top(Missed(m), rest)) => { return { l with back: Top(Missed(n + m), rest) } },
+        (_, b) => Top(h, b),
+    }
+    { l with back, len: l.len + 1 }
+}
+
+fn taken[T](l: Line[T]) -> Line[T] {
+    let mut front = l.front
+    let mut back = l.back
+    if let Nothing = front {
+        while let Top(h, rest) = back {
+            front = Top(h, front)
+            back = rest
+        }
+    }
+    match front {
+        Top(h, rest) => Line { front: rest, back, len: l.len - 1, over: l.over, got: Some(h) },
+        Nothing => { l with got: None },
+    }
+}
+
+fn nudge(c: Chan[()]) {
+    select {
+        c.send(()) => (),
+        _ => (),
+    }
+}
+
+// Which of `n` maps `topic` is in.
+fn place(topic: Str, n: Int) -> Int {
+    let mut h = 0
+    let text = topic.to_bytes()
+    for i in 0..<text.len() {
+        h = (h ^ text[i]) *% 1099511628211
+    }
+    ((h >> 32) ^ h) & (n - 1)
+}

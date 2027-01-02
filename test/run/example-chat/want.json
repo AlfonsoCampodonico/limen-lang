@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "example-chat.lmn",
+  "grants": ["net=127.0.0.1", "listen=127.0.0.1:0"],
+  "args": [],
+  "stdout": "bob is here\nbob: is the gate open?\nbob left\n",
+  "stderr": "",
+  "exit": 0
+}

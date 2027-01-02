@@ -65,6 +65,7 @@ arena = { path = ".", caps = [] }
 secret = { path = ".", caps = [] }
 supervisor = { path = ".", caps = ["clock"] }
 actor = { path = ".", caps = ["clock"] }
+pubsub = { path = ".", caps = ["rand"] }
 vmnet = { path = ".", caps = [] }
 ui = { path = ".", caps = ["ui", "foreign=limen_ui"] }
 

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "std-pubsub.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "40000 accounted for, 0 wrong, 0 left\n",
+  "stderr": "",
+  "exit": 0
+}
