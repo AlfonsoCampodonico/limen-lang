@@ -117,34 +117,110 @@ fn help_color(env: Env) -> Bool {
     terminal && (env.get("NO_COLOR") ?? "") == ""
 }
 
+// The color of each group of bin/commands.txt, in order: green, yellow,
+// magenta and blue.
+fn help_group_color(nth: Int) -> Str {
+    match nth % 4 {
+        0 => "32",
+        1 => "33",
+        2 => "35",
+        _ => "34",
+    }
+}
+
+// An option or a piece of a usage line: `--flags` in cyan, `PLACEHOLDERS`
+// in yellow, and what only joins them dim.
+fn help_syntax(color: Bool, syntax: Str) -> Str {
+    if !color {
+        return syntax
+    }
+    let paint = |word: Str| {
+        if word.starts_with("-") {
+            help_style(true, "36", word)
+        } else if word != "" && word == word.to_upper() {
+            help_style(true, "33", word)
+        } else {
+            word
+        }
+    }
+    let mut out = ""
+    let mut word = ""
+    for c in syntax.chars() {
+        if c == " " || c == "\n" || "[]|=.,:/*@".contains(c) {
+            out = out + paint(word) + if c == " " || c == "\n" { c } else { help_style(true, "2", c) }
+            word = ""
+        } else {
+            word = word + c
+        }
+    }
+    out + paint(word)
+}
+
+// bin/run-help.txt: an option fills the first 17 columns of its line and a
+// grant the whole line; the lines of two words are headings.
+fn help_details(color: Bool, details: Str) -> Str {
+    if !color {
+        return details
+    }
+    details.split("\n").map(|line| {
+        if line != "" && !line.starts_with(" ") && line.split(" ").len() == 2 {
+            help_style(true, "1;" + help_group_color(0), line)
+        } else if line.starts_with("  -") {
+            let end = if line.len() < 17 || line.contains("KIND") || line.starts_with("  --grant") { line.len() } else { 17 }
+            help_syntax(true, line.slice(0, end)) + line.slice(end, line.len())
+        } else {
+            line
+        }
+    }).join("\n")
+}
+
 fn usage(color: Bool) -> Str {
-    let heading = |name: Str| help_style(color, "1;36", name)
-    let title = heading("limen") + ": a small language where I/O needs a capability\n\n"
-    let mut out = title + help_style(color, "1", "usage:") + " limen COMMAND [OPTIONS]\n"
+    let title = help_style(color, "1;36", "limen") + ": a small language where I/O needs a capability\n\n"
+    let mut out = title + help_style(color, "1", "usage:") + " limen " + help_syntax(color, "COMMAND [OPTIONS]") + "\n"
+    let mut nth = -1
     for line in help_rows() {
         match line.split("\t") {
             [name, description, _] => {
-                out = out + "  " + help_style(color, "36", name) + text.repeat(" ", 13 - name.len()) + description + "\n"
+                out = out + "  " + help_style(color, help_group_color(nth), name) + text.repeat(" ", 13 - name.len()) + description + "\n"
             },
-            _ => { out = out + "\n" + heading(line) + "\n" },
+            _ => {
+                nth = nth + 1
+                out = out + "\n" + help_style(color, "1;" + help_group_color(nth), line) + "\n"
+            },
         }
     }
-    out + "\nRun " + help_style(color, "1", "limen COMMAND --help") + " for command options, " + help_style(color, "1", "limen --version") + " for this release.\n"
+    let command = help_style(color, "1", "limen") + " " + help_syntax(color, "COMMAND --help")
+    let version = help_style(color, "1", "limen") + " " + help_syntax(color, "--version")
+    out + "\nRun " + command + " for command options, " + version + " for this release.\n"
 }
 
 fn command_help(color: Bool, name: Str) -> Option[Str] {
     if name == "" {
         return None
     }
+    let mut nth = -1
     for line in help_rows() {
-        if let [command, description, args] = line.split("\t") && command == name {
-            let title = "limen " + name
-            let syntax = title + if args == "-" { "" } else { " " + args.split("\\").join("\n") }
-            let details = if name == "run" { "\n" + embed("../bin/run-help.txt") } else { "" }
-            return Some(help_style(color, "1;36", title) + "\n" + description + "\n\n" + help_style(color, "1", "usage:") + " " + syntax + "\n" + details)
+        if let [command, description, args] = line.split("\t") {
+            if command == name {
+                let syntax = if args == "-" { "" } else { " " + help_syntax(color, args.split("\\").join("\n")) }
+                let details = if name == "run" { "\n" + help_details(color, embed("../bin/run-help.txt")) } else { "" }
+                let title = help_style(color, "1;" + help_group_color(nth), "limen " + name)
+                return Some(title + "\n" + description + "\n\n" + help_style(color, "1", "usage:") + " limen " + name + syntax + "\n" + details)
+            }
+        } else {
+            nth = nth + 1
         }
     }
     None
+}
+
+test "the colors of the help change no text" {
+    let plain = |s: Str| ["1", "2", "32", "33", "34", "35", "36", "1;32", "1;33", "1;34", "1;35", "1;36", "0"].fold(s, |t, sgr| t.replace("\u{1b}[" + sgr + "m", ""))
+    assert_eq(plain(usage(true)), usage(false))
+    for line in help_rows() {
+        let name = line.split("\t")[0]
+        assert_eq(command_help(true, name).map(plain), command_help(false, name))
+    }
 }
 
 fn die_usage(err: Stderr, msg: Str) -> Int {
