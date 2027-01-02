@@ -117,6 +117,17 @@
       "stderr": "panic: no, in an interrupt's handler\n  --> stress.lmn:88:48\n"
     },
     {
+      "name": "what a handler and a task both do",
+      "when": "command -v zig && command -v qemu-system-arm",
+      "run": [
+        "sh",
+        "-c",
+        "limen build --target qemu-m33 shared.lmn -o shared.elf > /dev/null && qemu-system-arm -M mps2-an505 -accel tcg,one-insn-per-tb=on -nographic -monitor none -serial none -semihosting-config enable=on,target=native,arg=LIMEN_LEAKCHECK=1,arg=shared -kernel shared.elf 2>&1 < /dev/null"
+      ],
+      "exit": 0,
+      "stdout": "not counted: 0, wrong: 0\nlimen-leakcheck: 0 live\n"
+    },
+    {
       "name": "a handler that goes too deep",
       "when": "command -v zig && command -v qemu-system-arm",
       "run": [

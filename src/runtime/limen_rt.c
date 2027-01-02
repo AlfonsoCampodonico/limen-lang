@@ -10822,10 +10822,19 @@ static void w_nvic(uint32_t r, uint32_t n) {
 #endif
 static uint32_t w_irq_lock(void) { return w_mask(); }
 static void w_irq_unlock(uint32_t m) { w_unmask(m); }
+/* A handler's own: what it lets go of goes through w_release, and the task it
+   stopped may be halfway through that itself. */
+static WStacks w_irq_stk;
 /* What limen_board.c calls for interrupt n, in it. */
 void w_irq_came(uint32_t n) {
   WIrq *q = &w_irqs[n];
-  if (q->run) { ((W_Unit (*)(WClo *))q->run->fn)(q->run); return; }
+  if (q->run) {
+    WStacks *task = w_stk;
+    w_stk = &w_irq_stk;
+    ((W_Unit (*)(WClo *))q->run->fn)(q->run);
+    w_stk = task;
+    return;
+  }
   w_nvic(W_NVIC_OFF, n);
   if (q->f && w_tok_claim(q->tok, 0)) { WFiber *f = q->f; q->f = NULL; w_wake(f); }
   else w_nvic(W_NVIC_RAISE, n);   /* its task was just cancelled: for the next that waits */

@@ -122,6 +122,27 @@ ATOMICS(uint32_t, 4)
 ATOMICS(uint16_t, 2)
 ATOMICS(uint8_t, 1)
 #endif
+#ifndef __riscv
+/* and by the names LLVM has for them where it takes the system to be Linux,
+   whose own are in the kernel. It reads 64 bits with a compare and swap of
+   what is there for the same, and that may be in flash: nothing is written
+   that is there already. */
+#define SYNC(T, n, name, v, params) __attribute__((used)) T sync_##name##_##n params __asm__("__sync_" #name "_" #n); T sync_##name##_##n params { uint32_t m = mask(); T old = *p, now = v; if (now != old) *p = now; unmask(m); return old; }
+#define SYNCS(T, n) \
+  SYNC(T, n, val_compare_and_swap, old == was ? v : old, (volatile T *p, T was, T v)) \
+  SYNC(T, n, lock_test_and_set, v, (volatile T *p, T v)) \
+  SYNC(T, n, fetch_and_add, old + v, (volatile T *p, T v)) \
+  SYNC(T, n, fetch_and_sub, old - v, (volatile T *p, T v)) \
+  SYNC(T, n, fetch_and_and, old & v, (volatile T *p, T v)) \
+  SYNC(T, n, fetch_and_or, old | v, (volatile T *p, T v)) \
+  SYNC(T, n, fetch_and_xor, old ^ v, (volatile T *p, T v))
+SYNCS(uint64_t, 8)
+#if __ARM_ARCH < 7
+SYNCS(uint32_t, 4)
+SYNCS(uint16_t, 2)
+SYNCS(uint8_t, 1)
+#endif
+#endif
 
 /* ---- the end of a stack ---- */
 

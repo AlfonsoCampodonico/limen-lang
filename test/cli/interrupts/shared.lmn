@@ -1,0 +1,62 @@
+// What a handler and the task it stops both do: count with the same
+// `atomic`, and let go of what nothing holds any more.
+use mmio
+
+bits Control: UInt32 {
+    enable: Bool at 0,
+    interrupt: Bool at 3,
+}
+
+device Timer {
+    control: Control at 0x00,
+    value: UInt32 at 0x04,
+    reload: UInt32 at 0x08,
+    clear: UInt32 at 0x0c,
+}
+
+chip Mps2 {
+    timer1: Timer at 0x5000_1000,
+    timer1_irq: Interrupt at 4,
+}
+
+enum Tree {
+    Leaf,
+    Fork(Tree, Tree, Tree, Tree, Tree, Tree),
+}
+
+fn tree(n: Int) -> Tree {
+    if n == 0 { Leaf } else { Fork(tree(n - 1), tree(n - 1), tree(n - 1), tree(n - 1), tree(n - 1), tree(n - 1)) }
+}
+
+fn leaves(t: Tree) -> Int {
+    match t {
+        Leaf => 1,
+        Fork(a, b, c, d, e, f) => [a, b, c, d, e, f].map(leaves).sum(),
+    }
+}
+
+fn main(root: Root) {
+    let t = root.chip.timer1
+    let both = atomic(0)
+    let came = atomic(0)
+    root.chip.timer1_irq.handle(|| {
+        t.clear.write(1)
+        // takes a closure, which the handler lets go of
+        t.reload.update(|n| if n < 1500 { n + 7 } else { 700 })
+        let _ = both.add(1)
+        let _ = came.add(1)
+    })
+    t.reload.write(700)
+    t.value.write(700)
+    t.control.write({ Control.from_bits(0) with enable: true, interrupt: true })
+    let mut mine = 0
+    let mut wrong = 0
+    while came.get() < 3000 {
+        for _ in 0..<1500 { let _ = both.add(1) }
+        mine = mine + 1500
+        // a lot to let go of at once, so that interrupts come in the middle
+        if leaves(tree(4)) != 1296 { wrong = wrong + 1 }
+    }
+    root.chip.timer1_irq.off()
+    root.stdout.print("not counted: {came.get() + mine - both.get()}, wrong: {wrong}")
+}
