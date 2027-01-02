@@ -4016,6 +4016,7 @@ The standard library is checked like a dependency. `src/std/limen.toml` lists th
 | `mmio` | a device's registers, and `foreign` to write an address to one; trusted with the runtime's own helpers that read and write registers |
 | `supervisor` | `clock`; trusted with the runtime's own helper that says where a caught panic happened |
 | `actor` | `clock`; trusted with the same helper |
+| `pubsub` | `rand`, for `link` alone (a name for this copy of the program) |
 | `http` | `net` (Net, Conn), `listen` (Listener, Conn), `clock` (time limits, rate limits) and `fs` (`files`); trusted with the runtime's own helper that writes a line to stderr, for a handler that panicked or a request body that is too large |
 | `time` | `clock` and `fs`, for `within` and `load_zone` alone |
 | `sql` | `fs` (the database file's directory); trusted with C (`[trust] foreign = ["sql"]`) to call SQLite |
@@ -6648,6 +6649,70 @@ fn main(root: Root) {
 - Actors live in one program. With several replicas of a service, each has its own actor for a key.
 - In a test, `clock: virtual Clock` (section 12) makes time limits, timers and `idle` instant.
 
+### pubsub
+
+Telling every part of a program that wants to know what happened, as Phoenix's PubSub does for Elixir: a paid order, a line in a chat room, a row that changed. Whoever publishes does not know who listens, nor wait for them. While it is new it is **experimental**: outside the promise of section 20.
+
+```
+use pubsub
+
+let orders: pubsub.Topics[Event] = pubsub.topics()
+
+// in any task, for a page or a WebSocket that somebody has open
+let sub = orders.subscribe("shop:42")
+defer sub.stop()
+while let Some(heard) = sub.next() {
+    match heard {
+        Said(e) => show(e),
+        Missed(_) | Cut => reload(),
+    }
+}
+
+// in any other
+orders.publish("shop:42", Paid(7))
+```
+
+| Item | Meaning |
+| --- | --- |
+| `topics() -> Topics[T]` | topics whose messages are `T`s. It is shared, not copied, as a channel is |
+| `t.publish(topic, x) -> Int` | tells `x` to all who listen to `topic` now, and gives how many they are in this program. It never waits for a listener |
+| `t.subscribe(topic, room: Int = 64) -> Sub[T]` | hears what is published from now on. `room` is how many messages can wait to be taken; less than 1 panics |
+| `sub.next() -> Option[Heard[T]]` | waits for the next, and is `None` once the subscription has ended |
+| `sub.stop()` | ends it, and forgets what was not taken. One that is not stopped stays, with the messages it has room for |
+| `t.close()` | ends every subscription, once it has given what it has. After it `publish` is 0 and a new subscription has ended already |
+| `t.link(rand, stop, send, receive, encode, decode, room: Int = 1024) -> Result[(), IoError]` | joins the topics of several copies of the program (below) |
+| `Heard[T]` | `Said(T)`, a message; `Missed(Int)`, that many are missing here; `Cut`, some may be missing here, as there was no link to the other copies |
+
+- **A listener that falls behind** misses messages, and the publisher and the other listeners do not notice. It hears `Missed` in the place where they would have been, so what comes after it is newer than the gap: read the state again there and go on.
+- **Subscribe first**, then read what the messages are about, from a database for instance. The other way round a change in between is lost.
+- **Order.** What one task publishes on a topic arrives in that order. Of two tasks that publish at once, one listener may hear the first before the second and another the other way round.
+- **A topic** is any text, and is there while somebody listens to it, so there can be one for each order or room. There are no patterns: who wants to hear of all orders listens to a topic for that, which is published on too.
+- Several tasks may wait on one `Sub`: each message goes to one of them. Waiting may be given up, `time.within(clock, 30s, || Ok(sub.next()))`, and taken up again without losing a message.
+
+**Several copies of a program.** With more than one replica, `link` has each hear what the others publish, over anything that gives a text to all of them. It calls `send` to tell them one and `receive` to wait for the next, and runs until `stop` closes. Over Postgres:
+
+```
+fn relay(net: Net, rand: Rand, address: Str, orders: pubsub.Topics[Event], stop: Chan[()]) -> Result[(), IoError] {
+    let db = postgres.connect(net, rand, address)?
+    defer db.close()
+    let heard = postgres.listen(net, rand, address, ["orders"])?
+    defer heard.close()
+    orders.link(rand, stop,
+        send: |text| db.notify("orders", text),
+        receive: || heard.next().map(|n| Some(n.payload)),
+        encode: |e| json.encode(e),
+        decode: |text| json.decode(text),
+    )
+}
+```
+
+- `publish` still does not wait, and tells this copy's listeners at once. Its result does not count those of other copies.
+- When the connection breaks, `link` returns the error. Run it under a `supervisor`, or in a loop with a pause. At each start everyone here hears `Cut`, since others may have published meanwhile; and the others hear `Cut` when this copy published while it had no link, or more than `room` messages before they could be sent.
+- A message that `decode` refuses, from another version of the program during a deploy, is a `Missed(1)`.
+- At the stop, what was published before is sent first. A `send` that hangs holds that up: a supervisor's `grace_ms` ends it.
+- Postgres takes less than 8000 bytes in a notification, the topic included, and `link` ends with an error at a longer one: send the id of what is large. NATS fits as well, with `nc.publish` and `next` of a subscription.
+- Whoever can send on that channel can publish here, so keep it to the program.
+
 ### ui
 
 Windows on the desktop, made of the platform's own widgets: AppKit on macOS, GTK 4 on Linux. On these two it is under the promise of section 20, which says what of a window may still change. On iOS it is **experimental**, outside the promise, and may change in any release.
@@ -7022,7 +7087,7 @@ Only the latest minor release gets patch releases, security fixes included. A fi
 - The environment variables that tune the runtime, such as `LIMEN_THREADS`, `LIMEN_BLOCKING_THREADS`, `LIMEN_STACK_KB`, `LIMEN_URING` and `LIMEN_LEAKCHECK`. A release may ignore one or give it another default; a program behaves the same without them.
 - `limen eval`, `limen repl` and the playground, which run a subset of the language and may change what they refuse, and what the REPL prints.
 - Which platforms releases are built for (section 21).
-- What is marked experimental: the `ui` module on iOS and `--target ios-simulator`, film and sound in `ui`, and what is new there: `Dark`, `hovers`, `spoken` and `print`; the `quic` module; and, while they are new, the `nats` and `kafka` modules (section 19).
+- What is marked experimental: the `ui` module on iOS and `--target ios-simulator`, film and sound in `ui`, and what is new there: `Dark`, `hovers`, `spoken` and `print`; the `quic` module; and, while they are new, the `nats`, `kafka` and `pubsub` modules (section 19).
 - How a window of the `ui` module looks: the platform's widgets, their sizes, spaces, colours and pictures, and what a newer macOS or GTK makes of them. What a view shows, the messages it sends and when, and what each grant lets the program do are covered. Where section 19 says that a platform lacks something, a release may add it.
 - `limen build --quick` (section 17), experimental too: which programs it takes, and whether the flag stays.
 - Microcontrollers, which have run in emulators and not on a real board: `device`, `chip`, `Addr` and `root.chip` (section 4, Devices), the `mmio` module (section 19), and in sections 17 and 18 the `--target` names of chips, boards and QEMU, `[board.NAME]`, `limen flash` and `limen gen` from an SVD file.

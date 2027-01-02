@@ -1,0 +1,71 @@
+// Chat rooms over WebSockets. Whoever writes in a room publishes on its
+// topic, and does not know who else is there.
+// Run: limen run examples/chat.lmn --grant listen=127.0.0.1:0 --grant net=127.0.0.1
+//
+// With several copies of the program, `pubsub.link` joins their rooms: see
+// "pubsub" in the specification for one over Postgres.
+use http
+use pubsub
+use websocket
+
+// One person in a room, `/garden?as=ada`, for as long as they are there.
+fn visit(r: http.Request, conn: Conn, rooms: pubsub.Topics[Str]) -> Result[(), IoError] {
+    let room = r.path.split("?")[0]
+    let who = r.query().get("as") ?? "somebody"
+    let ws = websocket.accept(r, conn)?
+    let heard = rooms.subscribe(room)
+    defer heard.stop()
+    let result = shared(Ok(()))
+    let _ = group g {
+        g.go(|| {
+            while let Some(h) = heard.next() {
+                let _ = ws.send(match h {
+                    Said(line) => line,
+                    Missed(n) => "({n} lines went by too fast)",
+                    Cut => "(some lines may be missing)",
+                })
+            }
+        })
+        rooms.publish(room, "{who} is here")
+        result.set(websocket.fold_messages(ws, (), |_, m| if let Text(line) = m {
+            let _ = rooms.publish(room, "{who}: {line}")
+        }))
+        heard.stop()
+        rooms.publish(room, "{who} left")
+    }
+    result.get()
+}
+
+// What ada sees while bob comes, writes and goes.
+fn try_it(root: Root, base: Str) -> Result[(), IoError] {
+    let ada = websocket.connect(root.net, root.rand, "{base}/garden?as=ada")?
+    let mut seen = websocket.messages(ada)
+    let _ = seen.next()?
+    let bob = websocket.connect(root.net, root.rand, "{base}/garden?as=bob")?
+    bob.send("is the gate open?")?
+    for _ in 0..<2 {
+        if let Some(Text(line)) = seen.next()? {
+            root.stdout.print(line)
+        }
+    }
+    bob.close()?
+    if let Some(Text(line)) = seen.next()? {
+        root.stdout.print(line)
+    }
+    ada.close()
+}
+
+fn main(root: Root) -> Result[(), IoError] {
+    let listener = root.listen.on("127.0.0.1:0")?
+    let rooms: pubsub.Topics[Str] = pubsub.topics()
+    let stop: Chan[()] = channel(0)
+    let result = shared(Ok(()))
+    let _ = group g interleaved {
+        g.go(|| {
+            let _ = http.server(root.clock).serve_stream_until(listener, stop, |r, conn| visit(r, conn, rooms))
+        })
+        result.set(try_it(root, "ws://127.0.0.1:{listener.port()}"))
+        stop.close()
+    }
+    result.get()
+}

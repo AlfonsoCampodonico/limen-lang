@@ -1,0 +1,240 @@
+use json
+use pubsub
+use time
+
+struct Paid {
+    id: Int,
+    note: Str,
+}
+
+fn all[T](sub: pubsub.Sub[T]) -> List[pubsub.Heard[T]] {
+    let mut out = []
+    while let Some(h) = sub.next() { out.push(h) }
+    out
+}
+
+test "everyone who listens to the topic hears it, and nobody else" {
+    let t: pubsub.Topics[Int] = pubsub.topics()
+    let (a, b, c) = (t.subscribe("x"), t.subscribe("x"), t.subscribe("y"))
+    assert_eq(t.publish("x", 1), 2)
+    assert_eq(t.publish("y", 2), 1)
+    assert_eq(t.publish("z", 3), 0)
+    t.close()
+    assert_eq(all(a), [Said(1)])
+    assert_eq(all(b), [Said(1)])
+    assert_eq(all(c), [Said(2)])
+}
+
+test "what was published before is not heard, nor after the stop" {
+    let t: pubsub.Topics[Int] = pubsub.topics()
+    t.publish("x", 1)
+    let a = t.subscribe("x")
+    t.publish("x", 2)
+    assert_eq(a.next(), Some(Said(2)))
+    t.publish("x", 3)
+    a.stop()
+    assert_eq(t.publish("x", 4), 0)
+    assert_eq(a.next(), None)
+    a.stop()
+}
+
+test "one that is behind hears where messages are missing, and how many" {
+    let t: pubsub.Topics[Int] = pubsub.topics()
+    let slow = t.subscribe("x", room: 2)
+    let quick = t.subscribe("x")
+    for i in 1..<6 { t.publish("x", i) }
+    assert_eq(slow.next(), Some(Said(1)))
+    assert_eq(slow.next(), Some(Said(2)))
+    t.publish("x", 6)
+    assert_eq(slow.next(), Some(Missed(3)))
+    assert_eq(slow.next(), Some(Said(6)))
+    t.close()
+    assert_eq(slow.next(), None)
+    assert_eq(all(quick), (1..<7).map(|i| Said(i)))
+}
+
+test "a closed one gives what it has, and takes no one in" {
+    let t: pubsub.Topics[Int] = pubsub.topics()
+    let a = t.subscribe("x")
+    t.publish("x", 1)
+    t.close()
+    assert_eq(t.publish("x", 2), 0)
+    assert_eq(all(a), [Said(1)])
+    assert_eq(t.subscribe("x").next(), None)
+}
+
+test "waiting can be given up without losing a message" (clock: virtual Clock) {
+    let t: pubsub.Topics[Int] = pubsub.topics()
+    let a = t.subscribe("x")
+    assert(time.within(clock, 1s, || Ok(a.next())).is_err())
+    t.publish("x", 1)
+    assert_eq(time.within(clock, 1s, || Ok(a.next())), Ok(Some(Said(1))))
+}
+
+test "a listener that ends while others publish" for all orders {
+    let t: pubsub.Topics[Int] = pubsub.topics()
+    let (a, b) = (t.subscribe("x"), t.subscribe("x"))
+    let _ = group g {
+        g.go(|| {
+            t.publish("x", 1)
+            t.publish("x", 2)
+            t.close()
+        })
+        g.go(|| {
+            let _ = a.next()
+            a.stop()
+        })
+        g.go(|| assert_eq(all(b), [Said(1), Said(2)]))
+    }
+}
+
+test "tasks that wait on one subscription share its messages" {
+    let t: pubsub.Topics[Int] = pubsub.topics()
+    let a = t.subscribe("x", room: 1000)
+    let got: Shared[List[Int]] = shared([])
+    let _ = group g interleaved {
+        for _ in 0..<4 {
+            g.go(|| {
+                while let Some(Said(n)) = a.next() {
+                    got.update(|xs| xs + [n])
+                    ()
+                }
+            })
+        }
+        for i in 0..<500 { t.publish("x", i) }
+        t.close()
+    }
+    assert_eq(got.get().sort(), 0..<500)
+}
+
+// Whatever is published and taken in whatever order, what was heard and what
+// was missed make up the whole, in order.
+test "nothing is lost without a word" for all (spare: UInt8, plan: List[Bool]) {
+    let t: pubsub.Topics[Int] = pubsub.topics()
+    let a = t.subscribe("x", room: spare.to_int() % 5 + 1)
+    let mut sent = 0
+    let mut seen = 0
+    let hear = |h: pubsub.Heard[Int], seen: Int| match h {
+        Said(n) => {
+            assert_eq(n, seen)
+            seen + 1
+        },
+        Missed(n) => seen + n,
+        Cut => panic("no link here"),
+    }
+    for say in plan {
+        if say {
+            t.publish("x", sent)
+            sent = sent + 1
+        } else if seen < sent {
+            seen = hear(a.next() ?? panic("there is one"), seen)
+        }
+    }
+    t.close()
+    for h in all(a) { seen = hear(h, seen) }
+    assert_eq(seen, sent)
+}
+
+// ---------- between copies ----------
+
+// Stands for a database or a broker: what one sends, all get.
+struct Wire {
+    send: fn(Str) -> Result[(), IoError],
+    receive: fn(Int) -> Result[Option[Str], IoError],
+    // the next `send` or `receive` of this copy fails
+    cut: fn(Int),
+}
+
+fn wire(copies: Int) -> Wire {
+    let ends: List[Chan[Result[Str, IoError]]] = (0..<copies).map(|_| channel(1000))
+    Wire {
+        send: |s| {
+            for e in ends { e.send(Ok(s)) }
+            Ok(())
+        },
+        receive: |i| match ends[i].recv() {
+            Some(Ok(s)) => Ok(Some(s)),
+            Some(Err(e)) => Err(e),
+            None => Ok(None),
+        },
+        cut: |i| ends[i].send(Err(Failed("cut"))),
+    }
+}
+
+fn join(t: pubsub.Topics[Paid], rand: Rand, stop: Chan[()], w: Wire, i: Int) -> Result[(), IoError] {
+    t.link(rand, stop, w.send, || (w.receive)(i), |p| json.encode(p), |s| json.decode(s))
+}
+
+test "copies hear each other, and themselves once" (clock: virtual Clock, rand: Rand) {
+    let w = wire(2)
+    let a: pubsub.Topics[Paid] = pubsub.topics()
+    let b: pubsub.Topics[Paid] = pubsub.topics()
+    let stop: Chan[()] = channel(0)
+    let (here, there) = (a.subscribe("shop:42"), b.subscribe("shop:42"))
+    let _ = group g interleaved {
+        g.go(|| assert_eq(join(a, rand, stop, w, 0), Ok(())))
+        g.go(|| assert_eq(join(b, rand, stop, w, 1), Ok(())))
+        clock.sleep(1s)
+        assert_eq(here.next(), Some(Cut))
+        assert_eq(there.next(), Some(Cut))
+        let p = Paid { id: 7, note: "a:b!\n" }
+        assert_eq(a.publish("shop:42", p), 1)
+        assert_eq(here.next(), Some(Said(p)))
+        assert_eq(there.next(), Some(Said(p)))
+        clock.sleep(1s)
+        // what is published right before the stop is still sent
+        a.publish("shop:42", { p with id: 8 })
+        stop.close()
+    }
+    a.close()
+    b.close()
+    assert_eq(all(here).len(), 1)
+}
+
+test "what was published without a link is a gap for the others" (clock: virtual Clock, rand: Rand) {
+    let w = wire(2)
+    let a: pubsub.Topics[Paid] = pubsub.topics()
+    let b: pubsub.Topics[Paid] = pubsub.topics()
+    let stop: Chan[()] = channel(0)
+    let there = b.subscribe("x")
+    let _ = group g interleaved {
+        g.go(|| {
+            let _ = join(b, rand, stop, w, 1)
+        })
+        g.go(|| {
+            assert(join(a, rand, stop, w, 0).is_err())
+            a.publish("x", Paid { id: 1, note: "" })
+            let _ = join(a, rand, stop, w, 0)
+        })
+        clock.sleep(1s)
+        assert_eq(there.next(), Some(Cut))
+        (w.cut)(0)
+        clock.sleep(1s)
+        assert_eq(there.next(), Some(Cut))
+        a.publish("x", Paid { id: 2, note: "" })
+        clock.sleep(1s)
+        assert_eq(there.next(), Some(Said(Paid { id: 2, note: "" })))
+        stop.close()
+    }
+}
+
+test "a message of another version, and one of somebody else" (clock: virtual Clock, rand: Rand) {
+    let w = wire(1)
+    let t: pubsub.Topics[Paid] = pubsub.topics()
+    let stop: Chan[()] = channel(0)
+    let sub = t.subscribe("x")
+    let _ = group g interleaved {
+        g.go(|| {
+            let _ = join(t, rand, stop, w, 0)
+        })
+        clock.sleep(1s)
+        assert_eq(sub.next(), Some(Cut))
+        for s in ["hello", "", "!", "1:9:x", "1:-1:x", "1:1", "a:1:x"] { assert_eq((w.send)(s), Ok(())) }
+        assert_eq((w.send)("5:1:x\{\"other\":1\}"), Ok(()))
+        clock.sleep(1s)
+        assert_eq(sub.next(), Some(Missed(1)))
+        stop.close()
+    }
+    t.close()
+    assert_eq(sub.next(), None)
+}

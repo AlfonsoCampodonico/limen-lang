@@ -1,0 +1,55 @@
+// Topics on many threads: tasks that publish while others subscribe, fall
+// behind and stop. What a listener hears and what it misses is all there was,
+// in the order of each task that published.
+use pubsub
+
+fn listen(sub: pubsub.Sub[(Int, Int)], publishers: Int, heard: Atomic, missed: Atomic, wrong: Atomic) {
+    let mut last = (0..<publishers).map(|_| -1)
+    while let Some(h) = sub.next() {
+        match h {
+            Said((who, n)) => {
+                if n <= last[who] {
+                    let _ = wrong.add(1)
+                }
+                last[who] = n
+                let _ = heard.add(1)
+            },
+            Missed(n) => {
+                let _ = missed.add(n)
+            },
+            Cut => {
+                let _ = wrong.add(1)
+            },
+        }
+    }
+}
+
+fn main(root: Root) {
+    let publishers = 8
+    let each = 500
+    let t: pubsub.Topics[(Int, Int)] = pubsub.topics()
+    let (heard, missed, wrong) = (atomic(0), atomic(0), atomic(0))
+    let _ = group g {
+        for i in 0..<10 {
+            // some have room for all there is, and some for next to none
+            let sub = t.subscribe("busy", room: if i % 2 == 0 { 1 } else { 10000 })
+            // two tasks would not keep the order, so each has one
+            g.go(|| listen(sub, publishers, heard, missed, wrong))
+        }
+        let _ = group p {
+            for who in 0..<publishers {
+                p.go(|| {
+                    for n in 0..<each {
+                        t.publish("busy", (who, n))
+                        // and one that comes and goes
+                        let brief = t.subscribe("busy", room: 2)
+                        t.publish("other", (who, n))
+                        brief.stop()
+                    }
+                })
+            }
+        }
+        t.close()
+    }
+    root.stdout.print("{heard.get() + missed.get()} accounted for, {wrong.get()} wrong, {t.publish("busy", (0, 0))} left")
+}

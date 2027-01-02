@@ -51,6 +51,8 @@ out on iOS.
 
 ### Done since 2026-12-30
 
+- After 0.9.34: `pubsub`, topics that any part of a program publishes on and
+  listens to, joined between copies of it over Postgres or a broker.
 - After 0.9.32: a client for NATS and JetStream (`nats`), and one for Kafka
   (`kafka`), which shares a topic with a group's other consumers, Java's and
   Go's among them.
@@ -1063,6 +1065,10 @@ of it breaks code, so it can land in a 1.x.
   their answer, actors found by key and started on demand, restarts that keep
   the messages that wait, timers, and an end for those that are idle.
   Not yet: actors that send to each other between programs.
+- Topics to publish on and listen to, as Phoenix's PubSub. Done: the `pubsub`
+  module (SPEC.md section 19). A listener that is behind hears where messages
+  are missing, and `link` joins the copies of a program. Left for later: who
+  is there (Phoenix's Presence), and `live` pages on it in place of their hub.
 - SIMD: vector types of fixed width (`Vec[Float32, 8]`), with the
   arithmetic on them compiled to the machine's vector instructions, as
   Zig's `@Vector` does, for hashing, parsing and compression. Done:
