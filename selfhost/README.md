@@ -39,6 +39,7 @@ map, in the order a program goes through them.
 | `finish.lmn` | the values of `@must_finish` types: finished once, on every way out |
 | `derive.lmn` | the conversions `json.encode(x)`, `sql.decode(row)` and the like write |
 | `caps.lmn` | what limen.toml lets each dependency and module do |
+| `routes.lmn` | the names handlers read, checked against the paths of their routes |
 | `queries.lmn`, `sqlread.lmn`, `sqlschema.lmn`, `sqlcheck.lmn` | `[sql]` in limen.toml: the program's tagged queries, SQL as tokens and a tree, the tables that the migrations leave, and the queries checked against them |
 | `diag.lmn`, `explain.lmn` | diagnostics, and `limen explain` |
 | `disk.lmn`, `paths.lmn`, `clocks.lmn`, `wrapping.lmn`, `release.lmn` | reading files, paths as text, times, arithmetic that wraps, and this release's version |

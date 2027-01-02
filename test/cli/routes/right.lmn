@@ -1,0 +1,77 @@
+// What is right, and what is not known: none of it is an error.
+use api
+use http
+use shape
+
+fn shared(p: http.Params) -> Str {
+    p.get("rest") ?? "none"
+}
+
+// another caller may have a path with it
+fn open(p: http.Params) -> Str {
+    p.get("anything") ?? "none"
+}
+
+// and so may what calls it by its interface
+interface Shows {
+    fn shown(self, p: http.Params) -> Str
+}
+
+struct Plain {
+    n: Int,
+}
+
+fn shown(self: Plain, p: http.Params) -> Str {
+    p.get("somewhere") ?? "{self.n}"
+}
+
+fn by(s: dyn Shows, r: http.Request) -> Str {
+    s.shown(r.query())
+}
+
+fn show(r: http.Request, p: http.Params) -> http.Response {
+    http.text(200, open(p))
+}
+
+fn signed_in(f: fn(http.Request, http.Params, Str) -> http.Response) -> fn(http.Request, http.Params) -> http.Response {
+    |r, p| f(r, p, "ann")
+}
+
+fn paged(f: fn(http.Request, http.Params) -> http.Response) -> fn(http.Request, http.Params) -> http.Response {
+    |r, _| f(r, r.query())
+}
+
+// (a parameter by the name of a function)
+fn mounted(show: fn(http.Request, http.Params) -> http.Response) -> http.Route {
+    http.on("GET /mounted", show)
+}
+
+fn main(root: Root) {
+    let base = "/v1"
+    let name = "id"
+    let routes = [
+        http.on("GET /todos/:id", |r, p| http.text(200, "{p.get("id")} {p.int(name)} {r.query().get("page")}")),
+        http.on("GET {base}/:team/x", |r, p| http.text(200, p.get("team") ?? "")),
+        http.on("GET /a", |r, p| http.text(200, shared(p))),
+        http.on("/a/*rest", |r, p| http.text(200, shared(p))),
+        http.on("GET /shown/:id", show),
+        http.on("GET /plain/:id", |r, p| http.text(200, Plain { n: 1 }.shown(p) + by(Plain { n: 2 }, r))),
+        http.on("GET /in/:id", signed_in(|r, p, user| http.text(200, p.get("id") ?? user))),
+        http.on("GET /paged", paged(|r, q| http.text(200, q.get("page") ?? "1"))),
+        http.on("GET /again/:id", |r, p| {
+            let p = r.query()
+            http.text(200, p.get("page") ?? "")
+        }),
+        mounted(|r, p| http.text(200, p.get("x") ?? "no x")),
+        ("GET /pair/:id", |r, p| http.text(200, p.get("other") ?? "no other")),
+    ]
+    let typed = [
+        api.get("one", "/v1/todos/:id", shape.of(), |c| Ok(c.int("id")? + 1)),
+        api.get("two", path: "/v1/two/:id", gives: shape.of(), f: |c| Ok(c.str("id"))),
+    ]
+    let other = http.on("GET {base}/other/:anything", show)
+    for path in ["/todos/7?page=2", "/a", "/a/b/c", "/mounted", "/plain/1?somewhere=x", "/paged?page=3", "/v1/two/x"] {
+        let r = http.new_request("GET", path)
+        root.stdout.print(http.route(r, [other] + routes + api.routes(typed, |_| {})).body)
+    }
+}

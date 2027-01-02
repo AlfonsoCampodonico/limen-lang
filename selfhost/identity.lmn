@@ -132,6 +132,7 @@ fn own() -> List[(Str, Bytes)] {
         ("rename.lmn", embed_bytes("rename.lmn")),
         ("repl.lmn", embed_bytes("repl.lmn")),
         ("roles.lmn", embed_bytes("roles.lmn")),
+        ("routes.lmn", embed_bytes("routes.lmn")),
         ("scaffold.lmn", embed_bytes("scaffold.lmn")),
         ("schemagen.lmn", embed_bytes("schemagen.lmn")),
         ("sources.lmn", embed_bytes("sources.lmn")),

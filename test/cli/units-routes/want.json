@@ -1,0 +1,187 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "name": "the whole program",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_STAMP": "off",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "todo 7\n"
+  },
+  {
+   "write": {
+    "pages.lmn": "use http\n\npub fn show(r: http.Request, p: http.Params) -> http.Response {\n    http.text(200, \"the todo {p.get(\"id\") ?? \"\"}\")\n}\n"
+   }
+  },
+  {
+   "name": "a body whose names are as they were",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_STAMP": "off",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0,
+   "stderr_has": [
+    "(1 made)"
+   ],
+   "stderr_lacks": [
+    "units kept)"
+   ]
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "the todo 7\n"
+  },
+  {
+   "write": {
+    "main.lmn": "use http\nuse pages\n\nfn main(root: Root) {\n    let routes = [http.on(\"GET /todos/:key\", pages.show)]\n    let r = http.new_request(\"GET\", \"/todos/7\")\n    root.stdout.print(http.route(r, routes).body)\n}\n"
+   }
+  },
+  {
+   "name": "another path, and a handler in a module that did not change",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_STAMP": "off",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 1,
+   "stderr_has": [
+    "E0185",
+    "pages.lmn:4"
+   ]
+  },
+  {
+   "write": {
+    "main.lmn": "use http\nuse pages\n\nfn main(root: Root) {\n    let routes = [http.on(\"GET /todos/:id\", pages.show)]\n    let r = http.new_request(\"GET\", \"/todos/7\")\n    root.stdout.print(http.route(r, routes).body)\n}\n"
+   }
+  },
+  {
+   "name": "as it was",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_STAMP": "off",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0
+  },
+  {
+   "run": [
+    "./p"
+   ],
+   "stdout": "the todo 7\n"
+  },
+  {
+   "write": {
+    "pages.lmn": "use http\n\npub fn show(r: http.Request, p: http.Params) -> http.Response {\n    http.text(200, \"todo {p.get(\"ide\") ?? \"\"}\")\n}\n"
+   }
+  },
+  {
+   "name": "another name, and a path in a module that did not change",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_STAMP": "off",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 1,
+   "stderr_has": [
+    "E0185",
+    "the route is at main.lmn:5"
+   ]
+  },
+  {
+   "write": {
+    "pages.lmn": "use http\n\npub fn show(r: http.Request, p: http.Params) -> http.Response {\n    http.text(200, \"todo {p.get(\"id\") ?? \"\"}\")\n}\n",
+    "main.lmn": "use http\nuse pages\n\nfn main(root: Root) {\n    let routes = [http.on(\"GET /todos/:id/:more\", pages.show)]\n    let r = http.new_request(\"GET\", \"/todos/7\")\n    root.stdout.print(http.route(r, routes).body)\n}\n"
+   }
+  },
+  {
+   "name": "one more name in the path",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_STAMP": "off",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0
+  },
+  {
+   "write": {
+    "pages.lmn": "use http\n\npub fn show(r: http.Request, p: http.Params) -> http.Response {\n    http.text(200, \"todo {p.get(\"more\") ?? \"\"}\")\n}\n"
+   }
+  },
+  {
+   "name": "and its use",
+   "run": [
+    "limen",
+    "build",
+    "--dev",
+    "main.lmn",
+    "-o",
+    "p"
+   ],
+   "env": {
+    "LIMEN_CACHE": "@CASE@/cache",
+    "LIMEN_STAMP": "off",
+    "LIMEN_PHASES": "1"
+   },
+   "exit": 0
+  }
+ ]
+}

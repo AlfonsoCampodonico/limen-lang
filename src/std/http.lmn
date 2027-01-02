@@ -4855,7 +4855,8 @@ fn capture(pattern: List[Str], path: List[Str]) -> Option[List[(Str, Str)]] {
 }
 
 // A route, with its pattern checked now: `http.on("GET /todos/:id", |r, p| ...)`.
-// A malformed pattern panics.
+// A malformed pattern panics. A name the handler reads that the path does not
+// have, `p.int("idd")` here, does not compile (E0185).
 pub fn on(pattern: Str, handler: fn(Request, Params) -> Response) -> Route {
     let _ = parse_pattern(pattern)
     (pattern, handler)

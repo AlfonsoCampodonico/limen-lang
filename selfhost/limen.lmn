@@ -88,6 +88,7 @@ use release
 use repl
 use rename
 use roles
+use routes
 use scaffold
 use schemagen
 use svdgen
@@ -654,7 +655,8 @@ fn checked_with(cx: Ctx, p: loader.Program, how: typecheck.How, called: List[Str
     }
     // the queries, against the tables that [sql] in limen.toml names
     let p = if c.diags.all(|d| d.warning) {
-        let asked = queries.problems(p, c, conv.convs)
+        // and the names handlers read from their routes' paths
+        let asked = queries.problems(p, c, conv.convs) + routes.problems(p, c)
         if asked.any(|d| !d.warning) {
             let diags = asked.filter(|d| !d.warning) + p.warnings + asked.filter(|d| d.warning) + c.diags
             return Front { loaded: p, checked: Some(c), files, errors: diags.filter(|d| !d.warning), warnings: diags.filter(|d| d.warning), all: diags, consts: map(), reached: [], converted: [] }
@@ -3506,7 +3508,7 @@ struct Ran {
 }
 
 fn checked_magic() -> Str {
-    "limen checked 10"
+    "limen checked 11"
 }
 
 // Where the record of a build of `file` is, if there is a cache.
@@ -3530,7 +3532,10 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
     let tables = has_tables(cx, file)
     // the record: `u UNIT\tDIGEST`, `f PATH\tID`, `d ID\t...`
     // (`links.words`), `b METHOD`, and of the `@const` functions
-    // `c CONTEXT`, `v UNIT\tDIGEST`, `r PATH\tID` (`Ran`)
+    // `c CONTEXT`, `v UNIT\tDIGEST`, `r PATH\tID` (`Ran`); and `Y PATH\tDIGEST`,
+    // what a file says of routes (`routes.said`): those are always read, as
+    // a path is checked against handlers in other files
+    let mut routed: Map[Str, Bool] = map()
     let mut kept: Map[Str, Str] = map()
     let mut ids: Map[Str, Str] = map()
     let mut used: List[Str] = []
@@ -3561,6 +3566,9 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
                     }
                 },
                 ("b ", [m]) => used.push(m),
+                ("Y ", [path, _]) => {
+                    routed[path] = true
+                },
                 ("R ", [u, ..fns]) => roots.push((u, fns)),
                 ("Z ", [made, form, path, on, ..ts]) => {
                     let ty = |s: Str| {
@@ -3594,7 +3602,7 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
     for (path, id) in ids.entries() {
         if let Ok(t) = fs.read(place.locate(path)) {
             let now = file_id(diag.Source { path, text: t }, mut known)
-            if let Some(d) = memo.get(now) && !always_read(d, dev, tables) && now == id {
+            if let Some(d) = memo.get(now) && !always_read(d, dev, tables) && !routed.contains(path) && now == id {
                 lazy[path] = true
             }
         }
@@ -3613,7 +3621,7 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
     }
     let t0 = phases.now(tm)
     let q = narrowed(cx, on, p)
-    let (skipped, skip) = plan_skips(q ?? p, dev, tests, tables, kept, ran, mut memo, mut known)
+    let (skipped, skip) = plan_skips(q ?? p, dev, tests, tables, kept, routed, ran, mut memo, mut known)
     let unparsed = p.files.with_index().filter(|x| lazy.contains(x.1.path) && !skip.contains(x.0)).map(|x| x.1.path)
     let (p, q, skipped, skip) = if unparsed.is_empty() { (p, q, skipped, skip) } else {
         for path in unparsed {
@@ -3624,7 +3632,7 @@ fn dev_load(cx: Ctx, dev: Bool, on: Option[target.Target], key: List[Str], n: na
             return Ok((checked(cx, p), None))
         }
         let q = narrowed(cx, on, p)
-        let (a, b) = plan_skips(q ?? p, dev, tests, tables, kept, ran, mut memo, mut known)
+        let (a, b) = plan_skips(q ?? p, dev, tests, tables, kept, routed, ran, mut memo, mut known)
         if p.files.with_index().any(|x| lazy.contains(x.1.path) && !b.contains(x.0)) {
             // (the same files are left out both times, so this is not for now)
             return Ok((front(cx, file), None))
@@ -3676,7 +3684,7 @@ fn needs_all(d: links.Declared, dev: Bool, tables: Bool) -> Bool {
 
 // The units of `p` whose bodies an earlier build checked as they are
 // (`kept`: each unit's key digest), and their files.
-fn plan_skips(p: loader.Program, dev: Bool, tests: Bool, tables: Bool, kept: Map[Str, Str], ran: Ran, mut memo: Map[Str, links.Declared], mut known: Map[Str, (Str, Str)]) -> (Map[Str, Bool], Map[Int, Bool]) {
+fn plan_skips(p: loader.Program, dev: Bool, tests: Bool, tables: Bool, kept: Map[Str, Str], routed: Map[Str, Bool], ran: Ran, mut memo: Map[Str, links.Declared], mut known: Map[Str, (Str, Str)]) -> (Map[Str, Bool], Map[Int, Bool]) {
     let mut skipped: Map[Str, Bool] = map()
     let mut skip: Map[Int, Bool] = map()
     let mods = converting()
@@ -3689,7 +3697,7 @@ fn plan_skips(p: loader.Program, dev: Bool, tests: Bool, tables: Bool, kept: Map
     let us = units_of(p.items, p.files, p, tests, ran.values, mut memo, mut known, dev)
     for u in us.units {
         let files = (us.own.get(u.name) ?? map()).keys().filter(|k| k < p.files.len())
-        let refused = files.any(|k| match memo.get(us.ids[k]) {
+        let refused = files.any(|k| routed.contains(p.files[k].path) || match memo.get(us.ids[k]) {
             Some(d) => always_read(d, dev, tables),
             None => true,
         })
@@ -3791,7 +3799,11 @@ fn keep_checked(fs: Fs, n: native.Setting, p: Plan, us: Units, f: Front, used: L
         Some(t) => lower.encode_ty(t),
         None => "",
     }] + u.insts.map(|x| x.0 + " " + lower.encode_ty(x.1))).join("\t"))
-    let lines = [checked_magic()] + us.units.filter(quiet).map(|u| "u {u.name}\t{u.key}") + mods + digests + all.keys().sort().map(|u| "b " + u) + roots.map(|r| "R " + ([r.0] + r.1).join("\t")) + uses + ran + whole
+    let said = match f.checked {
+        Some(c) => routes.said(f.loaded, c).entries().map(|e| "Y {files[e.0].path}\t{links.text_id(e.1)}"),
+        None => [],
+    }
+    let lines = [checked_magic()] + us.units.filter(quiet).map(|u| "u {u.name}\t{u.key}") + mods + digests + all.keys().sort().map(|u| "b " + u) + roots.map(|r| "R " + ([r.0] + r.1).join("\t")) + uses + said + ran + whole
     write_record(fs, n, r, lines)
     n.prune(fs, paths.dirname(r))
 }
@@ -4009,6 +4021,8 @@ struct Whole {
     tests: List[Listed],
     // `E`
     linked: List[Str],
+    // `Y`: a digest of what a file says of routes
+    routed: Map[Str, Str],
 }
 
 fn whole_of(text: Str) -> Option[Whole] {
@@ -4016,7 +4030,7 @@ fn whole_of(text: Str) -> Option[Whole] {
     if lines[0] != checked_magic() || !text.ends_with("\nend\n") || !lines.any(|l| l.starts_with("w ")) {
         return None
     }
-    let mut w = Whole { lines, contexts: map(), around: "", groups: [], files: [], placed: [], more: map(), units: [], own: map(), digests: map(), declared: map(), values: map(), ran: map(), owners: [], roots: [], made: map(), converted: map(), copied: map(), asked: [], libs: [], tests: [], linked: [] }
+    let mut w = Whole { lines, contexts: map(), around: "", groups: [], files: [], placed: [], more: map(), units: [], own: map(), digests: map(), declared: map(), values: map(), ran: map(), owners: [], roots: [], made: map(), converted: map(), copied: map(), asked: [], libs: [], tests: [], linked: [], routed: map() }
     let mut uses: Map[Int, List[(Str, Int)]] = map()
     for l in lines.skip(1) {
         if l.len() < 2 {
@@ -4060,6 +4074,9 @@ fn whole_of(text: Str) -> Option[Whole] {
             },
             ("V ", [v, ..enums]) => w.owners.push((v, enums)),
             ("R ", [u, ..rs]) => w.roots.push((u, rs)),
+            ("Y ", [path, d]) => {
+                w.routed[path] = d
+            },
             ("Z ", [made, _, _, _, ..ts]) => {
                 w.made[made] = true
                 for t in ts {
@@ -4180,6 +4197,8 @@ struct Part {
     items: List[ast.Item],
     // the files, the prelude's too, as `Front.files` has them
     files: List[diag.Source],
+    // what those with bodies say of routes (`routes.said`)
+    routed: Map[Int, Str],
 }
 
 // Build `file` from what the last build of it left, when an edit to the
@@ -4393,6 +4412,12 @@ fn rebuilt(cx: Ctx, exec: Exec, env: Env, builder: native.Builder, file: Str, m:
     }
     let t0 = phases.now(tm)
     if let Some(p) = part {
+        // what they say of routes may be wrong in a file that did not change
+        for k in full.keys() {
+            if p.routed.get(k).map(links.text_id) != w.routed.get(files[k].path) {
+                return None
+            }
+        }
         let own = fn_places(p.items).own
         for u in again.keys() {
             if (own.get(u) ?? map()).keys().sort() != (w.own.get(u) ?? []).sort() {
@@ -4639,7 +4664,7 @@ fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: Li
     if (c.diags + conv.diags).any(|d| !d.warning) {
         return None
     }
-    let asked = queries.problems(p, c, conv.convs)
+    let asked = queries.problems(p, c, conv.convs) + routes.problems(p, c)
     if asked.any(|d| !dev || !d.warning) {
         return None
     }
@@ -4688,7 +4713,7 @@ fn part_checked(tm: Option[phases.Timer], w: Whole, p: loader.Program, files: Li
 }
 
 fn part_of(p: loader.Program, c: typecheck.Checked, methods: Str) -> Part {
-    Part { checked: c, items: p.items, files: p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }] }
+    Part { checked: c, items: p.items, files: p.files + [diag.Source { path: prelude.file_name(), text: prelude.text() }, diag.Source { path: prelude.methods_name(), text: methods }], routed: routes.said(p, c) }
 }
 
 // `units` as a build by the backend for `machine` keys them ("": the C

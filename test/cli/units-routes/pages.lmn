@@ -1,0 +1,5 @@
+use http
+
+pub fn show(r: http.Request, p: http.Params) -> http.Response {
+    http.text(200, "todo {p.get("id") ?? ""}")
+}

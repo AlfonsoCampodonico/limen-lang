@@ -1,0 +1,8 @@
+use http
+use pages
+
+fn main(root: Root) {
+    let routes = [http.on("GET /todos/:id", pages.show)]
+    let r = http.new_request("GET", "/todos/7")
+    root.stdout.print(http.route(r, routes).body)
+}

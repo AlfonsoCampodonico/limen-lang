@@ -24,6 +24,7 @@ use paths
 use prelude
 use queries
 use refs
+use routes
 use sources
 use typecheck
 
@@ -447,7 +448,7 @@ fn analyze(sv: Server, src: Str) -> Analysis {
         _ => true,
     })
     let program = refs.Program { files, state: c.state, items: own, alias_uses: p.alias_uses }
-    let found = if c.diags.all(|d| d.warning) { queries.problems(p, c, derive.conversions(p.items, c).convs) + consts.problems(p, c, files) + handlers.problems(c, files) } else { [] }
+    let found = if c.diags.all(|d| d.warning) { queries.problems(p, c, derive.conversions(p.items, c).convs) + routes.problems(p, c) + consts.problems(p, c, files) + handlers.problems(c, files) } else { [] }
     Analysis { loaded: Some(p), checked: Some(c), program: Some(program), diags: found + p.warnings + c.diags, files }
 }
 

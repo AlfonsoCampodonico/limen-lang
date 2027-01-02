@@ -3134,6 +3134,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0182 | an effect that could outlive its `handle`: stored, returned, sent, given to a task, or used in a closure that may be kept (section 4, Effects) |
 | E0183 | a `handle` that does not answer each operation of an effect once, or answers something that is not an effect (section 4, Effects) |
 | E0184 | `return` or `?` leaving a `handle`, a `stop` outside an arm, or a variable changed on one side of a `handle` and used on the other (section 4, Effects) |
+| E0185 | a handler that reads a name which the path of its route does not have (section 19, http) |
 | E0201 | type mismatch |
 | E0202 | misuse of `?` |
 | E0203 | `if` without `else` produces a value |
@@ -4361,6 +4362,14 @@ The `metrics` module (below) counts and times a list of routes and serves the re
 The `trace` module (below) answers each request of a list of routes in a span that continues the trace the request came with: `tr.instrument(routes)`, or `tr.routes(...)` for handlers that take their span.
 
 A route pattern is a method, one space and a path (`"GET /todos/:id"`), or a path alone for any method. The path starts with `/`; in it `:name` matches one segment and `*name`, which must be last, matches the remaining segments joined with `/`, possibly none. `route` drops the query string, splits the path on `/`, ignores empty segments (so `/todos/` is `/todos`) and percent-decodes each one, answering 400 if an escape is malformed; literal segments are compared after decoding, and `..` is a segment like any other. Routes are tried in order and the first whose path and method match wins; a GET route also answers HEAD, and 405's `Allow` lists the methods of every route whose path matched, with HEAD when GET is there. The 404 and 405 bodies are plain text. A malformed pattern (no leading `/`, a method that is not a token, more than one space, `*name` before the end) panics in `on`, or in `route` for a tuple built by hand.
+
+The names a handler reads are checked when the program is built: under `"GET /todos/:id"`, `p.int("idd")` is E0185, which says what the path has.
+
+- It is checked where the path is a string in the call of `http.on`, of `trace.on`, or of `get`, `query`, `post`, `put`, `patch` and `delete` of `api`, and the name is a string too. A path that the program puts together (`"GET {base}/:id"`), a route written as a tuple, and a handler that another function makes (`signed_in(|r, p, user| ...)`) are not checked: what they give is known when the program runs.
+- The handler is a closure, or a function of the program by name. The `Params`, the `Call` or its `params` are followed into the functions and methods they are passed to, in other modules too.
+- A function that several routes use may ask with `p.get`, `p.int` and `p.all` for a name that only some of them have, since those say when it is not there. It is an error when none has it, and all the routes are known.
+- `c.str` and `c.int` of a `Call` give `""` or answer 404 without the name, so every route that reaches them must have it. Where one may not, `c.params.get(name)` gives an `Option`.
+- The path itself may have names that nothing reads.
 
 ```
 use http

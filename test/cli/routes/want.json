@@ -1,0 +1,55 @@
+{
+ "kind": "steps",
+ "steps": [
+  {
+   "name": "what is right, or not known",
+   "run": [
+    "limen",
+    "run",
+    "right.lmn"
+   ],
+   "exit": 0,
+   "stdout": "Some(\"7\") Some(7) Some(\"2\")\nnone\nb/c\nno x\n1x\n3\ntwo\n"
+  },
+  {
+   "name": "what is wrong",
+   "run": [
+    "limen",
+    "check",
+    "--json",
+    "wrong.lmn"
+   ],
+   "codes": [
+    "E0185",
+    "E0185",
+    "E0185",
+    "E0185",
+    "E0185",
+    "E0185",
+    "E0185",
+    "E0185",
+    "E0185",
+    "E0185",
+    "E0185",
+    "E0185"
+   ],
+   "diags_say": [
+    "the route `GET /todos/:id` has no `idd` in its path; did you mean `id`?",
+    "the route `GET /files/*path` has no `file` in its path",
+    "the path has `path`",
+    "the route `GET /a/*rest` has no `nothing` in its path",
+    "the route `GET /shown/:id` has no `ide` in its path",
+    "the route `GET /m/:id` has no `of` in its path",
+    "the route `GET /m/:id` has no `x` in its path",
+    "the route `GET /whole/:id` has no `whole` in its path",
+    "the route `/v1/todos/:id` has no `todo` in its path",
+    "the route `/v1/names/:id` has no `name` in its path",
+    "the route `/v1/strict` has no `id` in its path",
+    "the path has no `:name` in it",
+    "`int` would answer 404",
+    "the route `/v1/put/:key` has no `kay` in its path; did you mean `key`?",
+    "the route `GET /stock/:item` has no `itm` in its path; did you mean `item`?"
+   ]
+  }
+ ]
+}

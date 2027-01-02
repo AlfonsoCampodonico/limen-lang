@@ -1,0 +1,453 @@
+// The names a handler reads from its route's path: `p.int("idd")` under
+// "GET /todos/:id" is E0185, before the program is built.
+//
+// A route is a call of `http.on`, `trace.on`, or `api.get` and the others of
+// `api`, with its path written in the call. What its handler is given for the
+// path, an `http.Params` or an `api.Call`, is followed from the handler, a
+// closure or a function of the program, into the functions it is passed on to.
+//
+// A function may serve more than one route. What it reads with `c.str` or
+// `c.int`, which make do with "" or answer 404, each of them must have. What it
+// reads with `p.get`, `p.int` or `p.all`, which say that it is not there, one of
+// them must, as long as all are known.
+//
+// What is not known (a path the program puts together, a handler that another
+// function makes, a name that is no literal) is taken to be right.
+use ast
+use diag
+use env
+use loader
+use naming
+use typecheck
+use walk
+
+// What a handler gets for the path: the `Params`, or the `Call` with them.
+enum Kind {
+    OfPath,
+    OfCall,
+}
+
+// A parameter of a function, by its place; or "#FILE.N", 0, the handler written
+// in a route.
+struct Place {
+    of: Str,
+    at: Int,
+}
+
+fn key(self: Place) -> Str {
+    "{self.of} {self.at}"
+}
+
+struct Route {
+    // the pattern and where it is; its names, None when they are not known
+    text: Str,
+    span: ast.Span,
+    names: Option[List[Str]],
+    handler: Place,
+}
+
+struct Read {
+    by: Place,
+    name: Str,
+    span: ast.Span,
+    // the method, and whether it makes do without the name
+    how: Str,
+    strict: Bool,
+}
+
+struct Scan {
+    http: Option[Str],
+    api: Option[Str],
+    trace: Option[Str],
+    // the program's functions that take a `Params` or a `Call`
+    takers: Map[Str, ast.FnDecl],
+    routes: List[Route],
+    reads: List[Read],
+    passed: List[(Place, Place)],
+    // those that something else may be passed to
+    open: Map[Str, Bool],
+    // the functions named where it is known what for, by expression
+    seen: Map[Int, Int],
+    // what each file says of all this, without its places
+    says: Map[Int, List[Str]],
+    count: Map[Int, Int],
+    // the names that the function looked at binds, which hide functions'
+    locals: Map[Str, Bool],
+}
+
+// What is wrong in the program `p`, whose types are `c`'s. With `only`, in
+// one file.
+pub fn problems(p: loader.Program, c: typecheck.Checked, only: Option[Int] = None) -> List[diag.Diag] {
+    let s = scan(p, c)
+    if s.routes.is_empty() || s.reads.is_empty() {
+        return []
+    }
+    // the routes that each place serves, and those something unknown gets to
+    let mut next: Map[Str, List[Place]] = map()
+    for (a, b) in s.passed {
+        next[a.key()] = (next.get(a.key()) ?? []) + [b]
+    }
+    let mut serves: Map[Str, List[Int]] = map()
+    for (k, r) in s.routes.with_index() {
+        for x in reached(next, [r.handler.key()]) {
+            serves[x] = (serves.get(x) ?? []) + [k]
+        }
+    }
+    let mut open: Map[Str, Bool] = map()
+    for x in reached(next, s.open.keys()) {
+        open[x] = true
+    }
+    let mut out: List[diag.Diag] = []
+    for r in s.reads {
+        if only.is_some() && Some(r.span.file) != only { continue }
+        let rs = (serves.get(r.by.key()) ?? []).map(|k| s.routes[k])
+        let without = rs.filter(|x| x.names.map(|ns| !ns.contains(r.name)) ?? false)
+        let wrong = if r.strict { !without.is_empty() } else { !rs.is_empty() && without.len() == rs.len() && !open.contains(r.by.key()) }
+        if wrong && own(p, r.span.file) { out.push(problem(p, r, without)) }
+    }
+    out.sort_by(|d| (d.span.file, d.span.lo))
+}
+
+fn reached(next: Map[Str, List[Place]], from: List[Str]) -> List[Str] {
+    let mut all: Map[Str, Bool] = map()
+    let mut todo = from
+    while let Some(x) = todo.pop() {
+        if all.contains(x) { continue }
+        all[x] = true
+        for y in next.get(x) ?? [] {
+            todo.push(y.key())
+        }
+    }
+    all.keys()
+}
+
+fn problem(p: loader.Program, r: Read, without: List[Route]) -> diag.Diag {
+    let first = without[0]
+    let names = first.names ?? []
+    let like = env.suggest(r.name, names)
+    let hint = match like {
+        Some(n) => "; did you mean `{n}`?",
+        None => "",
+    }
+    let has = if names.is_empty() { "the path has no `:name` in it" } else { "the path has " + names.map(|n| "`{n}`").join(", ") }
+    let mut d = diag.error("E0185", r.span, "the route `{first.text}` has no `{r.name}` in its path{hint}").note(has)
+    if r.by.of.starts_with("#") == false || r.span.file != first.span.file {
+        let (line, _) = diag.line_col(p.files, first.span.file, first.span.lo)
+        let more = if without.len() > 1 { ", and {without.len() - 1} more without it" } else { "" }
+        d = d.note("the route is at {diag.path_of(p.files, first.span.file)}:{line}{more}")
+    }
+    d = match r.how {
+        "str" => d.note("`str` would give \"\"; where a route may have it or not, ask `c.params.get`, which gives an `Option`"),
+        "int" if r.strict => d.note("`int` would answer 404; where a route may have it or not, ask `c.params.int`, which gives an `Option`"),
+        _ => d,
+    }
+    match like {
+        Some(n) => d.fix("read `{n}`", r.span, "\"{n}\""),
+        None => d,
+    }
+}
+
+// A digest of what each file of `p` says of routes, for the files that do: as
+// long as they are the same, `problems` finds the same. The files whose
+// bodies are left out say nothing.
+pub fn said(p: loader.Program, c: typecheck.Checked) -> Map[Int, Str] {
+    let mut out: Map[Int, Str] = map()
+    for (f, lines) in scan(p, c).says.entries() {
+        out[f] = lines.join("\n")
+    }
+    out
+}
+
+fn is_std(p: loader.Program, file: Int) -> Bool {
+    p.files.get(file).map(|f| f.path.starts_with("<std>")) ?? true
+}
+
+// Whether `file` is of the program's own, not of a package's.
+fn own(p: loader.Program, file: Int) -> Bool {
+    !is_std(p, file) && !p.items.any(|i| match i {
+        IFn(d) => d.span.file == file && p.packages.any(|k| k.0 == naming.module_of(d.name)),
+        _ => false,
+    })
+}
+
+fn scan(p: loader.Program, c: typecheck.Checked) -> Scan {
+    let module = |name: Str| p.std_modules.find(|m| m.1 == name).map(|m| m.0)
+    let mut s = Scan { http: module("http"), api: module("api"), trace: module("trace"), takers: map(), routes: [], reads: [], passed: [], open: map(), seen: map(), says: map(), count: map(), locals: map() }
+    if s.http.is_none() {
+        return s
+    }
+    let fns = p.items.flat_map(|i| match i {
+        IFn(d) if !is_std(p, d.span.file) => [d],
+        _ => [],
+    })
+    for d in fns {
+        for (k, x) in d.params.with_index() {
+            if let Some(_) = s.kind(x.ty) {
+                s.takers[d.name] = d
+                s.say(d.span.file, "takes {d.name} {k}")
+            }
+        }
+    }
+    for d in fns {
+        let es = walk.item(IFn(d))
+        s.locals = map()
+        for n in d.params.map(|x| x.name) + (lets(d.body) + es.flat_map(binds)).map(|b| b.0) {
+            s.locals[n] = true
+        }
+        if s.takers.contains(d.name) {
+            let mut given: Map[Str, (Place, Kind)] = map()
+            for (k, x) in d.params.with_index() {
+                if let Some(kind) = s.kind(x.ty) { given[x.name] = (Place { of: d.name, at: k }, kind) }
+            }
+            s.follow(c, d.span.file, es, lets(d.body), given)
+        }
+        for e in es {
+            s.route(c, e)
+        }
+    }
+    let mut methods: Map[Str, List[Str]] = map()
+    for n in s.takers.keys() {
+        if let Some(i) = n.last_index_of("::") {
+            let m = n.slice(i + 2, n.len())
+            methods[m] = (methods.get(m) ?? []) + [n]
+        }
+    }
+    // a function named for anything else may be given any path
+    for d in fns {
+        for e in walk.item(IFn(d)) {
+            // (a method by its name, whatever it is of: an interface's may be it)
+            let named = match e.desc {
+                EVar(n) if s.takers.contains(n) => [n],
+                EMethod(_, m, _, _) | EField(_, m, _) => methods.get(m) ?? [],
+                _ => [],
+            }
+            for n in named {
+                for k in 0..<s.takers[n].params.len() {
+                    if s.seen.get(e.id) != Some(k) {
+                        s.open[Place { of: n, at: k }.key()] = true
+                        s.say(e.span.file, "open {n} {k}")
+                    }
+                }
+            }
+        }
+    }
+    s
+}
+
+fn say(mut self: Scan, file: Int, line: Str) {
+    self.says[file] = (self.says.get(file) ?? []) + [line]
+}
+
+fn kind(self: Scan, t: ast.TyExpr) -> Option[Kind] {
+    match t.desc {
+        TyName(n, _) if self.http.map(|q| q + ".Params") == Some(n) => Some(OfPath),
+        TyName(n, _) if self.api.map(|q| q + ".Call") == Some(n) => Some(OfCall),
+        _ => None,
+    }
+}
+
+// ---------- routes ----------
+
+// The route that `e` makes, if it makes one.
+fn route(mut self: Scan, c: typecheck.Checked, e: ast.Expr) {
+    let ECall(f, args) = e.desc else { return }
+    let EVar(n) = f.desc else { return }
+    let of = |q: Option[Str], name: Str| q.map(|m| m + "." + name) == Some(n)
+    // the places of its path and its handler, and of the path in what the
+    // handler takes
+    let (path, handler, at, names) = if of(self.http, "on") || of(self.trace, "on") { (0, 1, 1, ["pattern", "handler"]) } else if of(self.api, "get") { (1, 3, 0, ["name", "path", "gives", "f"]) } else if of(self.api, "delete") { (1, 2, 0, ["name", "path", "f"]) } else if ["query", "post", "put", "patch"].any(|m| of(self.api, m)) { (1, 4, 0, ["name", "path", "takes", "gives", "f"]) } else { return }
+    let (Some(path), Some(h)) = (argument(args, names, path), argument(args, names, handler)) else { return }
+    let file = e.span.file
+    let to = match h.desc {
+        EClosure(ps, body) => {
+            let k = self.count.get(file) ?? 0
+            self.count[file] = k + 1
+            let to = Place { of: "#{file}.{k}", at: 0 }
+            if let Some(x) = ps.get(at) {
+                let kind = if of(self.http, "on") || of(self.trace, "on") { OfPath } else { OfCall }
+                let mut given: Map[Str, (Place, Kind)] = map()
+                given[x.name] = (to, kind)
+                self.follow(c, file, walk.expr(body), [], given)
+            }
+            to
+        },
+        EVar(g) if self.takers.contains(g) && !self.locals.contains(g) => {
+            self.seen[h.id] = at
+            Place { of: g, at }
+        },
+        EField(r, m, _) => {
+            // a method as the handler, `todos.show`, its `self` before the rest
+            let TNamed(t, _) = c.state.subst.repr(c.state.type_of(r)) else { return }
+            let to = Place { of: t + "::" + m, at: at + 1 }
+            if !self.takers.contains(to.of) { return }
+            self.seen[h.id] = to.at
+            to
+        },
+        _ => { return },
+    }
+    let (text, names) = pattern(path)
+    self.routes.push(Route { text, span: path.span, names, handler: to })
+    let known = names.map(|ns| ns.join(" ")) ?? "?"
+    self.say(file, "route {if to.of.starts_with("#") { "here" } else { to.key() }} {known}")
+}
+
+// The argument for parameter `k` of the ones called `names`.
+fn argument(args: List[ast.Expr], names: List[Str], k: Int) -> Option[ast.Expr] {
+    for (i, a) in args.with_index() {
+        match a.desc {
+            ENamed(n, _, x) => if names.get(k) == Some(n) { return Some(x) },
+            _ => if i == k { return Some(a) },
+        }
+    }
+    None
+}
+
+// A pattern's text, and the names in its path.
+fn pattern(e: ast.Expr) -> (Str, Option[List[Str]]) {
+    let Some(text) = literal(e) else { return ("", None) }
+    let path = text.split(" ").last() ?? ""
+    (text, Some(path.split("/").filter(|s| s.starts_with(":") || s.starts_with("*")).map(|s| s.slice(1, s.len()))))
+}
+
+fn literal(e: ast.Expr) -> Option[Str] {
+    match e.desc {
+        EStr(parts) => {
+            let mut out = ""
+            for x in parts {
+                match x {
+                    SPLit(s) => {
+                        out = out + s
+                    },
+                    SPExpr(_) => { return None },
+                }
+            }
+            Some(out)
+        },
+        _ => None,
+    }
+}
+
+// ---------- what a handler does with them ----------
+
+// What the expressions `es` of one body do with the variables `given`. `first`:
+// what the body itself binds, which `es` does not have.
+fn follow(mut self: Scan, c: typecheck.Checked, file: Int, es: List[ast.Expr], first: List[(Str, Option[ast.Expr])], given: Map[Str, (Place, Kind)]) {
+    let bound = first + es.flat_map(binds)
+    let mut times: Map[Str, Int] = map()
+    for b in bound {
+        times[b.0] = (times.get(b.0) ?? 0) + 1
+    }
+    // (a name that something in the body takes again is let go of)
+    let mut vars = given.filter(|n, _| n != "_" && !times.contains(n))
+    for (n, e) in bound {
+        if let Some(e) = e && times[n] == 1 && let Some(v) = tracked(vars, e) { vars[n] = v }
+    }
+    if vars.is_empty() {
+        return
+    }
+    for e in es {
+        match e.desc {
+            EMethod(r, m, _, args) => {
+                if let (Some((by, kind)), [a]) = (tracked(vars, r), args) {
+                    let strict = kind == OfCall
+                    let asks = if strict { ["str", "int"] } else { ["get", "int", "all"] }
+                    let a = match a.desc {
+                        ENamed(_, _, x) => x,
+                        _ => a,
+                    }
+                    if asks.contains(m) && let Some(name) = literal(a) {
+                        self.reads.push(Read { by, name, span: a.span, how: m, strict })
+                        self.say(file, "reads {shown(by)} {m} {strict} {name}")
+                    }
+                }
+                if args.any(|a| passes(vars, a)) {
+                    if let TNamed(t, _) = c.state.subst.repr(c.state.type_of(r)) {
+                        self.pass(vars, file, t + "::" + m, [r] + args, e.id)
+                    }
+                }
+            },
+            ECall(f, args) => if let EVar(n) = f.desc && !self.locals.contains(n) && args.any(|a| passes(vars, a)) { self.pass(vars, file, n, args, f.id) },
+            _ => {},
+        }
+    }
+}
+
+fn shown(p: Place) -> Str {
+    if p.of.starts_with("#") { "here" } else { p.key() }
+}
+
+fn passes(vars: Map[Str, (Place, Kind)], a: ast.Expr) -> Bool {
+    match a.desc {
+        ENamed(_, _, x) => tracked(vars, x).is_some(),
+        _ => tracked(vars, a).is_some(),
+    }
+}
+
+// The call of `n` with `args`, some of which are of `vars`.
+fn pass(mut self: Scan, vars: Map[Str, (Place, Kind)], file: Int, n: Str, args: List[ast.Expr], id: Int) {
+    let Some(d) = self.takers.get(n) else { return }
+    let names = d.params.map(|x| x.name)
+    for k in 0..<names.len() {
+        if let Some(a) = argument(args, names, k) && let Some((from, _)) = tracked(vars, a) {
+            let to = Place { of: n, at: k }
+            self.passed.push((from, to))
+            self.say(file, "passes {shown(from)} to {to.key()}")
+            self.seen[id] = k
+        }
+    }
+}
+
+// What `e` is of the path, if it is: a variable, or the `params` of a `Call`.
+fn tracked(vars: Map[Str, (Place, Kind)], e: ast.Expr) -> Option[(Place, Kind)] {
+    match e.desc {
+        EVar(n) => vars.get(n),
+        EField(r, "params", _) => match tracked(vars, r) {
+            Some((at, OfCall)) => Some((at, OfPath)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// The names `e` binds for what is inside it, each with its value where that is
+// a plain `let`'s.
+fn binds(e: ast.Expr) -> List[(Str, Option[ast.Expr])] {
+    let bare = |ns: List[Str]| ns.map(|n| (n, None))
+    match e.desc {
+        EBlock(b) | EIf(_, b, _) => lets(b),
+        EIfLet(cs, b, _) => conds(cs) + lets(b),
+        EMatch(_, arms) => arms.flat_map(|a| pattern_names(a.pat)),
+        EClosure(ps, _) => bare(ps.map(|p| p.name)),
+        EGroup(n, _, _, b) => [(n, None)] + lets(b),
+        EHandle(h) => [(h.name.text, None)],
+        ESelect(arms) => arms.flat_map(|a| match a.op {
+            SelRecv(Some(n), _) => [(n.text, None)],
+            _ => [],
+        }),
+        _ => [],
+    }
+}
+
+fn pattern_names(p: ast.Pat) -> List[(Str, Option[ast.Expr])] {
+    ast.pat_names(p).map(|n| (n.0, None))
+}
+
+fn conds(cs: List[ast.Cond]) -> List[(Str, Option[ast.Expr])] {
+    cs.flat_map(|x| match x {
+        CLet(_, p, _) => pattern_names(p),
+        CExpr(_) => [],
+    })
+}
+
+fn lets(b: ast.Block) -> List[(Str, Option[ast.Expr])] {
+    b.stmts.flat_map(|s| match s.desc {
+        SLet(mutable, n, _, _, e) => [(n, if mutable { None } else { Some(e) })],
+        SLetPat(p, _) | SLetElse(p, _, None) => pattern_names(p),
+        SLetElse(p, _, Some(other)) => pattern_names(p) + lets(other),
+        SWhile(_, body) | SDefer(_, body) => lets(body),
+        SFor(n, _, _, body) => [(n, None)] + lets(body),
+        SForPat(p, _, body) => pattern_names(p) + lets(body),
+        SWhileLet(cs, body) => conds(cs) + lets(body),
+        _ => [],
+    })
+}

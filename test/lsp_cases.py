@@ -480,6 +480,21 @@ if fix:
 ok("lsp-private-fix", fix, a)
 st.close()
 
+# ---------- a route's path, and a handler in another module ----------
+d = os.path.join(tmp, "routes")
+pages_src = 'use http\n\npub fn show(r: http.Request, p: http.Params) -> http.Response {\n    http.text(200, p.get("ide") ?? "")\n}\n'
+main_src = 'use http\nuse pages\n\nfn main(root: Root) {\n    let rs = [http.on("GET /a/:id", |r, p| http.text(200, p.get("idd") ?? "")), http.on("GET /b/:id", pages.show)]\n    root.stdout.print("{rs.len()}")\n}\n'
+write(d + "/main.lmn", main_src)
+write(d + "/pages.lmn", pages_src)
+st = Server()
+st.result("initialize", {})
+muri = "file://" + d + "/main.lmn"
+got = last_codes(st.open(muri, main_src), muri)
+ok("lsp-route-names", got == ["E0185"], got)
+a = st.result("textDocument/codeAction", {"textDocument": {"uri": muri}, "range": {"start": pos(main_src, '"idd"', 1), "end": pos(main_src, '"idd"', 1)}, "context": {"diagnostics": []}})
+ok("lsp-route-names-fix", isinstance(a, list) and [x["title"] for x in a] == ["read `id`"], a)
+st.close()
+
 # ---------- a change to a module: the open files that use it hear of it ----------
 d = os.path.join(tmp, "dependents")
 main_src = 'use util\n\nfn main(root: Root) {\n    root.stdout.print("{util.twice(2)}")\n}\n'

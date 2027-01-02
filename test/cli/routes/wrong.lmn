@@ -1,0 +1,62 @@
+use api
+use http
+use shape
+use trace
+
+struct Todos {
+    n: Int,
+}
+
+// an Option says that the name is not there: one route that has it will do
+fn shared(p: http.Params) -> Str {
+    p.get("rest") ?? "none"
+}
+
+fn nobody(p: http.Params) -> Str {
+    p.get("nothing") ?? "none"
+}
+
+// each route that comes here must have it
+fn strict(c: api.Call) -> Result[Int, api.Fail] {
+    Ok(c.int("id")?)
+}
+
+fn show(r: http.Request, p: http.Params) -> http.Response {
+    http.text(200, "{p.int("ide")}")
+}
+
+fn read(self: Todos, p: http.Params) -> Option[Int] {
+    p.int("of")
+}
+
+fn whole(self: Todos, r: http.Request, p: http.Params) -> http.Response {
+    http.text(200, p.get("whole") ?? "{self.n}")
+}
+
+fn main(root: Root) {
+    let todos = Todos { n: 1 }
+    let plain = [
+        http.on("GET /todos/:id", |r, p| http.text(200, "{p.int("idd")}")),
+        http.on("GET /shown/:id", show),
+        http.on("GET /files/*path", |r, p| http.text(200, p.get("file") ?? "")),
+        http.on("GET /a", |r, p| http.text(200, shared(p))),
+        http.on("GET /a/*rest", |r, p| http.text(200, shared(p) + nobody(p))),
+        http.on("GET /whole/:id", todos.whole),
+        http.on("GET /m/:id", |r, p| {
+            let q = p
+            http.text(200, "{todos.read(p)} {q.get("x")}")
+        }),
+    ]
+    let typed = [
+        api.get("one", "/v1/todos/:id", shape.of(), |c| Ok(c.int("todo")?)),
+        api.get("name", "/v1/names/:id", shape.of(), |c| Ok(c.params.get("name") ?? "")),
+        api.get("strict", "/v1/strict/:id", shape.of(), strict),
+        api.delete("all", "/v1/strict", |c| {
+            let _ = strict(c)?
+            Ok(())
+        }),
+        api.put("put", "/v1/put/:key", shape.of(), shape.of(), f: |c, n: Int| Ok("{n}{c.str("kay")}")),
+    ]
+    let traced = [trace.on("GET /stock/:item", |r, p, span| http.text(200, p.get("itm") ?? ""))]
+    root.stdout.print("{plain.len()} {typed.len()} {traced.len()}")
+}
