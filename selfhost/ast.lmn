@@ -585,9 +585,52 @@ pub struct StructDecl {
     // `@must_finish`: each value must be finished with (selfhost/finish.lmn);
     // the attribute's span
     pub must: Option[Span],
+    // `type NewTodo = Todo without id`: the struct it is made from. Parsed,
+    // it has no fields; they are put in when modules load
+    // (rename.made_struct), each with the spans it has in that struct
+    pub made: Option[Made],
     // std's `secret.Secret`, which shows as `***` wherever a value prints
     // (rename.lmn sets it: no other struct can have it)
     pub hides: Bool,
+}
+
+// What a struct made from another says: `Todo without id, done`, `Todo only
+// id, title`, and `optional` before either, or before `Todo` alone.
+pub struct Made {
+    pub source: TyExpr,
+    pub pick: Pick,
+    // the fields named after `without` or `only`
+    pub names: List[(Str, Span)],
+    // every field is an Option of what it is in the struct: the word's span
+    pub optional: Option[Span],
+}
+
+pub enum Pick {
+    Every,
+    Without,
+    Only,
+}
+
+// What is written after the `=`, its type as `source` writes it.
+pub fn made_text(m: Made, source: Str) -> Str {
+    let names = m.names.map(|n| n.0).join(", ")
+    (if m.optional.is_some() { "optional " } else { "" }) + source + match m.pick {
+        Every => "",
+        Without => " without " + names,
+        Only => " only " + names,
+    }
+}
+
+// Where the declaration ends.
+pub fn made_hi(m: Made) -> Int {
+    m.names.last().map(|n| n.1.hi) ?? m.source.span.hi
+}
+
+// The name of the field that `..value`, at the end of a struct literal or a
+// `with`, is in the tree: the fields of a value that fill in the rest
+// (checker.lmn writes them out).
+pub fn rest_name() -> Str {
+    ".."
 }
 
 // What a `bits` type adds to a struct: the integer it is, and which of its

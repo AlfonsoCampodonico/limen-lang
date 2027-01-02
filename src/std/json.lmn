@@ -1958,6 +1958,16 @@ fn member_k[T, R](v: Value, at: Str, key: Str, f: fn(Value, Str, fn(Result[T, St
     }
 }
 
+fn member_given_k[T, R](v: Value, at: Str, key: Str, f: fn(Value, Str, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[Option[T], Str]) -> Next[R]) -> Next[R] {
+    match v.get(key) {
+        Some(x) => Go(|| f(x, inside(at, key), |r| Go(|| k(match r {
+            Ok(y) => Ok(Some(y)),
+            Err(e) => Err(e),
+        })))),
+        None => Go(|| k(Ok(None))),
+    }
+}
+
 // `to_value` of a type that holds itself, whose encoder gives text in
 // pieces: the text read back, at any depth (the 512 of `parse` is for
 // text from outside). `write` gives valid JSON, so it always parses.
@@ -2448,6 +2458,15 @@ fn member[T](v: Value, at: Str, key: Str, f: fn(Value, Str) -> Result[T, Str]) -
             Ok(x) => Ok(x),
             Err(_) => Err("`{path}` is missing"),
         },
+    }
+}
+
+// A field that is an Option of an Option, whose inner one `f` reads: a
+// member that is not there is `None`, and a null one `Some(None)`.
+fn member_given[T](v: Value, at: Str, key: Str, f: fn(Value, Str) -> Result[T, Str]) -> Result[Option[T], Str] {
+    match v.get(key) {
+        Some(x) => Ok(Some(f(x, inside(at, key))?)),
+        None => Ok(None),
     }
 }
 

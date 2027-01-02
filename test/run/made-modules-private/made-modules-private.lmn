@@ -1,0 +1,8 @@
+use store
+
+type A = store.Row without id
+type B = store.Row only secret
+type C = store.Grown without a
+type D = optional store.Row
+
+fn main(root: Root) {}

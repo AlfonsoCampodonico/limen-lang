@@ -1,0 +1,39 @@
+// What a struct can't be made from, and what its names have to be.
+struct Todo {
+    id: Int,
+    title: Str,
+}
+
+enum Color {
+    Red,
+    Blue,
+}
+
+struct Page[T] {
+    items: List[T],
+    at: Int,
+}
+
+bits Flags: UInt8 {
+    a: Bool at 0,
+}
+
+@must_finish
+struct Held {
+    id: Int,
+}
+
+type A = Int only x
+type B = Color without Red
+type C = Flags without a
+type D = Held without id
+type E = optional (Int, Str)
+type F = Todo without name
+type G = Todo only id, id
+type H = Page only at
+type I = J without id
+type J = I without title
+type K = Nowhere without id
+
+fn main(root: Root) {
+}

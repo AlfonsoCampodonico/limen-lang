@@ -1,0 +1,13 @@
+{
+  "kind": "errs",
+  "file": "made-rest-private.lmn",
+  "grants": [],
+  "args": [],
+  "modules": [
+    "store"
+  ],
+  "codes": [
+    "E0402",
+    "E0402"
+  ]
+}

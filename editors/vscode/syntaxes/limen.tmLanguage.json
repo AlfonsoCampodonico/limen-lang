@@ -282,7 +282,7 @@
       ]
     },
     "alias-decl": {
-      "match": "^\\s*(?:pub\\s+)?(type)\\s+([A-Za-z_][A-Za-z0-9_]*)(?:\\s*=\\s*(distinct)\\b(?!\\s*\\.))?",
+      "match": "^\\s*(?:pub\\s+)?(type)\\s+([A-Za-z_][A-Za-z0-9_]*)(?:\\s*=\\s*(distinct|optional)\\b(?!\\s*\\.)(?=\\s+[A-Za-z_(]))?(?:.*?\\b(without|only)\\b(?=\\s+[A-Za-z_]))?",
       "captures": {
         "1": {
           "name": "storage.type.alias.limen"
@@ -292,6 +292,9 @@
         },
         "3": {
           "name": "storage.modifier.distinct.limen"
+        },
+        "4": {
+          "name": "storage.modifier.made.limen"
         }
       }
     },

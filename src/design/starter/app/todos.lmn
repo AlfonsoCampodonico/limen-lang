@@ -13,17 +13,10 @@ pub struct Todo {
     pub done: Bool,
 }
 
-@derive(shape)
-pub struct NewTodo {
-    pub title: Title,
-}
+pub type NewTodo = Todo only title
 
 // A field left out stays as it is.
-@derive(shape)
-pub struct Change {
-    pub title: Option[Title],
-    pub done: Option[Bool],
-}
+pub type Change = optional Todo only title, done
 
 fn find(db: sql.Db, id: Int) -> Result[Todo, api.Fail] {
     match db.one(sql"SELECT * FROM todos WHERE id = {id}")? {

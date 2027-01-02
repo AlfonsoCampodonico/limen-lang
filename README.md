@@ -162,6 +162,10 @@ where Go is still ahead).
 - Distinct types: with `type UserId = distinct Int` and
   `type OrderId = distinct Int`, passing one where the other belongs does not
   compile.
+- Structs made from another: `type NewTodo = Todo without id`,
+  `type TodoPatch = optional Todo`. `Todo { id: 7, ..new }` fills in the rest,
+  and `{ todo with ..patch }` changes only the fields a PATCH sent, a null
+  apart from one left out.
 - Units of measure: `Int[ms]`, `5s`, `unit cpu = 1000 mcpu`. Adding
   milliseconds to bytes does not compile, and units cost nothing at run
   time.

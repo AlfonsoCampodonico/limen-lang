@@ -175,6 +175,25 @@ fn type_ref(ix: Ix, mut acc: List[Occ], n: Str, sp: ast.Span) {
     }
 }
 
+// What field `f` of struct `s` is known by: one that `s` has from the struct
+// it is made from, `type NewTodo = Todo without id`, is that one's.
+fn field_key(ix: Ix, s: Str, f: Str) -> Str {
+    let mut at = s
+    // (a loop is an error, and ends here)
+    for _ in 0..<64 {
+        match ix.decls.structs.get(at).flat_map(|d| d.made) {
+            Some(m) => match m.source.desc {
+                TyName(n, _) => {
+                    at = n
+                },
+                _ => { break },
+            },
+            None => { break },
+        }
+    }
+    "d:" + at + "#" + f
+}
+
 // `admin.User`, `Admin { User: u }`: the embedded field named by its type
 fn field_ref(ix: Ix, mut acc: List[Occ], s: Str, f: Str, sp: ast.Span) {
     let sd = ix.decls.structs[s]
@@ -187,7 +206,7 @@ fn field_ref(ix: Ix, mut acc: List[Occ], s: Str, f: Str, sp: ast.Span) {
     }
     match embedded {
         Some(tn) => type_ref(ix, mut acc, tn, sp),
-        None => use_of(ix, mut acc, "d:" + s + "#" + f, f, sp),
+        None => use_of(ix, mut acc, field_key(ix, s, f), f, sp),
     }
 }
 
@@ -281,7 +300,7 @@ fn pat(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], p: ast.Pat) -> List[(S
                 match q.desc {
                     PBind(n) if n == f && q.span == fsp => {
                         // `S { f }` is `S { f: f }`: one name, a field and a new local
-                        add(ix, mut acc, false, FieldSide, "d:" + name + "#" + f, f, fsp)
+                        add(ix, mut acc, false, FieldSide, field_key(ix, name, f), f, fsp)
                         add(ix, mut acc, true, VarSide(f), local(fsp), n, fsp)
                         env = [(n, local(fsp))] + env
                     },
@@ -289,7 +308,7 @@ fn pat(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], p: ast.Pat) -> List[(S
                         if ix.decls.structs.contains(name) {
                             field_ref(ix, mut acc, name, f, fsp)
                         } else {
-                            use_of(ix, mut acc, "d:" + name + "#" + f, f, fsp)
+                            use_of(ix, mut acc, field_key(ix, name, f), f, fsp)
                         }
                         env = pat(ix, mut acc, env, q)
                     },
@@ -338,7 +357,7 @@ fn bits_ref(ix: Ix, mut acc: List[Occ], n: Str, sp: ast.Span) {
         let flag = t + "$flag$"
         if n.starts_with(flag) {
             let f = n.slice(flag.len(), n.len())
-            use_of(ix, mut acc, "d:" + t + "#" + f, f, sp)
+            use_of(ix, mut acc, field_key(ix, t, f), f, sp)
         }
     }
 }
@@ -354,6 +373,10 @@ fn inits(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], struct_name: Option[
         let f = fi.name
         let fsp = fi.span
         let v = fi.value
+        if f == ast.rest_name() {
+            expr(ix, mut acc, env, v)
+            continue
+        }
         let short = match v.desc {
             EVar(n) if n == f && v.span == fsp => Some(n),
             _ => None,
@@ -362,8 +385,8 @@ fn inits(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], struct_name: Option[
             Some(n) => {
                 // `S { f }` is `S { f: f }`: one name, a field and a local
                 match struct_name {
-                    Some(name) => add(ix, mut acc, false, FieldSide, "d:" + name + "#" + f, f, fsp),
-                    None => if let Some(s) = of { add(ix, mut acc, false, FieldSide, "d:" + s + "#" + f, f, fsp) },
+                    Some(name) => add(ix, mut acc, false, FieldSide, field_key(ix, name, f), f, fsp),
+                    None => if let Some(s) = of { add(ix, mut acc, false, FieldSide, field_key(ix, s, f), f, fsp) },
                 }
                 match lookup(env, n) {
                     Some(k) => add(ix, mut acc, false, VarSide(f), k, n, fsp),
@@ -377,9 +400,9 @@ fn inits(ix: Ix, mut acc: List[Occ], env: List[(Str, Str)], struct_name: Option[
                     Some(name) => if ix.decls.structs.contains(name) {
                         field_ref(ix, mut acc, name, f, fsp)
                     } else {
-                        use_of(ix, mut acc, "d:" + name + "#" + f, f, fsp)
+                        use_of(ix, mut acc, field_key(ix, name, f), f, fsp)
                     },
-                    None => if let Some(s) = of { use_of(ix, mut acc, "d:" + s + "#" + f, f, fsp) },
+                    None => if let Some(s) = of { use_of(ix, mut acc, field_key(ix, s, f), f, fsp) },
                 }
                 expr(ix, mut acc, env, v)
             },
@@ -697,6 +720,18 @@ pub fn index(p: Program) -> List[Occ] {
             },
             IStruct(s) => {
                 def_of(ix, mut acc, "t:" + s.name, naming.last(s.name), s.span)
+                // one made from another has that one's fields
+                if let Some(m) = s.made {
+                    ty(ix, mut acc, m.source)
+                    if let TyName(n, _) = m.source.desc {
+                        for (f, sp) in m.names {
+                            if structs.contains(n) {
+                                field_ref(ix, mut acc, n, f, sp)
+                            }
+                        }
+                    }
+                    continue
+                }
                 bounds(ix, mut acc, s.bounds)
                 // an embedded field is named by its type, so its name is a use of the type
                 for f in s.fields {

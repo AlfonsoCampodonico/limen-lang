@@ -298,6 +298,10 @@ fn breaks_after_open(self: F, from: Int, open: Int) -> Bool {
 
 // ---------- types and patterns ----------
 
+pub fn type_text(t: ast.TyExpr) -> Str {
+    ty(t)
+}
+
 fn ty(t: ast.TyExpr) -> Str {
     match t.desc {
         TyUnit => "()",
@@ -607,7 +611,10 @@ fn shorthand(f: ast.FieldInit) -> Bool {
 }
 
 fn field_init(mut self: F, ind: Int, f: ast.FieldInit) {
-    if shorthand(f) {
+    if f.name == ast.rest_name() {
+        self.add("..")
+        self.expr(ind, f.value)
+    } else if shorthand(f) {
         self.add(f.name)
     } else {
         self.add(f.name + ": ")
@@ -621,7 +628,10 @@ fn fields_broken(mut self: F, ind: Int, fields: List[ast.FieldInit], hi: Int) {
         self.leading(ind + 4, -1, f.span.lo)
         self.new_line(ind + 4)
         self.field_init(ind + 4, f)
-        self.add(",")
+        // (nothing goes after `..value`)
+        if f.name != ast.rest_name() {
+            self.add(",")
+        }
         self.trailing(if shorthand(f) { f.span.hi } else { f.value.span.hi })
     }
     self.leading(ind + 4, -1, hi - 1)
@@ -1368,7 +1378,7 @@ fn op_end(s: ast.StructDecl, f: ast.Field) -> Int {
 pub fn struct_word(s: ast.StructDecl) -> Str {
     match s.device {
         Some(d) => if d.chip { "chip" } else { "device" },
-        None => if s.bits.is_some() { "bits" } else if s.effect.is_some() { "effect" } else { "struct" },
+        None => if s.bits.is_some() { "bits" } else if s.effect.is_some() { "effect" } else if s.made.is_some() { "type" } else { "struct" },
     }
 }
 
@@ -1476,6 +1486,11 @@ fn item(mut self: F, it: ast.Item) {
             self.new_line(0)
             self.add(pub_kw(a.public) + "type " + a.name + gens(a.generics) + " = " + ast.distinct_text(a) + ty(a.body) + ast.where_text(a))
             self.trailing(alias_hi(a))
+        },
+        IStruct(ast.StructDecl { name, generics, public, made: Some(m), .. }) => {
+            self.new_line(0)
+            self.add(pub_kw(public) + "type " + name + gens(generics) + " = " + ast.made_text(m, ty(m.source)))
+            self.trailing(ast.made_hi(m))
         },
         IUnit(u) => {
             self.new_line(0)
@@ -1870,6 +1885,7 @@ fn foreign_block(mut self: F, lib: Str, ds: List[ast.Item]) -> Int {
 fn item_span(self: F, it: ast.Item) -> (Int, Int) {
     match it {
         IFn(d) => (d.span.lo, d.body.span.hi),
+        IStruct(ast.StructDecl { span, made: Some(m), .. }) => (span.lo, ast.made_hi(m)),
         IStruct(s) => (s.span.lo, self.struct_close(s) + 1),
         IEnum(e) => (e.span.lo, self.enum_close(e) + 1),
         IIface(i) => (i.span.lo, self.closing_brace(iface_last_hi(i)) + 1),
@@ -1916,6 +1932,7 @@ fn block_key(it: ast.Item) -> Option[Str] {
 fn is_alias(it: ast.Item) -> Bool {
     match it {
         IType(_) | IUnit(_) => true,
+        IStruct(s) => s.made.is_some(),
         _ => false,
     }
 }

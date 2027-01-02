@@ -92,7 +92,8 @@ pub struct Case {
 }
 
 // A value taken apart. `Null` is an Option's `None`, and its `Some(x)` is
-// `x` itself, so `Some(None)` reads back as `None`. Every integer type is
+// `x` itself; `Given(x)` where `x` is an Option too, so that `Some(None)` is
+// not `None`. Every integer type is
 // an `Int`, and a `Float32` a `Float`. A list or a `Simd` is `Items`, a map `Items` of `Items([key, value])`, a
 // struct or a tuple `Fields` in declaration order, an enum `Variant` with
 // the variant's index and what it holds. A `secret.Secret`'s value stays
@@ -108,7 +109,24 @@ pub enum Value {
     Fields(List[Value]),
     Variant(Int, List[Value]),
     Secret(secret.Secret[Value]),
+    Given(Value),
     ..
+}
+
+// `Some(x)` of an Option that holds a `t`, for an `x` taken apart.
+pub fn some(t: Type, x: Value) -> Value {
+    match t {
+        Type.Option(_) => Value.Given(x),
+        _ => x,
+    }
+}
+
+// What a `Some` taken apart holds: the other way.
+pub fn held(x: Value) -> Value {
+    match x {
+        Value.Given(y) => y,
+        _ => x,
+    }
 }
 
 // The shape of the type expected where this is written, a struct or an
@@ -145,6 +163,7 @@ pub fn kind(v: Value) -> Str {
         Value.Fields(_) => "fields",
         Value.Variant(_, _) => "a variant",
         Value.Secret(_) => "a secret",
+        Value.Given(_) => "an Option",
     }
 }
 
@@ -471,12 +490,12 @@ pub fn option[T](item: Of[T]) -> Of[Option[T]] {
     Of {
         ty: Type.Option([item.ty]),
         to: |x: Option[T]| match x {
-            Some(y) => (item.to)(y),
+            Some(y) => some(item.ty, (item.to)(y)),
             None => Value.Null,
         },
         from: |v: Value| match v {
             Value.Null => Ok(None),
-            _ => Ok(Some((item.from)(v)?)),
+            _ => Ok(Some((item.from)(held(v))?)),
         },
     }
 }

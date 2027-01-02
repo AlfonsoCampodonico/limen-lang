@@ -1,0 +1,47 @@
+// A PATCH body through `api`: what is left out is not what is null.
+use api
+use json
+use prop
+use shape
+
+@derive(shape)
+pub struct Todo {
+    pub id: Int,
+    pub title: Str,
+    pub note: Option[Str],
+    pub big: Option[UInt64] @tag("api.string"),
+}
+
+pub type NewTodo = Todo without id
+pub type TodoPatch = optional Todo without id
+
+fn main(root: Root) {
+    let first = Todo { id: 1, title: "milk", note: Some("fresh"), big: Some((0 - 1).to_uint64()) }
+    let rs = [
+        api.post("add", "/todos", shape.of(), shape.of(), |_, n: NewTodo| Ok(Todo { id: 2, ..n })),
+        api.patch("change", "/todos/:id", shape.of(), shape.of(), |_, p: TodoPatch| Ok({ first with ..p })),
+    ]
+    let of_patch: shape.Of[TodoPatch] = shape.of()
+    let of_todo: shape.Of[Todo] = shape.of()
+    let read = api.decoder(of_patch)
+    let write = api.encoder(of_patch)
+    let whole = api.encoder(of_todo)
+    for s in ["\{}", "\{\"note\":null,\"big\":null}", "\{\"note\":\"now\",\"big\":\"7\"}", "\{\"title\":null}", "\{\"note\":1}"] {
+        match read(json.parse(s) ?? json.Null) {
+            Ok(p) => {
+                root.stdout.print("{s} {p}")
+                root.stdout.print("  {write(p)} {whole({ first with ..p })}")
+                let v = (of_patch.to)(p)
+                root.stdout.print("  {prop.written(of_patch.ty, v)} {(of_patch.from)(v) == Ok(p)}")
+            },
+            Err(e) => root.stdout.print("{s} {e}"),
+        }
+    }
+    root.stdout.print(api.typescript(rs).split("export class").get(0) ?? "")
+    root.stdout.print(json.stringify(api.json_schema(of_patch.ty)))
+}
+
+test "a patch survives its shape" for all (p: TodoPatch) {
+    let s: shape.Of[TodoPatch] = shape.of()
+    assert_eq((s.from)((s.to)(p)), Ok(p))
+}

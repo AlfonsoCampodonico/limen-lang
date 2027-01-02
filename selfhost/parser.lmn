@@ -936,7 +936,8 @@ fn lex_error(e: lexer.LexError, file: Int) -> ParseError {
 
 // At a `{`: is this `{ base with field: ... }` rather than a block? It is
 // when `with` follows the base on the first line, outside any brackets,
-// and is followed by a field: `with x:`, `with x,` or `with x }`.
+// and is followed by a field, `with x:`, `with x,` or `with x }`, or by
+// `..` and a value.
 fn is_with_lit(p: Parser) -> Bool {
     let n = p.toks.len()
     let mut i = p.pos + 1
@@ -975,6 +976,7 @@ fn is_with_lit(p: Parser) -> Bool {
 fn is_with_field(name: lexer.Kind, after: lexer.Kind) -> Bool {
     match (name, after) {
         (Ident(_), Symbol(":" | "," | "\}")) => true,
+        (Symbol(".."), _) => true,
         _ => false,
     }
 }
@@ -986,11 +988,17 @@ fn parse_with(p: Parser) -> Parsed[ast.Expr] {
         return Err(p.expected("`with`"))
     }
     let (fields, p) = comma_list(p.skip(), "\}", field_init)?
+    rest_last(fields)?
     Ok((mk(EWith(base, fields), merge(p.span_of(open), p.last_span())), p))
 }
 
-// `name: value`, or `name` alone for `name: name`.
+// `name: value`, or `name` alone for `name: name`, or `..value`.
 fn field_init(p: Parser) -> Parsed[ast.FieldInit] {
+    if p.is_sym("..") {
+        let span = p.span()
+        let (value, p) = parse_expr(p.skip())?
+        return Ok((ast.FieldInit { name: ast.rest_name(), span, value }, p))
+    }
     let (f, p) = p.expect_ident()?
     if p.is_sym(":") {
         let (value, p) = parse_expr(p.skip())?
@@ -1000,9 +1008,18 @@ fn field_init(p: Parser) -> Parsed[ast.FieldInit] {
     }
 }
 
+// `..value` goes after the fields, once.
+fn rest_last(fields: List[ast.FieldInit]) -> Result[(), ParseError] {
+    match fields.take(fields.len() - 1).find(|f| f.name == ast.rest_name()) {
+        Some(f) => Err(error("E0003", ast.merge(f.span, f.value.span), "`..` and its value go last: the fields written before it win over its own")),
+        None => Ok(()),
+    }
+}
+
 fn parse_struct_lit(p: Parser, name: Str, name_span: ast.Span) -> Parsed[ast.Expr] {
     let p = p.need("\{")?
     let (fields, p) = comma_list(p, "\}", field_init)?
+    rest_last(fields)?
     Ok((mk(EStruct(name, name_span, fields), merge(name_span, p.last_span())), p))
 }
 
@@ -2493,6 +2510,9 @@ fn attach(p: Parser, attrs: List[Attr], item: ast.Item) -> Result[ast.Item, Pars
             Ok(IFn({ d with deprecated: a.deprecated, convert: a.convert, export: a.export, konst: attrs.find(|x| x.name == "const").map(|x| x.span), proven: attrs.find(|x| x.name == "proven").map(|x| x.span), plat: plat_of(p, attrs)? }))
         },
         IStruct(s) => {
+            if let Some(a) = attrs.find(|a| a.name == "must_finish" || a.name == "tag") && s.made.is_some() {
+                return Err(error("E0126", a.span, "`@{a.name}` goes on a struct with fields of its own, not on one made from another"))
+            }
             match attrs.find(|a| a.name == "derive" || a.name == "must_finish") {
                 Some(a) if s.foreign.is_some() => {
                     return Err(error("E0126", a.span, "`@{a.name}` goes on a struct or an enum, not a C struct"))
@@ -2604,6 +2624,39 @@ fn refine_bound(p: Parser) -> Parsed[Option[Int]] {
     }
 }
 
+// A struct made from another, after `type NewTodo =`: `Todo without id`,
+// `Todo only id, title`, `optional Todo` and `optional Todo without id`;
+// None for any other type. The three words are names everywhere else.
+fn parse_made(p: Parser) -> Result[Option[(ast.Made, Parser)], ParseError] {
+    // `optional.Name` is a type of a module, and `optional` alone a type
+    let optional = match p.next_kind() {
+        Ident(_) | Symbol("(") if p.is_word("optional") && !p.skip().nl() => !p.skip().is_word("only") && !p.skip().is_word("without") && !p.skip().is_word("where"),
+        _ => false,
+    }
+    let from = if optional { p.skip() } else { p }
+    let (source, q) = parse_type(from)?
+    let pick = if q.nl() { None } else if q.is_word("without") { Some(ast.Without) } else if q.is_word("only") { Some(ast.Only) } else { None }
+    let word = if optional { Some(p.span()) } else { None }
+    match pick {
+        None if optional => Ok(Some((ast.Made { source, pick: ast.Every, names: [], optional: word }, q))),
+        None => Ok(None),
+        Some(pick) => {
+            let mut names: List[(Str, ast.Span)] = []
+            let mut q = q.skip()
+            while true {
+                let (n, r) = q.expect_ident()?
+                names.push((n.text, n.span))
+                q = r
+                if !q.is_sym(",") {
+                    break
+                }
+                q = q.skip()
+            }
+            Ok(Some((ast.Made { source, pick, names, optional: word }, q)))
+        },
+    }
+}
+
 fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
     let t = p.tok()
     match (t.kind, p.next_kind()) {
@@ -2623,6 +2676,9 @@ fn parse_item(p: Parser, number: Int) -> Parsed[ast.Item] {
             let (name, p) = p.skip().expect_ident()?
             let (generics, p) = plain_generics(p)?
             let p = p.need("=")?
+            if let Some((made, p)) = parse_made(p)? {
+                return Ok((IStruct(ast.StructDecl { name: name.text, span: name.span, generics, fields: [], bounds: [], embeds: [], public: false, grows: None, foreign: None, deprecated: None, plat: None, derive: None, tags: None, bits: None, device: None, effect: None, must: None, made: Some(made), hides: false }), p))
+            }
             // `distinct Int`; `distinct.Name` is a type of a module
             let distinct = if p.is_word("distinct") && !p.skip().is_sym(".") { Some(p.span()) } else { None }
             let (body, p) = parse_type(if distinct.is_some() { p.skip() } else { p })?
@@ -2922,6 +2978,7 @@ fn parse_struct(p: Parser) -> Parsed[ast.Item] {
         device: None,
         effect: None,
         must: None,
+        made: None,
         hides: false,
     }
     Ok((IStruct(d), p))
@@ -2958,6 +3015,7 @@ fn parse_effect(p: Parser) -> Parsed[ast.Item] {
         device: None,
         effect: Some(ops),
         must: None,
+        made: None,
         hides: false,
     }
     Ok((IStruct(d), p))
@@ -3054,6 +3112,7 @@ fn parse_bits(p: Parser) -> Parsed[ast.Item] {
         device: None,
         effect: None,
         must: None,
+        made: None,
         hides: false,
     }
     Ok((IStruct(d), p))
@@ -3140,6 +3199,7 @@ fn parse_device(p: Parser) -> Parsed[ast.Item] {
         device: Some(ast.Device { chip, regs: fields.map(|f| f.1) }),
         effect: None,
         must: None,
+        made: None,
         hides: false,
     }
     Ok((IStruct(d), p))
@@ -3443,7 +3503,7 @@ fn foreign_struct(p: Parser, lib: Str, public: Bool) -> Parsed[ast.Item] {
         return Err(error("E0003", p.span(), "a foreign struct cannot have type parameters"))
     }
     let (fields, p) = comma_list(p.need("\{")?, "\}", foreign_field)?
-    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, grows: None, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty), block: [] }), deprecated: None, plat: None, derive: None, tags: None, bits: None, device: None, effect: None, must: None, hides: false }
+    let d = ast.StructDecl { name: name.text, span: name.span, generics: [], fields, bounds: [], embeds: [], public, grows: None, foreign: Some(ast.ForeignStruct { lib, types: fields.map(|f| f.ty), block: [] }), deprecated: None, plat: None, derive: None, tags: None, bits: None, device: None, effect: None, must: None, made: None, hides: false }
     Ok((IStruct(d), p))
 }
 

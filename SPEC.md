@@ -648,6 +648,47 @@ test "takes what comes" (u: virtual Uart, irq: virtual mmio.Interrupt) {
 
 - Two fields of a chip cannot have one number, and a number the board has not is an error when the program is built for it (E0170).
 
+### Structs made from another
+
+`type Name = Struct without field, ...`, `type Name = Struct only field, ...` and `type Name = optional Struct` declare a struct whose fields come from another's. When the other gains a field, or a field's type changes, so does the one made from it.
+
+```
+@derive(shape)
+pub struct Todo {
+    pub id: Int,
+    pub title: Str @key("name"),
+    pub note: Option[Str],
+}
+
+pub type NewTodo = Todo without id              // title and note
+pub type TodoLine = Todo only id, title         // those two, in this order
+pub type TodoPatch = optional Todo without id   // title: Option[Str], note: Option[Option[Str]]
+```
+
+- It is a struct of its own, as if its fields were written out: `NewTodo { title: "milk", note: None }` builds one, it has methods of its own and none of `Todo`'s, and neither goes where the other is expected (E0201). Each field keeps its type, its `@key` and its tags, and is `pub` where the other's is. It has the other's `@derive`, with what its own `@derive` adds; `@must_finish` and `@tag` cannot stand on it (E0126).
+- **`optional`** makes each field an `Option` of its type, also one that is an `Option` already: `note` above is an `Option[Option[Str]]`, which is `None` when it was left out and `Some(None)` when it is to be emptied. An embedded struct becomes a plain field.
+- What it is made from is a struct with fields of its own or one made this way, of this module or another's, with its type arguments if it is generic (`type Slice[T] = Page[T] without total`; E0109). Anything else is E0145: an enum, a number, a tuple, a `bits` type, a device, a C struct, an effect or a `@must_finish` struct. One made from itself is E0116. A name that is not one of its fields is E0103, one written twice E0106.
+- **Other modules.** A struct with fields private to its module can be used in another only with `only` and the names of public ones (E0402); so can one that may gain fields (`..`, E0406), as the type made of it would gain them too. Its own module can use all of them.
+- `without`, `only` and `optional` are words only here, in a `type`.
+
+**Filling in the rest.** `..value` at the end of a struct literal gives the fields that are not written, each from the field of the same name of `value`, a struct of any type:
+
+```
+let todo = Todo { id: 7, ..new }       // a NewTodo's title and note
+let line = TodoLine { ..todo }         // what TodoLine has of it
+```
+
+- A field that neither the literal nor `value` has is E0206, and one of `value` whose type does not fit is E0201. What `value` has beyond that is not used. `value` is computed once, before the written fields. A literal that writes every field has no use for a `..` (E0206).
+
+**Applying a patch.** `..patch` at the end of a copy changes the fields that are `Some` in `patch`, a struct whose every field is an `Option` of the one it changes:
+
+```
+let changed = { todo with ..patch }              // keeps what `patch` leaves as None
+let done = { todo with title: "tea", ..patch }   // `title` is "tea", whatever `patch` says
+```
+
+- The struct copied is computed first, then `patch`, then the written fields. A field of `patch` that the copy does not have is E0103, and one that is not an `Option` of its type is E0201. With `json`, `yaml` and `api` (section 19) a `TodoPatch` is the body of a PATCH: a field left out is `None`, and stays as it is; a null is `Some(None)`, and empties `note`, while for `title`, which cannot be empty, it is `None`.
+
 ### Units of measure
 
 A number type can say what it counts: `Int[ms]` is a count of milliseconds and `Float[MB/s]` a rate. Mixing two units is a compile error. A unit is only in the type: the value is the plain number, so units cost nothing when the program runs.
@@ -1180,8 +1221,8 @@ let p = -a + b * 2.0            // a.neg().add(b.mul(2.0))
 ### Literals and constructors
 
 - `[1, 2, 3]` is a `List[Int]`. Where an `Array[T, N]` is expected (an annotated `let`, an argument, a field), a list literal of exactly `N` elements builds the array. A wrong count is error E0201.
-- Struct literal: `Pair { first: 1, second: "a" }`. Every field must be set (E0206). `Pair { first, second }` is shorthand for `first: first`. A struct literal cannot appear directly as the condition of `if`, `while`, `for` or `match`; wrap it in parentheses.
-- Copy with changes: `{ p with x: 3, y: 4 }` is a new struct value equal to `p` except for the fields named, as in F# and C#'s `with`. The base is any expression of a struct type (E0201 otherwise), `default()` included where the type is known; each field must exist (E0103), appear once (E0106) and have the field's type, and the shorthand `{ p with name }` works as in a literal. The fields not named are kept, so nothing is "missing". `with` must follow the base on the same line; the fields may go on their own lines. The base is evaluated first, then the new values in order, except that a base that is just a variable is read after them, which only matters if a field expression assigns to that variable. Natively, when the base is not used afterwards (`p = { p with x: p.x + 1 }`, or a parameter returned changed), its storage is reused: the replaced fields are overwritten in place and the others are not touched; otherwise the struct is copied first.
+- Struct literal: `Pair { first: 1, second: "a" }`. Every field must be set (E0206). `Pair { first, second }` is shorthand for `first: first`, and `..value` at the end takes the other fields from another struct (section 4, Structs made from another). A struct literal cannot appear directly as the condition of `if`, `while`, `for` or `match`; wrap it in parentheses.
+- Copy with changes: `{ p with x: 3, y: 4 }` is a new struct value equal to `p` except for the fields named, as in F# and C#'s `with`. The base is any expression of a struct type (E0201 otherwise), `default()` included where the type is known; each field must exist (E0103), appear once (E0106) and have the field's type, and the shorthand `{ p with name }` works as in a literal. The fields not named are kept, so nothing is "missing". `..patch` at the end changes the fields that are `Some` in another struct (section 4, Structs made from another). `with` must follow the base on the same line; the fields may go on their own lines. The base is evaluated first, then the new values in order, except that a base that is just a variable is read after them, which only matters if a field expression assigns to that variable. Natively, when the base is not used afterwards (`p = { p with x: p.x + 1 }`, or a parameter returned changed), its storage is reused: the replaced fields are overwritten in place and the others are not touched; otherwise the struct is copied first.
 - Enum variants are built by name: `Some(3)`, `None`, `Circle(1.0)`, `Point`. A bare name means a variant of the file's own enums first, then of the prelude (`Some`, `None`, `Ok`, `Err`, `Denied`, `Failed`), then of other modules' enums, so a module's `Num` never clashes with `json.Num`, and a file that defines its own `Some` shadows the prelude's. `IoError`'s variants but `Denied` and `Failed` come after those of the modules the file uses, since it may gain more: where `term` has a `Closed`, `Closed` is `term`'s and the other is `IoError.Closed`. If two enums at the nearest of those levels define the name, qualify it: `Shape.Point` or `json.Num(1.0)` (E0104), or `geo.Shape.Point` when two enums of one module define it. In patterns the type being matched decides, so qualifying is rarely needed there.
 
 ### Blocks, if and match
@@ -3109,6 +3150,7 @@ Every diagnostic has a stable code. `limen explain CODE` prints its explanation,
 | E0142 | a contract's condition that does more than compute: it reads a parameter holding a capability, a function or a channel, or uses `?`, a `mut` place or tasks; a foreign function's reads an `Out` or a callback; a type holding a capability, a function or a channel used for an interface whose contracts read `self` |
 | E0143 | `old(...)` outside an `ensures`, nested, or reading no `mut` parameter; a parameter named `result` in a function with an `ensures` |
 | E0144 | an `ensures` on a generator |
+| E0145 | `without`, `only` or `optional` with something that is not a struct a type can be made from |
 | E0150 | a format spec in an interpolation that does not parse, or asks the value for what its type does not have (`{n:.2}` on an `Int`, `{s:x}` on a `Str`) |
 | E0151 | a value in a tagged string that the tag does not take and that cannot be lifted into the type it takes, or a tag whose value type is not known |
 | E0160 | an item for fewer platforms than the code using it runs on, outside a branch narrowed to them (section 4, Platforms) |
@@ -3206,7 +3248,9 @@ program    = { "use" IDENT | { attr } [ "pub" ] ( fn | struct | enum | interface
 attr       = "@" IDENT [ "(" literal { "," literal } ")" ] ;   (* no space after "@"; section 4 lists the set *)
            | "@derive" "(" IDENT { "," IDENT } [ "," ] ")" ;   (* before a struct or an enum *)
 literal    = STRING | INT | "true" | "false" ;  (* a STRING on one line, without interpolation *)
-alias      = "type" IDENT [ generics ] "=" [ "distinct" ] type [ "where" refine ] ;
+alias      = "type" IDENT [ generics ] "=" ( [ "distinct" ] type [ "where" refine ] | made ) ;
+made       = "optional" type [ pick ] | type pick ;   (* section 4, Structs made from another; an attr may stand before its "type" *)
+pick       = ( "without" | "only" ) IDENT { "," IDENT } ;
 unit       = "unit" IDENT [ "=" [ INT ] uname ] ;
 uname      = IDENT [ "." IDENT ] ;
 units      = [ "1" "/" ] upower { ( "*" | "/" ) upower } ;
@@ -3286,7 +3330,7 @@ primary    = ( INT | FLOAT ) [ IDENT ]             (* a unit right after a numbe
 hname      = IDENT ;                            (* an operation's parameter, or `_` *)
 selarm     = ( IDENT "=" expr | expr | "_" ) [ "if" expr ] "=>" expr ;
                                                 (* ch.recv(), ch.send(v) or clock.after(ms) *)
-init       = IDENT [ ":" expr ] ;
+init       = IDENT [ ":" expr ] | ".." expr ;     (* the second only as the last *)
 cparam     = IDENT [ ":" type ] | "mut" IDENT ":" type ;   (* a `mut` closure parameter has its type; a union in parentheses *)
 pattern    = alt { "|" alt } [ "as" IDENT ] ;  (* an or-pattern, named; not in `let`, `for` or a table test *)
 alt        = "_" | IDENT | [ "-" ] INT | STRING | "true" | "false"
@@ -4101,7 +4145,7 @@ match start(root.fs) {
 | `v.get(key)`, `v.at(i)` | methods: `Option[Value]`, an object member or an array item |
 | `v.as_str()`, `as_num()`, `as_int()`, `as_bool()`, `as_list()` | methods: `Option` of the payload, `None` for another kind; `as_num` reads an `Int` too, and `as_int` a `Num` that is a whole number |
 | `encode(x) -> Str` | the JSON text for any value whose type is made of `Int`, the fixed-size integers (below), `Float`, `Float32` (below), `Str`, `Bool`, `Value`, `Option`, `List`, `Map` with `Str` keys, tuples, `Simd` (below), and structs and enums of those. A struct is an object with its fields in declared order, each under its key: its name, or its `@key` (`resource_version: Str @key("resourceVersion")`, section 4), and a field that is `None` is left out, so an object carries only the fields that are set (`Some(None)` in an `Option[Option[T]]` field writes the key with `null`); `None` anywhere else (a list item, a map value, a tuple item, an enum payload, the whole value) is `null`; a tuple is an array; an enum's unit variant is its name as a string, `"Point"`, and a variant with a payload an object with one member, `{"Circle": 1.5}`, or for several items `{"Rect": [2, 3]}` |
-| `decode(s) -> Result[T, Str]` | reads such a value back: `let t: Todo = json.decode(body)?`. Each field reads the member of its key, its name or its `@key`. Members the struct does not have are ignored; a missing one reads as `null`, so an `Option` field may be left out and any other is an error. The error says where: "`todos[2].title`: expected a string, found a number", "`id` is missing" |
+| `decode(s) -> Result[T, Str]` | reads such a value back: `let t: Todo = json.decode(body)?`. Each field reads the member of its key, its name or its `@key`. Members the struct does not have are ignored; a missing one reads as `null`, so an `Option` field may be left out and any other is an error. In an `Option[Option[T]]` field a missing member is `None` and a `null` one `Some(None)`, as `encode` writes them. The error says where: "`todos[2].title`: expected a string, found a number", "`id` is missing" |
 | `to_value(x) -> Value` | `encode` without the text: the `Value` that `encode` would write, field keys and left-out `None` fields included, for an API that takes a `Value` (`k.apply(path, manager, json.to_value(d))` with the `kube` module). For a type that holds itself the compiler writes the text and parses it back, so it works at any depth |
 | `from_value(v) -> Result[T, Str]` | `decode` without the text: reads a `Value` by the same rules, `let d: k8s.Deployment = json.from_value(v)?`, with the same errors |
 
@@ -4212,7 +4256,7 @@ TOML 1.0, all of it, checked against the toml-test suite's cases. Written in Lim
 
 **Writing.** `stringify` writes a table's own keys first, then a `[table]` for each table in it and a `[[table]]` for each item of an array of tables, in order, at every depth. An array that holds anything but tables, and a table inside such an array, are written inline (`[1, 2]`, `{ x = 1 }`). A key is bare when it can be, quoted otherwise. Strings are basic strings with `quote`'s escapes; floats keep a `.0` or an exponent (`inf`, `-inf`, `nan`, `-0.0`); date-times are written by `datetime_text`. What `parse` makes reads back with the same keys and values, a table's own keys moved before its tables.
 
-**Converting values.** `encode(x) -> Result[Str, Str]` is the TOML document for `x`, written by `stringify`, and `decode(s) -> Result[T, Str]` reads one back: `let c: Config = toml.decode(text)?`. They take the types `json.encode` and `json.decode` take, with `toml.Value` in place of `json.Value`, and write them as `json` does: a struct is a table with a key per field, the field's name or its `@key`, in declaration order; an enum value is its variant's name or a table of the name to the payload; a tuple is an array; a `Map[Str, V]` is a table. `encode` gives a `Result` because not every value is a TOML document: TOML has no null, so a `None` field or map value is left out and a `None` anywhere else is an error ("`xs[1]`: TOML has no null, so a `None` can only be left out, as a field or map value"), and the value at the top must be a table ("a TOML document is a table, not an integer"). `decode` parses with `parse`, so a syntax error keeps its "line L, column C: " start, then reads by the rules of `json.decode`: keys the struct does not have are ignored, a missing key reads as no value, so an `Option` field may be left out and any other is an error ("`id` is missing"); an `Int` field takes a whole-number `Float` and a `Float` field an `Int`; a `Str` field takes a date-time as its `datetime_text`. A value of the wrong kind is named by where it is: "`todos[2].title`: expected a string, found an integer". The fixed-size integers are range-checked as in `json` ("`port`: expected a whole number from 0 to 65535, found 65536"), and a type with `@encode` and `@decode` converts through its representation (section 19, json); a `json.Value` or `yaml.Node` representation, or any `json.Value` or `yaml.Node` inside the type, has no TOML form, and `json` and `yaml` refuse `toml.Value` alike (E0212: "it holds `toml.Value`, which has no JSON form"). A type that holds itself is converted without recursing per level, as for `json`, `decode` reading at most `max_depth()` levels.
+**Converting values.** `encode(x) -> Result[Str, Str]` is the TOML document for `x`, written by `stringify`, and `decode(s) -> Result[T, Str]` reads one back: `let c: Config = toml.decode(text)?`. They take the types `json.encode` and `json.decode` take, with `toml.Value` in place of `json.Value`, and write them as `json` does: a struct is a table with a key per field, the field's name or its `@key`, in declaration order; an enum value is its variant's name or a table of the name to the payload; a tuple is an array; a `Map[Str, V]` is a table. `encode` gives a `Result` because not every value is a TOML document: TOML has no null, so a `None` field or map value is left out and a `None` anywhere else is an error ("`xs[1]`: TOML has no null, so a `None` can only be left out, as a field or map value"), and the value at the top must be a table ("a TOML document is a table, not an integer"). `decode` parses with `parse`, so a syntax error keeps its "line L, column C: " start, then reads by the rules of `json.decode`: keys the struct does not have are ignored, a missing key reads as no value, so an `Option` field may be left out and any other is an error ("`id` is missing"); with no null, an `Option[Option[T]]` field is never `Some(None)`, which `encode` leaves out as it does `None`; an `Int` field takes a whole-number `Float` and a `Float` field an `Int`; a `Str` field takes a date-time as its `datetime_text`. A value of the wrong kind is named by where it is: "`todos[2].title`: expected a string, found an integer". The fixed-size integers are range-checked as in `json` ("`port`: expected a whole number from 0 to 65535, found 65536"), and a type with `@encode` and `@decode` converts through its representation (section 19, json); a `json.Value` or `yaml.Node` representation, or any `json.Value` or `yaml.Node` inside the type, has no TOML form, and `json` and `yaml` refuse `toml.Value` alike (E0212: "it holds `toml.Value`, which has no JSON form"). A type that holds itself is converted without recursing per level, as for `json`, `decode` reading at most `max_depth()` levels.
 
 **Limits.** Arrays and inline tables may be open inside each other at most `max_depth()`, 512, deep ("nested deeper than 512"). The parser, `stringify` and the conversions keep their place in lists rather than recursing, so any document fits a task's stack.
 
@@ -4624,13 +4668,16 @@ use shape
 @derive(shape)
 pub struct Todo { pub id: Int, pub title: Str, pub note: Option[Str] }
 
-@derive(shape)
-pub struct NewTodo { pub title: Str, pub note: Option[Str] }
+pub type NewTodo = Todo without id
+pub type TodoPatch = optional Todo without id   // (section 4, Structs made from another)
 
 pub fn todos(db: Db) -> List[api.Route] {
     [
         api.get("todo", "/v1/todos/:id", shape.of(), |c| find(db, c.int("id")?)),
         api.post("add", "/v1/todos", shape.of(), shape.of(), |_, new: NewTodo| add(db, new)),
+        api.patch("change", "/v1/todos/:id", shape.of(), shape.of(), |c, p: TodoPatch| {
+            save(db, { find(db, c.int("id")?)? with ..p })
+        }),
         api.delete("remove", "/v1/todos/:id", |c| remove(db, c.int("id")?)),
     ]
 }
@@ -4656,7 +4703,7 @@ http.server(root.clock).serve_forever(listener, |r| http.route(r, routes))
 | `openapi(rs, title, version, servers: List[Str] = []) -> Str` | the OpenAPI description (below) |
 | `encoder(shape) -> fn(T) -> Str`, `decoder(shape) -> fn(json.Value) -> Result[T, Str]`, `json_schema(ty: shape.Type) -> json.Value` | the same JSON for values that go another way, a queue or a tool's arguments: what writes it, what reads it and says what does not fit, and the JSON Schema (2020-12) of it, which stands alone, with the types it holds under `$defs` |
 
-- **Values** are the JSON `json.encode` writes (section 19, json): a field that is `None` is left out, and an enum's variant that holds something is `{"Moved": [1, 2]}`. A type with no JSON form (`Bytes`, a map whose keys are not `Str`) panics where the route is made.
+- **Values** are the JSON `json.encode` writes (section 19, json): a field that is `None` is left out, and an enum's variant that holds something is `{"Moved": [1, 2]}`. In an `Option[Option[T]]` field, which an `optional` struct has for a field that may be empty, a member left out is `None` and a `null` `Some(None)`; the client's type says `note?: string | null`, and that of an `Option[T]` field `note?: string`. A type with no JSON form (`Bytes`, a map whose keys are not `Str`) panics where the route is made.
 - **A field's tags.** `@tag("hidden")` keeps a field here, a password's hash say: it is not sent, never read from a request (it must then be an `Option`), and in neither the client nor the OpenAPI description. `@tag("api.string")` on an integer sends it as a string, for ids past 2^53, which a JavaScript number does not hold exactly. `@tag("about=What it is for")` is the field's description in `openapi` and `json_schema`.
 - **What is refused** is answered `{"error": "why"}`: a body or query that does not fit with 400 and the place (`` `items[2].title`: expected a string, found a number ``), a body whose Content-Type is not JSON with 415, a `Fault` with its status. A value outside a refined type, or too large for its integer type, is refused the same way (`` `items[2].port`: expected a whole number from 1 to 65535, found 0 ``). The check of the Content-Type also keeps other sites' forms out, as a browser sends JSON to another origin only when it may (`http.cors`). An `IoError` is a 500 that says "internal error", and `report` is told why.
 - **What must not happen twice**, a payment say, is a route with `once`: `api.post("pay", "/v1/payments", shape.of(), shape.of(), |c, p| pay(db, p)).once(keys)`, with the `keys` of the module `idempotency` (below), which has the rules. A request with an `Idempotency-Key` that was here before gets the first one's answer, and the handler does not run. `c.key` is a text that stands for who asks and their key, for a service that takes such keys itself or a unique column. A route of `get` or `query` panics, as it only reads.
@@ -6410,13 +6457,14 @@ pub fn write[T](rows: List[T], s: shape.Of[T]) -> Result[Str, Str] {
 | `base(t: Type) -> Type` | a refined type's base, and any other type itself. A refined type's values are its base's, so a library that has nothing to say of ranges matches on `shape.base(t)` |
 | `struct Field { name: Str, key: Str, ty: Type, tags: List[Str] }` | a struct's field: its name, its key outside Limen (its `@key`, or its name), its type, and its tags, the strings of its `@tag(...)` in the order written (section 4) |
 | `struct Case { name: Str, payload: List[Type] }` | an enum's variant: its name and the types of what it holds |
-| `enum Value` | a value taken apart: `Null`, an Option's `None` (its `Some(x)` is `x` itself, so `Some(None)` reads back as `None`); `Bool(Bool)`, `Int(Int)` (every integer type), `Float(Float)`, `Str(Str)`, `Bytes(Bytes)`; `Items(List[Value])`, a list, and a map as its entries in order, each `Items([key, value])`; `Fields(List[Value])`, a struct's or a tuple's values in declaration order; `Variant(Int, List[Value])`, an enum's variant by its index, with what it holds; `Secret(secret.Secret[Value])`, a secret, still one, so a library does not write it out without a `reveal()`. It may gain variants |
+| `enum Value` | a value taken apart: `Null`, an Option's `None` (its `Some(x)` is `x` itself, or `Given(x)` where `x` is an Option too, so that `Some(None)` is not `None`); `Bool(Bool)`, `Int(Int)` (every integer type), `Float(Float)`, `Str(Str)`, `Bytes(Bytes)`; `Items(List[Value])`, a list, and a map as its entries in order, each `Items([key, value])`; `Fields(List[Value])`, a struct's or a tuple's values in declaration order; `Variant(Int, List[Value])`, an enum's variant by its index, with what it holds; `Secret(secret.Secret[Value])`, a secret, still one, so a library does not write it out without a `reveal()`. It may gain variants |
 | `int()`, `float()`, `float32()`, `bool()`, `str()`, `bytes()`, `int8()`, `int16()`, `int32()`, `uint8()`, `uint16()`, `uint32()`, `uint64()` | the shapes of the plain types (a `Float32` is a `Float` value, rounded to the nearest `Float32` when read back). A fixed-size integer read back from an `Int` it cannot hold is an error ("shape: 300 does not fit in Int8"); a `UInt64` above the largest `Int` is the `Int` of the same bits |
 | `limited(name, limits, base, check, widen)`, `refined(base, check, widen)` | the shape of a refined type (section 4) from its base's: described as `Refined`, or by `refined` as the base alone, which is a number's with a unit (a distinct type is described as `Refined` too, with no limits unless it has a `where`); taken apart as the base, and built through `check`, the type's `from`, whose error becomes the shape's ("shape: expected a whole number from 1 to 65535, found 0"); `widen` gives a value's base. `shape.of()` writes these |
 | `simd_int[N]()`, `simd_int8[N]()` to `simd_uint64[N]()`, `simd_float[N]()`, `simd_float32[N]()`, `simd_bool[N]()` | the shape of a `Simd` of `N` lanes of that type, for the `N` expected: its value is `Items` of its lanes, and reading back a different number is an error ("shape: expected 4 lanes, found 1") |
 | `secret_of(item)` | the shape of a `secret.Secret`: built from a `Secret` or from what it hides, and an error does not show what was found |
 | `list(item)`, `option(item)`, `map_of(key, value)`, `result(ok, err)`, `tuple2(a, b)`, `tuple3(a, b, c)`, `tuple4(a, b, c, d)` | the shapes of the types made of others, from theirs: `shape.list(shape.int())` is a `shape.Of[List[Int]]`. `shape.of()` writes these calls from the type; a library can write them itself |
 | `name(t: Type) -> Str` | the type as Limen writes it: `List[Option[Int]]`, `User` |
+| `some(t: Type, x: Value) -> Value`, `held(x: Value) -> Value` | `Some(x)` of an Option that holds a `t`, which is `x`, or `Given(x)` where `t` is an Option; and the other way, what a `Some` taken apart holds |
 | `kind(v: Value) -> Str` | what a value is, for a message: "an Int", "fields" |
 | `tag(f: Field, word: Str) -> Option[Str]` | what a field's tags say of `word`: `Some("")` for the tag `word`, `Some("12")` for `word=12`, `None` when no tag is `word` or starts with `word=`: `shape.tag(f, "table.skip") != None` |
 | `at(step, r)` | `r`, the result of building the part at `step` of a value: an error gets the step before its place |

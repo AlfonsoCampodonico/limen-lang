@@ -1,0 +1,32 @@
+// What goes after `..` in a struct literal and in a copy.
+struct Todo {
+    id: Int,
+    title: Str,
+    note: Option[Str],
+}
+
+type NewTodo = Todo without id
+type Patch = optional Todo without id
+
+struct Other {
+    title: Int,
+}
+
+struct More {
+    title: Option[Str],
+    rank: Option[Int],
+}
+
+fn main(root: Root) {
+    let new = NewTodo { title: "a", note: None }
+    let patch = Patch { title: None, note: None }
+    let a = Todo { ..new }
+    let b = Todo { id: 1, ..3 }
+    let c = Todo { id: 1, ..patch }
+    let d = Todo { id: 1, note: None, ..Other { title: 2 } }
+    let e = Todo { id: 1, title: "", note: None, ..new }
+    let f = { a with ..new }
+    let g = { a with ..More { title: None, rank: None } }
+    let h = { a with ..5 }
+    let i = Todo { id: 1, name: 3, ..new }
+}

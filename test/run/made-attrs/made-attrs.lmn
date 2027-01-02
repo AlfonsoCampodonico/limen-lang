@@ -1,0 +1,7 @@
+struct P { x: Int, y: Int }
+
+@must_finish
+type Q = P without y
+
+fn main(root: Root) {
+}

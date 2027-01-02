@@ -328,6 +328,9 @@ fn declared(n: Str) -> Str {
 // A struct as declared; without `all`, a comment stands for its private
 // fields.
 pub fn struct_sig(text: Str, s: ast.StructDecl, all: Bool) -> Str {
+    if let Some(m) = s.made {
+        return pub_kw(s.public) + "type " + declared(s.name) + generics(text, s.generics, []) + " = " + ast.made_text(m, fmt.type_text(m.source))
+    }
     let fields = shown_fields(s, all)
     let rest = (if fields.len() < s.fields.len() { ["// private fields"] } else { [] }) + (if s.grows.is_some() { [".."] } else { [] })
     let head = declared(s.name) + match s.bits {

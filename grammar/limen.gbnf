@@ -26,11 +26,14 @@ isep    ::= ws "," ws | sp "\n" ws
 stsep   ::= sp (";" | "\n") ws
 
 # ---------- items ----------
-top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | effect | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits) | plat mattr ("pub" sp1)? (struct | enum) | plat stag ("pub" sp1)? struct | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (proven asep (dep asep)? | dep asep proven asep) ("pub" sp1)? fn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
+top      ::= use | plat (dep asep)? ("pub" sp1)? (fn | struct | enum | interface | effect | alias | bits | device) | ("pub" sp1)? unit | plat (der asep (dep asep)? | dep asep der asep) ("pub" sp1)? (struct | enum | bits | made) | plat mattr ("pub" sp1)? (struct | enum) | plat stag ("pub" sp1)? struct | plat (conv asep (dep asep)? | dep asep conv asep) ("pub" sp1)? convfn | plat (xport asep (dep asep)? | dep asep xport asep) ("pub" sp1)? convfn | plat (proven asep (dep asep)? | dep asep proven asep) ("pub" sp1)? fn | plat (const asep (dep asep)? | dep asep const asep) ("pub" sp1)? constfn | plat (const asep xport asep | xport asep const asep) (dep asep)? ("pub" sp1)? constfn | plat (test | fuzz | bench | foreign)
 use      ::= "use" sp1 ident ("/" ident)* (sp1 "as" sp1 ident)?
 # another name for a type: `type Pair[T] = (T, T)`, or a new one:
-# `type Port = Int where 1..=65535`, `type UserId = distinct Int`
-alias    ::= "type" sp1 ident sp generics? sp "=" sp ("distinct" sp1)? type (sp "where" sp1 refine)?
+# `type Port = Int where 1..=65535`, `type UserId = distinct Int`, and a
+# struct made from another: `type NewTodo = Todo without id`
+alias    ::= "type" sp1 ident sp generics? sp "=" sp ("distinct" sp1)? type (sp "where" sp1 refine)? | made
+made     ::= "type" sp1 ident sp generics? sp "=" sp ("optional" sp1 type (sp pick)? | type sp pick)
+pick     ::= ("without" | "only") sp1 ident (sp "," ws ident)*
 # a unit of measure: `unit mcpu`, `unit cpu = 1000 mcpu`, `unit m = kube.mcpu`
 unit     ::= "unit" sp1 ident (sp "=" sp (int sp)? ident ("." ident)?)?
 refine   ::= ("len" sp1)? (rbound sp (".." | "..=" sp rbound | "..<" sp rbound) | ("..=" | "..<") sp rbound) (sp "," sp "matches" sp1 plainstr)? | "matches" sp1 plainstr
@@ -248,10 +251,13 @@ exprs   ::= expr (isep expr)* (ws ",")?
 arg     ::= (ident sp ":" ws)? ("mut" sp1)? expr
 
 primary ::= float | int | measure | string | tagged | ident | structlit | withlit | "(" ws ")" | "(" ws expr ws ")" | "(" ws expr (isep expr)+ (ws ",")? ws ")" | "[" ws exprs? ws "]" | block | if | match | select | closure | group | handle | stop
-structlit ::= (ident ".")? upper sp "{" ws (init (isep init)* (ws ",")?)? ws "}"
+structlit ::= (ident ".")? upper sp "{" ws (inits (ws ",")?)? ws "}"
+# `..value` goes last: the other fields are from `value`
+inits     ::= init (isep init)* (isep rest)? | rest
 init      ::= ident (sp ":" ws expr)?
+rest      ::= ".." sp expr
 # a copy of a struct with fields replaced: `{ p with x: 1 }`; `with` is on the base's line
-withlit   ::= "{" ws expr sp1 "with" (sp1 | sp "\n" ws) init (isep init)* (ws ",")? ws "}"
+withlit   ::= "{" ws expr sp1 "with" (sp1 | sp "\n" ws) inits (ws ",")? ws "}"
 if        ::= "if" sp1 cond sp block (ws "else" (sp block | sp1 if))?
 match     ::= "match" sp1 expr sp "{" ws (arm (isep arm)* (ws ",")?)? ws "}"
 select    ::= "select" sp "{" ws (selarm (isep selarm)* (ws ",")?)? ws "}"

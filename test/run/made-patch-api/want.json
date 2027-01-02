@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "made-patch-api.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "{} TodoPatch { title: None, note: None, big: None }\n  {} {\"id\":1,\"title\":\"milk\",\"note\":\"fresh\",\"big\":\"18446744073709551615\"}\n  TodoPatch { title: None, note: None, big: None } true\n{\"note\":null,\"big\":null} TodoPatch { title: None, note: Some(None), big: Some(None) }\n  {\"note\":null,\"big\":null} {\"id\":1,\"title\":\"milk\"}\n  TodoPatch { title: None, note: Some(None), big: Some(None) } true\n{\"note\":\"now\",\"big\":\"7\"} TodoPatch { title: None, note: Some(Some(\"now\")), big: Some(Some(7)) }\n  {\"note\":\"now\",\"big\":\"7\"} {\"id\":1,\"title\":\"milk\",\"note\":\"now\",\"big\":\"7\"}\n  TodoPatch { title: None, note: Some(Some(\"now\")), big: Some(Some(7)) } true\n{\"title\":null} TodoPatch { title: None, note: None, big: None }\n  {} {\"id\":1,\"title\":\"milk\",\"note\":\"fresh\",\"big\":\"18446744073709551615\"}\n  TodoPatch { title: None, note: None, big: None } true\n{\"note\":1} `note`: expected a string, found a number\n// Written by the API's program (api.typescript): do not edit.\n\nexport interface NewTodo {\n  title: string;\n  note?: string;\n  big?: string;\n}\n\nexport interface Todo {\n  id: number;\n  title: string;\n  note?: string;\n  big?: string;\n}\n\nexport interface TodoPatch {\n  title?: string;\n  note?: string | null;\n  big?: string | null;\n}\n\n/** An answer that is not the one a method promises. */\n\n{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"note\":{\"type\":[\"string\",\"null\"]},\"big\":{\"type\":[\"string\",\"null\"],\"pattern\":\"^[0-9]+$\"}}}\n",
+  "stderr": "",
+  "exit": 0
+}

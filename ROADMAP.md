@@ -635,6 +635,14 @@ decided, and built, before it, though none breaks a program written today:
   values need neither (SPEC.md section 4). Not built: type parameters
   (`type Id[T] = distinct Int`), and a distinct type's methods satisfying an
   interface.
+- Structs made from another (done): `type NewTodo = Todo without id`,
+  `type TodoLine = Todo only id, title` and `type TodoPatch = optional Todo`
+  follow the struct they come from, with its keys, tags and derives.
+  `Todo { id: 7, ..new }` takes the other fields from `new`, and
+  `{ todo with ..patch }` changes those that are `Some`. In an
+  `Option[Option[T]]` field, `json`, `yaml` and `api` tell a field left out
+  from a null (SPEC.md section 4). Not built: fields added to or renamed in
+  the struct made, and a comment of its own on a field.
 - Units of measure (done): `Int[ms]`, `Float[MB/s]`,
   `5ms`, and `unit cpu = 1000 mcpu` for a program's own. Two units do not
   mix, `t.to(s)` converts, and the value is the plain number at run time

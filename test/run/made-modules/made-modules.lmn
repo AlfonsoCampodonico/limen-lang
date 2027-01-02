@@ -1,0 +1,12 @@
+use store
+
+type Line = store.Row only name
+type Two = store.Grown only b, a
+type Patch = optional store.Shown without id
+
+fn main(root: Root) {
+    let r = store.row(4, "ann")
+    let s = store.Shown { ..r }
+    root.stdout.print("{s} {Line { ..r }} {Two { ..store.grown() }}")
+    root.stdout.print("{{ s with ..Patch { name: Some("bob") } }}")
+}

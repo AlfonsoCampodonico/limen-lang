@@ -436,12 +436,12 @@ fn inner(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr) -> types.Ty {
         },
         EBlock(b) => check_block(mut st, cx, fx, b),
         EClosure(ps, body) => check_closure(mut st, cx, fx, ps, body, None),
-        EStruct(name, nsp, fields) => check_struct_lit(mut st, cx, fx, name, nsp, fields, e.span),
+        EStruct(name, nsp, fields) => check_struct_lit(mut st, cx, fx, e, name, nsp, fields, e.span),
         EPipe(..) => panic("pipes are expanded when modules load"),
         EIfLet(..) => panic("conditions with a `let` are expanded when modules load"),
         EHandle(h) => check_handle(mut st, cx, fx, e, h, None),
         EStop(x) => check_stop(mut st, cx, fx, e, x),
-        EWith(base, fields) => check_with(mut st, cx, fx, base, fields, e.span, None),
+        EWith(base, fields) => check_with(mut st, cx, fx, e, base, fields, e.span, None),
         ESafe(base, x, rest) => check_safe(mut st, cx, fx, e, base, x, rest),
         EDyn(x, i) => {
             // checked again: the type it was boxed as
@@ -690,7 +690,7 @@ pub fn expect(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, want: type
         },
         // `{ default() with port: 1 }`: the base has the expected type
         (EWith(base, fields), TNamed(n, _)) if !ast.is_errors_name(n) => {
-            let t = check_with(mut st, cx, fx, base, fields, e.span, Some(want))
+            let t = check_with(mut st, cx, fx, e, base, fields, e.span, Some(want))
             st.set_type(e, t)
             st.unify_at(e.span, want, t)
         },
@@ -5362,7 +5362,169 @@ fn check_field_inits(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, decl:
     seen
 }
 
-fn check_struct_lit(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, nsp: ast.Span, fields: List[ast.FieldInit], sp: ast.Span) -> types.Ty {
+// The `..value` a struct literal or a `with` ends with, and the fields
+// before it.
+fn rest_of(fields: List[ast.FieldInit]) -> (List[ast.FieldInit], Option[ast.FieldInit]) {
+    match fields.last() {
+        Some(f) if f.name == ast.rest_name() => (fields.take(fields.len() - 1), Some(f)),
+        _ => (fields, None),
+    }
+}
+
+// The struct that the value after `..` is, checked, with its fields' types;
+// None, reported, when it is none.
+fn rest_struct(mut st: env.State, cx: env.Cx, fx: env.Fx, v: ast.Expr) -> Option[(Str, List[(Str, types.Ty)])] {
+    let t = check_expr(mut st, cx, fx, v)
+    match st.subst.repr(t) {
+        TNamed(n, targs) if cx.sfields.contains(n) && !ast.is_tuple_name(n) && env.device_of(cx, n).is_none() => {
+            let gen = cx.structs.get(n).map(|s| s.generics) ?? []
+            let inst = gen.zip(targs)
+            Some((n, (cx.sfields.get(n) ?? []).map(|f| (f.0, st.subst.subst(inst, f.1)))))
+        },
+        TErr => None,
+        TVar(_) => {
+            st.report(diag.error("E0207", v.span, "the type of this value is not known here; add a type annotation"))
+            None
+        },
+        _ => {
+            st.report(diag.error("E0201", v.span, "`..` takes the fields of a struct, but this is `{st.show(t)}`"))
+            None
+        },
+    }
+}
+
+// Field `f`, of type `t`, of the value that variable `v` holds.
+fn field_node(mut st: env.State, v: Str, vt: types.Ty, f: Str, t: types.Ty, sp: ast.Span) -> ast.Expr {
+    let x = typed(mut st, EVar(v), vt, sp)
+    typed(mut st, EField(x, f, sp), t, sp)
+}
+
+fn bound(name: Str, v: ast.Expr) -> ast.Stmt {
+    ast.Stmt { desc: SLet(false, name, v.span, None, v), span: v.span }
+}
+
+// `Todo { id: 7, ..new }`, whose fields before the `..` have been checked:
+// the ones not written, `missing`, are those `new` has under their names. It
+// becomes `{ let $from = new; Todo { id: 7, title: $from.title } }`.
+fn fill_rest(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, name: Str, nsp: ast.Span, written: List[ast.FieldInit], missing: List[(Str, types.Ty)], rest: ast.FieldInit, made: types.Ty) {
+    let Some((from, has)) = rest_struct(mut st, cx, fx, rest.value) else {
+        return
+    }
+    let sp = rest.value.span
+    let vt = st.type_of(rest.value)
+    let inside = fx.push().bind("$from", env.Var { ty: vt, mutable: false, span: sp, kind: KLet })
+    let shown = st.shown_fields(cx, from, sp.file, has).map(|f| f.0)
+    let mut fills: List[ast.FieldInit] = []
+    let mut lacks: List[Str] = []
+    for (f, want) in missing {
+        let Some((_, t)) = has.find(|x| x.0 == f) else {
+            lacks.push(f)
+            continue
+        }
+        if !shown.contains(f) {
+            st.private_field(cx, None, from, f, sp)
+            continue
+        }
+        let x = field_node(mut st, "$from", vt, f, t, sp)
+        let value = match taken_as(mut st, cx, inside, x, t, want) {
+            Some(v) => v,
+            None => {
+                let d = diag.error("E0201", sp, "field `{f}` is `{st.show(t)}` in `{from}`, and `{st.show(want)}` in `{name}`")
+                let partly = match st.subst.repr(t) {
+                    TNamed("Option", [u]) => st.show(u) == st.show(want),
+                    _ => false,
+                }
+                st.report(if partly { d.note("to change only the fields that are `Some`, copy a `{name}`: `\{ old with ..patch }`") } else { d.note("write the field before the `..`: `{f}: ...`") })
+                continue
+            },
+        }
+        fills.push(ast.FieldInit { name: f, span: sp, value })
+    }
+    if !lacks.is_empty() {
+        let listed = lacks.map(|f| "`" + f + "`").join(", ")
+        st.report(diag.error("E0206", e.span, "missing field{env.plural(lacks.len())} {listed} in `{name}`").note("the `{from}` after `..` has no such field{env.plural(lacks.len())}"))
+    } else if missing.is_empty() {
+        st.report(diag.error("E0206", ast.merge(rest.span, sp), "every field of `{name}` is written before the `..`, which has nothing left to fill in"))
+    }
+    let lit = typed(mut st, EStruct(name, nsp, written + fills), made, e.span)
+    st.rewrite(e, EBlock(ast.Block { stmts: [bound("$from", rest.value)], tail: Some(lit), span: e.span }))
+}
+
+// `x`, a field of type `t`, where a `want` goes: itself, or what it is
+// converted into, a refined type's base say; None when it does not go there.
+fn taken_as(mut st: env.State, cx: env.Cx, fx: env.Fx, x: ast.Expr, t: types.Ty, want: types.Ty) -> Option[ast.Expr] {
+    let before = st.diags.len()
+    expect(mut st, cx, fx, x, want)
+    if st.diags.len() == before {
+        return Some(x)
+    }
+    st.diags = st.diags.take(before)
+    None
+}
+
+// `{ todo with done: true, ..patch }`: each field of `patch`, an Option of
+// what it is in `todo`, changes it when it is `Some`. It becomes `{ let $base
+// = todo; let $from = patch; { $base with done: true, title: match
+// $from.title { Some(v) => v, None => $base.title } } }`. `written`: the
+// fields before the `..`.
+fn patch_with(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, base: ast.Expr, bt: types.Ty, name: Str, decl: List[(Str, types.Ty)], written: List[ast.FieldInit], rest: ast.FieldInit) {
+    let Some((from, has)) = rest_struct(mut st, cx, fx, rest.value) else {
+        return
+    }
+    let sp = rest.value.span
+    let vt = st.type_of(rest.value)
+    let inside = fx.push().bind("$base", env.Var { ty: bt, mutable: false, span: base.span, kind: KLet }).bind("$from", env.Var { ty: vt, mutable: false, span: sp, kind: KLet })
+    let shown = st.shown_fields(cx, from, sp.file, has).map(|f| f.0)
+    let can = st.shown_fields(cx, name, sp.file, decl).map(|f| f.0)
+    let mut fills: List[ast.FieldInit] = []
+    for (f, t) in has {
+        if written.any(|w| w.name == f) {
+            continue
+        }
+        if !shown.contains(f) {
+            st.private_field(cx, None, from, f, sp)
+            continue
+        }
+        let Some((_, want)) = decl.find(|x| x.0 == f) else {
+            st.report(diag.error("E0103", sp, "`{from}` has a field `{f}`, and `{name}` does not").note("`..` in a copy changes the fields of the copy that the value after it has"))
+            continue
+        }
+        if !can.contains(f) {
+            st.private_field(cx, None, name, f, sp)
+            continue
+        }
+        let inner = match st.subst.repr(t) {
+            TNamed("Option", [u]) => Some(u),
+            _ => None,
+        }
+        let value = match inner {
+            Some(u) => {
+                let v = typed(mut st, EVar("$v"), u, sp)
+                let deep = inside.push().bind("$v", env.Var { ty: u, mutable: false, span: sp, kind: KPat })
+                taken_as(mut st, cx, deep, v, u, want)
+            },
+            None => None,
+        }
+        let Some(v) = value else {
+            let need = st.show(types.opt(want))
+            st.report(diag.error("E0201", sp, "field `{f}` of `{from}` is `{st.show(t)}`, and has to be `{need}` to change the one of `{name}`").note("`..` in a copy changes the fields that are `Some`; `type Patch = optional {env.short(name)}` makes a struct of such fields").note("or write the field before the `..`: `{f}: ...`"))
+            continue
+        }
+        let keep = field_node(mut st, "$base", bt, f, want, sp)
+        let given = field_node(mut st, "$from", vt, f, t, sp)
+        let pat = |desc: ast.PatDesc| ast.Pat { desc, span: sp }
+        let arms = [
+            ast.Arm { pat: pat(PVariant(Some("Option"), "Some", [pat(PBind("$v"))])), guard: None, body: v },
+            ast.Arm { pat: pat(PWild), guard: None, body: keep },
+        ]
+        fills.push(ast.FieldInit { name: f, span: sp, value: typed(mut st, EMatch(given, arms), want, sp) })
+    }
+    let b = typed(mut st, EVar("$base"), bt, base.span)
+    let copy = typed(mut st, EWith(b, written + fills), bt, e.span)
+    st.rewrite(e, EBlock(ast.Block { stmts: [bound("$base", base), bound("$from", rest.value)], tail: Some(copy), span: e.span }))
+}
+
+fn check_struct_lit(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, name: Str, nsp: ast.Span, fields: List[ast.FieldInit], sp: ast.Span) -> types.Ty {
     let decl = match cx.sfields.get(name) {
         Some(d) => d,
         None => {
@@ -5399,9 +5561,17 @@ fn check_struct_lit(mut st: env.State, cx: env.Cx, fx: env.Fx, name: Str, nsp: a
         _ => [],
     }
     let can = st.buildable(cx, name, fields, nsp)
-    let seen = check_field_inits(mut st, cx, fx, name, decl, gen.zip(targs), fields, false, embedded)
+    let inst = gen.zip(targs)
+    let (written, rest) = rest_of(fields)
+    let seen = check_field_inits(mut st, cx, fx, name, decl, inst, written, false, embedded)
     let missing = decl.filter(|f| !seen.contains(f.0))
-    if can && !missing.is_empty() {
+    if let Some(r) = rest {
+        if can {
+            fill_rest(mut st, cx, fx, e, name, nsp, written, missing.map(|f| (f.0, st.subst.subst(inst, f.1))), r, TNamed(name, targs))
+        } else {
+            let _ = check_expr(mut st, cx, fx, r.value)
+        }
+    } else if can && !missing.is_empty() {
         let listed = missing.map(|f| "`" + f.0 + "`").join(", ")
         st.report(diag.error("E0206", sp, "missing field{env.plural(missing.len())} {listed} in `{name}`"))
     }
@@ -5445,7 +5615,7 @@ fn check_safe(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, base: ast.
 
 // `{ base with x: 1, y }`: a copy of a struct value with some fields
 // replaced; the same field errors as a struct literal, minus "missing".
-fn check_with(mut st: env.State, cx: env.Cx, fx: env.Fx, base: ast.Expr, fields: List[ast.FieldInit], sp: ast.Span, want: Option[types.Ty]) -> types.Ty {
+fn check_with(mut st: env.State, cx: env.Cx, fx: env.Fx, e: ast.Expr, base: ast.Expr, fields: List[ast.FieldInit], sp: ast.Span, want: Option[types.Ty]) -> types.Ty {
     let bt = check_expr(mut st, cx, fx, base)
     if let (TVar(_), Some(w)) = (st.subst.repr(bt), want) {
         st.unify_at(base.span, w, bt)
@@ -5458,7 +5628,13 @@ fn check_with(mut st: env.State, cx: env.Cx, fx: env.Fx, base: ast.Expr, fields:
         },
         TNamed(name, targs) if cx.sfields.contains(name) && !ast.is_tuple_name(name) => {
             let gen = cx.structs.get(name).map(|s| s.generics) ?? []
-            check_field_inits(mut st, cx, fx, name, cx.sfields.get(name) ?? [], gen.zip(targs), fields, true, |_, _| [])
+            let inst = gen.zip(targs)
+            let decl = cx.sfields.get(name) ?? []
+            let (written, rest) = rest_of(fields)
+            check_field_inits(mut st, cx, fx, name, decl, inst, written, true, |_, _| [])
+            if let Some(r) = rest {
+                patch_with(mut st, cx, fx, e, base, bt, name, decl.map(|f| (f.0, st.subst.subst(inst, f.1))), written, r)
+            }
             bt
         },
         TErr => {

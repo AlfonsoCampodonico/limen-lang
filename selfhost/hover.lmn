@@ -389,7 +389,8 @@ pub fn items(files: List[diag.Source], text: Str, file: Int, st: env.State, item
             },
             IStruct(s) => {
                 acc.push((s.span, doc.struct_sig(text, s, s.span.file == 0)))
-                for f in s.fields {
+                // (the fields of one made from another are where that one has them)
+                for f in if s.made.is_some() { [] } else { s.fields } {
                     acc.push((f.span, if s.embeds.contains(f.name) { "embedded " + lsp_slice(files, text, f.ty.span) } else { doc.field_sig(text, s, f) }))
                 }
             },

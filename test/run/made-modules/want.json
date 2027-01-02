@@ -1,0 +1,12 @@
+{
+  "kind": "out",
+  "file": "made-modules.lmn",
+  "grants": [],
+  "args": [],
+  "modules": [
+    "store"
+  ],
+  "stdout": "store.Shown { id: 4, name: \"ann\" } Line { name: \"ann\" } Two { b: 2, a: 1 }\nstore.Shown { id: 4, name: \"bob\" }\n",
+  "stderr": "",
+  "exit": 0
+}

@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "made-patch-json.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "left out: {} {\"id\":1,\"title\":\"milk\",\"note\":\"fresh\"}\ntrue true\n{}\n\nnull: {\"note\":null} {\"id\":1,\"title\":\"milk\"}\ntrue true\nnote: null\n\nset to now: {\"title\":\"tea\",\"note\":\"now\"} {\"id\":1,\"title\":\"tea\",\"note\":\"now\"}\ntrue true\ntitle: tea\nnote: now\n\nerror: `note`: expected a string, found a number\ntrue false\nleft out: {} {\"id\":1,\"title\":\"milk\",\"note\":\"fresh\"}\ntrue true\n{}\n\nOk(Tree { name: Some(None), kids: [Tree { name: None, kids: [] }, Tree { name: Some(Some(\"x\")), kids: [] }] }) Ok(\"{\\\"name\\\":null,\\\"kids\\\":[{\\\"kids\\\":[]},{\\\"name\\\":\\\"x\\\",\\\"kids\\\":[]}]}\")\nOk(Tree { name: Some(None), kids: [Tree { name: None, kids: [] }, Tree { name: Some(Some(\"x\")), kids: [] }] })\nOk(Holder { x: Some(None) }) Ok(Holder { x: None })\nOk(Patch { title: None, note: Some(Some(\"now\")) })\n",
+  "stderr": "",
+  "exit": 0
+}

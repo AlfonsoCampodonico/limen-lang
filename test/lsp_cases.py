@@ -289,6 +289,41 @@ ok("lsp-bits-symbols", [x["name"] for x in r] == ["Flags", "main"], r)
 bits_toks = tokens(bits_uri, bits_doc)
 sem_cases("lsp-semantic-bits", bits_toks, [("Flags", "Flags:struct.declaration"), ("syn", "syn:property.declaration"), ("syn", "syn:property", 3)])
 
+# ---------- structs made from another ----------
+made_uri = "file:///tmp/lsp-made.lmn"
+made_doc = """// A thing to do.
+pub struct Todo {
+    pub id: Int,
+    // what to do
+    pub title: Str,
+}
+
+// one to add
+pub type NewTodo = Todo without id
+type Patch = optional Todo only title
+
+fn add(new: NewTodo, p: Patch) -> Todo {
+    let t = Todo { id: 1, ..new }
+    let u = NewTodo { title: new.title }
+    { t with title: u.title, ..p }
+}
+"""
+ok("lsp-made-clean", codes(st.open(made_uri, made_doc), made_uri) == [[]], "no diagnostics")
+h = hover("NewTodo =", 2, u=made_uri, text=made_doc)
+ok("lsp-hover-made", "type NewTodo = Todo without id" in h and "one to add" in h, h)
+h = hover("new.title", 5, u=made_uri, text=made_doc)
+ok("lsp-hover-made-field", "Str" in h, h)
+r = st.result("textDocument/rename", dict(tdp(made_uri, made_doc, "title: Str", 0), newName="name"))
+ok("lsp-rename-made-field", len((r or {}).get("changes", {}).get(made_uri, [])) == 6, r)
+r = st.result("textDocument/rename", dict(tdp(made_uri, made_doc, "Todo without", 0), newName="Task"))
+ok("lsp-rename-made-source", len((r or {}).get("changes", {}).get(made_uri, [])) == 5, r)
+r = st.result("textDocument/definition", tdp(made_uri, made_doc, "title: new", 0))
+ok("lsp-definition-made-field", "4" in str(r), r)
+made_toks = tokens(made_uri, made_doc)
+sem_cases("lsp-semantic-made", made_toks, [("NewTodo", "NewTodo:struct.declaration"), ("title", "title:property", 2)])
+c = complete(made_doc.replace("    let u", "    new.\n    let u"), "    new.", 8)
+ok("lsp-complete-made", "title" in c and "id" not in c, c)
+
 # ---------- devices ----------
 dev_uri = "file:///tmp/lsp-devices.lmn"
 dev_doc = """// Sends bytes.

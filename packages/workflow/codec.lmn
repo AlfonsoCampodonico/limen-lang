@@ -38,6 +38,8 @@ fn to_json(t: shape.Type, v: shape.Value, outer: Around) -> json.Value {
         },
         (_, Str(s)) => json.Str(s),
         (_, Bytes(b)) => json.Str(base64.encode(b)),
+        // `Some(None)` is no null
+        (shape.Option(ts), Given(x)) => json.Arr([to_json(ts[0], x, around)]),
         (shape.Option(ts), x) => to_json(ts[0], x, around),
         (shape.List(ts) | shape.Simd(ts, _), Items(xs)) => json.Arr(xs.map(|x| to_json(ts[0], x, around))),
         (shape.Map(ts), Items(xs)) => json.Arr(xs.map(|x| to_json(shape.Tuple(ts), x, around))),
@@ -55,7 +57,8 @@ fn from_json(t: shape.Type, v: json.Value, outer: Around) -> Result[shape.Value,
         (shape.Again(n), x) => from_json(around[n], x, around),
         (shape.Refined(_, ts, _), x) => from_json(ts[0], x, around),
         (shape.Option(_), Null) => Ok(shape.Null),
-        (shape.Option(ts), x) => from_json(ts[0], x, around),
+        (shape.Option([shape.Option(ts)]), Arr([x])) => Ok(shape.Given(from_json(shape.Option(ts), x, around)?)),
+        (shape.Option(ts), x) => Ok(shape.some(ts[0], from_json(ts[0], x, around)?)),
         (shape.StrType, Str(s)) => Ok(shape.Str(s)),
         (shape.BoolType, Bool(b)) => Ok(shape.Bool(b)),
         (shape.IntType | shape.Fixed(_), x) => match x.as_int() {
@@ -161,6 +164,11 @@ test "values come back from their JSON" {
     assert_eq(decode(shape.float(), encode(shape.float(), 1.0 / 0.0)), Ok(1.0 / 0.0))
     let bad: Result[Thing, Str] = decode(shape.of(), `{"id": 1}`)
     assert_eq(bad, Err("`number` must be a whole number"))
+}
+
+test "an Option of an Option comes back" for all (x: List[Option[Option[Int]]]) {
+    let s = shape.list(shape.option(shape.option(shape.int())))
+    assert_eq(decode(s, encode(s, x)), Ok(x))
 }
 
 test "any value comes back" for all (x: (Int, Str, List[Option[Int]])) {

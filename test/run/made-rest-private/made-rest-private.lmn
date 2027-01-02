@@ -1,0 +1,18 @@
+use store
+
+// A `..` takes only the fields that the module it is in may read.
+struct Mine {
+    id: Int,
+    name: Str,
+    secret: Str,
+}
+
+struct Patch {
+    secret: Option[Str],
+}
+
+fn main(root: Root) {
+    let m = Mine { ..store.row(1, "a") }
+    let r = { store.row(1, "a") with ..Patch { secret: None } }
+    let ok = Mine { secret: "", ..store.row(1, "a") }
+}

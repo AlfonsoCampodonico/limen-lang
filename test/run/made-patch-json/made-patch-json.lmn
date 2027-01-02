@@ -1,0 +1,57 @@
+use json
+use toml
+use yaml
+
+// A field left out of a patch is `None`, and a null one `Some(None)`.
+pub struct Todo {
+    pub id: Int,
+    pub title: Str,
+    pub note: Option[Str],
+}
+
+pub type Patch = optional Todo without id
+
+// one that holds itself is read another way
+pub struct Tree {
+    pub name: Option[Option[Str]],
+    pub kids: List[Tree],
+}
+
+// an `Option[T]` is one of those for some `T`
+struct Holder[T] {
+    x: Option[T],
+}
+
+fn told(p: Patch) -> Str {
+    match p.note {
+        None => "left out",
+        Some(None) => "null",
+        Some(Some(s)) => "set to {s}",
+    }
+}
+
+fn main(root: Root) {
+    let todo = Todo { id: 1, title: "milk", note: Some("fresh") }
+    for s in ["\{}", "\{\"note\": null}", "\{\"note\": \"now\", \"title\": \"tea\"}", "\{\"note\": 3}", "\{\"title\": null}"] {
+        let p: Result[Patch, Str] = json.decode(s)
+        match p {
+            Ok(p) => root.stdout.print("{told(p)}: {json.encode(p)} {json.encode({ todo with ..p })}"),
+            Err(e) => root.stdout.print("error: {e}"),
+        }
+        let v: Result[Patch, Str] = json.parse(s).flat_map(|v| json.from_value(v))
+        let y: Result[Patch, Str] = yaml.decode(s)
+        root.stdout.print("{v == p} {y == p}")
+        if let Ok(p) = y {
+            root.stdout.print(yaml.encode(p))
+        }
+    }
+    let t: Result[Tree, Str] = json.decode("\{\"name\": null, \"kids\": [\{\"kids\": []}, \{\"kids\": [], \"name\": \"x\"}]}")
+    root.stdout.print("{t} {t.map(|t| json.encode(t))}")
+    let t: Result[Tree, Str] = yaml.decode("name: null\nkids:\n  - kids: []\n  - kids: []\n    name: x")
+    root.stdout.print("{t}")
+    let h: Result[Holder[Option[Int]], Str] = json.decode("\{\"x\": null}")
+    let i: Result[Holder[Int], Str] = json.decode("\{\"x\": null}")
+    root.stdout.print("{h} {i}")
+    let c: Result[Patch, Str] = toml.decode("note = \"now\"")
+    root.stdout.print("{c}")
+}

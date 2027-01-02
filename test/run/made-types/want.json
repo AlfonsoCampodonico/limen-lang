@@ -1,0 +1,9 @@
+{
+  "kind": "out",
+  "file": "made-types.lmn",
+  "grants": [],
+  "args": [],
+  "stdout": "MILK Todo { id: 7, title: \"milk\", note: None, done: false } true\nTodoLine { title: \"milk\", id: 7 } NewTodo { title: \"milk\", note: None, done: true } Same { id: 7, title: \"milk\", note: None, done: false }\ntrue\nTodo { id: 7, title: \"tea\", note: Some(\"green\"), done: false }\nTodo { id: 7, title: \"mine\", note: Some(\"green\"), done: true }\nNone\nw\n{\"name\":\"milk\",\"done\":false} {\"name\":\"tea\",\"note\":\"green\"}\nSlice { items: [\"a\"], at: 1 } Page { items: [\"a\"], at: 1, total: 9 } [1]\n3 3\n1 1\n",
+  "stderr": "",
+  "exit": 0
+}

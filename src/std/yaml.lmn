@@ -1425,6 +1425,15 @@ fn member[T](n: Node, at: Str, key: Str, f: fn(Node, Str) -> Result[T, Str]) -> 
     }
 }
 
+// A field that is an Option of an Option, whose inner one `f` reads: a key
+// that is not there is `None`, and a null one `Some(None)`.
+fn member_given[T](n: Node, at: Str, key: Str, f: fn(Node, Str) -> Result[T, Str]) -> Result[Option[T], Str] {
+    match n.get(key) {
+        Some(x) => Ok(Some(f(x, inside(at, key))?)),
+        None => Ok(None),
+    }
+}
+
 // An enum value: a unit variant is its name, `Point`; one with a payload
 // is a mapping with one key, `Circle: 1.5`, or for several items
 // `Rect: [2, 3]`. The variant's name and its payload (null for none).
@@ -1566,6 +1575,16 @@ fn member_k[T, R](n: Node, at: Str, key: Str, f: fn(Node, Str, fn(Result[T, Str]
             Ok(x) => Go(|| k(Ok(x))),
             Err(_) => Go(|| k(Err("`{path}` is missing"))),
         })),
+    }
+}
+
+fn member_given_k[T, R](n: Node, at: Str, key: Str, f: fn(Node, Str, fn(Result[T, Str]) -> Next[R]) -> Next[R], k: fn(Result[Option[T], Str]) -> Next[R]) -> Next[R] {
+    match n.get(key) {
+        Some(x) => Go(|| f(x, inside(at, key), |r| Go(|| k(match r {
+            Ok(y) => Ok(Some(y)),
+            Err(e) => Err(e),
+        })))),
+        None => Go(|| k(Ok(None))),
     }
 }
 

@@ -940,7 +940,13 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
             let env = sd.generics.zip(args)
             let fts = fields_of(g, env, sd.fields.map(|f| f.ty))?
             let fs = sd.fields.map(|f| f.name).zip(fts)
-            let g = need(g, fts)?
+            // an Option of an Option tells a field that is not there, `None`,
+            // from a null one, `Some(None)`; toml has no null
+            let given = |ft: types.Ty| match ft {
+                TNamed("Option", [TNamed("Option", [a])]) if !g.fallible => Some(types.opt(a)),
+                _ => None,
+            }
+            let g = need(g, fts + fts.flat_map(|ft| given(ft).map(|t| [t]) ?? []))?
             // a field is read and written by its key, `as "key"` or its name
             let key = |f: Str| text(g, key_of(sd, f))
             // a field that is None is left out: a struct with an Option field
@@ -975,9 +981,13 @@ fn bodies(g: Gen, t: types.Ty) -> Result[((ast.Block, ast.Block, Option[ast.Bloc
             let mut made: List[ast.FieldInit] = []
             for (i, p) in fs.with_index() {
                 let (f, ft) = p
-                let member = call(g, jf(g, "member"), [v, at, key(f), var(g, names_of(g, ft).1)])
+                let (rt, rest) = match given(ft) {
+                    Some(t) => (t, "_given"),
+                    None => (ft, ""),
+                }
+                let member = call(g, jf(g, "member" + rest), [v, at, key(f), var(g, names_of(g, rt).1)])
                 inits.push(ast.FieldInit { name: f, span: g.sp, value: try_(g, member) })
-                parts.push(StepPart { ty: ft, direct: member, f: jf(g, "member_k"), args: [v, at, key(f), var(g, step_of(g, ft))] })
+                parts.push(StepPart { ty: ft, direct: member, f: jf(g, "member{rest}_k"), args: [v, at, key(f), var(g, step_of(g, rt))] })
                 made.push(ast.FieldInit { name: f, span: g.sp, value: var(g, "d{i}") })
             }
             let step = if self_ {
@@ -1445,7 +1455,15 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
             // the fields that have to be there: a missing one is read as null
             let mut need = 0
             for (i, ft) in fts.with_index() {
-                let (get, part, g2) = getter(g, ft)?
+                // `None` where it is not there, and `Some(None)` where it is null
+                let given = match bare(ft) {
+                    TNamed("Option", [a]) if !g.fallible => match bare(a) {
+                        TNamed("Option", _) => Some(a),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+                let (get, part, g2) = getter(g, given ?? ft)?
                 g = g2
                 let w = match written(g, ft) {
                     Ok(w) => w,
@@ -1469,7 +1487,7 @@ fn read_body(g0: Gen, t: types.Ty, tt: ast.TyExpr) -> Result[(ast.Block, Gen), F
                 let bit = num(g, 1 << i)
                 let twice = assign(g, "twice", ex(g, EBin(BitOr, var(g, "twice"), ex(g, EBin(BitAnd, var(g, "got"), bit)))))
                 let got = assign(g, "got", ex(g, EBin(BitOr, var(g, "got"), bit)))
-                arms.push(ast.Arm { pat: pat(g, PInt(i)), guard: None, body: braces(g, [twice, got, assign(g, "f{i}", call(g, get, [r]))], None) })
+                arms.push(ast.Arm { pat: pat(g, PInt(i)), guard: None, body: braces(g, [twice, got, assign(g, "f{i}", if given.is_some() { call(g, "Some", [call(g, get, [r])]) } else { call(g, get, [r]) })], None) })
                 let value = var(g, "f{i}")
                 inits.push(ast.FieldInit { name: sd.fields[i].name, span: g.sp, value: if part { try_(g, value) } else { value } })
             }

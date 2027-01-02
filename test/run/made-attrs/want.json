@@ -1,0 +1,9 @@
+{
+  "kind": "errs",
+  "file": "made-attrs.lmn",
+  "grants": [],
+  "args": [],
+  "codes": [
+    "E0126"
+  ]
+}

@@ -1,0 +1,22 @@
+@derive(shape)
+pub struct Todo { pub id: Int, pub title: Str, pub note: Option[Str] }
+
+pub type NewTodo = Todo without id
+type TodoLine = Todo only id, title
+@derive(shape)
+type Patch = optional Todo without id,
+    title
+type Loose = optional Todo
+type Page[T] = util.Paged[T] without total
+type Plain = Todo
+
+fn optional(only: Int, without: Int) -> Int {
+    only + without
+}
+
+fn apply(t: Todo, new: NewTodo, p: Patch) -> Todo {
+    let a = Todo { id: 7, ..new }
+    let b = TodoLine { ..t }
+    let c = { a with title: b.title, ..p }
+    { c with ..p }
+}

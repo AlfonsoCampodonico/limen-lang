@@ -730,6 +730,163 @@ fn bounds(mut st: State, cx: Context, bs: List[ast.Bound]) -> List[ast.Bound] {
     out
 }
 
+// ---------- structs made from others ----------
+
+// The struct the program calls `q`, and the module that declares it.
+fn struct_called(cx: Context, q: Str) -> Option[(Module, ast.StructDecl)] {
+    let short = naming.last(q)
+    let here = |m: Module| match m.members.get(short) {
+        Some(IStruct(s)) if qual(m, short) == q => Some((m, s)),
+        _ => None,
+    }
+    if let Some(found) = here(cx.module) {
+        return Some(found)
+    }
+    for m in cx.mods.values() {
+        if let Some(found) = here(m) {
+            return Some(found)
+        }
+    }
+    // (an alias of another module may stand for a type of a third)
+    for v in cx.views.values() {
+        for m in v.values() {
+            if let Some(found) = here(m) {
+                return Some(found)
+            }
+        }
+    }
+    None
+}
+
+// `s`, which is made from another struct, `type NewTodo = Todo without id`,
+// with its fields: those of that struct it keeps, with their types resolved,
+// their attributes and their places. It has the other's `@derive` too.
+// `seen`: the structs being made around this one.
+fn made_struct(mut st: State, cx: Context, seen: List[Str], s: ast.StructDecl) -> ast.StructDecl {
+    let m = match s.made {
+        Some(m) => m,
+        None => {
+            return s
+        },
+    }
+    let key = qual(cx.module, s.name)
+    if seen.contains(key) {
+        st.fail(diag.error("E0116", s.span, "`{s.name}` is made from itself").note("one of the types it goes through has to be a `struct` with fields of its own"))
+        return s
+    }
+    let before = st.errors.len()
+    let source = ty(mut st, cx, [], m.source)
+    let made = { m with source }
+    let s = { s with made: Some(made) }
+    let (q, args) = match source.desc {
+        TyName(q, args) => (q, args),
+        _ => ("", []),
+    }
+    let not_one = |why: Str| diag.error("E0145", source.span, why).note("`without`, `only` and `optional` make a struct from another: `type NewTodo = Todo without id`")
+    let (home, d) = match struct_called(cx, q) {
+        Some(found) if !cx.gens.contains(q) => found,
+        _ => {
+            // (a name its module does not have has been reported)
+            if st.errors.len() == before {
+                let known = q == "" || ast.is_tuple_name(q) || cx.gens.contains(q) || builtins.type_names().contains(q) || prelude.type_names().contains(q) || q.contains(".") || cx.own.contains(q)
+                st.fail(if known {
+                    not_one(if q == "" || ast.is_tuple_name(q) { "this is not a struct" } else { "`{q}` is not a struct" })
+                } else { diag.error("E0102", source.span, "unknown type `{q}`") })
+            }
+            return s
+        },
+    }
+    let kind = if d.bits.is_some() {
+        Some("a `bits` type")
+    } else if d.device.is_some() {
+        Some("a device")
+    } else if d.foreign.is_some() {
+        Some("a C struct")
+    } else if d.effect.is_some() {
+        Some("an effect")
+    } else if d.must.is_some() {
+        Some("a `@must_finish` struct")
+    } else {
+        None
+    }
+    if let Some(k) = kind {
+        st.fail(not_one("`{d.name}` is {k}, which no other type is made from"))
+        return s
+    }
+    if d.generics.len() != args.len() {
+        st.fail(diag.error("E0109", source.span, "`{d.name}` takes {d.generics.len()} type argument{if d.generics.len() == 1 { "" } else { "s" }}, found {args.len()}"))
+        return s
+    }
+    // that struct's own fields, as its module reads them. What is wrong there
+    // is reported there, and its uses of aliases are counted there.
+    let home_cx = within(cx, home, if home.path == cx.module.path { cx.own } else { own_items(home.items) }, d.generics)
+    let mut there = { st with errors: [] }
+    let d = if d.made.is_some() {
+        // a loop is reported once, where the walk began
+        let whole = made_struct(mut there, home_cx, [key] + seen, d)
+        if let Some(e) = there.errors.find(|e| e.code == "E0116") && seen.is_empty() {
+            if !st.errors.any(|x| x.span == e.span) {
+                st.fail(e)
+            }
+        } else if !seen.is_empty() {
+            st.errors = st.errors + there.errors
+        }
+        whole
+    } else {
+        let mut fields: List[ast.Field] = []
+        for f in d.fields {
+            let t = ty(mut there, home_cx, [], f.ty)
+            fields.push({ f with ty: t })
+        }
+        { d with fields }
+    }
+    if !there.errors.is_empty() {
+        return s
+    }
+    // the fields kept
+    let mut named: List[Str] = []
+    for (n, sp) in m.names {
+        if named.contains(n) {
+            st.fail(diag.error("E0106", sp, "field `{n}` is named twice"))
+            continue
+        }
+        named.push(n)
+        if !d.fields.any(|f| f.name == n) {
+            st.fail(diag.error("E0103", sp, "struct `{d.name}` has no field `{n}`").note("it has " + d.fields.filter(|f| ast.shows(d, s.span.file, f.name)).map(|f| "`" + f.name + "`").join(", ")))
+        } else if !ast.shows(d, s.span.file, n) {
+            st.fail(diag.error("E0402", sp, "field `{n}` of `{d.name}` is private to its module"))
+        }
+    }
+    if m.pick != ast.Only && d.span.file != s.span.file {
+        let hidden = d.fields.filter(|f| !f.public && !named.contains(f.name)).map(|f| "`" + f.name + "`")
+        if !hidden.is_empty() {
+            st.fail(diag.error("E0402", source.span, "`{d.name}` has fields private to its module: {hidden.join(", ")}").note("name the fields you want with `only`, or make the type in `{d.name}`'s own module"))
+        } else if d.grows.is_some() {
+            st.fail(diag.error("E0406", source.span, "`{d.name}` may gain fields, so another module names the ones it takes").note("write `{q} only` and the fields"))
+        }
+    }
+    let kept = match m.pick {
+        Only => named.flat_map(|n| d.fields.filter(|f| f.name == n)),
+        Without => d.fields.filter(|f| !named.contains(f.name)),
+        Every => d.fields,
+    }
+    let pairs = d.generics.zip(args)
+    let fields = kept.map(|f| {
+        let t = subst(pairs, f.ty)
+        { f with ty: if m.optional.is_some() { { t with desc: TyName("Option", [t]) } } else { t } }
+    })
+    // the derives of both, the other's as if they were written here
+    let own = ast.derived(s.derive)
+    let more = ast.derived(d.derive).filter(|x| !own.any(|o| o.0 == x.0)).map(|x| (x.0, s.span))
+    let derive = if own.is_empty() && more.is_empty() { None } else { Some((own + more, s.derive.map(|x| x.1) ?? s.span)) }
+    let embeds = if m.optional.is_some() { [] } else { d.embeds.filter(|n| fields.any(|f| f.name == n)) }
+    let plat = match s.plat {
+        Some(p) => Some(p),
+        None => d.plat.map(|p| (p.0, [])),
+    }
+    { s with fields, embeds, derive, plat, grows: if m.pick == ast.Only { None } else { d.grows } }
+}
+
 // ---------- patterns ----------
 
 // The names pattern `p` binds, added to `locals`.
@@ -2157,6 +2314,10 @@ pub fn item(mut st: State, cx: Context, i: ast.Item) -> ast.Item {
             let trusted = is_std(cx.module) && cx.trusted.contains(std_name(cx.module))
             let foreign = d.foreign.map(|f| { f with trusted })
             IFn({ d with name, params, bounds: bs, body, ret, foreign })
+        },
+        IStruct(s) if s.made.is_some() => {
+            let whole = made_struct(mut st, with_gens(cx, s.generics), [], s)
+            IStruct({ whole with name: qual(cx.module, s.name) })
         },
         IStruct(s) => {
             let cx = with_gens(cx, s.generics)

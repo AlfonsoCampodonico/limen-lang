@@ -4,8 +4,7 @@
 //     @derive(shape)
 //     pub struct Todo { pub id: Int, pub title: Str, pub note: Option[Str] }
 //
-//     @derive(shape)
-//     pub struct NewTodo { pub title: Str, pub note: Option[Str] }
+//     pub type NewTodo = Todo without id
 //
 //     fn todos(db: Db) -> List[api.Route] {
 //         [
@@ -16,8 +15,10 @@
 //
 // `routes` makes `http` routes of them, and `typescript` the client, in
 // which `await api.todo(7)` is a `Todo`. Values are the JSON that
-// `json.encode` writes: a field that is `None` is left out. `openapi` says
-// the same to every other tool.
+// `json.encode` writes: a field that is `None` is left out, and in an
+// `Option[Option[T]]` field, as `type TodoPatch = optional Todo` has them
+// for a PATCH, a null is `Some(None)`. `openapi` says the same to every
+// other tool.
 //
 // Tags on a field change it. `@tag("hidden")` keeps it here: it is not
 // sent, not read, and in neither the client nor the description.
@@ -423,7 +424,7 @@ fn writes(t: shape.Type, around: Around) -> Write {
         shape.Refined(_, [a], _) => writes(a, around),
         shape.Option([a]) => {
             let some = writes(a, around)
-            |v: shape.Value, mut out: Str| if v == shape.Null { out = out + "null" } else { some(v, mut out) }
+            |v: shape.Value, mut out: Str| if v == shape.Null { out = out + "null" } else { some(shape.held(v), mut out) }
         },
         shape.List([a]) | shape.Simd([a], _) => {
             let item = writes(a, around)
@@ -491,7 +492,9 @@ fn struct_of(fs: List[shape.Field], around: Around) -> Write {
     let all = fs.with_index().filter(|f| !f.1.tags.contains("hidden")).map(|f| {
         let one: Write = if as_string(f.1) {
             let big = unsigned(f.1.ty)
-            |v: shape.Value, mut out: Str| if let shape.Int(n) = v {
+            |v: shape.Value, mut out: Str| if shape.held(v) == shape.Null {
+                out = out + "null"
+            } else if let shape.Int(n) = shape.held(v) {
                 out = out + "\"" + (if big { n.to_uint64().to_str() } else { n.to_str() }) + "\""
             }
         } else {
@@ -595,7 +598,7 @@ fn reads(t: shape.Type, around: Around) -> Read {
         shape.Refined(_, [a], _) => reads(a, around),
         shape.Option([a]) => {
             let some = reads(a, around)
-            |v| if v == json.Null { Ok(shape.Null) } else { some(v) }
+            |v| if v == json.Null { Ok(shape.Null) } else { some(v).map(|x| shape.some(a, x)) }
         },
         shape.BoolType => |v| match v {
             json.Bool(b) => Ok(shape.Bool(b)),
@@ -704,16 +707,25 @@ fn reads_field(f: shape.Field, around: Around) -> Read {
     if f.tags.contains("hidden") {
         return |_| missing
     }
-    let one = reads(f.ty, around)
+    // an Option of an Option tells a field left out, `None`, from a null,
+    // `Some(None)`
+    let (inner, twice) = match f.ty {
+        shape.Option([shape.Option(ts)]) => (shape.Option(ts), true),
+        t => (t, false),
+    }
+    let one = reads(inner, around)
     let text = as_string(f)
     let big = unsigned(f.ty)
-    |v| match v.get(f.key) {
-        None => missing,
-        Some(json.Str(s)) if text => match whole(s, big) {
-            Some(n) => Ok(shape.Int(n)),
-            None => bad("expected a whole number in a string"),
-        },
-        Some(x) => one(x),
+    |v| {
+        let got = match v.get(f.key) {
+            None => { return missing },
+            Some(json.Str(s)) if text => match whole(s, big) {
+                Some(n) => Ok(shape.Int(n)),
+                None => bad("expected a whole number in a string"),
+            },
+            Some(x) => one(x),
+        }
+        if twice { got.map(|x| shape.Given(x)) } else { got }
     }
 }
 
@@ -958,6 +970,7 @@ fn declared(mut self: Writer, n: Str, t: shape.Type, around: Around) -> Str {
             for f in shown(fs) {
                 let key = if is_name(f.key) { f.key } else { json.quote(f.key) }
                 s = s + match f.ty {
+                    shape.Option([shape.Option(_)]) if as_string(f) => "  {key}?: string | null;\n",
                     shape.Option([a]) => "  {key}?: {if as_string(f) { "string" } else { self.typed(a, around) }};\n",
                     a => "  {key}: {if as_string(f) { "string" } else { self.typed(a, around) }};\n",
                 }
@@ -1313,7 +1326,12 @@ fn component(mut self: Schemas, n: Str, t: shape.Type, around: Around) -> Str {
                         a
                     },
                 }
-                let one = if as_string(f) { digits(ty) } else { self.schema(ty, around) }
+                let one = if as_string(f) {
+                    match f.ty {
+                        shape.Option([shape.Option(_)]) => or_null(digits(ty)),
+                        _ => digits(ty),
+                    }
+                } else { self.schema(ty, around) }
                 props.push(json.field(f.key, described(one, f)))
             }
             object(props, required)

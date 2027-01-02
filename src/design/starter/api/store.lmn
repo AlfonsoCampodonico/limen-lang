@@ -11,15 +11,10 @@ pub struct Todo {
     pub created_at: Str,
 }
 
-pub struct NewTodo {
-    pub title: Title,
-}
+pub type NewTodo = Todo only title
 
 // A field left out stays as it is.
-pub struct Change {
-    pub title: Option[Title],
-    pub done: Option[Bool],
-}
+pub type Change = optional Todo only title, done
 
 // Bring the tables up to date: run the files of migrations/ that this database
 // has not had yet, in order. To change a table add a file, such as

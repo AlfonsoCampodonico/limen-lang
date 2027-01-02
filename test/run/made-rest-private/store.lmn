@@ -1,0 +1,24 @@
+// A row, with a field only this module reads.
+pub struct Row {
+    pub id: Int,
+    pub name: Str,
+    secret: Str,
+}
+
+// one that may gain fields
+pub struct Grown {
+    pub a: Int,
+    pub b: Int,
+    ..
+}
+
+pub type NewRow = Row without id
+pub type Shown = Row only id, name
+
+pub fn row(id: Int, name: Str) -> Row {
+    Row { id, name, secret: "s{id}" }
+}
+
+pub fn grown() -> Grown {
+    Grown { a: 1, b: 2 }
+}

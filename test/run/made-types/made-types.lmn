@@ -1,0 +1,84 @@
+use json
+
+// Structs made from another: fields left out, picked, and made optional.
+@derive(eq, shape)
+pub struct Todo {
+    pub id: Int,
+    pub title: Str @key("name"),
+    pub note: Option[Str],
+    pub done: Bool,
+}
+
+pub type NewTodo = Todo without id
+pub type TodoLine = Todo only title, id
+pub type TodoPatch = optional Todo without id
+// from one that is made itself
+pub type Words = optional TodoLine only title
+pub type Same = Todo only id, title, note, done
+
+fn title(self: NewTodo) -> Str {
+    self.title.to_upper()
+}
+
+struct Page[T] {
+    items: List[T],
+    at: Int,
+    total: Int,
+}
+
+type Slice[T] = Page[T] without total
+type Ids = Page[Int] only items
+
+struct Base {
+    id: Int,
+}
+
+struct Sub {
+    Base,
+    name: Str,
+}
+
+type Named = Sub without name
+
+// the words are names elsewhere
+type Only = Int
+
+fn optional(only: Int, without: Only) -> Int {
+    only - without
+}
+
+fn created(new: NewTodo, mut next: Int) -> Todo {
+    next = next + 1
+    Todo { id: next, ..new }
+}
+
+fn main(root: Root) {
+    let out = root.stdout
+    let new = NewTodo { title: "milk", note: None, done: false }
+    let mut next = 6
+    let todo = created(new, mut next)
+    out.print("{new.title()} {todo} {todo == Todo { id: 7, title: "milk", note: None, done: false }}")
+    out.print("{TodoLine { ..todo }} {NewTodo { done: true, ..todo }} {Same { ..todo }}")
+    let none: TodoPatch = TodoPatch { title: None, note: None, done: None }
+    out.print("{{ todo with ..none } == todo}")
+    let patch = TodoPatch { title: Some("tea"), note: Some(Some("green")), done: None }
+    let changed = { todo with ..patch }
+    out.print("{changed}")
+    out.print("{{ changed with done: true, title: "mine", ..TodoPatch { ..patch } }}")
+    out.print("{{ changed with ..TodoPatch { note: Some(None), ..none } }.note}")
+    out.print("{{ changed with ..Words { title: Some("w") } }.title}")
+    out.print("{json.encode(new)} {json.encode(patch)}")
+    let s = Slice { items: ["a"], at: 1 }
+    out.print("{s} {Page { total: 9, ..s }} {Ids { items: [1] }.items}")
+    let sub = Sub { Base: Base { id: 3 }, name: "s" }
+    out.print("{Named { ..sub }.id} {optional(5, 2)}")
+    // the value after the `..` is made once, before the fields
+    let mut n = 0
+    let made = {
+        Todo { id: 1, ..{
+            n = n + 1
+            new
+        } }
+    }
+    out.print("{made.id} {n}")
+}

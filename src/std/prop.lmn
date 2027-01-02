@@ -203,7 +203,7 @@ fn value_of(mut src: Source, t: shape.Type, size: Int) -> shape.Value {
         },
         // the shape takes a secret's value as it is
         shape.SecretType(ts) => value_of(mut src, ts[0], size),
-        shape.Option(ts) => if (size <= 1 && repeats(ts[0])) || draw(mut src, 4) == 0 { shape.Null } else { value_of(mut src, ts[0], size) },
+        shape.Option(ts) => if (size <= 1 && repeats(ts[0])) || draw(mut src, 4) == 0 { shape.Null } else { shape.some(ts[0], value_of(mut src, ts[0], size)) },
         shape.Map(ts) => {
             let n = draw(mut src, size + 1)
             let mut items: List[shape.Value] = []
@@ -466,7 +466,7 @@ fn described(names: List[Str], t: shape.Type, v: shape.Value) -> Str {
 pub fn written(t: shape.Type, v: shape.Value) -> Str {
     match (t, v) {
         (shape.Option(_), shape.Null) => "None",
-        (shape.Option(ts), _) => "Some({written(ts[0], v)})",
+        (shape.Option(ts), _) => "Some({written(ts[0], shape.held(v))})",
         (_, shape.Secret(_)) => "***",
         // one a test made up hides nothing
         (shape.SecretType(ts), _) => "secret.hide({written(ts[0], v)})",
@@ -683,7 +683,7 @@ fn value(mut r: Reader, t: shape.Type) -> Option[shape.Value] {
                 need(mut r, "(")?
                 let v = value(mut r, ts[0])?
                 need(mut r, ")")?
-                Some(v)
+                Some(shape.some(ts[0], v))
             },
             _ => None,
         },
@@ -1147,9 +1147,9 @@ fn changed(mut src: Source, t: shape.Type, v: shape.Value, other: shape.Value) -
         (shape.BoolType, shape.Bool(b), _) => shape.Bool(!b),
         (shape.StrType, shape.Str(s), shape.Str(o)) => shape.Str(changed_text(mut src, s, o)),
         (shape.BytesType, shape.Bytes(b), shape.Bytes(o)) => shape.Bytes(changed_text(mut src, b.to_str(), o.to_str()).to_bytes()),
-        (shape.Option(ts), shape.Null, _) => value_of(mut src, ts[0], 4),
+        (shape.Option(ts), shape.Null, _) => shape.some(ts[0], value_of(mut src, ts[0], 4)),
         (shape.Option(ts), x, o) => if draw(mut src, 8) == 0 { shape.Null } else {
-            changed(mut src, ts[0], x, if o == shape.Null { x } else { o })
+            shape.some(ts[0], changed(mut src, ts[0], shape.held(x), shape.held(if o == shape.Null { x } else { o })))
         },
         (shape.List(ts), shape.Items(xs), shape.Items(os)) => shape.Items(changed_items(mut src, ts[0], xs, os)),
         (shape.Map(ts), shape.Items(xs), shape.Items(os)) => shape.Items(changed_items(mut src, shape.Tuple(ts), xs.map(item_pair), os.map(item_pair)).map(pair_items)),
@@ -1254,7 +1254,7 @@ fn reduced(t: shape.Type, v: shape.Value, fails: fn(shape.Value) -> Bool) -> sha
         },
         (_, shape.Str(s)) => shape.Str(shorter(s, |x| fails(shape.Str(x)))),
         (_, shape.Bytes(b)) => shape.Bytes(shorter(b.to_str(), |x| fails(shape.Bytes(x.to_bytes()))).to_bytes()),
-        (shape.Option(ts), x) => if x == shape.Null || fails(shape.Null) { shape.Null } else { reduced(ts[0], x, fails) },
+        (shape.Option(ts), x) => if x == shape.Null || fails(shape.Null) { shape.Null } else { shape.some(ts[0], reduced(ts[0], shape.held(x), |y| fails(shape.some(ts[0], y)))) },
         (shape.List(ts), shape.Items(xs)) => {
             let ys = fewer(xs, |c| fails(shape.Items(c)))
             shape.Items(reduced_parts(ys.map(|_| ts[0]), ys, |c| fails(shape.Items(c))))

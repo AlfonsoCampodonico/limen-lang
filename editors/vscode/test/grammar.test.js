@@ -160,6 +160,12 @@ pub type Pair[T] = (T, T)
   const di = tokenize(grammar, "type UserId = distinct Int\nlet distinct = 1\n");
   check("distinct type", scopeOf(di, "distinct") === "storage.modifier.distinct.limen", scopeOf(di, "distinct"));
   check("distinct as a name", scopeOf(di, "distinct", 1) !== "storage.modifier.distinct.limen", scopeOf(di, "distinct", 1));
+  // a struct made from another
+  const made = tokenize(grammar, "type TodoPatch = optional Todo without id\ntype Only = Todo only title\nlet without = only\n");
+  check("optional", scopeOf(made, "optional") === "storage.modifier.distinct.limen", scopeOf(made, "optional"));
+  check("without", scopeOf(made, "without") === "storage.modifier.made.limen", scopeOf(made, "without"));
+  check("only", scopeOf(made, "only") === "storage.modifier.made.limen", scopeOf(made, "only"));
+  check("without as a name", scopeOf(made, "without", 1) !== "storage.modifier.made.limen", scopeOf(made, "without", 1));
   // an effect, `handle name:` and `stop v`; the words are names elsewhere
   const ef = tokenize(grammar, "pub effect Ask { fn ask(self) -> Int }\nlet n = handle a: Ask { ask() => stop 1 } in 2\nlet handle = stop - 1\n");
   check("effect", scopeOf(ef, "effect") === "storage.type.effect.limen", scopeOf(ef, "effect"));

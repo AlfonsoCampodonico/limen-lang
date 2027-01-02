@@ -61,6 +61,9 @@ case("fn-cap-deeper", "breaks", "the package takes fs now", F, F + "fn deep(fs: 
 case("fn-ret-errors", "breaks", "returns `Result[Int, Str | p.Bad]` now", "pub struct Bad { pub n: Int }\npub fn message(self: Bad) -> Str { \"bad\" }\npub fn get(n: Int) -> Result[Int, Bad] { Ok(n) }\n", "pub struct Bad { pub n: Int }\npub fn message(self: Bad) -> Str { \"bad\" }\npub fn get(n: Int) -> Result[Int, Bad | Str] { Ok(n) }\n", "let n = match p.get(1) { Ok(n) => n, Err(p.Bad { n }) => n }")
 
 S = "pub struct Opts {\n    pub tries: Int,\n    pub name: Str,\n}\npub fn make() -> Opts { Opts { tries: 1, name: \"a\" } }\n"
+M = "pub struct T { pub a: Int, pub b: Int }\npub type N = T without a\n"
+case("made-field-gone", "breaks", "`p.N.b`", M, M.replace("pub b: Int", "pub c: Int"), "let n = p.N { b: 1 }")
+case("made-same", "ok", "", M, M.replace("T without a", "T only b"), "let n = p.N { b: 1 }")
 case("struct-field-new", "breaks", "`p.Opts` has a new field, `wait`", S, S.replace("    pub name: Str,\n", "    pub name: Str,\n    pub wait: Int,\n").replace('"a" }', '"a", wait: 1 }'), 'let o = p.Opts { tries: 1, name: "b" }')
 G = S.replace("    pub name: Str,\n", "    pub name: Str,\n    ..\n")
 case("struct-grows-field", "ok", "", G, G.replace("    ..\n", "    pub wait: Int,\n    ..\n").replace('"a" }', '"a", wait: 1 }'), "let p.Opts { tries, .. } = p.make()")
